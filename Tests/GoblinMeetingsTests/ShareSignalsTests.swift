@@ -122,3 +122,16 @@ private func share(_ lines: [String], _ phrases: ShareSignals.Phrases = ShareSig
     tracker.update(yours, at: start + 6)
     #expect(tracker.share == yours)
 }
+
+@Test func meetPresentingAsSeenInARealCall() {
+    // The lines Meet in a Chromium browser showed while you presented, from a raw accessibility log (name replaced).
+    let lines = ["13 AXButton: Share screen | Share screen",
+                 "12 AXGroup/AXLandmarkRegion: Presentation | Presentation",
+                 "12 AXStaticText: Picture-in-picture is open because you're screen sharing",
+                 "15 AXPopUpButton: You are presenting | You are presenting",
+                 "13 AXButton: Stop presenting",
+                 "16 AXStaticText: Sam Rivera (You, presenting, annotating)"]
+    #expect(share(lines) == CallShare(active: true, sharer: "You", isSelf: true, windowTitle: "Meet - abc-defg-hij"))
+    // While Meet is still starting the presentation, nothing is shared yet.
+    #expect(share(["14 AXButton: Presentation is starting… | Presentation is starting…", "13 AXButton: Share screen | Share screen"]) == .none)
+}
