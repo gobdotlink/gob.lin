@@ -289,6 +289,20 @@ struct ShareFrameSelectorTests {
         #expect(screens[2].frame == 16 && screens[2].marked)
     }
 
+    @Test func anUneditedReturnGoesToTheUneditedScreenNotAMarkedEditedCopy() {
+        // The dashboard, another page, the dashboard back with one panel edited and marked (kept as its own screen),
+        // another page again, then the dashboard unedited: that last showing is the first screen's, not the edited copy's.
+        let edited = draw { x, y, width, height in
+            (20..<40).contains(x) && (20..<40).contains(y) ? (230, 128, 128) : page(1)(x, y, width, height)
+        }
+        let dashboard = draw(page(1)), other = draw(page(2))
+        let screens = kept(run(repeated(dashboard, 6) + repeated(other, 6) + repeated(edited, 6) + repeated(other, 6)
+                               + repeated(dashboard, 6), keepNowAt: [16]))
+        #expect(screens.count == 3)
+        #expect(screens[0].spans.last == MeetingScreen.Span(start: 24, end: 30))
+        #expect(screens[2].spans.allSatisfy { $0.end <= 18 })
+    }
+
     @Test func aSharperVersionOfTheSameScreenReplacesItsImage() {
         // A share that sharpens: the same page, then with fine detail too small to move any tile's numbers much.
         let soft = draw(page(1))

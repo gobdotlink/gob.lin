@@ -371,9 +371,17 @@ public struct ShareFrameSelector<Frame> {
         // Moving tiles are left out of the comparison, unless they're most of the frame and so no guide at all.
         let ignored = movingFraction > Self.motionFloor ? nil : moving
         let sharer = sharer
-        if let index = kept.indices.last(where: { index in
+        // Of the screens it matches, the closest: a dashboard shown again unedited goes to its unedited screen, not to an
+        // edited copy Mark This kept later. Same-size screens are compared tile by tile; among equals, the newest wins.
+        let matching = kept.indices.reversed().filter { index in
             (keptSharers[index] == nil || sharer == nil || keptSharers[index] == sharer)
                 && Self.matches(kept[index], signature, ignoring: ignored)
+        }
+        if let index = matching.min(by: { a, b in
+            func distance(_ index: Int) -> Int {
+                kept[index].size == signature.size ? Self.differingTiles(kept[index], signature, ignoring: ignored) : .max
+            }
+            return distance(a) < distance(b)
         }) {
             return (.extend(index, span(start, end), marked: marked), index)
         }
