@@ -109,7 +109,11 @@ enum ScreenImages {
         return image
     }
 
-    private static func key(_ url: URL, _ pixels: Int) -> NSString { "\(url.path)#\(pixels)" as NSString }
+    /// Includes when the file was written: a screen still showing in a call has its image replaced by a better one.
+    static func key(_ url: URL, _ pixels: Int) -> NSString {
+        let written = (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return "\(url.path)#\(pixels)#\(written)" as NSString
+    }
 }
 
 /// A screen's picture: content, not a box, so no plate, radius 8 and a 0.5 pt hairline. `aspect` crops it to a
@@ -135,7 +139,7 @@ struct ScreenThumbnail: View {
             }
             .clipShape(shape)
             .overlay { shape.strokeBorder(.primary.opacity(0.14), lineWidth: 0.5) }
-            .task(id: "\(url.path)#\(pixels)") {
+            .task(id: ScreenImages.key(url, pixels)) {
                 image = ScreenImages.cached(url, pixels: pixels)
                 if image == nil { image = await ScreenImages.load(url, pixels: pixels) }
             }

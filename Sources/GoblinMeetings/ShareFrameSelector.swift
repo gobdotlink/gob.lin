@@ -152,28 +152,30 @@ public final class ScreenSignatureReader {
 
 /// Decides which frames of a shared screen to keep, from one signature per sample (about one a second).
 ///
-/// A screen is ready to keep once it has looked the same for three samples, which skips transitions, pages caught
-/// half drawn and the blur of a share that's still sharpening. The latest such frame is held back, the sharpest of its samples, and kept when the
-/// next change starts, on `finish`, or on `keepNow`. A change smaller than `newScreenFraction` of the frame (a clock
-/// ticking over, a speaker's halo, a mute icon, an edited number) isn't a new screen: once the newer version has
-/// settled too it replaces the held frame, so the newest settled version is the one kept. A held frame has always
-/// settled, so `finish` never keeps one caught mid-change. Tiles that keep moving (camera tiles, a clock, a small video)
-/// are left out of both "changed" and "settled". When most of the frame keeps moving (a video, a live demo), a frame
-/// is kept at most every `motionKeepInterval`, plus the one it stops on. A screen that looks like one kept earlier
-/// adds a span to it instead of a new image.
+/// A screen is kept once it has looked the same for three samples, which skips transitions, pages caught half drawn
+/// and the blur of a share that's still sharpening, so it's kept about three seconds after it lands. While it stays on,
+/// a better version replaces its image: one clearly sharper, or one where a change smaller than `newScreenFraction` of
+/// the frame (a clock ticking over, a speaker's halo, a mute icon, an edited number, a page finishing drawing) has
+/// settled too. Replacements come at most every `replaceInterval`, and the latest is always given before the screen
+/// is left, so the newest settled version is the one kept. Tiles that keep moving (camera tiles, a clock, a small
+/// video) are left out of both "changed" and "settled". When most of the frame keeps moving (a video, a live demo), a
+/// frame is kept at most every `motionKeepInterval`, plus the one it stops on. A screen that looks like one kept
+/// earlier adds a span to it instead of a new image.
 ///
-/// Pure: `Frame` is whatever the caller keeps a picture in, made only when it's held.
+/// Pure: `Frame` is whatever the caller keeps a picture in, made only when it's kept.
 public struct ShareFrameSelector<Frame> {
     public enum Decision {
         /// A screen not seen before: keep `frame` as a new image. Kept screens are numbered 0, 1, 2… in this order.
         case keep(Frame, ScreenSignature, MeetingScreen.Span, marked: Bool)
         /// Screen `index`, kept earlier, was showing again (or still) during the span.
         case extend(Int, MeetingScreen.Span, marked: Bool)
+        /// Screen `index` is still showing and `frame` is a better version of it: replace its image.
+        case replace(Int, Frame, ScreenSignature)
     }
 
     /// How far apart a tile's brightness, spread or colour must be between samples to count as changed.
     static var changeThreshold: Int { 4 }
-    /// Samples a screen must look the same for before it can be kept.
+    /// Samples a screen must look the same for before it's kept.
     static var settleSamples: Int { 3 }
     /// A tile that changed in at least this many of the last four samples is moving.
     static var movingSamples: Int { 3 }
@@ -181,6 +183,10 @@ public struct ShareFrameSelector<Frame> {
     static var motionFloor: Double { 0.4 }
     /// During continuous motion, keep a frame at most this often, in seconds.
     static var motionKeepInterval: Double { 25 }
+    /// A screen's image is replaced at most this often, in seconds.
+    static var replaceInterval: Double { 5 }
+    /// A settled sample this much sharper than the version kept replaces it.
+    static var sharperBy: Float { 1.05 }
     /// A change covering less than this share of the frame's tiles, moving ones aside, is the same screen updated;
     /// a kept screen matches when fewer of its tiles than this differ. One number for both, so no change falls between
     /// "too small to be new" and "too big to match" and gets lost.
@@ -200,9 +206,11 @@ public struct ShareFrameSelector<Frame> {
     private var changed = [Bool](repeating: false, count: ScreenSignature.tileCount)
     private var moving = [Bool](repeating: false, count: ScreenSignature.tileCount)
     private var movingFraction = 0.0
-    private var held: (frame: Frame, signature: ScreenSignature, start: Double)?
-    /// The screen changed a little since `held` was taken: replace it once the change has settled.
-    private var heldStale = false
+    /// The kept screen showing now, since `start`: `version` is its latest settled sample, `written` when its image
+    /// was last given, and `pending` a better version not given yet.
+    private var current: (index: Int, start: Double, version: ScreenSignature, written: Double, pending: Frame?)?
+    /// The screen changed a little since `current.version`: take a new version once the change has settled.
+    private var stale = false
     private var runStart = 0.0
     private var stillRun = 0
     private var motionStart: Double?
@@ -239,66 +247,68 @@ public struct ShareFrameSelector<Frame> {
 
         let inMotion = movingFraction > Self.motionFloor
         var newScreen = significant >= Self.newScreenTiles || (inMotion && changedTiles > 0)
-        // Small changes add up: drifting this far from the held frame makes a new screen too.
-        if !newScreen, significant > 0, let held, held.signature.size == signature.size,
-           Self.differingTiles(held.signature, signature, ignoring: moving) >= Self.newScreenTiles {
+        // Small changes add up: drifting this far from the kept version makes a new screen too.
+        if !newScreen, significant > 0, let current, current.version.size == signature.size,
+           Self.differingTiles(current.version, signature, ignoring: moving) >= Self.newScreenTiles {
             newScreen = true
         }
         var decisions: [Decision] = []
         if newScreen {
-            if let held {
-                decisions.append(commit(held, end: time))
-                self.held = nil
-            }
-            heldStale = false
+            decisions += leave(at: time)
             runStart = time
             stillRun = 1
             if inMotion {
                 let since = max(motionStart ?? time, lastCommit)
                 if motionStart == nil { motionStart = time }
                 if time - since >= Self.motionKeepInterval {
-                    decisions.append(commit((frame(), signature, time), end: time))
+                    decisions.append(commit(frame(), signature, start: time, end: time).decision)
                 }
             }
         } else {
             if significant > 0 {
-                // The same screen, a little changed: it has to settle again before it's held.
+                // The same screen, a little changed: it has to settle again before it's taken.
                 stillRun = 1
-                heldStale = held != nil
+                stale = current != nil
             } else {
                 stillRun += 1
             }
             if !inMotion {
                 motionStart = nil
-                if stillRun >= Self.settleSamples,
-                   heldStale || held.map({ signature.sharpness > $0.signature.sharpness * 1.01 }) ?? true {
-                    held = (frame(), signature, held?.start ?? runStart)
-                    heldStale = false
+                if stillRun >= Self.settleSamples {
+                    if current == nil {
+                        let (decision, index) = commit(frame(), signature, start: runStart, end: time)
+                        decisions.append(decision)
+                        current = (index, runStart, signature, time, nil)
+                    } else if stale || current.map({ signature.size == $0.version.size
+                                                        && signature.sharpness > $0.version.sharpness * Self.sharperBy }) == true {
+                        current?.version = signature
+                        current?.pending = frame()
+                        stale = false
+                    }
                 }
+            }
+            if let current, current.pending != nil, time - current.written >= Self.replaceInterval {
+                decisions += flush(at: time)
             }
         }
         return decisions
     }
 
-    /// Mark This: keeps what's showing now, marked. When the screen has settled that's the held frame; mid-change
+    /// Mark This: marks what's showing now. When a kept screen is on that's it, at its latest version; mid-change
     /// it's `frame`, the latest sample.
     public mutating func keepNow(at time: Double, frame: () -> Frame) -> [Decision] {
         guard let last else { return [] }
-        if let held {
-            self.held = nil
-            heldStale = false
-            return [commit(held, end: time, marked: true)]
+        if let current {
+            return flush(at: time) + [.extend(current.index, span(current.start, time), marked: true)]
         }
-        return [commit((frame(), last, time), end: time, marked: true)]
+        return [commit(frame(), last, start: time, end: time, marked: true).decision]
     }
 
-    /// Keeps what's held and forgets the current screen, for when watching stops or moves to something else. Screens
-    /// kept so far are still matched against.
+    /// Ends the current screen and forgets it, for when watching stops or moves to something else. Screens kept so
+    /// far are still matched against.
     public mutating func finish(at time: Double) -> [Decision] {
-        let decisions = held.map { [commit($0, end: time)] } ?? []
+        let decisions = leave(at: time)
         last = nil
-        held = nil
-        heldStale = false
         stillRun = 0
         motionStart = nil
         history = [UInt8](repeating: 0, count: ScreenSignature.tileCount)
@@ -307,17 +317,38 @@ public struct ShareFrameSelector<Frame> {
         return decisions
     }
 
-    private mutating func commit(_ candidate: (frame: Frame, signature: ScreenSignature, start: Double), end: Double,
-                                 marked: Bool = false) -> Decision {
+    /// The current screen is going: its latest version, then its span up to `time`.
+    private mutating func leave(at time: Double) -> [Decision] {
+        guard let current else { return [] }
+        let decisions = flush(at: time) + [.extend(current.index, span(current.start, time), marked: false)]
+        self.current = nil
+        stale = false
+        return decisions
+    }
+
+    /// Gives the current screen's pending version, if any.
+    private mutating func flush(at time: Double) -> [Decision] {
+        guard let current, let frame = current.pending else { return [] }
+        kept[current.index] = current.version
+        self.current?.pending = nil
+        self.current?.written = time
+        return [.replace(current.index, frame, current.version)]
+    }
+
+    private func span(_ start: Double, _ end: Double) -> MeetingScreen.Span {
+        MeetingScreen.Span(start: start, end: max(end, start))
+    }
+
+    private mutating func commit(_ frame: Frame, _ signature: ScreenSignature, start: Double, end: Double,
+                                 marked: Bool = false) -> (decision: Decision, index: Int) {
         lastCommit = end
-        let span = MeetingScreen.Span(start: candidate.start, end: max(end, candidate.start))
         // Moving tiles are left out of the comparison, unless they're most of the frame and so no guide at all.
         let ignored = movingFraction > Self.motionFloor ? nil : moving
-        if let index = kept.lastIndex(where: { Self.matches($0, candidate.signature, ignoring: ignored) }) {
-            return .extend(index, span, marked: marked)
+        if let index = kept.lastIndex(where: { Self.matches($0, signature, ignoring: ignored) }) {
+            return (.extend(index, span(start, end), marked: marked), index)
         }
-        kept.append(candidate.signature)
-        return .keep(candidate.frame, candidate.signature, span, marked: marked)
+        kept.append(signature)
+        return (.keep(frame, signature, span(start, end), marked: marked), kept.count - 1)
     }
 
     /// Moving: changed in `movingSamples` of the last four, spread to the eight neighbours so the edges of a camera

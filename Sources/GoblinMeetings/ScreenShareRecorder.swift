@@ -62,7 +62,7 @@ public final class ScreenShareRecorder: @unchecked Sendable {
     private var switching = false
     /// The last frame's signature, given again for each idle frame: the stream sends those while nothing changes.
     private var lastSignature: ScreenSignature?
-    /// A copy of the last frame that wasn't blank, for Mark This and to hold. The stream's own buffers go back to it
+    /// A copy of the last frame that wasn't blank, for Mark This and to keep. The stream's own buffers go back to it
     /// as soon as each sample is read.
     private var latest: HeldFrame?
     private var pool: CVPixelBufferPool?
@@ -100,8 +100,8 @@ public final class ScreenShareRecorder: @unchecked Sendable {
 
     private var now: Double { max(0, HostClock.now - hostStart) }
 
-    /// Starts watching `target` for `sharer`, switches to a new one, or with nil stops watching. The frame held back
-    /// so far is committed first. Cheap to call every second with the same value: nothing restarts, and a call
+    /// Starts watching `target` for `sharer`, switches to a new one, or with nil stops watching. The screen showing
+    /// so far is ended first. Cheap to call every second with the same value: nothing restarts, and a call
     /// window's changing title doesn't count as a new target.
     public func watch(_ target: ScreenShareTarget?, sharer: String?) {
         queue.async { [self] in
@@ -110,12 +110,12 @@ public final class ScreenShareRecorder: @unchecked Sendable {
                 self.target = target
                 if target == nil { goneWindow = nil }
                 guard sharer != self.sharer else { return }
-                commitHeld()
+                endScreen()
                 self.sharer = sharer
                 return
             }
             if case .window(let id)? = target, id == goneWindow { return }
-            commitHeld()
+            endScreen()
             self.target = target
             self.sharer = sharer
             generation += 1
@@ -178,7 +178,7 @@ public final class ScreenShareRecorder: @unchecked Sendable {
         }
     }
 
-    /// Commits what's held, waits for any `keepOnce` under way, stops the stream and writes screens.json for the last
+    /// Ends the screen showing, waits for any `keepOnce` under way, stops the stream and writes screens.json for the last
     /// time. Nothing is written after it returns.
     public func stop() async {
         let pending = lock.withLock {
@@ -188,7 +188,7 @@ public final class ScreenShareRecorder: @unchecked Sendable {
         for task in pending { await task.value }
         let stopping: SCStream? = await withCheckedContinuation { done in
             queue.async { [self] in
-                commitHeld()
+                endScreen()
                 nonisolated(unsafe) let handOver = stream
                 stream = nil
                 output = nil
@@ -212,7 +212,8 @@ public final class ScreenShareRecorder: @unchecked Sendable {
 
     // MARK: - Watching (on `queue`)
 
-    private func commitHeld() {
+    /// Ends the screen showing now: its latest version is written and its span closed.
+    private func endScreen() {
         deliver(selector.finish(at: now))
     }
 
@@ -336,7 +337,7 @@ public final class ScreenShareRecorder: @unchecked Sendable {
     /// The shared window no longer exists: stop watching, once, until something else is asked for.
     private func windowGone(_ id: UInt32) {
         onEvent("screens: the shared window is gone; stopped watching")
-        commitHeld()
+        endScreen()
         stopStream()
         target = nil
         sharer = nil
@@ -357,7 +358,7 @@ public final class ScreenShareRecorder: @unchecked Sendable {
     fileprivate func lost(_ output: StreamOutput, error: (any Error)?) {
         queue.async { [self] in
             guard output === self.output else { return }
-            commitHeld()
+            endScreen()
             forgetStream()
             if let error = error as NSError?, error.domain == SCStreamErrorDomain,
                error.code == SCStreamError.userStopped.rawValue {
@@ -470,6 +471,19 @@ public final class ScreenShareRecorder: @unchecked Sendable {
                     let image = frame?.image()
                     if image == nil { onEvent("screens: couldn't make an image of a frame to keep") }
                     ids.append(image.flatMap { add($0, span: span, marked: marked, sharer: sharer, source: source) })
+                case .replace(let index, let frame, _):
+                    guard index < ids.count, let id = ids[index],
+                          let position = screens.firstIndex(where: { $0.id == id }), let image = frame?.image() else { continue }
+                    do {
+                        try write(image, to: MeetingScreens.imageURL(screens[position], in: directory))
+                    } catch {
+                        onEvent("screens: couldn't update screen \(id): \(error.localizedDescription)")
+                        continue
+                    }
+                    screens[position].width = image.width
+                    screens[position].height = image.height
+                    save()
+                    onKept(screens[position])
                 case .extend(let index, let span, let marked):
                     guard index < ids.count, let id = ids[index],
                           let position = screens.firstIndex(where: { $0.id == id }) else { continue }
@@ -493,16 +507,9 @@ public final class ScreenShareRecorder: @unchecked Sendable {
         let id = (screens.map(\.id).max() ?? 0) + 1
         let screen = MeetingScreen(id: id, file: MeetingScreen.fileName(for: id), spans: [span], sharer: sharer,
                                    source: source, width: image.width, height: image.height, marked: marked ? true : nil)
-        let url = MeetingScreens.imageURL(screen, in: directory)
         do {
-            try FileManager.default.createDirectory(at: MeetingScreens.folderURL(in: directory), withIntermediateDirectories: true)
-            guard let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.heic.identifier as CFString, 1, nil) else {
-                throw CocoaError(.fileWriteUnknown)
-            }
-            CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.8] as CFDictionary)
-            guard CGImageDestinationFinalize(destination) else { throw CocoaError(.fileWriteUnknown) }
+            try write(image, to: MeetingScreens.imageURL(screen, in: directory))
         } catch {
-            try? FileManager.default.removeItem(at: url)
             onEvent("screens: couldn't save screen \(id): \(error.localizedDescription)")
             return nil
         }
@@ -511,6 +518,18 @@ public final class ScreenShareRecorder: @unchecked Sendable {
         save()
         onKept(screen)
         return id
+    }
+
+    /// Encodes `image` as HEIC and writes it whole, so a reader sees the old image or the new one, never half of one.
+    private func write(_ image: CGImage, to url: URL) throws {
+        try FileManager.default.createDirectory(at: MeetingScreens.folderURL(in: directory), withIntermediateDirectories: true)
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(data, UTType.heic.identifier as CFString, 1, nil) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.8] as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { throw CocoaError(.fileWriteUnknown) }
+        try (data as Data).write(to: url, options: .atomic)
     }
 
     /// Writes the index; a meeting nobody shared in gets none.
