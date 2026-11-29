@@ -138,7 +138,7 @@ struct ShareLogTests {
         #expect(log.surface(capturedBy: 1, bundleID: "com.apple.Safari", at: Self.date("12:00:10.000")) == .window(0x200))
     }
 
-    @Test func stopClearsIt() {
+    @Test func stoppingMakesTheShareUnavailable() {
         let log = Self.log(Self.browserSharesWindow())
         log.stop()
         #expect(log.surface(capturedBy: Self.browser, bundleID: nil, at: Self.date("12:00:10.000")) == nil)

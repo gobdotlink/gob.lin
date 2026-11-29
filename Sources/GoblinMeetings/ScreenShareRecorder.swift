@@ -338,16 +338,25 @@ public final class ScreenShareRecorder: @unchecked Sendable {
     }
 
     /// A call window found by its title is then watched by its id: on a new title, makes sure that window still has it,
-    /// and moves to the one that does (the call's tab dragged into a window of its own).
+    /// and moves to the one that does (the call's tab dragged into a window of its own). When no single window has the
+    /// title any more, the old window can't be trusted to show the share: its stream stops, and the usual retry finds
+    /// the window once only one has the title.
     private func recheck(_ generation: Int) {
         guard let target, case .callWindow(_, _?) = target, isCapturing, !switching, let remembered = windowID else { return }
         Task { [self] in
-            guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false),
-                  let found = Self.filter(for: target, in: content, window: remembered), found.window != remembered else { return }
+            guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) else { return }
+            let found = Self.filter(for: target, in: content, window: remembered)
+            if let found, found.window == remembered { return }
+            let resolved = found != nil
             queue.async { [self] in
                 guard generation == self.generation, windowID == remembered, isCapturing, !switching,
                       let target = self.target else { return }
-                move(to: target, generation)
+                if resolved {
+                    move(to: target, generation)
+                } else {
+                    stopStream()
+                    failed("couldn't tell which window shows the share", generation)
+                }
             }
         }
     }
