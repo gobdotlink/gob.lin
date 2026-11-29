@@ -142,8 +142,9 @@ import GoblinMeetings
     /// Starts the helper. False when it wouldn't start, and then gob.lin shouldn't quit.
     static func start() -> Bool {
         let bundle = Bundle.main.bundleURL
-        // A helper waits for this process to go, at most 30 s in case it never does, then opens it.
-        let open = bundle.pathExtension == "app" ? "/usr/bin/open \"$1\"" : "\"$1\" &"
+        // A helper waits for this process to go, at most 30 s in case it never does, then opens it. `-n` opens this
+        // exact bundle: without it, Launch Services may open another copy of gob.lin with the same identifier.
+        let open = bundle.pathExtension == "app" ? "/usr/bin/open -n \"$1\"" : "\"$1\" &"
         let target = bundle.pathExtension == "app" ? bundle.path : (Bundle.main.executablePath ?? bundle.path)
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
