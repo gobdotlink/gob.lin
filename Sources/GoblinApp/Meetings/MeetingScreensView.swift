@@ -241,18 +241,26 @@ struct ScreenMenu: View {
     }
 }
 
-/// A time in moss that plays from there and shows it in the transcript, like every time in the notes.
+/// A time in moss that plays from there and shows it in the transcript, like every time in the notes. Without audio
+/// it only shows the moment in the transcript, and in the transcript itself it's plain text, since there's nothing to do.
 struct ScreenTime: View {
     let at: Double
+    var hasAudio = true
+    var inTranscript = false
     let action: (Double) -> Void
 
     var body: some View {
-        Button { action(at) } label: {
-            Text(MeetingTimeline.clock(at)).font(.meta).monospacedDigit().foregroundStyle(GoblinBrand.mossText).contentShape(Rectangle())
+        let clock = MeetingTimeline.clock(at)
+        if inTranscript, !hasAudio {
+            Text(clock).font(.meta).monospacedDigit().foregroundStyle(.secondary)
+        } else {
+            Button { action(at) } label: {
+                Text(clock).font(.meta).monospacedDigit().foregroundStyle(GoblinBrand.mossText).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(hasAudio ? "Play from here and show it in the transcript" : "Show in Transcript")
+            .accessibilityLabel(hasAudio ? "Play from \(clock)" : "Show \(clock) in Transcript")
         }
-        .buttonStyle(.plain)
-        .help("Play from here and show it in the transcript")
-        .accessibilityLabel("Play from \(MeetingTimeline.clock(at))")
     }
 }
 
@@ -274,7 +282,7 @@ struct ScreenFigures: View {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Text(context.captions[screen.id] ?? context.whose(screen)).font(.status).foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
-                            ScreenTime(at: screen.at, action: context.onMoment)
+                            ScreenTime(at: screen.at, hasAudio: context.hasAudio, action: context.onMoment)
                         }
                     }
                 }
@@ -313,7 +321,7 @@ struct SharedScreensSection: View {
                     ForEach(run.screens) { screen in
                         VStack(alignment: .leading, spacing: 4) {
                             ScreenButton(screen: screen, context: context, pixels: 280, aspect: 1.6)
-                            ScreenTime(at: screen.at, action: context.onMoment)
+                            ScreenTime(at: screen.at, hasAudio: context.hasAudio, action: context.onMoment)
                         }
                     }
                 }
@@ -372,7 +380,7 @@ struct TranscriptScreenRow: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 8) {
-            ScreenTime(at: screen.at, action: context.onPlay).frame(width: 38, alignment: .leading)
+            ScreenTime(at: screen.at, hasAudio: context.hasAudio, inTranscript: true, action: context.onPlay).frame(width: 38, alignment: .leading)
             ScreenButton(screen: screen, context: context, pixels: 240, aspect: 1.6, radius: 6, current: current).frame(width: 112)
             Text(context.captions[screen.id] ?? context.whose(screen)).font(.status).foregroundStyle(.secondary).lineLimit(4)
                 .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)

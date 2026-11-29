@@ -62,6 +62,7 @@ struct ShareLogTests {
 
     static func log(_ lines: [String], own: pid_t = ShareLogTests.own) -> ShareLog {
         let log = ShareLog(excluding: own)
+        log.startWithoutReading()
         lines.forEach(log.ingest)
         return log
     }
@@ -149,8 +150,16 @@ struct ShareLogTests {
         #expect(log.surface(capturedBy: Self.browser, bundleID: nil, at: Self.date("12:00:10.000")) == .window(0x2be7))
         log.refused(generation: 0)
         #expect(log.surface(capturedBy: Self.browser, bundleID: nil, at: Self.date("12:00:10.000")) == nil)
-        // The dead reader's late lines don't bring it back.
-        log.ingest(Self.daemon("12:00:11.000", "-[SLContentStream start:]: self = 0x8b1835310"))
-        #expect(log.surface(capturedBy: Self.browser, bundleID: nil, at: Self.date("12:00:12.000")) == nil)
+    }
+
+    @Test func aShareSeenBeforeTheLinesStopMatchingIsNotKeptLive() {
+        var lines = Self.browserSharesWindow()
+        // Three apps' start lines no daemon stream follows, then time moves on: the daemon's lines no longer match.
+        lines += (0..<3).map { Self.client("12:00:20.00\($0)", "Browser", Self.browser, "start", "0x150\($0)") }
+        let log = Self.log(lines)
+        #expect(log.surface(capturedBy: Self.browser, bundleID: nil, at: Self.date("12:00:21.000")) == .window(0x2be7))
+        log.ingest(Self.access("12:00:23.000", "us.example.call", Self.callApp))
+        #expect(log.surface(capturedBy: Self.browser, bundleID: nil, at: Self.date("12:00:24.000")) == nil)
+        #expect(!log.available)
     }
 }

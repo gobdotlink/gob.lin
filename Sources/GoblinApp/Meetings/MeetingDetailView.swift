@@ -621,16 +621,16 @@ struct MeetingDetailView: View {
         Task {
             do {
                 let (removed, image) = try await store.deleteScreen(meeting.id, screen: screen.id)
-                let revert = { restoreScreen(removed, image: image) }
-                undo = Undo(message: "Deleted the screen.", revert: revert)
-                registerUndo("Delete Screen", revert)
+                undo = Undo(message: "Deleted the screen.", revert: { restoreScreen(removed, image: image, fromMenu: false) })
+                registerUndo("Delete Screen") { restoreScreen(removed, image: image, fromMenu: true) }
             } catch { failure = error.localizedDescription }
             reloads += 1
             onEdited()
         }
     }
 
-    private func restoreScreen(_ screen: MeetingScreen, image: Data) {
+    /// `fromMenu` is Edit › Undo, which took the action off its stack; the page's Undo leaves the stack as it was.
+    private func restoreScreen(_ screen: MeetingScreen, image: Data, fromMenu: Bool) {
         Task {
             do {
                 try await store.restoreScreen(meeting.id, screen: screen, image: image)
@@ -638,7 +638,7 @@ struct MeetingDetailView: View {
             } catch MeetingStoreError.busy {
                 // Processing again meanwhile: the screen waits to come back once it's done. Edit › Undo already took the
                 // action off its stack, so it goes back on, and the page keeps its Undo.
-                registerUndo("Delete Screen") { restoreScreen(screen, image: image) }
+                if fromMenu { registerUndo("Delete Screen") { restoreScreen(screen, image: image, fromMenu: true) } }
                 failure = "I'm still working on this meeting. Undo once I'm done to bring the screen back."
             } catch {
                 undo = nil

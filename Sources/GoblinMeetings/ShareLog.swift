@@ -79,20 +79,28 @@ public final class ShareLog: @unchecked Sendable {
         running?.terminate()
     }
 
+    /// Marks it started without launching `log`, for tests that feed it lines through `ingest`.
+    func startWithoutReading() {
+        lock.withLock { started = true; denied = false }
+    }
+
     /// What the app with `pid` (or, failing that, `bundleID`) is capturing right now: a stream started for it that has
-    /// stayed open over about a second. Nil when it isn't capturing, or when the log isn't being read.
+    /// stayed open over about a second. Nil when it isn't capturing, or when the log isn't being read (`available`).
     public func surface(capturedBy pid: pid_t, bundleID: String?) -> CapturedSurface? {
         surface(capturedBy: pid, bundleID: bundleID, at: Date())
     }
 
     /// False when the log can't be read (no admin rights, or the lines stopped matching), so own-share capture is off.
     public var available: Bool {
-        lock.withLock { started && !denied && unmatchedStarts < 3 }
+        lock.withLock { reading }
     }
+
+    /// Started, allowed, and its lines still match. Guarded by `lock`.
+    private var reading: Bool { started && !denied && unmatchedStarts < 3 }
 
     func surface(capturedBy pid: pid_t, bundleID: String?, at now: Date) -> CapturedSurface? {
         lock.withLock {
-            guard !denied else { return nil }
+            guard reading else { return nil }
             let live = streams.values.compactMap { stream -> (Stream, pid_t)? in
                 guard let start = stream.started, let owner = stream.client ?? stream.fallback, !isOwn(owner),
                       stream.switched || now.timeIntervalSince(start) >= Self.minimumLife else { return nil }

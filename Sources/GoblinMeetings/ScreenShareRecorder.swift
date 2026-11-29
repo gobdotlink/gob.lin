@@ -8,7 +8,8 @@ import VideoToolbox
 
 /// What to watch for shared screens.
 public enum ScreenShareTarget: Sendable, Equatable {
-    /// The call app's window showing someone else's share: the window titled `title`, or with no title its largest.
+    /// The call app's window showing someone else's share: the one window titled `title`, or with no title the app's
+    /// only window. Several candidates are never guessed between; it's looked for again.
     case callWindow(pid: pid_t, title: String?)
     /// Your own shared browser tab while it's on show: the one window of the browser titled exactly `title`. None or
     /// several such windows is never guessed at; it's looked for again.
@@ -181,8 +182,14 @@ public final class ScreenShareRecorder: @unchecked Sendable {
         let time = now
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-            guard let found = Self.filter(for: target, in: content, window: nil) else {
-                onEvent("screens: nothing to keep, the window wasn't found")
+            // Asked for by hand, so a call window whose title went stale (another tab on show) can still be the app's
+            // only window. Never a guess between several.
+            var found = Self.filter(for: target, in: content, window: nil)
+            if found == nil, case .callWindow(let pid, _?) = target {
+                found = Self.filter(for: .callWindow(pid: pid, title: nil), in: content, window: nil)
+            }
+            guard let found else {
+                onEvent("screens: nothing to keep, couldn't tell which window to keep")
                 return
             }
             let configuration = Self.configuration(for: found.filter)
@@ -598,8 +605,8 @@ public final class ScreenShareRecorder: @unchecked Sendable {
     private struct NotFound: Error {}
 
     /// The filter for `target`, and for a call window the window it found. `window`, when given and still the app's, is
-    /// used again while it has the title asked for; another window that has it is moved to. With no window titled so
-    /// it stays, since it was found by that title before.
+    /// used again while it has the title asked for; otherwise the one window with that title, and with no title the
+    /// app's only window. None is found when no window, or several, fit: it's looked for again rather than guessed.
     private static func filter(for target: ScreenShareTarget, in content: SCShareableContent, window remembered: CGWindowID?)
         -> (filter: SCContentFilter, window: CGWindowID?)? {
         switch target {
@@ -607,14 +614,13 @@ public final class ScreenShareRecorder: @unchecked Sendable {
             let same = remembered.flatMap { id in
                 content.windows.first { $0.windowID == id && $0.owningApplication?.processID == pid }
             }
-            let titled = same.flatMap { title == nil || $0.title == title ? $0 : nil }
-            return (titled ?? window(pid: pid, title: title, in: content) ?? same).map {
-                (SCContentFilter(desktopIndependentWindow: $0), $0.windowID)
-            }
+            let windows = windows(of: pid, in: content)
+            let found = same.flatMap { title == nil || $0.title == title ? $0 : nil }
+                ?? only(title.map { title in windows.filter { $0.title == title } } ?? windows)
+            return found.map { (SCContentFilter(desktopIndependentWindow: $0), $0.windowID) }
         case .sharedTab(let pid, let title):
-            let matching = windows(of: pid, in: content).filter { $0.title == title }
-            guard matching.count == 1 else { return nil }
-            return (SCContentFilter(desktopIndependentWindow: matching[0]), nil)
+            return only(windows(of: pid, in: content).filter { $0.title == title })
+                .map { (SCContentFilter(desktopIndependentWindow: $0), nil) }
         case .window(let id):
             return content.windows.first { $0.windowID == id }.map { (SCContentFilter(desktopIndependentWindow: $0), nil) }
         case .display(let id):
@@ -631,13 +637,9 @@ public final class ScreenShareRecorder: @unchecked Sendable {
         }
     }
 
-    /// The app's window titled `title`, on screen first, and none if no window has it: a title is never guessed past.
-    /// With no title, its largest on-screen window, else its largest window.
-    private static func window(pid: pid_t, title: String?, in content: SCShareableContent) -> SCWindow? {
-        let windows = windows(of: pid, in: content)
-        let shown = windows.filter(\.isOnScreen)
-        if let title { return shown.first { $0.title == title } ?? windows.first { $0.title == title } }
-        return (shown.isEmpty ? windows : shown).max { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }
+    /// The window when there's exactly one.
+    private static func only(_ windows: [SCWindow]) -> SCWindow? {
+        windows.count == 1 ? windows[0] : nil
     }
 
     static func configuration(for filter: SCContentFilter) -> SCStreamConfiguration {
