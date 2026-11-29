@@ -90,13 +90,45 @@ public struct CallShare: Sendable, Equatable {
     public var isSelf: Bool
     /// The title of the call window the share shows in, to find the same window to watch; nil when unknown.
     public var windowTitle: String?
+    /// The call page or window could be read on the last pass. False while it can't be, such as when you've switched
+    /// your browser to another tab: the share's state is then carried over from the last pass that could read it.
+    public var callVisible: Bool
+    /// A browser tab you're sharing, as the browser's own sharing bar says; nil when you aren't sharing a tab.
+    public var sharedTab: SharedTab?
 
-    public init(active: Bool, sharer: String? = nil, isSelf: Bool = false, windowTitle: String? = nil) {
+    public init(active: Bool, sharer: String? = nil, isSelf: Bool = false, windowTitle: String? = nil, callVisible: Bool = true,
+                sharedTab: SharedTab? = nil) {
         self.active = active
         self.sharer = sharer
         self.isSelf = isSelf
         self.windowTitle = windowTitle
+        self.callVisible = callVisible
+        self.sharedTab = sharedTab
     }
 
     public static let none = CallShare(active: false)
+
+    /// The tab a browser is sharing, read from its sharing bar: "Sharing this tab" in the tab itself, or "Sharing
+    /// <title>" with "Share This Tab" in the browser's other tabs.
+    public struct SharedTab: Sendable, Equatable {
+        /// The browser window the bar was read in, by its title, to find the same window to watch.
+        public var windowTitle: String
+        /// The shared tab is the one on show in that window, so the window shows what's shared. False while another tab
+        /// is on show: a background tab can't be captured from outside the browser, so capture pauses.
+        public var visible: Bool
+        /// The shared tab's title, when the bar names it.
+        public var title: String?
+
+        public init(windowTitle: String, visible: Bool, title: String? = nil) {
+            self.windowTitle = windowTitle
+            self.visible = visible
+            self.title = title
+        }
+    }
+}
+
+/// What an app is capturing through ScreenCaptureKit, as the system log names it: one window, or a whole display.
+public enum CapturedSurface: Sendable, Equatable, Hashable {
+    case window(UInt32)
+    case display(UInt32)
 }

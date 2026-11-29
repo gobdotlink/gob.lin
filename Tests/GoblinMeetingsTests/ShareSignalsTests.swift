@@ -6,7 +6,8 @@ import Testing
 
 private func share(_ lines: [String], _ phrases: ShareSignals.Phrases = ShareSignals.meet, me: String? = nil,
                    title: String = "Meet - abc-defg-hij") -> CallShare {
-    ShareSignals.share(in: [(title, lines, phrases)], me: me)
+    // Every caller gives lines, so the window can be read and there's always a reading.
+    ShareSignals.share(in: [(title, lines, phrases)], me: me) ?? CallShare(active: false, sharer: "unreadable")
 }
 
 @Test func meetNamesSomeoneElsePresenting() {
@@ -96,7 +97,7 @@ private func share(_ lines: [String], _ phrases: ShareSignals.Phrases = ShareSig
     let windows = [(title: "Zoom Meeting", lines: ["5 AXStaticText: Alex Kim's screen"], phrases: zoom),
                    (title: "Zoom", lines: ["2 AXButton: Stop Share"], phrases: zoom)]
     #expect(ShareSignals.share(in: windows, me: nil) == CallShare(active: true, sharer: "You", isSelf: true, windowTitle: "Zoom"))
-    #expect(ShareSignals.share(in: Array(windows.prefix(1)) + [(title: "Zoom", lines: [], phrases: zoom)], me: nil).windowTitle
+    #expect(ShareSignals.share(in: Array(windows.prefix(1)) + [(title: "Zoom", lines: [], phrases: zoom)], me: nil)?.windowTitle
             == "Zoom Meeting")
 }
 
@@ -108,14 +109,14 @@ private func share(_ lines: [String], _ phrases: ShareSignals.Phrases = ShareSig
     tracker.update(alex, at: start)
     #expect(tracker.share == alex)
     // One or two passes that miss the words keep the share.
-    tracker.update(.none, at: start + 1)
-    tracker.update(.none, at: start + 2)
+    tracker.update(CallShare.none, at: start + 1)
+    tracker.update(CallShare.none, at: start + 2)
     #expect(tracker.share == alex)
     // Back in time: it carries on, and the clock starts again from there.
     tracker.update(alex, at: start + 2.5)
-    tracker.update(.none, at: start + 5)
+    tracker.update(CallShare.none, at: start + 5)
     #expect(tracker.share == alex)
-    tracker.update(.none, at: start + 5.5)
+    tracker.update(CallShare.none, at: start + 5.5)
     #expect(tracker.share == .none)
     // A new share shows at once.
     let yours = CallShare(active: true, sharer: "You", isSelf: true, windowTitle: "Meet")
@@ -134,4 +135,98 @@ private func share(_ lines: [String], _ phrases: ShareSignals.Phrases = ShareSig
     #expect(share(lines) == CallShare(active: true, sharer: "You", isSelf: true, windowTitle: "Meet - abc-defg-hij"))
     // While Meet is still starting the presentation, nothing is shared yet.
     #expect(share(["14 AXButton: Presentation is starting… | Presentation is starting…", "13 AXButton: Share screen | Share screen"]) == .none)
+}
+
+@Test func aCallThatCantBeReadSaysNothingAboutTheShare() {
+    // A browser showing another tab exposes no meeting page, and a page with no lines hasn't been read either.
+    #expect(ShareSignals.share(in: [], me: nil) == nil)
+    #expect(ShareSignals.share(in: [(title: "Meet - abc-defg-hij", lines: [], phrases: ShareSignals.meet)], me: nil) == nil)
+    #expect(ShareSignals.share(in: [(title: "Meet - abc-defg-hij", lines: ["9 AXButton: Present now"], phrases: ShareSignals.meet)],
+                               me: nil) == .some(CallShare.none))
+}
+
+@Test func aShareCarriesOnWhileTheCallCantBeRead() {
+    let start = Date(timeIntervalSince1970: 1_000)
+    for shown in [CallShare(active: true, sharer: "Alex Kim", windowTitle: "Meet"),
+                  CallShare(active: true, sharer: "You", isSelf: true, windowTitle: "Meet")] {
+        var tracker = ShareSignals.Tracker()
+        tracker.update(shown, at: start)
+        // A minute switched to the tab being presented: the share is as it was, with the call out of sight.
+        for second in 1...60 { tracker.update(nil, at: start + Double(second)) }
+        var hidden = shown
+        hidden.callVisible = false
+        #expect(tracker.share == hidden)
+        // Back on the call with no share's words: one readable pass isn't enough to end it, a few seconds of them are.
+        tracker.update(CallShare.none, at: start + 61)
+        #expect(tracker.share == shown)
+        tracker.update(CallShare.none, at: start + 62)
+        #expect(tracker.share.active)
+        tracker.update(CallShare.none, at: start + 64)
+        #expect(tracker.share == .none)
+    }
+    // With nothing shared, a call out of sight stays unshared and says so.
+    var tracker = ShareSignals.Tracker()
+    tracker.update(nil, at: start)
+    #expect(!tracker.share.active && !tracker.share.callVisible)
+    tracker.update(CallShare.none, at: start + 1)
+    #expect(tracker.share == .none)
+}
+
+// The browser's own sharing bar, as Dia showed it in a real call (the tab's title kept, it names no one).
+private let sharedHere = ["0 AXWindow/AXStandardWindow: Quarterly Plan | Example Docs",
+                          "1 AXStaticText: Sharing this tab", "1 AXButton: Stop Sharing"]
+private let sharedElsewhere = ["1 AXStaticText: Sharing Quarterly Plan | Example Docs — docs.example.com",
+                               "1 AXButton: Share This Tab"]
+
+@Test func diasSharingBarSaysWhichTabYouShare() {
+    #expect(ShareSignals.sharedTab(in: [("Quarterly Plan | Example Docs", sharedHere)])
+            == CallShare.SharedTab(windowTitle: "Quarterly Plan | Example Docs", visible: true))
+    #expect(ShareSignals.sharedTab(in: [("Meet - abc-defg-hij", sharedElsewhere)])
+            == CallShare.SharedTab(windowTitle: "Meet - abc-defg-hij", visible: false, title: "Quarterly Plan"))
+    // The window showing the shared tab wins over one that only names it.
+    #expect(ShareSignals.sharedTab(in: [("Meet - abc-defg-hij", sharedElsewhere), ("Docs", sharedHere)])?.windowTitle == "Docs")
+    #expect(ShareSignals.sharedTab(in: [("Meet - abc-defg-hij", ["3 AXButton: Present now"])]) == nil)
+    #expect(ShareSignals.sharedTab(in: []) == nil)
+}
+
+@Test func chromiumsStockSharingBarCountsToo() {
+    #expect(ShareSignals.sharedTab(in: [("Docs", ["5 AXStaticText: Sharing this tab to meet.google.com", "5 AXButton: Stop sharing"])])?
+            .visible == true)
+    #expect(ShareSignals.sharedTab(in: [("Meet", ["5 AXStaticText: Sharing docs.example.com to meet.google.com",
+                                                  "5 AXButton: Share this tab instead"])])
+            == CallShare.SharedTab(windowTitle: "Meet", visible: false))
+    #expect(ShareSignals.sharedTab(in: [("Meet", ["5 AXButton: View tab: Q3 roadmap"])])
+            == CallShare.SharedTab(windowTitle: "Meet", visible: false, title: "Q3 roadmap"))
+}
+
+@Test func aTabMerelyTitledSharingSaysNothing() {
+    // The bar's words need the bar's own button beside them.
+    #expect(ShareSignals.sharedTab(in: [("W", ["4 AXRadioButton/AXTabButton: Sharing ideas for the offsite"])]) == nil)
+    #expect(ShareSignals.sharedTab(in: [("W", ["4 AXStaticText: Sharing this tab"])]) == nil)
+    #expect(ShareSignals.sharedTab(in: [("W", ["4 AXStaticText: View tab: Q3 roadmap"])]) == nil)
+    #expect(ShareSignals.sharedTab(in: [("W", ["4 AXStaticText: Sharing this tab", "4 AXStaticText: Stop Sharing"])]) == nil)
+}
+
+@Test func aTabShareIsYourOwnShareWhetherOrNotTheCallCanBeRead() {
+    let start = Date(timeIntervalSince1970: 1_000)
+    let here = CallShare.SharedTab(windowTitle: "Docs", visible: true)
+    var tracker = ShareSignals.Tracker()
+    // On the shared tab, Meet's page can't be read, and the bar alone says it's your share.
+    tracker.update(nil, tab: here, at: start)
+    #expect(tracker.share == CallShare(active: true, sharer: "You", isSelf: true, callVisible: false, sharedTab: here))
+    // Back on Meet: the bar names the tab elsewhere, and the call is in sight.
+    let elsewhere = CallShare.SharedTab(windowTitle: "Meet - abc-defg-hij", visible: false, title: "Docs")
+    tracker.update(CallShare(active: true, sharer: "You", isSelf: true, windowTitle: "Meet - abc-defg-hij"), tab: elsewhere,
+                   at: start + 1)
+    #expect(tracker.share.sharedTab == elsewhere && tracker.share.callVisible && tracker.share.windowTitle == "Meet - abc-defg-hij")
+    // The bar gone ends the share a few seconds later even while the call can't be read.
+    tracker.update(nil, at: start + 2)
+    #expect(tracker.share.active)
+    tracker.update(nil, at: start + 4)
+    #expect(!tracker.share.active && !tracker.share.callVisible)
+    // A tab share stopped while Meet still says you present (a window or screen now) carries on as Meet's.
+    tracker.update(nil, tab: here, at: start + 10)
+    let meet = CallShare(active: true, sharer: "You", isSelf: true, windowTitle: "Meet - abc-defg-hij")
+    tracker.update(meet, at: start + 11)
+    #expect(tracker.share == meet)
 }

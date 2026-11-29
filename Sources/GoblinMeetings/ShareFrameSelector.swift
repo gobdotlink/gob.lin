@@ -152,11 +152,12 @@ public final class ScreenSignatureReader {
 
 /// Decides which frames of a shared screen to keep, from one signature per sample (about one a second).
 ///
-/// A screen is ready to keep once it has looked the same for two samples, which skips transitions and the blur of a
-/// share that's still sharpening. The latest such frame is held back, the sharpest of its samples, and kept when the
+/// A screen is ready to keep once it has looked the same for three samples, which skips transitions, pages caught
+/// half drawn and the blur of a share that's still sharpening. The latest such frame is held back, the sharpest of its samples, and kept when the
 /// next change starts, on `finish`, or on `keepNow`. A change smaller than `newScreenFraction` of the frame (a clock
-/// ticking over, a speaker's halo, a mute icon, an edited number) isn't a new screen: it refreshes the held frame, so
-/// the newest version is the one kept. Tiles that keep moving (camera tiles, a clock, a small video)
+/// ticking over, a speaker's halo, a mute icon, an edited number) isn't a new screen: once the newer version has
+/// settled too it replaces the held frame, so the newest settled version is the one kept. A held frame has always
+/// settled, so `finish` never keeps one caught mid-change. Tiles that keep moving (camera tiles, a clock, a small video)
 /// are left out of both "changed" and "settled". When most of the frame keeps moving (a video, a live demo), a frame
 /// is kept at most every `motionKeepInterval`, plus the one it stops on. A screen that looks like one kept earlier
 /// adds a span to it instead of a new image.
@@ -173,7 +174,7 @@ public struct ShareFrameSelector<Frame> {
     /// How far apart a tile's brightness, spread or colour must be between samples to count as changed.
     static var changeThreshold: Int { 4 }
     /// Samples a screen must look the same for before it can be kept.
-    static var settleSamples: Int { 2 }
+    static var settleSamples: Int { 3 }
     /// A tile that changed in at least this many of the last four samples is moving.
     static var movingSamples: Int { 3 }
     /// When moving tiles cover more than this share of the frame, it counts as continuous motion.
@@ -200,6 +201,8 @@ public struct ShareFrameSelector<Frame> {
     private var moving = [Bool](repeating: false, count: ScreenSignature.tileCount)
     private var movingFraction = 0.0
     private var held: (frame: Frame, signature: ScreenSignature, start: Double)?
+    /// The screen changed a little since `held` was taken: replace it once the change has settled.
+    private var heldStale = false
     private var runStart = 0.0
     private var stillRun = 0
     private var motionStart: Double?
@@ -247,6 +250,7 @@ public struct ShareFrameSelector<Frame> {
                 decisions.append(commit(held, end: time))
                 self.held = nil
             }
+            heldStale = false
             runStart = time
             stillRun = 1
             if inMotion {
@@ -257,13 +261,19 @@ public struct ShareFrameSelector<Frame> {
                 }
             }
         } else {
-            stillRun += 1
+            if significant > 0 {
+                // The same screen, a little changed: it has to settle again before it's held.
+                stillRun = 1
+                heldStale = held != nil
+            } else {
+                stillRun += 1
+            }
             if !inMotion {
                 motionStart = nil
-                // A small change replaces the held frame outright; otherwise only a sharper sample does.
                 if stillRun >= Self.settleSamples,
-                   significant > 0 || held.map({ signature.sharpness > $0.signature.sharpness * 1.01 }) ?? true {
+                   heldStale || held.map({ signature.sharpness > $0.signature.sharpness * 1.01 }) ?? true {
                     held = (frame(), signature, held?.start ?? runStart)
+                    heldStale = false
                 }
             }
         }
@@ -276,6 +286,7 @@ public struct ShareFrameSelector<Frame> {
         guard let last else { return [] }
         if let held {
             self.held = nil
+            heldStale = false
             return [commit(held, end: time, marked: true)]
         }
         return [commit((frame(), last, time), end: time, marked: true)]
@@ -287,6 +298,7 @@ public struct ShareFrameSelector<Frame> {
         let decisions = held.map { [commit($0, end: time)] } ?? []
         last = nil
         held = nil
+        heldStale = false
         stillRun = 0
         motionStart = nil
         history = [UInt8](repeating: 0, count: ScreenSignature.tileCount)

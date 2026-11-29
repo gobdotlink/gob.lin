@@ -1,3 +1,4 @@
+import AppKit
 import ApplicationServices
 import Foundation
 
@@ -12,6 +13,8 @@ public final class AccessibilityProbe: @unchecked Sendable {
     private let scope: AccessibilityScope
     private let readsCallState: Bool
     private let queue = DispatchQueue(label: "gob.lin.meetings.ax-probe", qos: .utility)
+    /// The browser's own windows are dumped here for test captures, apart from the call's passes so they never wait on it.
+    private let chromeQueue = DispatchQueue(label: "gob.lin.meetings.ax-probe.chrome", qos: .utility)
     private let lock = NSLock()
     private var running = false
     private var previous: Set<String> = []
@@ -85,7 +88,10 @@ public final class AccessibilityProbe: @unchecked Sendable {
             timeline = rebuilt
             unwritten = []
             sessionStart = start
-            if let raw { FileManager.default.createFile(atPath: raw.path, contents: nil) }
+            if let raw {
+                FileManager.default.createFile(atPath: raw.path, contents: nil)
+                if scope == .meetingPages { FileManager.default.createFile(atPath: Self.chromeURL(raw).path, contents: nil) }
+            }
             let text = lines.map { Self.muteLine(muted: $0.muted, unknown: $0.unknown, at: $0.t) }.joined()
             FileManager.default.createFile(atPath: files.mute.path, contents: Data(text.utf8))
             self.files = files
@@ -246,12 +252,22 @@ public final class AccessibilityProbe: @unchecked Sendable {
             }
             loop(app)
         }
+        if scope == .meetingPages {
+            chromeQueue.async { [self] in
+                let app = AXUIElementCreateApplication(pid)
+                AXUIElementSetMessagingTimeout(app, Self.messagingTimeout)
+                chromeLoop(app)
+            }
+        }
     }
 
-    /// Ends the loop; the app's Accessibility switches are put back on the probe's queue once the last pass is done.
+    /// Ends the loop, and any share with it; the app's Accessibility switches are put back on the probe's queue once
+    /// the last pass is done.
     public func stop() {
-        lock.withLock { running = false }
+        lock.withLock { running = false; shares = ShareSignals.Tracker() }
         queue.async { [self] in
+            // The last pass may have read a share after `running` went false.
+            lock.withLock { shares = ShareSignals.Tracker() }
             let app = AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(app, Self.messagingTimeout)
             if scope == .meetingPages, enhancedWasSet == false {
@@ -271,6 +287,8 @@ public final class AccessibilityProbe: @unchecked Sendable {
             var read: [(title: String, lines: [String], phrases: ShareSignals.Phrases?)] = []
             // Windows whose walk ran out of budget or time, for the raw log: a share's words may lie past where it stopped.
             var cut: [String] = []
+            // In a browser, every window's own interface, for its sharing bar.
+            var bars: [(title: String, lines: [String])] = []
             var windows: CFTypeRef?
             if AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &windows) == .success,
                let windows = windows as? [AXUIElement] {
@@ -281,6 +299,8 @@ public final class AccessibilityProbe: @unchecked Sendable {
                     let array = (values as? [Any]) ?? []
                     func string(_ index: Int) -> String { index < array.count ? (array[index] as? String) ?? "" : "" }
                     let callWindow = CallWindow(role: string(0), subrole: string(1), title: string(2))
+                    // Every window, not only those titled like a meeting: a browser window takes its visible tab's title.
+                    if scope == .meetingPages { bars.append((callWindow.title, Self.readBar(window))) }
                     guard scope.reads(callWindow) else { continue }
                     var budget = scope.budget
                     var visited: Set<Int> = []
@@ -302,7 +322,7 @@ public final class AccessibilityProbe: @unchecked Sendable {
                                              me: collector.participants.me)
             let (shareBefore, shareNow) = lock.withLock { () -> (CallShare, CallShare) in
                 let before = shares.share
-                shares.update(reading, at: started)
+                shares.update(reading, tab: ShareSignals.sharedTab(in: bars), at: started)
                 return (before, shares.share)
             }
             saveParticipantsIfChanged()
@@ -319,7 +339,10 @@ public final class AccessibilityProbe: @unchecked Sendable {
                 }
                 if shareNow != shareBefore {
                     append(["t": now.timeIntervalSince1970, "share": ["active": shareNow.active, "sharer": shareNow.sharer ?? "",
-                            "self": shareNow.isSelf, "window": CallWindow.titleShape(shareNow.windowTitle ?? "")]])
+                            "self": shareNow.isSelf, "visible": shareNow.callVisible,
+                            "tab": shareNow.sharedTab.map { ["window": CallWindow.titleShape($0.windowTitle), "visible": $0.visible,
+                                                             "title": $0.title ?? ""] } ?? [:],
+                            "window": CallWindow.titleShape(shareNow.windowTitle ?? "")]])
                 }
             }
             previous = current
@@ -426,8 +449,175 @@ public final class AccessibilityProbe: @unchecked Sendable {
         } catch {}
     }
 
+    /// How far into a browser window its sharing bar is looked for: the bar sits near the top (Dia's at depth 1).
+    static let barDepth = 8
+    static let barBudget = 400
+
+    /// A browser window's own interface, shallowest first (breadth first, so a long tab strip can't use up the budget
+    /// before the bar's level), never inside a web page. Kept in memory for the sharing bar only.
+    private static func readBar(_ window: AXUIElement) -> [String] {
+        var lines: [String] = []
+        var level = [window]
+        var budget = barBudget
+        for depth in 0..<barDepth {
+            var next: [AXUIElement] = []
+            for element in level {
+                guard budget > 0 else { return lines }
+                budget -= 1
+                AXUIElementSetMessagingTimeout(element, messagingTimeout)
+                var values: CFArray?
+                let status = AXUIElementCopyMultipleAttributeValues(element, attributes as CFArray, [], &values)
+                if status == .cannotComplete { return lines }
+                guard status == .success, let array = values as? [Any] else { continue }
+                func string(_ index: Int) -> String { index < array.count ? (array[index] as? String) ?? "" : "" }
+                let role = string(0), subrole = string(1)
+                if role == "AXWebArea" { continue }
+                let text = [string(2), string(3), string(4), string(5)].filter { !$0.isEmpty }.joined(separator: " | ")
+                if !text.isEmpty { lines.append("\(depth) \(role)\(subrole.isEmpty ? "" : "/" + subrole): \(text)") }
+                if array.count > 6, let children = array[6] as? [AXUIElement] { next += children }
+            }
+            level = next
+        }
+        return lines
+    }
+
+    /// accessibility-browser.jsonl: a browser's own windows, written beside the raw log and only with it.
+    static let chromeFile = "accessibility-browser.jsonl"
+    private static func chromeURL(_ raw: URL) -> URL { raw.deletingLastPathComponent().appendingPathComponent(chromeFile) }
+
+    /// For test captures only (the raw log on, a browser): about every 2 s, every window the browser has, floating
+    /// bubbles and dialogs included, with its frame and its own interface (tab strip, toolbars, infobars, the "sharing"
+    /// bar and bubble), but nothing inside a web page. It says which surface a share is of. One row per window, keyed by
+    /// "<role>/<subrole> <title>" (with "#2"… for repeats): a full snapshot every 10 s, else only the windows that changed.
+    private func chromeLoop(_ app: AXUIElement) {
+        var previous: [String: (header: [String: Any], lines: [String])] = [:]
+        var lastFull = Date.distantPast
+        while lock.withLock({ running }) {
+            let started = Date()
+            var pickerOpen = false
+            if let url = lock.withLock({ files?.raw.map(Self.chromeURL) }) {
+                var current: [String: (header: [String: Any], lines: [String])] = [:]
+                var keys: [String] = []
+                // The browser, and macOS's own sharing picker, which runs in a process of its own.
+                let browserName = NSRunningApplication(processIdentifier: pid)?.localizedName ?? "browser"
+                let pickers = NSWorkspace.shared.runningApplications.filter(Self.isSystemPicker)
+                let apps = [(app, browserName, false)] + pickers.map { picker in
+                    let element = AXUIElementCreateApplication(picker.processIdentifier)
+                    AXUIElementSetMessagingTimeout(element, Self.messagingTimeout)
+                    return (element, picker.bundleIdentifier ?? picker.localizedName ?? "picker", true)
+                }
+                for (appElement, appName, isPicker) in apps {
+                    var children: CFTypeRef?
+                    AXUIElementCopyAttributeValue(appElement, kAXChildrenAttribute as CFString, &children)
+                    for window in (children as? [AXUIElement]) ?? [] {
+                        AXUIElementSetMessagingTimeout(window, Self.messagingTimeout)
+                        var values: CFArray?
+                        AXUIElementCopyMultipleAttributeValues(window, Self.chromeWindowAttributes, [], &values)
+                        let array = (values as? [Any]) ?? []
+                        func string(_ index: Int) -> String { index < array.count ? (array[index] as? String) ?? "" : "" }
+                        let role = string(0), subrole = string(1), title = string(2)
+                        if role == "AXMenuBar" { continue }
+                        func read<T>(_ index: Int, _ type: AXValueType, into value: inout T) {
+                            guard index < array.count, CFGetTypeID(array[index] as AnyObject) == AXValueGetTypeID() else { return }
+                            AXValueGetValue(array[index] as! AXValue, type, &value)
+                        }
+                        var origin = CGPoint.zero, size = CGSize.zero
+                        read(3, .cgPoint, into: &origin)
+                        read(4, .cgSize, into: &size)
+                        // Any window of the system picker, or a browser dialog or window about sharing (its own picker).
+                        if isPicker || ["AXDialog", "AXSystemDialog"].contains(subrole) || title.localizedCaseInsensitiveContains("share") {
+                            pickerOpen = true
+                        }
+                        var key = "\(appName) \(role)/\(subrole) \(title)"
+                        let base = key
+                        var repeatCount = 1
+                        while current[key] != nil { repeatCount += 1; key = "\(base) #\(repeatCount)" }
+                        var lines: [String] = []
+                        var budget = Self.chromeBudget
+                        var visited: Set<Int> = []
+                        walkChrome(window, depth: 0, into: &lines, budget: &budget, visited: &visited)
+                        let header: [String: Any] = ["app": appName, "role": role, "subrole": subrole, "title": title,
+                                                     "frame": [origin.x, origin.y, size.width, size.height], "cut": budget == 0]
+                        current[key] = (header, lines)
+                        keys.append(key)
+                    }
+                }
+                let ms = Int(Date().timeIntervalSince(started) * 1_000)
+                let now = Date()
+                if now.timeIntervalSince(lastFull) >= 10 {
+                    lastFull = now
+                    let windows = keys.map { key in current[key]!.header.merging(["key": key, "lines": current[key]!.lines]) { $1 } }
+                    append(["t": now.timeIntervalSince1970, "kind": "full", "ms": ms, "windows": windows], to: url)
+                } else {
+                    let changed: [[String: Any]] = keys.compactMap { key in
+                        let window = current[key]!
+                        let before = previous[key]
+                        let old = Set(before?.lines ?? [])
+                        let new = Set(window.lines)
+                        let moved = (before?.header["frame"] as? [CGFloat]) != (window.header["frame"] as? [CGFloat])
+                        guard before == nil || moved || old != new else { return nil }
+                        return window.header.merging(["key": key, "added": window.lines.filter { !old.contains($0) },
+                                                      "removed": old.subtracting(new).sorted()]) { $1 }
+                    }
+                    let closed = previous.keys.filter { current[$0] == nil }.sorted()
+                    if !changed.isEmpty || !closed.isEmpty {
+                        append(["t": now.timeIntervalSince1970, "kind": "diff", "ms": ms, "windows": changed, "closed": closed], to: url)
+                    }
+                }
+                previous = current
+            }
+            // Faster while a sharing picker is open, so the window or screen picked shows before it closes.
+            Thread.sleep(forTimeInterval: max(0.5, (pickerOpen ? 1 : 2) - Date().timeIntervalSince(started)))
+        }
+    }
+
+    /// macOS's content sharing picker, by bundle id or process name.
+    private static func isSystemPicker(_ app: NSRunningApplication) -> Bool {
+        if app.bundleIdentifier == "com.apple.screencaptureui" { return true }
+        let name = (app.localizedName ?? "") + " " + (app.executableURL?.lastPathComponent ?? "")
+        return name.localizedCaseInsensitiveContains("screencapture") || name.localizedCaseInsensitiveContains("ScreenCaptureKit")
+    }
+
+    /// Elements read per browser window per dump: a long tab strip and the toolbars fit; page content is never read.
+    static let chromeBudget = 2_000
+
+    nonisolated(unsafe) private static let chromeAttributes = (attributes + [kAXSelectedAttribute as CFString]) as CFArray
+
+    nonisolated(unsafe) private static let chromeWindowAttributes = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute,
+                                                                     kAXPositionAttribute, kAXSizeAttribute] as CFArray
+
+    /// The browser's own interface in a window, as the probe's lines; a web page (`AXWebArea`) is noted, never entered.
+    private func walkChrome(_ element: AXUIElement, depth: Int, into lines: inout [String], budget: inout Int,
+                            visited: inout Set<Int>) {
+        guard depth < 40, budget > 0, visited.insert(Int(bitPattern: CFHash(element))).inserted else { return }
+        budget -= 1
+        AXUIElementSetMessagingTimeout(element, Self.messagingTimeout)
+        var values: CFArray?
+        let status = AXUIElementCopyMultipleAttributeValues(element, Self.chromeAttributes, [], &values)
+        if status == .cannotComplete { budget = 0; return }
+        guard status == .success, let array = values as? [Any] else { return }
+        func string(_ index: Int) -> String {
+            guard index < array.count, let text = array[index] as? String else { return "" }
+            return text.count > 160 ? String(text.prefix(160)) + "…" : text
+        }
+        let role = string(0), subrole = string(1)
+        var text = [string(2), string(3), string(4), string(5)].filter { !$0.isEmpty }.joined(separator: " | ")
+        // A picked row: selected, or a checkbox or radio button whose value is on.
+        if array.count > 7, (array[7] as? Bool) == true { text += " [selected]" }
+        if array.count > 4, let number = array[4] as? NSNumber, !(array[4] is String) { text += " [value=\(number)]" }
+        if !text.isEmpty || role == "AXWebArea" { lines.append("\(depth) \(role)\(subrole.isEmpty ? "" : "/" + subrole): \(text)") }
+        if role == "AXWebArea" { return }
+        if array.count > 6, let children = array[6] as? [AXUIElement] {
+            for child in children { walkChrome(child, depth: depth + 1, into: &lines, budget: &budget, visited: &visited) }
+        }
+    }
+
     private func append(_ object: [String: Any]) {
-        guard let url = lock.withLock({ files?.raw }), let data = try? JSONSerialization.data(withJSONObject: object, options: []),
+        append(object, to: lock.withLock({ files?.raw }))
+    }
+
+    private func append(_ object: [String: Any], to url: URL?) {
+        guard let url, let data = try? JSONSerialization.data(withJSONObject: object, options: []),
               let handle = try? FileHandle(forWritingTo: url) else { return }
         _ = try? handle.seekToEnd()
         try? handle.write(contentsOf: data + Data([0x0A]))

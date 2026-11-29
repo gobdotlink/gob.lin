@@ -87,9 +87,17 @@ struct ShareFrameSelectorTests {
         let a = draw(page(1)), b = draw(page(2)), c = draw(page(3))
         let screens = kept(run(repeated(a, 10) + repeated(b, 3) + repeated(c, 10)))
         #expect(screens.count == 3)
-        // B showed from 10 to 13 and was kept once it had held still for two samples.
+        // B showed from 10 to 13 and was kept once it had held still for three samples.
         #expect(screens[1].span == MeetingScreen.Span(start: 10, end: 13))
-        #expect(screens[1].frame == 11)
+        #expect(screens[1].frame == 12)
+    }
+
+    @Test func aPageCaughtHalfDrawnForTwoSamplesIsNotKept() {
+        // A tab switch that stalls: the new page on top, the old one below, for two samples, then the whole new page.
+        let a = draw(page(1)), b = draw(page(2))
+        let half = draw { x, y, width, height in (y < height / 2 ? page(2) : page(1))(x, y, width, height) }
+        let screens = kept(run(repeated(a, 5) + repeated(half, 2) + repeated(b, 5)))
+        #expect(screens.map(\.span.start) == [0, 7])
     }
 
     @Test func aPageShownForOneSampleIsTreatedAsATransition() {
@@ -180,7 +188,7 @@ struct ShareFrameSelectorTests {
         #expect(extended(settled).map(\.index) == [0])
         // Mid-change, on B's first sample: that very frame, marked.
         let moving = run(repeated(a, 10) + repeated(b, 5), keepNowAt: [10])
-        #expect(kept(moving).map(\.frame) == [1, 10])
+        #expect(kept(moving).map(\.frame) == [2, 10])
         #expect(kept(moving).map(\.marked) == [false, true])
     }
 

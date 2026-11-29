@@ -79,8 +79,17 @@ extension MeetingsController {
         }
     }
 
+    /// Your own shares are found in the system log (`ShareLog`), which only an administrator account can read: the
+    /// admin group, gid 80, among this process's groups. Read once; an account's admin rights change only at login.
+    static let canReadShareLog: Bool = {
+        let count = getgroups(0, nil)
+        var groups = [gid_t](repeating: 0, count: Int(max(count, 0)))
+        return getgroups(count, &groups) >= 0 && groups.contains(80)
+    }()
+
+    /// Kept only where the system log can be read; the setting itself is left as it was.
     var includeOwnShares: Bool {
-        get { defaults.object(forKey: Self.includeOwnSharesKey) as? Bool ?? true }
+        get { (defaults.object(forKey: Self.includeOwnSharesKey) as? Bool ?? true) && Self.canReadShareLog }
         set { objectWillChange.send(); defaults.set(newValue, forKey: Self.includeOwnSharesKey) }
     }
 

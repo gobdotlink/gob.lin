@@ -268,6 +268,10 @@ final class MeetingsController: ObservableObject {
     /// allowed, so turning either on mid-call works; and the call app's process, whose window it watches.
     private var screenRecorder: ScreenShareRecorder?
     private var screenCallPID: pid_t?
+    private var screenCallBundleID: String?
+    /// Reads the system log for what the call app is capturing, so your own share is the very window or display you
+    /// picked; runs beside the screen recorder.
+    private var shareLog: ShareLog?
     /// events.log has said this call's screens aren't kept for want of Screen Recording.
     private var screenPermissionNoted = false
     private var timer: Timer?
@@ -850,6 +854,9 @@ final class MeetingsController: ObservableObject {
             return
         }
         session.note("shared screens: keeping them")
+        let shareLog = ShareLog()
+        shareLog.start()
+        self.shareLog = shareLog
         let token = liveToken
         screenRecorder = ScreenShareRecorder(directory: session.directory, sessionStart: session.startedAt, source: appName,
             onKept: { [weak self] screen in Task { @MainActor in self?.kept(screen, token: token) } },
@@ -867,27 +874,28 @@ final class MeetingsController: ObservableObject {
         phase = .recording(recording)
     }
 
-    /// The call window while someone else shares; the shared display while you do, if your own shares are kept.
-    nonisolated static func watchTarget(_ share: CallShare, pid: pid_t, includeOwn: Bool) -> ScreenShareTarget? {
-        guard share.active else { return nil }
-        if share.isSelf { return includeOwn ? .sharedDisplay(callPID: pid, callTitle: share.windowTitle) : nil }
-        return .callWindow(pid: pid, title: share.windowTitle)
-    }
-
     /// Whether Keep Screen Now is offered: this call records with Keep shared screens on and Screen Recording allowed,
     /// whether or not a share has been seen, since it's the way to keep one the call app didn't show.
     var canKeepScreen: Bool { screenRecorder != nil }
 
-    /// The Sidekick's Keep Screen Now, for a share detection missed: your display while you're the one sharing, else
+    /// The Sidekick's Keep Screen Now, for a share detection missed: your front window while you're the one sharing, else
     /// the call window, the one the share shows in when that's known.
     func keepScreenNow() {
         guard let screenRecorder, let pid = screenCallPID else { return }
-        let share = probe?.share ?? .none
-        let own = share.active && share.isSelf
-        let target: ScreenShareTarget = own ? .sharedDisplay(callPID: pid, callTitle: share.windowTitle)
-                                            : .callWindow(pid: pid, title: share.windowTitle)
-        let sharer = share.active ? (own ? "You" : share.sharer) : nil
-        Task { await screenRecorder.keepOnce(target, sharer: sharer) }
+        let (share, surface) = currentShare(pid)
+        let target = share.watchTarget(callPID: pid, includeOwn: includeOwnShares, surface: surface)
+            ?? .callWindow(pid: pid, title: share.windowTitle)
+        Task { await screenRecorder.keepOnce(target, sharer: Self.sharer(share, surface: surface)) }
+    }
+
+    /// The share as the call window shows it, and what the system log says the call app is capturing.
+    private func currentShare(_ pid: pid_t) -> (CallShare, CapturedSurface?) {
+        (probe?.share ?? .none, shareLog?.surface(capturedBy: pid, bundleID: screenCallBundleID))
+    }
+
+    /// Who's sharing, for a kept screen: "You" for your own share, else the name the call app gives, if any.
+    private static func sharer(_ share: CallShare, surface: CapturedSurface?) -> String? {
+        share.isOwn(surface: surface) ? "You" : share.active ? share.sharer : nil
     }
 
     /// Takes the screen recorder away and starts it stopping, and clears whose share is watched on every way a recording
@@ -896,6 +904,9 @@ final class MeetingsController: ObservableObject {
         let recorder = screenRecorder
         screenRecorder = nil
         screenCallPID = nil
+        screenCallBundleID = nil
+        shareLog?.stop()
+        shareLog = nil
         screenPermissionNoted = false
         if case .recording(var recording) = phase, recording.watching != nil {
             recording.watching = nil
@@ -1220,6 +1231,7 @@ final class MeetingsController: ObservableObject {
                 self.probe = probe
             }
             screenCallPID = pid
+            screenCallBundleID = candidate.app.bundleID
             checkScreenRecording()
         }
         unrecordedCall = nil
@@ -1446,10 +1458,11 @@ final class MeetingsController: ObservableObject {
         if keepScreens, screenRecorder == nil { startKeepingScreens(session, appName: recording.app) }
         // Turned off mid-call, it stops watching; what it kept is still written at Stop.
         if let screenRecorder, let pid = screenCallPID {
-            let share = probe?.share ?? .none
-            let sharer = share.isSelf ? "You" : share.sharer
-            let target = keepScreens ? Self.watchTarget(share, pid: pid, includeOwn: includeOwnShares) : nil
+            let (share, surface) = currentShare(pid)
+            let sharer = Self.sharer(share, surface: surface)
+            let target = keepScreens ? share.watchTarget(callPID: pid, includeOwn: includeOwnShares, surface: surface) : nil
             screenRecorder.watch(target, sharer: sharer)
+            // The footer names a screen only while one is watched: not while someone else's share is out of sight.
             recording.watching = target == nil ? nil : sharer ?? ""
         }
         if let timeline = probe?.muteTimeline, timeline != appliedMute {

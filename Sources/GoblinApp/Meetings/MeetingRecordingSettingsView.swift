@@ -106,11 +106,14 @@ struct MeetingRecordingSettingsView: View {
                 Text("When someone shares, I keep what's on screen and give it to the notes model.").rowDetail()
                 Text("While someone shares in a call I'm recording, I watch the call window and keep each screen once it settles. Mark This keeps the one on show. The notes model sees them with the transcript and puts the ones that matter beside what was said. Nothing is kept in the room.")
             }
-            Toggle(isOn: Binding(get: { meetings.includeOwnShares }, set: { meetings.includeOwnShares = $0 })) {
+            // Your own shares are found in the system log, which only an administrator account can read.
+            Toggle(isOn: Binding(get: { meetings.includeOwnShares },
+                                 set: { meetings.includeOwnShares = $0 })) {
                 Text("Include my own shares")
-                Text("So the notes can show what you presented.").rowDetail()
+                Text(MeetingsController.canReadShareLog ? "So the notes can show what you presented."
+                                        : "Needs an administrator account on this Mac, so I can see what you share.").rowDetail()
             }
-            .disabled(!meetings.keepsScreensNow)
+            .disabled(!meetings.keepsScreensNow || !MeetingsController.canReadShareLog)
             if meetings.keepScreens || meetings.keepScreensPending { screensStatusRow }
         } header: { CapsHeader("Shared screens") } footer: {
             Text("Screens stay with the meeting, like its notes, until you delete it. Turning this on needs Screen Recording, which you turn on for gob.lin in System Settings.")
