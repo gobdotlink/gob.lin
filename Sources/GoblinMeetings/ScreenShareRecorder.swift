@@ -127,14 +127,10 @@ public final class ScreenShareRecorder: @unchecked Sendable {
                 let retitled = target != self.target
                 self.target = target
                 if target == nil { goneWindow = nil }
-                if retitled, let target, !isCapturing, stoppedTarget.map({ !target.watchesSame(as: $0) }) ?? true {
-                    // A stream still starting (or waiting to retry) was asked for the old title: start afresh for this one.
-                    generation += 1
-                    stopStream()
-                    startStream(generation)
-                } else if retitled {
-                    recheck(generation)
-                }
+                // A start under way finishes and then checks the title (below); a retry reads the new title when it runs; a
+                // running stream checks it now. Restarting a start on every title change would let a browser's changing
+                // badge count hold capture off.
+                if retitled, isCapturing { recheck(generation) }
                 guard sharer != self.sharer else { return }
                 endScreen()
                 self.sharer = sharer
@@ -315,6 +311,8 @@ public final class ScreenShareRecorder: @unchecked Sendable {
                     lock.withLock { capturing = true }
                     problemReported = false
                     onEvent(Self.watching(target))
+                    // The title changed while this was starting: make sure the window still has it.
+                    if self.target != target { recheck(generation) }
                 }
             } catch {
                 let gone = error is NotFound

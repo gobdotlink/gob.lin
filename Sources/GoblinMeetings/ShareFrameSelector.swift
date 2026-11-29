@@ -314,7 +314,18 @@ public struct ShareFrameSelector<Frame> {
     public mutating func keepNow(at time: Double, frame: () -> Frame) -> [Decision] {
         guard let last else { return [] }
         if let current {
-            return flush(at: time) + [.extend(current.index, span(current.start, time), marked: true)]
+            guard current.revisit else {
+                return flush(at: time) + [.extend(current.index, span(current.start, time), marked: true)]
+            }
+            // On a revisit the saved image is the earlier showing's and never changes, so Mark This keeps what's on
+            // screen now as a screen of its own: an edit made since isn't lost, at the cost of a near-duplicate at most.
+            let decisions = flush(at: time) + [.extend(current.index, span(current.start, time), marked: false)]
+            kept.append(last)
+            keptSharers.append(sharer)
+            lastCommit = time
+            self.current = (kept.count - 1, time, last, time, nil, false)
+            stale = false
+            return decisions + [.keep(frame(), last, span(time, time), marked: true)]
         }
         return [commit(frame(), last, start: time, end: time, marked: true).decision]
     }
