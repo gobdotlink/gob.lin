@@ -313,11 +313,22 @@ struct SettingsCapture {
                         ScreenRecordingAccess.shared.override = true
                         try await shoot("meeting-recording" + (dark ? "-dark" : ""), SettingsView(model: model, speechModels: model.speechModels),
                                         size: NSSize(width: 1040, height: 1340), dark: dark, settle: .milliseconds(1_000))
-                        // Keep shared screens on without Screen Recording.
-                        ScreenRecordingAccess.shared.override = false
+                        // Shared screens: switched off, then each step of turning it on without Screen Recording.
+                        let screens = ScreenRecordingAccess.shared
+                        model.meetings.keepScreens = false
                         try await shoot("meeting-recording-screens-off" + (dark ? "-dark" : ""), SettingsView(model: model, speechModels: model.speechModels),
                                         size: NSSize(width: 1040, height: 820), dark: dark)
-                        ScreenRecordingAccess.shared.override = true
+                        screens.override = false
+                        model.meetings.keepScreensPending = true
+                        for step in [ScreenRecordingAccess.Step.ask, .waiting, .reopen] {
+                            screens.step = step
+                            try await shoot("meeting-recording-screens-\(step)" + (dark ? "-dark" : ""), SettingsView(model: model, speechModels: model.speechModels),
+                                            size: NSSize(width: 1040, height: 820), dark: dark)
+                        }
+                        screens.step = .ask
+                        screens.override = true
+                        model.meetings.keepScreensPending = false
+                        model.meetings.keepScreens = true
                         SystemAudioAccess.shared.override = .denied
                         try await shoot("meeting-recording-permission-off" + (dark ? "-dark" : ""), SettingsView(model: model, speechModels: model.speechModels),
                                         size: NSSize(width: 1040, height: 560), dark: dark)

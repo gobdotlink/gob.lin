@@ -100,10 +100,8 @@ struct MeetingRecordingSettingsView: View {
         }
         .disabled(!meetings.enabled)
         Section {
-            Toggle(isOn: Binding(get: { meetings.keepScreens }, set: { on in
-                meetings.keepScreens = on
-                if on { screenRecording.request() }
-            })) {
+            // On only with Screen Recording allowed; turned on without it, the rows below walk through System Settings.
+            Toggle(isOn: Binding(get: { meetings.keepsScreensNow }, set: { meetings.setKeepScreens($0) })) {
                 Text("Keep shared screens")
                 Text("When someone shares, I keep what's on screen and give it to the notes model.").rowDetail()
                 Text("While someone shares in a call I'm recording, I watch the call window and keep each screen once it settles. Mark This keeps the one on show. The notes model sees them with the transcript and puts the ones that matter beside what was said. Nothing is kept in the room.")
@@ -112,10 +110,10 @@ struct MeetingRecordingSettingsView: View {
                 Text("Include my own shares")
                 Text("So the notes can show what you presented.").rowDetail()
             }
-            .disabled(!meetings.keepScreens)
-            if meetings.keepScreens { screensStatusRow }
+            .disabled(!meetings.keepsScreensNow)
+            if meetings.keepScreens || meetings.keepScreensPending { screensStatusRow }
         } header: { CapsHeader("Shared screens") } footer: {
-            Text("Screens stay with the meeting, like its notes, until you delete it. Turning this on asks macOS for Screen Recording.")
+            Text("Screens stay with the meeting, like its notes, until you delete it. Turning this on needs Screen Recording, which you turn on for gob.lin in System Settings.")
         }
         .disabled(!meetings.enabled)
         Section {
@@ -194,31 +192,44 @@ struct MeetingRecordingSettingsView: View {
         }
         .onAppear {
             systemAudio.refresh()
-            screenRecording.refresh()
+            meetings.checkScreenRecording()
             Task { await meetings.refreshNotificationStatus() }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             systemAudio.refresh()
-            screenRecording.cameForward()
             Task { await meetings.refreshNotificationStatus() }
         }
+        // gob.lin coming forward is the controller's; a window becoming key reads Screen Recording again here.
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in meetings.checkScreenRecording() }
     }
 
-    /// Whether Screen Recording lets me keep screens, with the last meeting that kept any; or how to turn it on.
+    /// Whether Screen Recording lets me keep screens, with the last meeting that kept any; or, while it's off, the walk
+    /// through System Settings: open the pane, turn gob.lin on, then reopen, since macOS only tells a reopened app.
     @ViewBuilder private var screensStatusRow: some View {
-        if screenRecording.granted {
+        if meetings.keepsScreensNow {
             StatusRow(.ready, Text("Screen Recording is on.")) {
                 if let last = meetings.meetings.first(where: { ($0.screens ?? 0) > 0 }), let count = last.screens {
                     Text("Last: \(count) \(count == 1 ? "screen" : "screens") in \(last.title)").lineLimit(1)
                 }
             }
-        } else if screenRecording.needsReopen {
-            StatusRow(.waiting, Text("Still off here. If gob.lin is already on in System Settings, macOS only tells me once I reopen.")) {
-                Button("Reopen gob.lin") { Relaunch.now() }
-            }
         } else {
-            StatusRow(.waiting, Text("Screen Recording is off, so I can't see what people share.")) {
-                Button("Open System Settings") { screenRecording.openSettings() }
+            switch screenRecording.step {
+            case .ask:
+                StatusRow(.waiting, Text("I need Screen Recording to see what people share.")) {
+                    Button("Open System Settings") { screenRecording.openSettings() }.prominent()
+                }
+            case .waiting:
+                StatusRow(.waiting, Text("Waiting for System Settings. Turn gob.lin on, then come back. I'll notice.")) {
+                    Button("Open System Settings") { screenRecording.openSettings() }
+                }
+            case .reopen:
+                StatusRow(.waiting, Text("Still off here. If gob.lin is already on in System Settings, macOS only tells me once I reopen.")) {
+                    HStack(spacing: 6) {
+                        Button("Open Settings") { screenRecording.openSettings() }
+                            .accessibilityLabel("Open Screen Recording Settings")
+                        Button("Reopen gob.lin") { Relaunch.now() }.prominent()
+                    }
+                }
             }
         }
     }

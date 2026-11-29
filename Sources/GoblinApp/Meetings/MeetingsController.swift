@@ -482,6 +482,7 @@ final class MeetingsController: ObservableObject {
                                                                 queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.refreshSystemAudioPermission()
+                self?.checkScreenRecording(cameForward: true)
                 Task { await self?.refreshNotificationStatus() }
             }
         })
@@ -489,6 +490,8 @@ final class MeetingsController: ObservableObject {
             MainActor.assumeIsolated { if self?.pendingInterruption != nil { self?.scheduleInterruption(after: 1) } }
         })
         refreshSystemAudioPermission()
+        // After a reopen for Screen Recording, a waiting Keep shared screens goes on here.
+        checkScreenRecording()
         Task { await refreshNotificationStatus() }
         processLeftovers()
         resumePendingLearning()
@@ -837,10 +840,11 @@ final class MeetingsController: ObservableObject {
     // MARK: Shared screens
 
     /// Starts keeping shared screens on a call recording, once Keep shared screens is on. Without Screen Recording it
-    /// says so once in events.log and tries again on the next tick, in case it's allowed mid-call.
+    /// says so once in events.log, and starts once Screen Recording reads as allowed, such as after gob.lin comes forward.
     private func startKeepingScreens(_ session: MeetingSession, appName: String) {
         guard screenCallPID != nil else { return }
-        guard ScreenCaptureAccess.isGranted else {
+        // The last reading: at recording start and when gob.lin comes forward, not every tick.
+        guard ScreenRecordingAccess.shared.granted else {
             if !screenPermissionNoted { session.note("shared screens: Screen Recording is off, so I'm not keeping any") }
             screenPermissionNoted = true
             return
@@ -1216,6 +1220,7 @@ final class MeetingsController: ObservableObject {
                 self.probe = probe
             }
             screenCallPID = pid
+            checkScreenRecording()
         }
         unrecordedCall = nil
         sidekickVisible = showSidekick

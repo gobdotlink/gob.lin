@@ -36,9 +36,47 @@ extension MeetingsController {
     /// Settings › Meeting Recording › Include my own shares: on unless turned off.
     static let includeOwnSharesKey = "meetings.includeOwnShares"
 
+    /// Keep shared screens was turned on before Screen Recording was allowed: it goes on once access is confirmed,
+    /// on the launch after a reopen too.
+    static let keepScreensPendingKey = "meetings.keepScreensPending"
+
     var keepScreens: Bool {
         get { defaults.bool(forKey: Self.keepScreensKey) }
         set { objectWillChange.send(); defaults.set(newValue, forKey: Self.keepScreensKey) }
+    }
+
+    var keepScreensPending: Bool {
+        get { defaults.bool(forKey: Self.keepScreensPendingKey) }
+        set { objectWillChange.send(); defaults.set(newValue, forKey: Self.keepScreensPendingKey) }
+    }
+
+    /// The switch: on only with Screen Recording allowed.
+    var keepsScreensNow: Bool { keepScreens && ScreenRecordingAccess.shared.granted }
+
+    /// Settings' switch. Turned on without Screen Recording it saves nothing yet: it starts the walk through System
+    /// Settings, and the setting goes on once access is confirmed.
+    func setKeepScreens(_ on: Bool) {
+        let access = ScreenRecordingAccess.shared
+        access.refresh()
+        if on, !access.granted {
+            keepScreensPending = true
+            access.list()
+            return
+        }
+        keepScreens = on
+        keepScreensPending = false
+        if !on { access.reset() }
+    }
+
+    /// Reads Screen Recording again (gob.lin came forward, a window became key, a recording started); a turn-on that
+    /// was waiting for it goes through.
+    func checkScreenRecording(cameForward: Bool = false) {
+        let access = ScreenRecordingAccess.shared
+        if cameForward { access.cameForward() } else { access.refresh() }
+        if access.granted, keepScreensPending {
+            keepScreens = true
+            keepScreensPending = false
+        }
     }
 
     var includeOwnShares: Bool {

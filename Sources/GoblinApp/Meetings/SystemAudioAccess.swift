@@ -157,45 +157,52 @@ import GoblinMeetings
     }
 }
 
-/// Screen Recording, for Settings › Meeting Recording › Keep shared screens, which asks for it as it goes on. macOS
-/// applies a switch changed in System Settings only to an app opened afterwards, so coming back from asking still
-/// without it offers to reopen gob.lin, as System Audio Recording does.
+/// Screen Recording, for Settings › Meeting Recording › Keep shared screens. macOS shows no Allow prompt for it, so
+/// turning the switch on walks through System Settings inside the group: open the pane, turn gob.lin on there, and,
+/// since macOS only reports the change to an app opened afterwards, reopen gob.lin. TCC is read when gob.lin comes
+/// forward or a window becomes key, never on a timer.
 @MainActor final class ScreenRecordingAccess: ObservableObject {
+    /// Where the walk through System Settings is, while access is off.
+    enum Step { case ask, waiting, reopen }
+
     static let shared = ScreenRecordingAccess()
 
     @Published private(set) var granted = false
-    @Published private(set) var needsReopen = false
+    /// Captures set it, to show each step.
+    @Published var step = Step.ask
     /// Captures set this, since they can't ask TCC for the real answer.
     var override: Bool? { didSet { refresh() } }
-    private var asked = false
+    private var listed = false
 
     private init() { refresh() }
 
     func refresh() {
-        granted = override ?? ScreenCaptureAccess.isGranted
-        if granted { needsReopen = false }
+        let now = override ?? ScreenCaptureAccess.isGranted
+        if now != granted { granted = now }
+        if granted, step != .ask { step = .ask }
     }
 
-    /// gob.lin came forward again, such as back from System Settings.
+    /// gob.lin came forward again, such as back from System Settings: still off after the pane was opened is normal,
+    /// as macOS only tells a reopened app.
     func cameForward() {
         refresh()
-        if !granted, asked { needsReopen = true }
+        if !granted, step == .waiting { step = .reopen }
     }
 
-    /// macOS shows its own prompt only the first time it's asked, and says no while it's up, so the first ask this run
-    /// only asks; the amber row's Open System Settings is right below if macOS stays quiet. Asking again opens System
-    /// Settings.
-    func request() {
-        refresh()
-        guard !granted else { return }
-        if asked { return openSettings() }
-        asked = true
+    /// Asks macOS once, which shows no prompt for Screen Recording but lists gob.lin in the pane, ready to turn on.
+    func list() {
+        guard !listed, override == nil else { return }
+        listed = true
         ScreenCaptureAccess.request()
-        refresh()
     }
 
+    /// Opens the Screen & System Audio Recording pane.
     func openSettings() {
-        asked = true
+        list()
+        if step == .ask { step = .waiting }
         NSWorkspace.shared.open(ScreenCaptureAccess.settingsURL)
     }
+
+    /// The switch went off: a later turn-on starts from the first step.
+    func reset() { step = .ask }
 }
