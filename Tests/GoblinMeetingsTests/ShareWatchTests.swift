@@ -16,11 +16,19 @@ private let tab = CallShare.SharedTab(windowTitle: "Roadmap - Dia", visible: tru
 
 @Test func ownSharedTabIsWatchedOnlyWhileOnShow() {
     let shown = CallShare(active: true, isSelf: true, windowTitle: "Meet - abc", sharedTab: tab)
-    #expect(shown.watchTarget(callPID: 7, includeOwn: true, surface: nil) == .callWindow(pid: 7, title: "Roadmap - Dia"))
+    #expect(shown.watchTarget(callPID: 7, includeOwn: true, surface: nil) == .sharedTab(pid: 7, title: "Roadmap - Dia"))
     var hidden = tab
     hidden.visible = false
     let background = CallShare(active: true, isSelf: true, sharedTab: hidden)
     #expect(background.watchTarget(callPID: 7, includeOwn: true, surface: nil) == nil)
+}
+
+@Test func ownTabAndTheCallWindowAreDifferentTargets() {
+    // A call window's title changes with every badge and keeps the stream; moving to or from your own tab doesn't.
+    let call = ScreenShareTarget.callWindow(pid: 7, title: "Meet - abc")
+    #expect(call.watchesSame(as: .callWindow(pid: 7, title: "(1) Meet - abc")))
+    #expect(!call.watchesSame(as: .sharedTab(pid: 7, title: "Meet - abc")))
+    #expect(!ScreenShareTarget.sharedTab(pid: 7, title: "Roadmap").watchesSame(as: call))
 }
 
 @Test func ownShareWithNothingFoundIsNeverGuessed() {

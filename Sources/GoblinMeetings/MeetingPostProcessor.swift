@@ -403,6 +403,8 @@ public enum MeetingPostProcessor {
         // After the transcript is written, and before the notes are (they're written once this returns), so the notes
         // and search have what was on screen.
         await ScreenText.fill(directory, log: log)
+        // A quit while reading them keeps the meeting pending, so the next launch reads the rest and writes the notes.
+        try Task.checkCancellation()
         return rendered
     }
 

@@ -6,8 +6,10 @@ import Testing
 
 private func share(_ lines: [String], _ phrases: ShareSignals.Phrases = ShareSignals.meet, me: String? = nil,
                    title: String = "Meet - abc-defg-hij") -> CallShare {
-    // Every caller gives lines, so the window can be read and there's always a reading.
-    ShareSignals.share(in: [(title, lines, phrases)], me: me) ?? CallShare(active: false, sharer: "unreadable")
+    // Every caller gives lines, so the window can be read and there's always a reading. With no share it also names
+    // the window, which its own test checks; here it's left out so `.none` reads as "no share".
+    guard let found = ShareSignals.share(in: [(title, lines, phrases)], me: me) else { return CallShare(active: false, sharer: "unreadable") }
+    return found.active ? found : .none
 }
 
 @Test func meetNamesSomeoneElsePresenting() {
@@ -142,7 +144,21 @@ private func share(_ lines: [String], _ phrases: ShareSignals.Phrases = ShareSig
     #expect(ShareSignals.share(in: [], me: nil) == nil)
     #expect(ShareSignals.share(in: [(title: "Meet - abc-defg-hij", lines: [], phrases: ShareSignals.meet)], me: nil) == nil)
     #expect(ShareSignals.share(in: [(title: "Meet - abc-defg-hij", lines: ["9 AXButton: Present now"], phrases: ShareSignals.meet)],
-                               me: nil) == .some(CallShare.none))
+                               me: nil) == CallShare(active: false, windowTitle: "Meet - abc-defg-hij"))
+}
+
+@Test func withNoShareTheCallWindowIsNamedOnlyWhenItsTheOneRead() {
+    let idle = ["9 AXButton: Present now"]
+    #expect(ShareSignals.share(in: [(title: "Meet - abc", lines: idle, phrases: ShareSignals.meet),
+                                    (title: "Docs", lines: [], phrases: ShareSignals.meet)], me: nil)?.windowTitle == "Meet - abc")
+    // Two meeting pages read at once: which one is the call isn't known, so neither is named.
+    let two = ShareSignals.share(in: [(title: "Meet - abc", lines: idle, phrases: ShareSignals.meet),
+                                      (title: "Meet - xyz", lines: idle, phrases: ShareSignals.meet)], me: nil)
+    #expect(two == CallShare.none)
+    // The tracker carries the title with no share, and it says nothing is shared.
+    var tracker = ShareSignals.Tracker()
+    tracker.update(CallShare(active: false, windowTitle: "Meet - abc"), at: Date())
+    #expect(tracker.share == CallShare(active: false, windowTitle: "Meet - abc"))
 }
 
 @Test func aShareCarriesOnWhileTheCallCantBeRead() {
@@ -157,13 +173,23 @@ private func share(_ lines: [String], _ phrases: ShareSignals.Phrases = ShareSig
         hidden.callVisible = false
         #expect(tracker.share == hidden)
         // Back on the call with no share's words: one readable pass isn't enough to end it, a few seconds of them are.
+        // Until its words are read again it stays out of sight, so the plain call isn't kept under the old sharer.
         tracker.update(CallShare.none, at: start + 61)
-        #expect(tracker.share == shown)
+        #expect(tracker.share == hidden)
         tracker.update(CallShare.none, at: start + 62)
-        #expect(tracker.share.active)
+        #expect(tracker.share.active && !tracker.share.callVisible)
         tracker.update(CallShare.none, at: start + 64)
         #expect(tracker.share == .none)
     }
+    // Back on the call with the share still on: the next pass that reads its words shows it again.
+    var back = ShareSignals.Tracker()
+    let alex = CallShare(active: true, sharer: "Alex Kim", windowTitle: "Meet")
+    back.update(alex, at: start)
+    back.update(nil, at: start + 30)
+    back.update(CallShare.none, at: start + 31)
+    #expect(back.share.active && !back.share.callVisible)
+    back.update(alex, at: start + 32)
+    #expect(back.share == alex)
     // With nothing shared, a call out of sight stays unshared and says so.
     var tracker = ShareSignals.Tracker()
     tracker.update(nil, at: start)

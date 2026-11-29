@@ -63,7 +63,8 @@ enum ShareSignals {
     private static let textEntry: Set<String> = ["AXTextArea", "AXTextField", "AXComboBox"]
 
     /// What the windows read in one pass say: your own share in any window first, else the first window that shows
-    /// someone else's, else `.none`. `me` is your name in the call, when known, so a share naming you is yours.
+    /// someone else's, else no share, with the call window's title when only one window could be read, so Keep Screen
+    /// Now can find it. `me` is your name in the call, when known, so a share naming you is yours.
     /// Nil when the call couldn't be read at all: no window gave a line, as when a browser shows another tab, since
     /// Chromium exposes only the visible tab's page. That says nothing about the share.
     static func share(in windows: [(title: String, lines: [String], phrases: Phrases)], me: String?) -> CallShare? {
@@ -75,7 +76,8 @@ enum ShareSignals {
             if found.isSelf { return found }
             other = other ?? found
         }
-        return other ?? CallShare.none
+        let readable = windows.filter { !$0.lines.isEmpty }
+        return other ?? CallShare(active: false, windowTitle: readable.count == 1 ? readable[0].title : nil)
     }
 
     /// What one window's lines say, or nil when they say nothing about sharing. Your own share's words anywhere win,
@@ -218,14 +220,10 @@ enum ShareSignals {
                 seen = date
                 return
             }
-            if reading.active {
-                share = reading
-                seen = date
-            } else if share.active, date.timeIntervalSince(seen) >= Self.endsAfter {
-                share = .none
-            } else {
-                share.callVisible = true
-            }
+            if reading.active { seen = date }
+            // A share kept through a pass that misses its words keeps its `callVisible`: one last seen while the call
+            // was out of sight stays out of sight until its words are read again, so the plain call isn't kept for it.
+            if reading.active || !share.active || date.timeIntervalSince(seen) >= Self.endsAfter { share = reading }
         }
     }
 }

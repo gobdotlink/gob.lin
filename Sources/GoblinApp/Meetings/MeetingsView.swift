@@ -227,10 +227,11 @@ struct MeetingsView: View {
     }
 
     private var storageFooter: some View {
-        Button { model.settingsSelection = .meetingRecording } label: {
+        let sizes = [ByteCountFormatter.string(fromByteCount: Int64(audioBytes), countStyle: .file)]
+            + (screenBytes > 0 ? ["screens \(ByteCountFormatter.string(fromByteCount: Int64(screenBytes), countStyle: .file))"] : [])
+        return Button { model.settingsSelection = .meetingRecording } label: {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text("Audio kept 1 week · \(ByteCountFormatter.string(fromByteCount: Int64(audioBytes), countStyle: .file))"
-                     + (screenBytes > 0 ? " · screens \(ByteCountFormatter.string(fromByteCount: Int64(screenBytes), countStyle: .file))" : ""))
+                Text((["Audio kept 1 week"] + sizes).joined(separator: " · "))
                     .font(.meta).foregroundStyle(.secondary).monospacedDigit()
                 Spacer(minLength: 0)
                 Text("Change…").font(.meta).foregroundStyle(GoblinBrand.mossText)
@@ -239,7 +240,7 @@ struct MeetingsView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Audio kept 1 week. Open Meeting Recording settings")
+        .accessibilityLabel((["Audio kept 1 week"] + sizes + ["Open Meeting Recording settings"]).joined(separator: ". "))
         .overlay(alignment: .top) { Divider() }
     }
 

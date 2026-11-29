@@ -94,13 +94,25 @@ private let settings = NotesSettings(tool: .codex, model: "gpt-6.2-sol", effort:
     #expect(try await !store.notesAreStale(id))
 
     // Remove From Notes takes it out of its section in place; the caption stays, and Undo puts it back.
-    let before = try await store.removeScreenFromNotes(id, screen: 2)
+    let removal = try #require(try await store.removeScreenFromNotes(id, screen: 2))
     #expect(try await store.notes(id)?.sections.map(\.screens) == [nil])
     #expect(try await store.notes(id)?.screens?.count == 2)
     #expect(MeetingNotesHistory.read(directory).count == 1)
-    try await store.restoreScreensInNotes(id, sections: try #require(before))
-    #expect(try await store.notes(id)?.sections.map(\.screens) == [[2]])
+    // Undo puts back only that screen, where it was: one placed meanwhile stays.
+    var placed = try #require(MeetingNotesFile.stored(directory))
+    placed.sections[0].screens = [1]
+    try MeetingNotesFile.write(placed, to: directory)
+    try await store.restoreScreenInNotes(id, removal)
+    #expect(try await store.notes(id)?.sections.map(\.screens) == [[2, 1]])
     #expect(try await !store.notesAreStale(id))
+
+    // Other notes since (written again, or gone back to) keep their own placements: Undo does nothing to them.
+    let again = try #require(try await store.removeScreenFromNotes(id, screen: 2))
+    var other = try #require(MeetingNotesFile.stored(directory))
+    other.written.createdAt = other.written.createdAt.addingTimeInterval(60)
+    try MeetingNotesFile.write(other, to: directory)
+    try await store.restoreScreenInNotes(id, again)
+    #expect(try await store.notes(id)?.sections.map(\.screens) == [[1]])
 
     // Deleting a screen doesn't make the notes stale: its picture just drops out of them.
     try MeetingScreens.save([screens[0]], to: directory)

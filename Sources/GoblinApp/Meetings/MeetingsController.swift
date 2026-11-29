@@ -64,6 +64,8 @@ final class MeetingsController: ObservableObject {
         var captions: Captions?
         /// Screens kept from shares so far, in the order kept; their images are in `folder`.
         var screens: [MeetingScreen] = []
+        /// How many times each screen's image was replaced in place, by id, so a thumbnail of it loads the new one.
+        var screenRevisions: [Int: Int] = [:]
         /// The meeting's folder.
         var folder: URL?
         /// Whose share is being watched right now: the call app's name for them, "You", or "" when it doesn't say.
@@ -868,6 +870,7 @@ final class MeetingsController: ObservableObject {
         guard token == liveToken, case .recording(var recording) = phase else { return }
         if let index = recording.screens.firstIndex(where: { $0.id == screen.id }) {
             recording.screens[index] = screen
+            recording.screenRevisions[screen.id, default: 0] += 1
         } else {
             recording.screens.append(screen)
         }
@@ -878,8 +881,8 @@ final class MeetingsController: ObservableObject {
     /// whether or not a share has been seen, since it's the way to keep one the call app didn't show.
     var canKeepScreen: Bool { screenRecorder != nil }
 
-    /// The Sidekick's Keep Screen Now, for a share detection missed: your front window while you're the one sharing, else
-    /// the call window, the one the share shows in when that's known.
+    /// The Sidekick's Keep Screen Now, for a share detection missed: what your own share captures, or your shared tab
+    /// while it's on show; else the call window, found by the meeting window's title, never a guess at the largest.
     func keepScreenNow() {
         guard let screenRecorder, let pid = screenCallPID else { return }
         let (share, surface) = currentShare(pid)
@@ -900,7 +903,7 @@ final class MeetingsController: ObservableObject {
 
     /// Takes the screen recorder away and starts it stopping, and clears whose share is watched on every way a recording
     /// ends. Returns the stop, for the caller to give a deadline; nil when no screens were kept.
-    private func stopKeepingScreens() -> Task<Void, Never>? {
+    private func stopKeepingScreens() -> ScreensStop? {
         let recorder = screenRecorder
         screenRecorder = nil
         screenCallPID = nil
@@ -912,7 +915,19 @@ final class MeetingsController: ObservableObject {
             recording.watching = nil
             phase = .recording(recording)
         }
-        return recorder.map { recorder in Task { await recorder.stop() } }
+        return recorder.map { recorder in ScreensStop(recorder: recorder, task: Task { await recorder.stop() }) }
+    }
+
+    /// A screen recorder stopping, given a deadline by whoever waits on it.
+    private struct ScreensStop {
+        let recorder: ScreenShareRecorder
+        let task: Task<Void, Never>
+
+        /// Waits up to `limit` for the stop; past it the recorder is abandoned, so a late write can't rewrite the
+        /// screen index that processing is about to read.
+        func finish(within limit: Duration) async {
+            if await !MeetingsController.finishes(task, within: limit) { recorder.abandon() }
+        }
     }
 
     // MARK: Marks
@@ -1462,8 +1477,9 @@ final class MeetingsController: ObservableObject {
             let sharer = Self.sharer(share, surface: surface)
             let target = keepScreens ? share.watchTarget(callPID: pid, includeOwn: includeOwnShares, surface: surface) : nil
             screenRecorder.watch(target, sharer: sharer)
-            // The footer names a screen only while one is watched: not while someone else's share is out of sight.
-            recording.watching = target == nil ? nil : sharer ?? ""
+            // The footer names a screen only while its stream runs: not while someone else's share is out of sight, while
+            // the stream can't start, or after it was stopped from the menu bar.
+            recording.watching = target != nil && screenRecorder.isCapturing ? sharer ?? "" : nil
         }
         if let timeline = probe?.muteTimeline, timeline != appliedMute {
             appliedMute = timeline
@@ -1647,7 +1663,7 @@ final class MeetingsController: ObservableObject {
         stopping = Task {
             _ = await session.stop()
             // screens.json is whole once the recorder has stopped; one that stalls gets 3 s, and processing reads what's there.
-            if let screensStopped { _ = await Self.finishes(screensStopped, within: .seconds(3)) }
+            await screensStopped?.finish(within: .seconds(3))
             await marks?.value
             await typedNotesWrite?.value
             await self.engine?.unload()
@@ -1856,7 +1872,7 @@ final class MeetingsController: ObservableObject {
             // then what's queued goes to deferred.jsonl for the next launch, since the app won't wait for it.
             if await !Self.finishes(stopping, within: .seconds(2)) { session.leaveQueuedForLater() }
         }
-        if let screensStopped { _ = await Self.finishes(screensStopped, within: .seconds(1)) }
+        await screensStopped?.finish(within: .seconds(1))
         await pendingMarkWrite?.value
         await pendingTypedNotesWrite?.value
         if let stopping { _ = await Self.finishes(stopping, within: .seconds(1)) }

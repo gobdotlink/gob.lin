@@ -46,6 +46,7 @@ struct SettingsCapture {
         defaults.set(true, forKey: MeetingsController.keepScreensKey)
         try seedHoard(defaults)
         SystemAudioAccess.shared.override = .granted
+        ScreenRecordingAccess.shared.override = true
         let sampleMeetings = try SampleMeetings.write(in: directory.appendingPathComponent("Meetings", isDirectory: true))
         // Notes were said yes to once, so the weekly sync has them; the design crit shows what writing them looks like.
         defaults.set(true, forKey: MeetingNotesModel.consentKey)

@@ -16,6 +16,8 @@ struct MeetingScreensContext {
     /// Shown names that mean this Mac's person.
     let you: Set<String>
     let preview: ScreenPreview
+    /// The meeting has audio to play from a screen's time.
+    var hasAudio = true
     /// The notes' caption for each screen they saw.
     var captions: [Int: String] = [:]
     /// Screens the notes placed under a section.
@@ -23,7 +25,7 @@ struct MeetingScreensContext {
     /// Play from a moment and show it in the transcript, like every time in the notes.
     var onMoment: (Double) -> Void = { _ in }
     var onPlay: (Double) -> Void = { _ in }
-    var onShowInTranscript: (Double) -> Void = { _ in }
+    var onShowInTranscript: (MeetingScreen) -> Void = { _ in }
     var onRemoveFromNotes: (MeetingScreen) -> Void = { _ in }
     var onDelete: (MeetingScreen) -> Void = { _ in }
 
@@ -95,25 +97,26 @@ enum ScreenImages {
     // NSCache is safe to use from any thread.
     nonisolated(unsafe) private static let cache = NSCache<NSString, CGImage>()
 
-    @MainActor static func cached(_ url: URL, pixels: Int) -> CGImage? { cache.object(forKey: key(url, pixels)) }
+    @MainActor static func cached(_ url: URL, pixels: Int, revision: Int = 0) -> CGImage? {
+        cache.object(forKey: key(url, pixels, revision))
+    }
 
-    static func load(_ url: URL, pixels: Int) async -> CGImage? {
-        if let hit = cache.object(forKey: key(url, pixels)) { return hit }
+    static func load(_ url: URL, pixels: Int, revision: Int = 0) async -> CGImage? {
+        let key = key(url, pixels, revision)
+        if let hit = cache.object(forKey: key) { return hit }
         let image = await Task.detached(priority: .userInitiated) { () -> CGImage? in
             guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
             let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
                                             kCGImageSourceThumbnailMaxPixelSize: pixels, kCGImageSourceShouldCacheImmediately: true]
             return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
         }.value
-        if let image { cache.setObject(image, forKey: key(url, pixels)) }
+        if let image { cache.setObject(image, forKey: key) }
         return image
     }
 
-    /// Includes when the file was written: a screen still showing in a call has its image replaced by a better one.
-    static func key(_ url: URL, _ pixels: Int) -> NSString {
-        let written = (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        return "\(url.path)#\(pixels)#\(written)" as NSString
-    }
+    /// `revision` goes up when the file is written again: a screen still showing in a call has its image replaced by a
+    /// better one. A kept meeting's images don't change, so they stay at 0.
+    static func key(_ url: URL, _ pixels: Int, _ revision: Int) -> NSString { "\(url.path)#\(pixels)#\(revision)" as NSString }
 }
 
 /// A screen's picture: content, not a box, so no plate, radius 8 and a 0.5 pt hairline. `aspect` crops it to a
@@ -125,6 +128,8 @@ struct ScreenThumbnail: View {
     let size: CGSize
     var aspect: CGFloat? = nil
     var radius: CGFloat = Radius.row
+    /// Bump it when the file is written again, to draw the new image.
+    var revision = 0
 
     @State private var image: CGImage?
 
@@ -139,9 +144,12 @@ struct ScreenThumbnail: View {
             }
             .clipShape(shape)
             .overlay { shape.strokeBorder(.primary.opacity(0.14), lineWidth: 0.5) }
-            .task(id: ScreenImages.key(url, pixels)) {
-                image = ScreenImages.cached(url, pixels: pixels)
-                if image == nil { image = await ScreenImages.load(url, pixels: pixels) }
+            .task(id: ScreenImages.key(url, pixels, revision)) {
+                image = ScreenImages.cached(url, pixels: pixels, revision: revision)
+                guard image == nil else { return }
+                // A reused view moves on to the next screen before this one decodes: the old picture never lands on it.
+                let loaded = await ScreenImages.load(url, pixels: pixels, revision: revision)
+                if !Task.isCancelled { image = loaded }
             }
     }
 }
@@ -198,9 +206,8 @@ struct ScreenMenu: View {
     let context: MeetingScreensContext
 
     var body: some View {
-        let clock = MeetingTimeline.clock(screen.at)
-        Button("Play From \(clock)") { context.onPlay(screen.at) }
-        Button("Show in Transcript") { context.onShowInTranscript(screen.at) }
+        if context.hasAudio { Button("Play From \(MeetingTimeline.clock(screen.at))") { context.onPlay(screen.at) } }
+        Button("Show in Transcript") { context.onShowInTranscript(screen) }
         Button("Open in Quick Look") { context.open(screen) }
         Divider()
         Button("Copy Image") { copyImage() }
@@ -229,8 +236,8 @@ struct ScreenMenu: View {
         panel.canCreateDirectories = true
         let source = context.url(screen)
         guard panel.runModal() == .OK, let target = panel.url else { return }
-        try? FileManager.default.removeItem(at: target)
-        try? FileManager.default.copyItem(at: source, to: target)
+        // Read first and write atomically: a file already there is only replaced by a whole copy.
+        do { try Data(contentsOf: source).write(to: target, options: .atomic) } catch { NSAlert(error: error).runModal() }
     }
 }
 

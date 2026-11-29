@@ -54,14 +54,14 @@ extension MeetingStore {
     }
 
     /// Remove From Notes: the screen leaves every section it was placed under; the notes aren't written again.
-    /// Returns the sections as they were, for Undo with `restoreScreensInNotes`.
+    /// Returns where it was, for Undo with `restoreScreenInNotes`.
     @discardableResult
-    public func removeScreenFromNotes(_ meetingID: String, screen: Int) throws -> [MeetingNotes.Section]? {
+    public func removeScreenFromNotes(_ meetingID: String, screen: Int) throws -> MeetingNotesWriter.ScreenRemoval? {
         try MeetingNotesWriter.removeScreen(screen, directory: try directory(for: meetingID))
     }
 
-    public func restoreScreensInNotes(_ meetingID: String, sections: [MeetingNotes.Section]) throws {
-        try MeetingNotesWriter.restoreScreens(sections, directory: try directory(for: meetingID))
+    public func restoreScreenInNotes(_ meetingID: String, _ removal: MeetingNotesWriter.ScreenRemoval) throws {
+        try MeetingNotesWriter.restoreScreen(removal, directory: try directory(for: meetingID))
     }
 
     public func setActionItemDone(_ id: String, item index: Int, shown item: MeetingNotes.ActionItem, done: Bool) throws {

@@ -159,8 +159,9 @@ public final class ScreenSignatureReader {
 /// settled too. Replacements come at most every `replaceInterval`, and the latest is always given before the screen
 /// is left, so the newest settled version is the one kept. Tiles that keep moving (camera tiles, a clock, a small
 /// video) are left out of both "changed" and "settled". When most of the frame keeps moving (a video, a live demo), a
-/// frame is kept at most every `motionKeepInterval`, plus the one it stops on. A screen that looks like one kept
-/// earlier adds a span to it instead of a new image.
+/// frame is kept at most every `motionKeepInterval`, plus the one it stops on. A screen that looks like one the same
+/// sharer showed earlier adds a span to it instead of a new image, and only adds time: a revisit never replaces the
+/// image, and drifting from it as far as a new screen makes one.
 ///
 /// Pure: `Frame` is whatever the caller keeps a picture in, made only when it's kept.
 public struct ShareFrameSelector<Frame> {
@@ -199,7 +200,11 @@ public struct ShareFrameSelector<Frame> {
     static var resizedMatchThreshold: Int { 12 }
     static var resizedMatchFraction: Double { 0.05 }
 
+    /// Whose share is being watched; nil when not known.
+    public var sharer: String?
+
     private var kept: [ScreenSignature] = []
+    private var keptSharers: [String?] = []
     private var last: ScreenSignature?
     /// Per tile, whether it changed in each of the last four samples (bit 0 is the latest).
     private var history = [UInt8](repeating: 0, count: ScreenSignature.tileCount)
@@ -207,8 +212,8 @@ public struct ShareFrameSelector<Frame> {
     private var moving = [Bool](repeating: false, count: ScreenSignature.tileCount)
     private var movingFraction = 0.0
     /// The kept screen showing now, since `start`: `version` is its latest settled sample, `written` when its image
-    /// was last given, and `pending` a better version not given yet.
-    private var current: (index: Int, start: Double, version: ScreenSignature, written: Double, pending: Frame?)?
+    /// was last given, and `pending` a better version not given yet. On a `revisit` the version stays the one saved.
+    private var current: (index: Int, start: Double, version: ScreenSignature, written: Double, pending: Frame?, revisit: Bool)?
     /// The screen changed a little since `current.version`: take a new version once the change has settled.
     private var stale = false
     private var runStart = 0.0
@@ -265,10 +270,11 @@ public struct ShareFrameSelector<Frame> {
                 }
             }
         } else {
-            if significant > 0 {
-                // The same screen, a little changed: it has to settle again before it's taken.
+            if significant > 0, current != nil {
+                // The same screen, a little changed: it has to settle again before it's taken. Before it's first kept a
+                // small change doesn't restart the count, or a blinking icon would keep it from ever being kept.
                 stillRun = 1
-                stale = current != nil
+                stale = true
             } else {
                 stillRun += 1
             }
@@ -278,9 +284,18 @@ public struct ShareFrameSelector<Frame> {
                     if current == nil {
                         let (decision, index) = commit(frame(), signature, start: runStart, end: time)
                         decisions.append(decision)
-                        current = (index, runStart, signature, time, nil)
-                    } else if stale || current.map({ signature.size == $0.version.size
-                                                        && signature.sharpness > $0.version.sharpness * Self.sharperBy }) == true {
+                        // A screen shown before only adds time: its saved image stays, and drifting from it as far
+                        // as a new screen makes one.
+                        if case .extend = decision {
+                            current = (index, runStart, kept[index], time, nil, true)
+                        } else {
+                            current = (index, runStart, signature, time, nil, false)
+                        }
+                    } else if let showing = current, !showing.revisit,
+                              stale || signature.size == showing.version.size
+                                && signature.sharpness > showing.version.sharpness * Self.sharperBy
+                                && (signature.size != kept[showing.index].size
+                                    || signature.sharpness > kept[showing.index].sharpness * Self.sharperBy) {
                         current?.version = signature
                         current?.pending = frame()
                         stale = false
@@ -344,10 +359,15 @@ public struct ShareFrameSelector<Frame> {
         lastCommit = end
         // Moving tiles are left out of the comparison, unless they're most of the frame and so no guide at all.
         let ignored = movingFraction > Self.motionFloor ? nil : moving
-        if let index = kept.lastIndex(where: { Self.matches($0, signature, ignoring: ignored) }) {
+        let sharer = sharer
+        if let index = kept.indices.last(where: { index in
+            (keptSharers[index] == nil || sharer == nil || keptSharers[index] == sharer)
+                && Self.matches(kept[index], signature, ignoring: ignored)
+        }) {
             return (.extend(index, span(start, end), marked: marked), index)
         }
         kept.append(signature)
+        keptSharers.append(sharer)
         return (.keep(frame, signature, span(start, end), marked: marked), kept.count - 1)
     }
 

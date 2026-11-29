@@ -143,4 +143,14 @@ struct ShareLogTests {
         #expect(log.surface(capturedBy: Self.browser, bundleID: nil, at: Self.date("12:00:10.000")) == nil)
         #expect(!log.available)
     }
+
+    @Test func aReaderThatCantReadTheLogForgetsTheShareItSaw() {
+        let log = Self.log(Self.browserSharesWindow())
+        #expect(log.surface(capturedBy: Self.browser, bundleID: nil, at: Self.date("12:00:10.000")) == .window(0x2be7))
+        log.refused(generation: 0)
+        #expect(log.surface(capturedBy: Self.browser, bundleID: nil, at: Self.date("12:00:10.000")) == nil)
+        // The dead reader's late lines don't bring it back.
+        log.ingest(Self.daemon("12:00:11.000", "-[SLContentStream start:]: self = 0x8b1835310"))
+        #expect(log.surface(capturedBy: Self.browser, bundleID: nil, at: Self.date("12:00:12.000")) == nil)
+    }
 }

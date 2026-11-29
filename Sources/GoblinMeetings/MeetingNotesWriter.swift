@@ -241,27 +241,48 @@ public enum MeetingNotesWriter {
         try MeetingNotesFile.write(notes, to: directory)
     }
 
-    /// Takes a screen out of every section it was placed under, saved in place like a ticked action item, without
-    /// writing the notes again; its caption stays. Returns the sections as they were, for Undo with `restoreScreens`;
-    /// nil when it wasn't under any.
-    @discardableResult
-    public static func removeScreen(_ id: Int, directory: URL) throws -> [MeetingNotes.Section]? {
-        guard var notes = MeetingNotesFile.stored(directory), notes.sections.contains(where: { $0.screens?.contains(id) == true }) else { return nil }
-        let before = notes.sections
-        for index in notes.sections.indices {
-            let rest = notes.sections[index].screens?.filter { $0 != id }
-            notes.sections[index].screens = rest?.isEmpty == true ? nil : rest
+    /// What Remove From Notes took out, for its Undo: which notes it edited, known by when they were written, and
+    /// where the screen sat in each section that had it.
+    public struct ScreenRemoval: Sendable, Equatable {
+        public struct Place: Sendable, Equatable {
+            public let section: Int
+            public let heading: String
+            public let position: Int
         }
-        try MeetingNotesFile.write(notes, to: directory)
-        return before
+
+        public let screen: Int
+        public let notesWritten: Date
+        public let places: [Place]
     }
 
-    /// Undo of `removeScreen`: each section still in the same place under the same heading gets its screens back.
-    /// Notes written again meanwhile keep their own.
-    public static func restoreScreens(_ sections: [MeetingNotes.Section], directory: URL) throws {
-        guard var notes = MeetingNotesFile.stored(directory) else { return }
-        for (index, old) in sections.enumerated() where notes.sections.indices.contains(index) && notes.sections[index].heading == old.heading {
-            notes.sections[index].screens = old.screens
+    /// Takes a screen out of every section it was placed under, saved in place like a ticked action item, without
+    /// writing the notes again; its caption stays. Returns where it was, for Undo with `restoreScreen`; nil when it
+    /// wasn't under any.
+    @discardableResult
+    public static func removeScreen(_ id: Int, directory: URL) throws -> ScreenRemoval? {
+        guard var notes = MeetingNotesFile.stored(directory) else { return nil }
+        let places = notes.sections.indices.compactMap { index in
+            notes.sections[index].screens?.firstIndex(of: id).map { ScreenRemoval.Place(section: index, heading: notes.sections[index].heading, position: $0) }
+        }
+        guard !places.isEmpty else { return nil }
+        for place in places {
+            let rest = notes.sections[place.section].screens?.filter { $0 != id }
+            notes.sections[place.section].screens = rest?.isEmpty == true ? nil : rest
+        }
+        try MeetingNotesFile.write(notes, to: directory)
+        return ScreenRemoval(screen: id, notesWritten: notes.written.createdAt, places: places)
+    }
+
+    /// Undo of `removeScreen`: the screen goes back where it was, in each section still in the same place under the
+    /// same heading. Only into the notes it was taken from: another version since, written or gone back to, keeps its
+    /// own placements.
+    public static func restoreScreen(_ removal: ScreenRemoval, directory: URL) throws {
+        guard var notes = MeetingNotesFile.stored(directory), notes.written.createdAt == removal.notesWritten else { return }
+        for place in removal.places where notes.sections.indices.contains(place.section) && notes.sections[place.section].heading == place.heading {
+            var screens = notes.sections[place.section].screens ?? []
+            guard !screens.contains(removal.screen) else { continue }
+            screens.insert(removal.screen, at: min(place.position, screens.count))
+            notes.sections[place.section].screens = screens
         }
         try MeetingNotesFile.write(notes, to: directory)
     }

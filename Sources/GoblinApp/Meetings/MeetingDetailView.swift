@@ -92,12 +92,15 @@ struct MeetingDetailView: View {
         // Notes gone stale by a deleted screen still caption and place the rest.
         let notes = savedNotes
         return MeetingScreensContext(
-            directory: meeting.directory, screens: screens, colors: colors, you: you, preview: preview,
+            directory: meeting.directory, screens: screens, colors: colors, you: you, preview: preview, hasAudio: player.hasAudio,
             captions: Dictionary((notes?.screens ?? []).map { ($0.id, $0.caption) }, uniquingKeysWith: { first, _ in first }),
             placed: Set(notes?.sections.flatMap { $0.screens ?? [] } ?? []),
             onMoment: { showMoment($0) },
             onPlay: { at in if player.hasAudio { player.play(at...(at + 3_600)) } },
-            onShowInTranscript: { showMoment($0, play: false) },
+            onShowInTranscript: { screen in
+                showsTranscript = true
+                transcriptFocus = MeetingTranscriptPanel.Focus(at: screen.at, screen: screen.id)
+            },
             onRemoveFromNotes: removeFromNotes, onDelete: { deletingScreen = $0 })
     }
 
@@ -594,8 +597,8 @@ struct MeetingDetailView: View {
     private func removeFromNotes(_ screen: MeetingScreen) {
         Task {
             do {
-                guard let before = try await store.removeScreenFromNotes(meeting.id, screen: screen.id) else { return }
-                let revert = { restoreScreensInNotes(before) }
+                guard let removal = try await store.removeScreenFromNotes(meeting.id, screen: screen.id) else { return }
+                let revert = { restoreScreenInNotes(removal) }
                 undo = Undo(message: "Removed the screen from the notes. It's still in Shared Screens.", revert: revert)
                 registerUndo("Remove From Notes", revert)
             } catch { failure = error.localizedDescription }
@@ -604,10 +607,10 @@ struct MeetingDetailView: View {
         }
     }
 
-    private func restoreScreensInNotes(_ sections: [MeetingNotes.Section]) {
+    private func restoreScreenInNotes(_ removal: MeetingNotesWriter.ScreenRemoval) {
         undo = nil
         Task {
-            do { try await store.restoreScreensInNotes(meeting.id, sections: sections) } catch { failure = error.localizedDescription }
+            do { try await store.restoreScreenInNotes(meeting.id, removal) } catch { failure = error.localizedDescription }
             reloads += 1
             onEdited()
         }
@@ -628,9 +631,19 @@ struct MeetingDetailView: View {
     }
 
     private func restoreScreen(_ screen: MeetingScreen, image: Data) {
-        undo = nil
         Task {
-            do { try await store.restoreScreen(meeting.id, screen: screen, image: image) } catch { failure = error.localizedDescription }
+            do {
+                try await store.restoreScreen(meeting.id, screen: screen, image: image)
+                undo = nil
+            } catch MeetingStoreError.busy {
+                // Processing again meanwhile: the screen waits to come back once it's done. Edit › Undo already took the
+                // action off its stack, so it goes back on, and the page keeps its Undo.
+                registerUndo("Delete Screen") { restoreScreen(screen, image: image) }
+                failure = "I'm still working on this meeting. Undo once I'm done to bring the screen back."
+            } catch {
+                undo = nil
+                failure = error.localizedDescription
+            }
             reloads += 1
             onEdited()
         }

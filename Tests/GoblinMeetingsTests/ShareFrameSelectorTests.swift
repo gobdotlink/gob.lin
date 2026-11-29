@@ -248,6 +248,33 @@ struct ShareFrameSelectorTests {
         #expect(kept(run(repeated(table, 5) + repeated(row, 5))).count == 2)
     }
 
+    @Test func aSmallBlinkBeforeTheFirstKeepDoesNotStopThePageBeingKept() {
+        // A status dot on for two seconds and off for two, from the moment the page appears.
+        let off = draw(page(1)), on = painted(250..<256, 100..<108)
+        let screens = kept(run((0..<20).map { second in second % 4 < 2 ? on : off }))
+        #expect(screens.count == 1)
+        #expect(screens.first?.spans == [MeetingScreen.Span(start: 0, end: 20)])
+    }
+
+    @Test func aRevisitOnlyAddsTimeAndDriftingFromItMakesANewScreen() {
+        // A dashboard, another page, then the dashboard back with one panel changed (a revisit), then a second panel
+        // changed too: each step is small, but together they're as far from the saved dashboard as a new screen.
+        let panel = { (xs: [Range<Int>]) in
+            draw { x, y, width, height in
+                xs.contains { $0.contains(x) } && (20..<40).contains(y) ? (230, 128, 128) : page(1)(x, y, width, height)
+            }
+        }
+        let dashboard = draw(page(1)), other = draw(page(2))
+        let screens = kept(run(repeated(dashboard, 6) + repeated(other, 6) + repeated(panel([20..<40]), 6)
+                               + repeated(panel([20..<40, 60..<80]), 6)))
+        #expect(screens.count == 3)
+        // The first showing's image is untouched; the revisit only added its span.
+        #expect(screens[0].frame == 2)
+        #expect(screens[0].writes == 1)
+        #expect(screens[0].spans == [MeetingScreen.Span(start: 0, end: 6), MeetingScreen.Span(start: 12, end: 18)])
+        #expect(screens[2].spans == [MeetingScreen.Span(start: 18, end: 24)])
+    }
+
     @Test func aSharperVersionOfTheSameScreenReplacesItsImage() {
         // A share that sharpens: the same page, then with fine detail too small to move any tile's numbers much.
         let soft = draw(page(1))

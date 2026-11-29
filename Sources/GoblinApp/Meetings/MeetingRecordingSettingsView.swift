@@ -100,8 +100,10 @@ struct MeetingRecordingSettingsView: View {
         }
         .disabled(!meetings.enabled)
         Section {
-            // On only with Screen Recording allowed; turned on without it, the rows below walk through System Settings.
-            Toggle(isOn: Binding(get: { meetings.keepsScreensNow }, set: { meetings.setKeepScreens($0) })) {
+            // On only with Screen Recording allowed; turned on without it, the rows below walk through System Settings,
+            // and clicking it again then turns it off, so it never switches itself on later.
+            Toggle(isOn: Binding(get: { meetings.keepsScreensNow },
+                                 set: { meetings.setKeepScreens($0 && !meetings.keepScreens && !meetings.keepScreensPending) })) {
                 Text("Keep shared screens")
                 Text("When someone shares, I keep what's on screen and give it to the notes model.").rowDetail()
                 Text("While someone shares in a call I'm recording, I watch the call window and keep each screen once it settles. Mark This keeps the one on show. The notes model sees them with the transcript and puts the ones that matter beside what was said. Nothing is kept in the room.")
@@ -219,15 +221,22 @@ struct MeetingRecordingSettingsView: View {
             switch screenRecording.step {
             case .ask:
                 StatusRow(.waiting, Text("I need Screen Recording to see what people share.")) {
-                    Button("Open System Settings") { screenRecording.openSettings() }.prominent()
+                    HStack(spacing: 6) {
+                        turnOffScreens
+                        Button("Open System Settings") { screenRecording.openSettings() }.prominent()
+                    }
                 }
             case .waiting:
                 StatusRow(.waiting, Text("Waiting for System Settings. Turn gob.lin on, then come back. I'll notice.")) {
-                    Button("Open System Settings") { screenRecording.openSettings() }
+                    HStack(spacing: 6) {
+                        turnOffScreens
+                        Button("Open System Settings") { screenRecording.openSettings() }
+                    }
                 }
             case .reopen:
                 StatusRow(.waiting, Text("Still off here. If gob.lin is already on in System Settings, macOS only tells me once I reopen.")) {
                     HStack(spacing: 6) {
+                        turnOffScreens
                         Button("Open Settings") { screenRecording.openSettings() }
                             .accessibilityLabel("Open Screen Recording Settings")
                         Button("Reopen gob.lin") { Relaunch.now() }.prominent()
@@ -235,6 +244,11 @@ struct MeetingRecordingSettingsView: View {
                 }
             }
         }
+    }
+
+    /// Gives up on turning Keep shared screens on, so it doesn't go on by itself once access comes.
+    private var turnOffScreens: some View {
+        Button("Turn Off") { meetings.setKeepScreens(false) }.accessibilityLabel("Turn Off Keep Shared Screens")
     }
 
     private var speakersLine: String {

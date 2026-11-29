@@ -72,9 +72,7 @@ public final class ShareLog: @unchecked Sendable {
     public func stop() {
         let running = lock.withLock {
             started = false
-            generation += 1
-            held = nil
-            reset()
+            dropReader()
             defer { process = nil }
             return process
         }
@@ -82,7 +80,7 @@ public final class ShareLog: @unchecked Sendable {
     }
 
     /// What the app with `pid` (or, failing that, `bundleID`) is capturing right now: a stream started for it that has
-    /// stayed open over about a second. Nil when it isn't capturing.
+    /// stayed open over about a second. Nil when it isn't capturing, or when the log isn't being read.
     public func surface(capturedBy pid: pid_t, bundleID: String?) -> CapturedSurface? {
         surface(capturedBy: pid, bundleID: bundleID, at: Date())
     }
@@ -94,6 +92,7 @@ public final class ShareLog: @unchecked Sendable {
 
     func surface(capturedBy pid: pid_t, bundleID: String?, at now: Date) -> CapturedSurface? {
         lock.withLock {
+            guard !denied else { return nil }
             let live = streams.values.compactMap { stream -> (Stream, pid_t)? in
                 guard let start = stream.started, let owner = stream.client ?? stream.fallback, !isOwn(owner),
                       stream.switched || now.timeIntervalSince(start) >= Self.minimumLife else { return nil }
@@ -190,6 +189,13 @@ public final class ShareLog: @unchecked Sendable {
 
     private func isOwn(_ pid: pid_t) -> Bool { pid == ownPID || identities[pid]?.responsiblePID == ownPID }
 
+    /// Forgets the current process: its late lines and history are ignored, and what it said is cleared.
+    private func dropReader() {
+        generation += 1
+        held = nil
+        reset()
+    }
+
     private func reset() {
         filters = [:]
         streams = [:]
@@ -269,11 +275,12 @@ public final class ShareLog: @unchecked Sendable {
         }
     }
 
-    private func refused(generation: Int) {
+    /// The log can't be read. What it said is dropped, so a share seen before can't stay live with nobody watching.
+    func refused(generation: Int) {
         let process = lock.withLock {
             guard generation == self.generation else { return nil as Process? }
             denied = true
-            self.generation += 1
+            dropReader()
             defer { self.process = nil }
             return self.process
         }
@@ -281,10 +288,12 @@ public final class ShareLog: @unchecked Sendable {
     }
 
     /// The process died: restarted quietly, unless it failed straight away, which means it can't read the log at all.
+    /// Either way what it said is dropped (a restart rebuilds it from the last few minutes), and its late lines ignored.
     private func ended(status: Int32, after life: TimeInterval, generation: Int) {
         let restart = lock.withLock {
             guard generation == self.generation, started else { return false }
             process = nil
+            dropReader()
             if status != 0 && life < 5 {
                 denied = true
                 return false

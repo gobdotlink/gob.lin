@@ -64,7 +64,8 @@ struct SidekickView: View {
             header(recording)
             levels(recording).padding(.horizontal, 14).padding(.bottom, 10)
             Rectangle().fill(.white.opacity(0.08)).frame(height: 0.5)
-            SidekickCaptions(lines: recording.lines, marks: recording.marks, screens: recording.screens, folder: recording.folder,
+            SidekickCaptions(lines: recording.lines, marks: recording.marks, screens: recording.screens,
+                             screenRevisions: recording.screenRevisions, folder: recording.folder,
                              inPerson: recording.inPerson, namesLive: recording.namesLive, voiceOrder: recording.voiceOrder,
                              consent: model.showsConsent, flash: model.flash, model: model, meetings: meetings)
             Rectangle().fill(.white.opacity(0.1)).frame(height: 0.5)
@@ -347,6 +348,7 @@ private struct SidekickCaptions: View {
     let lines: [MeetingLine]
     let marks: [MeetingsController.LiveMark]
     let screens: [MeetingScreen]
+    let screenRevisions: [Int: Int]
     let folder: URL?
     let inPerson: Bool
     let namesLive: Bool
@@ -397,8 +399,9 @@ private struct SidekickCaptions: View {
         func catchUp(to t: Double) {
             while true {
                 let mark = pendingMarks.first.flatMap { $0.t <= t ? $0 : nil }
-                let kept = pendingKept.first.flatMap { $0[0].at <= t ? $0 : nil }
-                if let mark, kept.map({ mark.t <= $0[0].at }) ?? true {
+                // A run of screens sits at its last one, so it moves down to where new keeps are.
+                let kept = pendingKept.first.flatMap { $0[$0.count - 1].at <= t ? $0 : nil }
+                if let mark, kept.map({ mark.t <= $0[$0.count - 1].at }) ?? true {
                     items.append(.mark(mark))
                     pendingMarks = pendingMarks.dropFirst()
                 } else if let kept {
@@ -468,7 +471,7 @@ private struct SidekickCaptions: View {
                         switch item {
                         case .turn(let turn): bubble(turn, colors: colors)
                         case .mark(let mark): SidekickMarkRow(mark: mark, model: model, meetings: meetings)
-                        case .kept(let screens): SidekickKeptRow(screens: screens, folder: folder)
+                        case .kept(let screens): SidekickKeptRow(screens: screens, folder: folder, revisions: screenRevisions)
                         }
                     }
                     .transition(.opacity)
@@ -599,6 +602,7 @@ private struct SidekickMarkRow: View {
 private struct SidekickKeptRow: View {
     let screens: [MeetingScreen]
     let folder: URL?
+    let revisions: [Int: Int]
 
     var body: some View {
         HStack(spacing: 10) {
@@ -606,14 +610,15 @@ private struct SidekickKeptRow: View {
                 ForEach(screens.suffix(2)) { screen in
                     if let folder {
                         ScreenThumbnail(url: MeetingScreens.imageURL(screen, in: folder), pixels: 128,
-                                        size: CGSize(width: screen.width, height: screen.height), radius: 5)
+                                        size: CGSize(width: screen.width, height: screen.height), radius: 5,
+                                        revision: revisions[screen.id] ?? 0)
                             .frame(width: screens.count == 1 ? 64 : 52)
                     }
                 }
             }
             Text(MeetingCopy.kept(screens.count, of: screens[0].sharer))
                 .foregroundStyle(.white.opacity(0.8)).frame(maxWidth: .infinity, alignment: .leading)
-            Text(MeetingsController.elapsed(screens[0].at)).font(.meta).monospacedDigit().foregroundStyle(.white.opacity(0.55))
+            Text(MeetingsController.elapsed(screens[screens.count - 1].at)).font(.meta).monospacedDigit().foregroundStyle(.white.opacity(0.55))
         }
         .font(.status)
         .padding(.horizontal, 8).padding(.vertical, 6)

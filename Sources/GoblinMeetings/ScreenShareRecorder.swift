@@ -8,8 +8,11 @@ import VideoToolbox
 
 /// What to watch for shared screens.
 public enum ScreenShareTarget: Sendable, Equatable {
-    /// The call app's window showing someone else's share; `title` narrows down which of the app's windows.
+    /// The call app's window showing someone else's share: the window titled `title`, or with no title its largest.
     case callWindow(pid: pid_t, title: String?)
+    /// Your own shared browser tab while it's on show: the one window of the browser titled exactly `title`. None or
+    /// several such windows is never guessed at; it's looked for again.
+    case sharedTab(pid: pid_t, title: String)
     /// Your own share of one window: exactly that window (a `CGWindowID`), even covered or on another Space.
     case window(UInt32)
     /// Your own share of a whole screen: that display (a `CGDirectDisplayID`), gob.lin's own windows left out.
@@ -50,7 +53,11 @@ public final class ScreenShareRecorder: @unchecked Sendable {
     private var selector = ShareFrameSelector<HeldFrame?>()
     private let reader = ScreenSignatureReader()
     private var target: ScreenShareTarget?
-    private var sharer: String?
+    /// Whose share is watched; the selector matches earlier screens only within the same sharer.
+    private var sharer: String? {
+        get { selector.sharer }
+        set { selector.sharer = newValue }
+    }
     private var generation = 0
     private var stream: SCStream?
     private var output: StreamOutput?
@@ -68,19 +75,23 @@ public final class ScreenShareRecorder: @unchecked Sendable {
     private var pool: CVPixelBufferPool?
     private var poolSize = (0, 0)
     private var problemReported = false
-    private var stoppedByPerson = false
+    /// What the person stopped from the menu bar: it isn't watched again, through any number of pauses, until
+    /// something else is asked for.
+    private var stoppedTarget: ScreenShareTarget?
 
     /// Owns the images and the index, so encoding never holds up the stream.
     private let writer = DispatchQueue(label: "gob.lin.screens.writer", qos: .utility)
     private var screens: [MeetingScreen]
     /// The id written for each screen the selector kept, in its order; nil where writing failed.
     private var ids: [Int?] = []
-    /// Set once `stop` has written the index for the last time; nothing is written after.
+    /// Held for each write to disk, and to close: once `closed` is set (by `stop` or `abandon`) nothing more is written.
+    private let writeLock = NSLock()
     private var closed = false
 
     private let lock = NSLock()
     private var count: Int
     private var stopped = false
+    private var capturing = false
     private var keepOnceTasks: [UUID: Task<Void, Never>] = [:]
 
     public init(directory: URL, sessionStart: Date, source: String,
@@ -96,7 +107,12 @@ public final class ScreenShareRecorder: @unchecked Sendable {
 
     public var keptCount: Int { lock.withLock { count } }
 
+    /// A stream is running: it started, and hasn't stopped or been lost since. Not while it's starting or retrying.
+    public var isCapturing: Bool { lock.withLock { capturing } }
+
     private var isStopped: Bool { lock.withLock { stopped } }
+
+    private var isClosed: Bool { writeLock.withLock { closed } }
 
     private var now: Double { max(0, HostClock.now - hostStart) }
 
@@ -107,8 +123,10 @@ public final class ScreenShareRecorder: @unchecked Sendable {
         queue.async { [self] in
             guard !isStopped else { return }
             if target == nil ? self.target == nil : target!.watchesSame(as: self.target) {
+                let retitled = target != self.target
                 self.target = target
                 if target == nil { goneWindow = nil }
+                if retitled { recheck(generation) }
                 guard sharer != self.sharer else { return }
                 endScreen()
                 self.sharer = sharer
@@ -122,9 +140,13 @@ public final class ScreenShareRecorder: @unchecked Sendable {
             windowID = nil
             goneWindow = nil
             problemReported = false
-            stoppedByPerson = false
             guard let target else { return stopStream() }
-            if stream != nil, !switching {
+            if let stoppedTarget {
+                if target.watchesSame(as: stoppedTarget) { return stopStream() }
+                self.stoppedTarget = nil
+            }
+            // A stream still starting can't be moved: it's started afresh for the new target instead.
+            if stream != nil, isCapturing, !switching {
                 move(to: target, generation)
             } else {
                 stopStream()
@@ -188,26 +210,30 @@ public final class ScreenShareRecorder: @unchecked Sendable {
         for task in pending { await task.value }
         let stopping: SCStream? = await withCheckedContinuation { done in
             queue.async { [self] in
-                endScreen()
-                nonisolated(unsafe) let handOver = stream
-                stream = nil
-                output = nil
-                latest = nil
-                lastSignature = nil
-                target = nil
-                generation += 1
+                self.endScreen()
+                nonisolated(unsafe) let handOver = self.stream
+                self.forgetStream()
+                self.target = nil
+                self.generation += 1
                 done.resume(returning: handOver)
             }
         }
-        nonisolated(unsafe) let stream = stopping
-        try? await stream?.stopCapture()
+        nonisolated(unsafe) let stoppingStream = stopping
+        try? await stoppingStream?.stopCapture()
         await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
             writer.async { [self] in
-                save()
-                closed = true
+                self.save()
+                self.writeLock.withLock { self.closed = true }
                 done.resume()
             }
         }
+    }
+
+    /// Stops all writing at once, for when `stop` is taking too long: nothing reaches the meeting folder after this
+    /// returns (a write under way finishes first), whatever the stream and the writer are still doing.
+    public func abandon() {
+        lock.withLock { stopped = true }
+        writeLock.withLock { closed = true }
     }
 
     // MARK: - Watching (on `queue`)
@@ -231,6 +257,7 @@ public final class ScreenShareRecorder: @unchecked Sendable {
         latest = nil
         lastSignature = nil
         switching = false
+        lock.withLock { capturing = false }
     }
 
     private func startStream(_ generation: Int) {
@@ -271,6 +298,7 @@ public final class ScreenShareRecorder: @unchecked Sendable {
                         Task { try? await starting.stopCapture() }
                         return
                     }
+                    lock.withLock { capturing = true }
                     problemReported = false
                     onEvent(Self.watching(target))
                 }
@@ -297,8 +325,23 @@ public final class ScreenShareRecorder: @unchecked Sendable {
 
     private func retry(_ generation: Int) {
         queue.asyncAfter(deadline: .now() + Self.retryInterval) { [self] in
-            guard generation == self.generation, stream == nil, !stoppedByPerson else { return }
+            guard generation == self.generation, stream == nil, stoppedTarget == nil else { return }
             startStream(generation)
+        }
+    }
+
+    /// A call window found by its title is then watched by its id: on a new title, makes sure that window still has it,
+    /// and moves to the one that does (the call's tab dragged into a window of its own).
+    private func recheck(_ generation: Int) {
+        guard let target, case .callWindow(_, _?) = target, isCapturing, !switching, let remembered = windowID else { return }
+        Task { [self] in
+            guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false),
+                  let found = Self.filter(for: target, in: content, window: remembered), found.window != remembered else { return }
+            queue.async { [self] in
+                guard generation == self.generation, windowID == remembered, isCapturing, !switching,
+                      let target = self.target else { return }
+                move(to: target, generation)
+            }
         }
     }
 
@@ -309,10 +352,11 @@ public final class ScreenShareRecorder: @unchecked Sendable {
         latest = nil
         lastSignature = nil
         nonisolated(unsafe) let moving = stream
+        let remembered = windowID
         Task { [self] in
             do {
                 let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-                guard let found = Self.filter(for: target, in: content, window: nil) else { throw NotFound() }
+                guard let found = Self.filter(for: target, in: content, window: remembered) else { throw NotFound() }
                 try await moving.updateContentFilter(found.filter)
                 try await moving.updateConfiguration(Self.configuration(for: found.filter))
                 let window = found.window
@@ -348,13 +392,14 @@ public final class ScreenShareRecorder: @unchecked Sendable {
     private static func watching(_ target: ScreenShareTarget) -> String {
         switch target {
         case .callWindow: "screens: watching the call window"
+        case .sharedTab: "screens: watching the tab you're sharing"
         case .window: "screens: watching the window you're sharing"
         case .display: "screens: watching the screen you're sharing"
         }
     }
 
     /// The stream ended: the window closed, it stopped with an error, or the person stopped it from the menu bar. A
-    /// stop by the person is left alone until the next `watch` with a new target; anything else is looked for again.
+    /// stop by the person holds until `watch` asks for a different target; anything else is looked for again.
     fileprivate func lost(_ output: StreamOutput, error: (any Error)?) {
         queue.async { [self] in
             guard output === self.output else { return }
@@ -362,7 +407,7 @@ public final class ScreenShareRecorder: @unchecked Sendable {
             forgetStream()
             if let error = error as NSError?, error.domain == SCStreamErrorDomain,
                error.code == SCStreamError.userStopped.rawValue {
-                stoppedByPerson = true
+                stoppedTarget = target
                 onEvent("screens: stopped from the menu bar")
                 return
             }
@@ -464,8 +509,8 @@ public final class ScreenShareRecorder: @unchecked Sendable {
         guard !decisions.isEmpty else { return }
         let sharer = sharer, source = source
         writer.async { [self] in
-            guard !closed else { return }
             for decision in decisions {
+                guard !isClosed else { return }
                 switch decision {
                 case .keep(let frame, _, let span, let marked):
                     let image = frame?.image()
@@ -503,7 +548,7 @@ public final class ScreenShareRecorder: @unchecked Sendable {
 
     /// Writes `image` as the next screen and indexes it; its id, or nil when it couldn't be written.
     private func add(_ image: CGImage, span: MeetingScreen.Span, marked: Bool, sharer: String?, source: String) -> Int? {
-        guard !closed else { return nil }
+        guard !isClosed else { return nil }
         let id = (screens.map(\.id).max() ?? 0) + 1
         let screen = MeetingScreen(id: id, file: MeetingScreen.fileName(for: id), spans: [span], sharer: sharer,
                                    source: source, width: image.width, height: image.height, marked: marked ? true : nil)
@@ -522,21 +567,27 @@ public final class ScreenShareRecorder: @unchecked Sendable {
 
     /// Encodes `image` as HEIC and writes it whole, so a reader sees the old image or the new one, never half of one.
     private func write(_ image: CGImage, to url: URL) throws {
-        try FileManager.default.createDirectory(at: MeetingScreens.folderURL(in: directory), withIntermediateDirectories: true)
         let data = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(data, UTType.heic.identifier as CFString, 1, nil) else {
             throw CocoaError(.fileWriteUnknown)
         }
         CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.8] as CFDictionary)
         guard CGImageDestinationFinalize(destination) else { throw CocoaError(.fileWriteUnknown) }
-        try (data as Data).write(to: url, options: .atomic)
+        try writeLock.withLock {
+            guard !closed else { throw CancellationError() }
+            try FileManager.default.createDirectory(at: MeetingScreens.folderURL(in: directory), withIntermediateDirectories: true)
+            try (data as Data).write(to: url, options: .atomic)
+        }
     }
 
     /// Writes the index; a meeting nobody shared in gets none.
     private func save() {
-        guard !closed, !screens.isEmpty else { return }
+        guard !screens.isEmpty else { return }
         do {
-            try MeetingScreens.save(screens, to: directory)
+            try writeLock.withLock {
+                guard !closed else { return }
+                try MeetingScreens.save(screens, to: directory)
+            }
         } catch {
             onEvent("screens: couldn't save the index: \(error.localizedDescription)")
         }
@@ -547,7 +598,8 @@ public final class ScreenShareRecorder: @unchecked Sendable {
     private struct NotFound: Error {}
 
     /// The filter for `target`, and for a call window the window it found. `window`, when given and still the app's, is
-    /// used again whatever its title says now.
+    /// used again while it has the title asked for; another window that has it is moved to. With no window titled so
+    /// it stays, since it was found by that title before.
     private static func filter(for target: ScreenShareTarget, in content: SCShareableContent, window remembered: CGWindowID?)
         -> (filter: SCContentFilter, window: CGWindowID?)? {
         switch target {
@@ -555,9 +607,14 @@ public final class ScreenShareRecorder: @unchecked Sendable {
             let same = remembered.flatMap { id in
                 content.windows.first { $0.windowID == id && $0.owningApplication?.processID == pid }
             }
-            return (same ?? window(pid: pid, title: title, in: content)).map {
+            let titled = same.flatMap { title == nil || $0.title == title ? $0 : nil }
+            return (titled ?? window(pid: pid, title: title, in: content) ?? same).map {
                 (SCContentFilter(desktopIndependentWindow: $0), $0.windowID)
             }
+        case .sharedTab(let pid, let title):
+            let matching = windows(of: pid, in: content).filter { $0.title == title }
+            guard matching.count == 1 else { return nil }
+            return (SCContentFilter(desktopIndependentWindow: matching[0]), nil)
         case .window(let id):
             return content.windows.first { $0.windowID == id }.map { (SCContentFilter(desktopIndependentWindow: $0), nil) }
         case .display(let id):
@@ -567,13 +624,19 @@ public final class ScreenShareRecorder: @unchecked Sendable {
         }
     }
 
-    /// The app's on-screen, normal-layer window titled `title`, else its largest such window, else its largest window.
-    private static func window(pid: pid_t, title: String?, in content: SCShareableContent) -> SCWindow? {
-        let windows = content.windows.filter {
+    /// The app's normal-layer windows big enough to hold a call.
+    private static func windows(of pid: pid_t, in content: SCShareableContent) -> [SCWindow] {
+        content.windows.filter {
             $0.owningApplication?.processID == pid && $0.windowLayer == 0 && $0.frame.width >= 160 && $0.frame.height >= 90
         }
+    }
+
+    /// The app's window titled `title`, on screen first, and none if no window has it: a title is never guessed past.
+    /// With no title, its largest on-screen window, else its largest window.
+    private static func window(pid: pid_t, title: String?, in content: SCShareableContent) -> SCWindow? {
+        let windows = windows(of: pid, in: content)
         let shown = windows.filter(\.isOnScreen)
-        if let title, let match = shown.first(where: { $0.title == title }) { return match }
+        if let title { return shown.first { $0.title == title } ?? windows.first { $0.title == title } }
         return (shown.isEmpty ? windows : shown).max { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }
     }
 

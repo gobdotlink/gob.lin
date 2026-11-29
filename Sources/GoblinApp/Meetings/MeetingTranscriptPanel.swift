@@ -37,10 +37,11 @@ struct MeetingTranscriptPanel: View {
     @State private var search = ""
     @State private var correcting: UUID?
 
-    /// A moment to show: a time in the notes, or a clip's own line.
+    /// A moment to show: a time in the notes, a clip's own line, or a screen's own row.
     struct Focus: Equatable {
         var at: Double
-        var line: UUID?
+        var line: UUID? = nil
+        var screen: Int? = nil
     }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -58,23 +59,21 @@ struct MeetingTranscriptPanel: View {
         }
     }
 
-    /// Turns with each mark and screen placed before the first turn after it; the name when the speaker changes, the
-    /// time then too, or once it has moved a minute.
+    /// Turns with each mark and screen placed before the first turn after it, marks and screens in time order; the
+    /// name when the speaker changes, the time then too, or once it has moved a minute.
     private var rows: [Row] {
         let query = search.trimmingCharacters(in: .whitespaces)
-        var marks = self.marks.enumerated().map { ($0.element, $0.offset) }[...]
-        var screens = (self.screens?.screens ?? []).sorted { $0.at < $1.at }[...]
+        // Stable: a mark and a screen at the same moment keep the mark first.
+        let between: [(at: Double, row: Row)] = marks.enumerated().map { ($0.element.t, .mark($0.element, $0.offset)) }
+            + (screens?.screens ?? []).map { ($0.at, .screen($0)) }
+        var pending = between.enumerated().sorted { ($0.element.at, $0.offset) < ($1.element.at, $1.offset) }.map(\.element)[...]
         var rows: [Row] = []
         var previous: String?
         var shownTime = -Double.infinity
         for turn in turns {
-            while let next = marks.first, next.0.t <= turn.start {
-                if query.isEmpty { rows.append(.mark(next.0, next.1)) }
-                marks.removeFirst()
-            }
-            while let next = screens.first, next.at <= turn.start {
-                if query.isEmpty { rows.append(.screen(next)) }
-                screens.removeFirst()
+            while let next = pending.first, next.at <= turn.start {
+                if query.isEmpty { rows.append(next.row) }
+                pending.removeFirst()
             }
             if !query.isEmpty, !turn.text.localizedCaseInsensitiveContains(query), !turn.speaker.localizedCaseInsensitiveContains(query) { continue }
             let showsName = previous != turn.speaker
@@ -83,7 +82,7 @@ struct MeetingTranscriptPanel: View {
             rows.append(.turn(turn, showsName: showsName, showsTime: showsTime))
             previous = turn.speaker
         }
-        if query.isEmpty { rows += marks.map { .mark($0.0, $0.1) } + screens.map { .screen($0) } }
+        if query.isEmpty { rows += pending.map(\.row) }
         return rows
     }
 
@@ -118,6 +117,15 @@ struct MeetingTranscriptPanel: View {
                 .onChange(of: focus, initial: true) { _, wanted in
                     guard let wanted else { return }
                     focus = nil
+                    // A screen's own row: a search hides every screen, so it's cleared.
+                    if let screen = wanted.screen {
+                        let id = "screen-\(screen)"
+                        if !rows.contains(where: { $0.id == id }) { search = "" }
+                        DispatchQueue.main.async {
+                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { proxy.scrollTo(id, anchor: .center) }
+                        }
+                        return
+                    }
                     // The clip's own line, or the line being said at that moment, found in the whole transcript. A
                     // search is cleared only when it hides that line; the scroll waits for the row to be there.
                     guard let turn = wanted.line.flatMap({ id in turns.first { $0.id == id } })
