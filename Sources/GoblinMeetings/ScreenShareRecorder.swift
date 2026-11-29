@@ -127,7 +127,14 @@ public final class ScreenShareRecorder: @unchecked Sendable {
                 let retitled = target != self.target
                 self.target = target
                 if target == nil { goneWindow = nil }
-                if retitled { recheck(generation) }
+                if retitled, let target, !isCapturing, stoppedTarget.map({ !target.watchesSame(as: $0) }) ?? true {
+                    // A stream still starting (or waiting to retry) was asked for the old title: start afresh for this one.
+                    generation += 1
+                    stopStream()
+                    startStream(generation)
+                } else if retitled {
+                    recheck(generation)
+                }
                 guard sharer != self.sharer else { return }
                 endScreen()
                 self.sharer = sharer
@@ -349,12 +356,15 @@ public final class ScreenShareRecorder: @unchecked Sendable {
             if let found, found.window == remembered { return }
             let resolved = found != nil
             queue.async { [self] in
-                guard generation == self.generation, windowID == remembered, isCapturing, !switching,
-                      let target = self.target else { return }
+                // Only for the title this lookup was for: a newer title has its own recheck.
+                guard generation == self.generation, self.target == target, windowID == remembered, isCapturing, !switching else { return }
                 if resolved {
                     move(to: target, generation)
                 } else {
+                    // The screen on show ends here, and the retry must find exactly one window with the title.
+                    endScreen()
                     stopStream()
+                    windowID = nil
                     failed("couldn't tell which window shows the share", generation)
                 }
             }
