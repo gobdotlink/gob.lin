@@ -206,6 +206,20 @@ private func transcript(_ directory: URL) throws -> [TranscriptTurn] {
     #expect(try await working.summary(directory.lastPathComponent).failure == nil)
 }
 
+@Test func aQuitAfterTheTranscriptLeavesTheMeetingPending() async throws {
+    let root = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let id = try threeVoiceMeeting(in: root).lastPathComponent
+    // Quit lands late in the run, past every step that stops on it before the screens' text is read.
+    let store = MeetingStore(root: root, options: MeetingPostProcessOptions(diarizer: { _, _ in
+        withUnsafeCurrentTask { $0?.cancel() }
+        return DiarizationResult(spans: threeVoiceSpans)
+    }, dictationSpans: { _ in [] }))
+    let run = Task { try await store.process(id) }
+    await #expect(throws: CancellationError.self) { try await run.value }
+    #expect(try await store.summary(id).state == .processing)
+}
+
 @Test func mutedAndDictatedMicrophoneLinesAreDropped() async throws {
     let root = try Fixtures.temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }

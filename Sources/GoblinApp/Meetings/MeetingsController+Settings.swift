@@ -31,6 +31,68 @@ extension MeetingsController {
         set { objectWillChange.send(); defaults.set(newValue, forKey: Self.setupFinishedKey) }
     }
 
+    /// Settings › Meeting Recording › Keep shared screens: off until turned on, since it needs Screen Recording.
+    static let keepScreensKey = "meetings.keepScreens"
+    /// Settings › Meeting Recording › Include my own shares: on unless turned off.
+    static let includeOwnSharesKey = "meetings.includeOwnShares"
+
+    /// Keep shared screens was turned on before Screen Recording was allowed: it goes on once access is confirmed,
+    /// on the launch after a reopen too.
+    static let keepScreensPendingKey = "meetings.keepScreensPending"
+
+    var keepScreens: Bool {
+        get { defaults.bool(forKey: Self.keepScreensKey) }
+        set { objectWillChange.send(); defaults.set(newValue, forKey: Self.keepScreensKey) }
+    }
+
+    var keepScreensPending: Bool {
+        get { defaults.bool(forKey: Self.keepScreensPendingKey) }
+        set { objectWillChange.send(); defaults.set(newValue, forKey: Self.keepScreensPendingKey) }
+    }
+
+    /// The switch: on only with Screen Recording allowed.
+    var keepsScreensNow: Bool { keepScreens && ScreenRecordingAccess.shared.granted }
+
+    /// Settings' switch. Turned on without Screen Recording it saves nothing yet: it starts the walk through System
+    /// Settings, and the setting goes on once access is confirmed.
+    func setKeepScreens(_ on: Bool) {
+        let access = ScreenRecordingAccess.shared
+        access.refresh()
+        if on, !access.granted {
+            keepScreensPending = true
+            access.list()
+            return
+        }
+        keepScreens = on
+        keepScreensPending = false
+        if !on { access.reset() }
+    }
+
+    /// Reads Screen Recording again (gob.lin came forward, a window became key, a recording started); a turn-on that
+    /// was waiting for it goes through.
+    func checkScreenRecording(cameForward: Bool = false) {
+        let access = ScreenRecordingAccess.shared
+        if cameForward { access.cameForward() } else { access.refresh() }
+        if access.granted, keepScreensPending {
+            keepScreens = true
+            keepScreensPending = false
+        }
+    }
+
+    /// Your own shares are found in the system log (`ShareLog`), which only an administrator account can read: the
+    /// admin group, gid 80, among this process's groups. Read once; an account's admin rights change only at login.
+    static let canReadShareLog: Bool = {
+        let count = getgroups(0, nil)
+        var groups = [gid_t](repeating: 0, count: Int(max(count, 0)))
+        return getgroups(count, &groups) >= 0 && groups.contains(80)
+    }()
+
+    /// Kept only where the system log can be read; the setting itself is left as it was.
+    var includeOwnShares: Bool {
+        get { (defaults.object(forKey: Self.includeOwnSharesKey) as? Bool ?? true) && Self.canReadShareLog }
+        set { objectWillChange.send(); defaults.set(newValue, forKey: Self.includeOwnSharesKey) }
+    }
+
     /// A row's policy: its first bundle's, since Settings always sets a row's bundles together.
     func policy(for row: CallAppRow) -> CallPolicy { policy(for: row.bundleIDs[0]) }
 

@@ -64,8 +64,9 @@ struct SidekickView: View {
             header(recording)
             levels(recording).padding(.horizontal, 14).padding(.bottom, 10)
             Rectangle().fill(.white.opacity(0.08)).frame(height: 0.5)
-            SidekickCaptions(lines: recording.lines, marks: recording.marks, inPerson: recording.inPerson, namesLive: recording.namesLive,
-                             voiceOrder: recording.voiceOrder,
+            SidekickCaptions(lines: recording.lines, marks: recording.marks, screens: recording.screens,
+                             screenRevisions: recording.screenRevisions, folder: recording.folder,
+                             inPerson: recording.inPerson, namesLive: recording.namesLive, voiceOrder: recording.voiceOrder,
                              consent: model.showsConsent, flash: model.flash, model: model, meetings: meetings)
             Rectangle().fill(.white.opacity(0.1)).frame(height: 0.5)
             footer(recording)
@@ -192,6 +193,8 @@ struct SidekickView: View {
             line(Text(MeetingCopy.captions(captions)), symbol: "captions.bubble")
         } else if recording.inPerson {
             line(Text("Recording the room from your mic."), symbol: "mic.fill")
+        } else if let sharer = recording.watching {
+            line(Text("Recording your mic, \(recording.app)'s audio and \(MeetingCopy.screen(of: sharer))."), symbol: "mic.fill")
         } else {
             line(Text("Recording your mic and \(recording.app)'s audio."), symbol: "mic.fill")
         }
@@ -344,6 +347,9 @@ private struct SidekickNotes: View {
 private struct SidekickCaptions: View {
     let lines: [MeetingLine]
     let marks: [MeetingsController.LiveMark]
+    let screens: [MeetingScreen]
+    let screenRevisions: [Int: Int]
+    let folder: URL?
     let inPerson: Bool
     let namesLive: Bool
     let voiceOrder: [String]
@@ -370,27 +376,42 @@ private struct SidekickCaptions: View {
     private enum Item: Identifiable {
         case turn(Turn)
         case mark(MeetingsController.LiveMark)
+        case kept([MeetingScreen])
 
         var id: String {
             switch self {
             case .turn(let turn): turn.lines[0].id.uuidString
             case .mark(let mark): mark.id.uuidString
+            case .kept(let screens): "screen \(screens[0].id)"
             }
         }
     }
 
-    /// On a call, one side's lines flow into one bubble for up to a minute; a mark splits it where it falls. In person
-    /// a new bubble starts after a line that ends a sentence, since a pause there is the only live hint that someone
-    /// else is talking.
+    /// On a call, one side's lines flow into one bubble for up to a minute; a mark or a kept screen splits it where it
+    /// falls. In person a new bubble starts after a line that ends a sentence, since a pause there is the only live
+    /// hint that someone else is talking.
     private var items: [Item] {
         var items: [Item] = []
         var pendingMarks = marks[...]
+        var pendingKept = Self.keptRows(screens)[...]
         var shownTime = -Double.infinity
-        for line in lines {
-            while let mark = pendingMarks.first, mark.t <= line.start {
-                items.append(.mark(mark))
-                pendingMarks = pendingMarks.dropFirst()
+        // Marks and kept rows up to `t`, in time order.
+        func catchUp(to t: Double) {
+            while true {
+                let mark = pendingMarks.first.flatMap { $0.t <= t ? $0 : nil }
+                // A run of screens sits at its last one, so it moves down to where new keeps are.
+                let kept = pendingKept.first.flatMap { $0[$0.count - 1].at <= t ? $0 : nil }
+                if let mark, kept.map({ mark.t <= $0[$0.count - 1].at }) ?? true {
+                    items.append(.mark(mark))
+                    pendingMarks = pendingMarks.dropFirst()
+                } else if let kept {
+                    items.append(.kept(kept))
+                    pendingKept = pendingKept.dropFirst()
+                } else { return }
             }
+        }
+        for line in lines {
+            catchUp(to: line.start)
             let last: Turn? = if case .turn(let turn) = items.last { turn } else { nil }
             if var turn = last, turn.speaker == line.speaker, line.start - turn.start < 60,
                !inPerson || !Self.endsSentence(turn.lines.last?.text ?? "") {
@@ -404,8 +425,21 @@ private struct SidekickCaptions: View {
                                     showsName: !line.speaker.isEmpty && last?.speaker != line.speaker,
                                     showsTime: showsTime, lines: [line])))
         }
-        items += pendingMarks.map(Item.mark)
+        catchUp(to: .infinity)
         return items
+    }
+
+    /// One row per run of screens from the same person, each kept within a minute of the last.
+    private static func keptRows(_ screens: [MeetingScreen]) -> [[MeetingScreen]] {
+        var rows: [[MeetingScreen]] = []
+        for screen in screens.sorted(by: { $0.at < $1.at }) {
+            if let last = rows.last?.last, last.sharer == screen.sharer, screen.at - last.at < 60 {
+                rows[rows.count - 1].append(screen)
+            } else {
+                rows.append([screen])
+            }
+        }
+        return rows
     }
 
     private static func endsSentence(_ text: String) -> Bool {
@@ -437,6 +471,7 @@ private struct SidekickCaptions: View {
                         switch item {
                         case .turn(let turn): bubble(turn, colors: colors)
                         case .mark(let mark): SidekickMarkRow(mark: mark, model: model, meetings: meetings)
+                        case .kept(let screens): SidekickKeptRow(screens: screens, folder: folder, revisions: screenRevisions)
                         }
                     }
                     .transition(.opacity)
@@ -464,6 +499,7 @@ private struct SidekickCaptions: View {
         .onScrollPhaseChange { _, phase in scrolling = phase.isScrolling }
         .onChange(of: lines.last?.id) { if atBottom { position.scrollTo(edge: .bottom) } }
         .onChange(of: marks.count) { position.scrollTo(edge: .bottom) }
+        .onChange(of: screens.count) { if atBottom { position.scrollTo(edge: .bottom) } }
         .onAppear { if model.previewScrolledBack { position.scrollTo(edge: .top) } }
         .accessibilityLabel("Live captions")
         // Captions scroll under a 14 pt fade at the top; scrolled back, a softer one at the bottom too.
@@ -558,6 +594,37 @@ private struct SidekickMarkRow: View {
     private func commit(leaveField: Bool) {
         meetings.label(mark.id, text)
         model.endLabel(leaveField)
+    }
+}
+
+/// Where a screen was kept: its picture, whose it was and when. Neutral glass, so it never passes for a mark. A run of
+/// screens shows its last two pictures, overlapping.
+private struct SidekickKeptRow: View {
+    let screens: [MeetingScreen]
+    let folder: URL?
+    let revisions: [Int: Int]
+
+    var body: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: -6) {
+                ForEach(screens.suffix(2)) { screen in
+                    if let folder {
+                        ScreenThumbnail(url: MeetingScreens.imageURL(screen, in: folder), pixels: 128,
+                                        size: CGSize(width: screen.width, height: screen.height), radius: 5,
+                                        revision: revisions[screen.id] ?? 0)
+                            .frame(width: screens.count == 1 ? 64 : 52)
+                    }
+                }
+            }
+            Text(MeetingCopy.kept(screens.count, of: screens[0].sharer))
+                .foregroundStyle(.white.opacity(0.8)).frame(maxWidth: .infinity, alignment: .leading)
+            Text(MeetingsController.elapsed(screens[screens.count - 1].at)).font(.meta).monospacedDigit().foregroundStyle(.white.opacity(0.55))
+        }
+        .font(.status)
+        .padding(.horizontal, 8).padding(.vertical, 6)
+        .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: Radius.plate, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Radius.plate, style: .continuous).strokeBorder(.white.opacity(0.08), lineWidth: 0.5))
+        .accessibilityElement(children: .combine)
     }
 }
 

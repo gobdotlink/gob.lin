@@ -7,7 +7,8 @@ extension MeetingStore {
         MeetingNotesFile.read(try directory(for: id))
     }
 
-    /// Whether the meeting was processed again after its notes were written.
+    /// Whether the meeting was processed again after its notes were written. A deleted screen doesn't count: its
+    /// picture just drops out of the notes.
     public func notesAreStale(_ id: String) throws -> Bool {
         let directory = try directory(for: id)
         guard let notes = MeetingNotesFile.read(directory) else { return false }
@@ -50,6 +51,17 @@ extension MeetingStore {
     /// Back to an earlier version of the notes, by its id; the current ones are kept in its place.
     public func restoreNotes(_ id: String, version: String) throws {
         try MeetingNotesWriter.restore(version, directory: try directory(for: id))
+    }
+
+    /// Remove From Notes: the screen leaves every section it was placed under; the notes aren't written again.
+    /// Returns where it was, for Undo with `restoreScreenInNotes`.
+    @discardableResult
+    public func removeScreenFromNotes(_ meetingID: String, screen: Int) throws -> MeetingNotesWriter.ScreenRemoval? {
+        try MeetingNotesWriter.removeScreen(screen, directory: try directory(for: meetingID))
+    }
+
+    public func restoreScreenInNotes(_ meetingID: String, _ removal: MeetingNotesWriter.ScreenRemoval) throws {
+        try MeetingNotesWriter.restoreScreen(removal, directory: try directory(for: meetingID))
     }
 
     public func setActionItemDone(_ id: String, item index: Int, shown item: MeetingNotes.ActionItem, done: Bool) throws {

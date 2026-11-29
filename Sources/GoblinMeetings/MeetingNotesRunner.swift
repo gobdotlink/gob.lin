@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 
 /// One request to a notes model: gob.lin's instructions, the meeting as input, and the JSON schema the answer must
 /// match.
@@ -11,6 +12,8 @@ public struct NotesModelRequest: Sendable {
     /// Nil: the model's own default thinking level.
     public var effort: String?
     public var timeout: TimeInterval
+    /// Pictures that go with the input, each right after its label: the shared screens. None for most meetings.
+    public var images: [Image] = []
     /// Asked right before the meeting is handed to the tool, after everything slow before it (finding MCP servers,
     /// starting the tool). False stops there with `CancellationError`: the person turned notes off meanwhile.
     public var proceed: @Sendable () async -> Bool = { true }
@@ -23,6 +26,17 @@ public struct NotesModelRequest: Sendable {
         self.model = model
         self.effort = effort
         self.timeout = timeout
+    }
+
+    public struct Image: Sendable, Equatable {
+        /// The text just before the picture ("[F3]"), so the model knows which one it is.
+        public var label: String
+        public var url: URL
+
+        public init(label: String, url: URL) {
+            self.label = label
+            self.url = url
+        }
     }
 }
 
@@ -197,6 +211,21 @@ public enum NotesTools {
         return url
     }
 
+    /// Each picture as a JPEG at most `longSide` pixels across, in the run's scratch folder, which goes when the run
+    /// ends. One that can't be read is left out with its label, so the others keep theirs.
+    static func images(_ images: [NotesModelRequest.Image], into directory: URL, longSide: Int = 1600) -> [NotesModelRequest.Image] {
+        let options = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
+                       kCGImageSourceThumbnailMaxPixelSize: longSide] as CFDictionary
+        return images.enumerated().compactMap { index, image in
+            let url = directory.appendingPathComponent("screen-\(index + 1).jpg")
+            guard let source = CGImageSourceCreateWithURL(image.url as CFURL, nil),
+                  let picture = CGImageSourceCreateThumbnailAtIndex(source, 0, options),
+                  let destination = CGImageDestinationCreateWithURL(url as CFURL, "public.jpeg" as CFString, 1, nil) else { return nil }
+            CGImageDestinationAddImage(destination, picture, [kCGImageDestinationLossyCompressionQuality: 0.8] as CFDictionary)
+            return CGImageDestinationFinalize(destination) ? NotesModelRequest.Image(label: image.label, url: url) : nil
+        }
+    }
+
     /// The last line of a tool's error output, trimmed, for a failure message. Only stderr: stdout can hold the notes
     /// and so the meeting.
     static func errorLine(_ stderr: Data) -> String? {
@@ -210,11 +239,14 @@ public enum NotesTools {
 
 /// `claude -p` with no tools, no MCP servers, no settings, hooks or saved session, in an empty folder. The meeting
 /// goes in on stdin; the answer comes back as `structured_output`. Uses the unmodified Claude Code the person
-/// installed and signed in to.
+/// installed and signed in to. With pictures the meeting goes in as one stream-json message instead of text, which
+/// Claude Code only takes with stream-json output and `--verbose`; the answer is then the stream's result line.
 enum ClaudeCodeCLI {
     static func arguments(_ request: NotesModelRequest) -> [String] {
+        let format = request.images.isEmpty ? ["--output-format", "json"]
+            : ["--verbose", "--input-format", "stream-json", "--output-format", "stream-json"]
         var arguments = ["-p", "--safe-mode", "--tools", "", "--setting-sources", "", "--strict-mcp-config",
-                         "--no-session-persistence", "--disable-slash-commands", "--output-format", "json",
+                         "--no-session-persistence", "--disable-slash-commands"] + format + [
                          "--json-schema", String(decoding: request.schema, as: UTF8.self),
                          "--system-prompt", request.instructions]
         if let model = request.model { arguments += ["--model", model] }
@@ -228,19 +260,42 @@ enum ClaudeCodeCLI {
         let path = await NotesTools.searchPath()
         let result: ToolProcess.Result
         do {
+            let stdin = request.images.isEmpty ? Data(request.input.utf8)
+                : message(request.input, images: NotesTools.images(request.images, into: scratch))
             guard await request.proceed() else { throw CancellationError() }
-            result = try await ToolProcess.run(install.executable, arguments(request), stdin: Data(request.input.utf8),
+            result = try await ToolProcess.run(install.executable, arguments(request), stdin: stdin,
                                                environment: NotesTools.environment(path: path, executable: install.executable),
                                                directory: scratch, timeout: request.timeout)
         } catch ToolProcess.Failure.timedOut {
             throw MeetingNotesError.timedOut(.claudeCode)
         }
-        return try answer(result)
+        return try answer(result, streamed: !request.images.isEmpty)
     }
 
-    /// The structured answer from `--output-format json`'s result object.
-    static func answer(_ result: ToolProcess.Result) throws -> Data {
-        guard let object = try? JSONSerialization.jsonObject(with: result.stdout) as? [String: Any] else {
+    /// The meeting and its pictures as one stream-json user message: the text, then each label and its image.
+    static func message(_ input: String, images: [NotesModelRequest.Image]) -> Data {
+        var content: [[String: Any]] = [["type": "text", "text": input]]
+        for image in images {
+            guard let data = try? Data(contentsOf: image.url) else { continue }
+            content += [["type": "text", "text": image.label],
+                        ["type": "image", "source": ["type": "base64", "media_type": "image/jpeg", "data": data.base64EncodedString()]]]
+        }
+        let message: [String: Any] = ["type": "user", "message": ["role": "user", "content": content]]
+        // Strings and arrays only: serialisation can't fail.
+        return ((try? JSONSerialization.data(withJSONObject: message)) ?? Data()) + Data([0x0A])
+    }
+
+    /// The structured answer from the result object: all of `--output-format json`'s output, or stream-json's
+    /// result line.
+    /// A stream without a result line (Claude Code stopped after its init line) is read as no answer at all, so its
+    /// error output tells why.
+    static func answer(_ result: ToolProcess.Result, streamed: Bool = false) throws -> Data {
+        let object = streamed
+            ? result.stdout.split(separator: 0x0A).reversed().lazy
+                .compactMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                .first { $0["type"] as? String == "result" }
+            : try? JSONSerialization.jsonObject(with: result.stdout) as? [String: Any]
+        guard let object else {
             throw MeetingNotesError.failed(.claudeCode, NotesTools.errorLine(result.stderr) ?? "it stopped without answering (exit \(result.status)).")
         }
         if object["is_error"] as? Bool == true || (object["subtype"] as? String).map({ $0 != "success" }) == true {
@@ -347,6 +402,10 @@ enum CodexAppServer {
         let server = try await Connection.start(install: install, directory: scratch)
         defer { server.stop() }
         let deadline = Date().addingTimeInterval(request.timeout)
+        // Pictures go in by path, from the scratch folder: each after its label.
+        let images = NotesTools.images(request.images, into: scratch).flatMap { image -> [[String: Any]] in
+            [["type": "text", "text": image.label], ["type": "localImage", "path": image.url.path]]
+        }
         var thread: [String: Any] = ["baseInstructions": request.instructions, "ephemeral": true, "cwd": scratch.path,
                                      "sandbox": "read-only", "approvalPolicy": "never"]
         if let model = request.model { thread["model"] = model }
@@ -354,7 +413,7 @@ enum CodexAppServer {
         guard await request.proceed() else { throw CancellationError() }
         let started = try await server.request("thread/start", thread, timeout: 60)
         guard let threadID = (started["thread"] as? [String: Any])?["id"] as? String else { throw MeetingNotesError.failed(.codex, "it didn't start a conversation.") }
-        var turn: [String: Any] = ["threadId": threadID, "input": [["type": "text", "text": request.input]],
+        var turn: [String: Any] = ["threadId": threadID, "input": [["type": "text", "text": request.input]] + images,
                                    "outputSchema": (try? JSONSerialization.jsonObject(with: request.schema)) ?? [:]]
         if let effort = request.effort { turn["effort"] = effort }
         guard await request.proceed() else { throw CancellationError() }

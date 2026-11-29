@@ -66,6 +66,7 @@
 		90BA4272E95E7192F6993A4E /* GoblinApplicationDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = F6C202A50D173370B735918F /* GoblinApplicationDelegate.swift */; };
 		94815388F584D4E2E822E3C0 /* DiagnosticsModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 37BC44B5352BC52AFF2D6019 /* DiagnosticsModel.swift */; };
 		94BAFF89F5A0076613420B93 /* ShortcutRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B3FAD4AE834447412676E24 /* ShortcutRecorder.swift */; };
+		983DC1134627F7339759C930 /* MeetingScreensView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF670D1FCEC79882EFED91C5 /* MeetingScreensView.swift */; };
 		9AE239E8FD294A935F51AEEC /* HistoryRetentionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C411F12B06D1390B82A0A8D4 /* HistoryRetentionView.swift */; };
 		A0E54AF1D6E2C206D7DDACAE /* ProfileRouter.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4D4D5A3221C946F986470B7 /* ProfileRouter.swift */; };
 		A49B930D67DFDDE4B096F615 /* PopoverMeeting.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3EB7B000EB328973988FFF26 /* PopoverMeeting.swift */; };
@@ -109,7 +110,6 @@
 		393D22D7144941D86253A4A9 /* MeetingTimelineView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingTimelineView.swift; sourceTree = "<group>"; };
 		3C6A96744AA996E489A81E25 /* PostPasteWatcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostPasteWatcher.swift; sourceTree = "<group>"; };
 		3EB7B000EB328973988FFF26 /* PopoverMeeting.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PopoverMeeting.swift; sourceTree = "<group>"; };
-		3F7884E8A3F0CA9CD8A00E48 /* swift-lizard */ = {isa = PBXFileReference; lastKnownFileType = folder; name = "swift-lizard"; path = .; sourceTree = SOURCE_ROOT; };
 		4374169E91AE14749E0F15F1 /* MeetingPlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingPlayer.swift; sourceTree = "<group>"; };
 		451CAE065F64DB5E635BF53C /* Goblin.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Goblin.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		4740B2E14FC110A8510E92CB /* OverlayController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OverlayController.swift; sourceTree = "<group>"; };
@@ -137,6 +137,7 @@
 		8CCF05C91BBF8AAF46915826 /* SidekickView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidekickView.swift; sourceTree = "<group>"; };
 		8D63FCCC4A2914F67A0B18BC /* MeetingDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingDetailView.swift; sourceTree = "<group>"; };
 		8E0ADADE58660178A1B647AE /* ProjectDetector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectDetector.swift; sourceTree = "<group>"; };
+		971B79A936C570C9A7F1F707 /* graceful-gecko */ = {isa = PBXFileReference; lastKnownFileType = folder; name = "graceful-gecko"; path = .; sourceTree = SOURCE_ROOT; };
 		975C736F378D2F622BC649E2 /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
 		97ED803CFF2B51DB2FC14939 /* GoblinApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GoblinApp.swift; sourceTree = "<group>"; };
 		9DD3A88B3315580E9F903DD8 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
@@ -152,6 +153,7 @@
 		BB38791D82F231CE243C9F24 /* DictionaryApps.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DictionaryApps.swift; sourceTree = "<group>"; };
 		BBB0B3CE9C6EF8543D6E0AB7 /* MeetingsController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingsController.swift; sourceTree = "<group>"; };
 		BF1FE8056C680509FF18EE58 /* ActiveDictation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActiveDictation.swift; sourceTree = "<group>"; };
+		BF670D1FCEC79882EFED91C5 /* MeetingScreensView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingScreensView.swift; sourceTree = "<group>"; };
 		C2A854E8221704C177743D7C /* FocusedText.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FocusedText.swift; sourceTree = "<group>"; };
 		C2D048FD9E2484BB1A4CC1D5 /* MeetingNotesSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingNotesSettingsView.swift; sourceTree = "<group>"; };
 		C411F12B06D1390B82A0A8D4 /* HistoryRetentionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HistoryRetentionView.swift; sourceTree = "<group>"; };
@@ -192,7 +194,7 @@
 		0B79B8288F3B62DD712A2F97 /* Packages */ = {
 			isa = PBXGroup;
 			children = (
-				3F7884E8A3F0CA9CD8A00E48 /* swift-lizard */,
+				971B79A936C570C9A7F1F707 /* graceful-gecko */,
 			);
 			name = Packages;
 			sourceTree = "<group>";
@@ -292,6 +294,7 @@
 				5498C4D566A2894F856CF53D /* MeetingRecordingSettingsView.swift */,
 				BBB0B3CE9C6EF8543D6E0AB7 /* MeetingsController.swift */,
 				1FB2FE9E63C647CC5E73F65E /* MeetingsController+Settings.swift */,
+				BF670D1FCEC79882EFED91C5 /* MeetingScreensView.swift */,
 				DBE6A5CC4971D0AE59AA15E4 /* MeetingSpeechEngine.swift */,
 				C42CB3D6C9FDD49BAE737CFC /* MeetingSurfaces.swift */,
 				E8887DD56C7561311092AC2E /* MeetingsView.swift */,
@@ -524,6 +527,7 @@
 				8324A6FD9C45E3E9A8633FBA /* MeetingNotifications.swift in Sources */,
 				1B0265FF63AF03EB613A47E1 /* MeetingPlayer.swift in Sources */,
 				0745599998E6D035622CAFD4 /* MeetingRecordingSettingsView.swift in Sources */,
+				983DC1134627F7339759C930 /* MeetingScreensView.swift in Sources */,
 				6765059D072FE275B0F4A472 /* MeetingSpeechEngine.swift in Sources */,
 				A7A3C06C60529348A1BC1CB2 /* MeetingSurfaces.swift in Sources */,
 				1B40B772F9B222247B2E777C /* MeetingTimelineView.swift in Sources */,

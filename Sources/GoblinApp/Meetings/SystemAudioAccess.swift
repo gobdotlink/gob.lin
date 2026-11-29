@@ -142,8 +142,9 @@ import GoblinMeetings
     /// Starts the helper. False when it wouldn't start, and then gob.lin shouldn't quit.
     static func start() -> Bool {
         let bundle = Bundle.main.bundleURL
-        // A helper waits for this process to go, at most 30 s in case it never does, then opens it.
-        let open = bundle.pathExtension == "app" ? "/usr/bin/open \"$1\"" : "\"$1\" &"
+        // A helper waits for this process to go, at most 30 s in case it never does, then opens it. `-n` opens this
+        // exact bundle: without it, Launch Services may open another copy of gob.lin with the same identifier.
+        let open = bundle.pathExtension == "app" ? "/usr/bin/open -n \"$1\"" : "\"$1\" &"
         let target = bundle.pathExtension == "app" ? bundle.path : (Bundle.main.executablePath ?? bundle.path)
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
@@ -155,4 +156,54 @@ import GoblinMeetings
         process.standardError = FileHandle.nullDevice
         return (try? process.run()) != nil
     }
+}
+
+/// Screen Recording, for Settings › Meeting Recording › Keep shared screens. macOS shows no Allow prompt for it, so
+/// turning the switch on walks through System Settings inside the group: open the pane, turn gob.lin on there, and,
+/// since macOS only reports the change to an app opened afterwards, reopen gob.lin. TCC is read when gob.lin comes
+/// forward or a window becomes key, never on a timer.
+@MainActor final class ScreenRecordingAccess: ObservableObject {
+    /// Where the walk through System Settings is, while access is off.
+    enum Step { case ask, waiting, reopen }
+
+    static let shared = ScreenRecordingAccess()
+
+    @Published private(set) var granted = false
+    /// Captures set it, to show each step.
+    @Published var step = Step.ask
+    /// Captures set this, since they can't ask TCC for the real answer.
+    var override: Bool? { didSet { refresh() } }
+    private var listed = false
+
+    private init() { refresh() }
+
+    func refresh() {
+        let now = override ?? ScreenCaptureAccess.isGranted
+        if now != granted { granted = now }
+        if granted, step != .ask { step = .ask }
+    }
+
+    /// gob.lin came forward again, such as back from System Settings: still off after the pane was opened is normal,
+    /// as macOS only tells a reopened app.
+    func cameForward() {
+        refresh()
+        if !granted, step == .waiting { step = .reopen }
+    }
+
+    /// Asks macOS once, which shows no prompt for Screen Recording but lists gob.lin in the pane, ready to turn on.
+    func list() {
+        guard !listed, override == nil else { return }
+        listed = true
+        ScreenCaptureAccess.request()
+    }
+
+    /// Opens the Screen & System Audio Recording pane.
+    func openSettings() {
+        list()
+        if step == .ask { step = .waiting }
+        NSWorkspace.shared.open(ScreenCaptureAccess.settingsURL)
+    }
+
+    /// The switch went off: a later turn-on starts from the first step.
+    func reset() { step = .ask }
 }

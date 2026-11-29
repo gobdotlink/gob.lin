@@ -3,7 +3,9 @@ import GoblinMeetings
 import SwiftUI
 
 /// The meeting at a glance, in the bar under its page: play, the time, and one thin lane per voice in its colour with
-/// the candle flags of the marks and a playhead. Clicking anywhere plays from there; hovering a stretch names it.
+/// the candle flags of the marks and a playhead. Under the voices, a screens lane: a band per share in the sharer's
+/// colour and a tick per screen kept; hovering it shows that screen. Clicking anywhere plays from there; hovering a
+/// stretch names it.
 /// The voices' names, talk times and menus are the cast line at the top of the page, so the strip carries none.
 struct MeetingPlayerStrip: View {
     let duration: Double
@@ -11,14 +13,24 @@ struct MeetingPlayerStrip: View {
     let marks: [MeetingMark]
     let colors: VoiceColors
     @ObservedObject var player: MeetingPlayer
+    var screens: MeetingScreensContext? = nil
     let audioDeleted: Bool
+
+    /// The screen under the pointer in the screens lane, and when that showing of it began.
+    @State private var hoveredScreen: (screen: MeetingScreen, at: Double)?
 
     private static let laneHeight: CGFloat = 4
     private static let laneGap: CGFloat = 2
+    private static let screensHeight: CGFloat = 10
 
     private var length: Double { max(duration, lanes.flatMap(\.stretches).map(\.end).max() ?? 0, marks.map(\.t).max() ?? 0, 1) }
-    private var stripHeight: CGFloat {
+    private var lanesHeight: CGFloat {
         max(16, CGFloat(lanes.count) * (Self.laneHeight + Self.laneGap) - Self.laneGap + 8)
+    }
+    /// Where the screens lane starts, under the voices.
+    private var screensY: CGFloat { lanesHeight - 1 }
+    private var stripHeight: CGFloat {
+        screens == nil ? lanesHeight : screensY + Self.screensHeight
     }
 
     var body: some View {
@@ -69,6 +81,7 @@ struct MeetingPlayerStrip: View {
                         .help("\(MeetingTimeline.clock(mark.t)) · \(mark.label ?? "Marked")")
                         .accessibilityHidden(true)
                 }
+                if let screens { screensLane(screens, width) }
                 if player.playing || player.time > 0 {
                     Rectangle().fill(GoblinBrand.mossText).frame(width: 1.5, height: stripHeight).offset(x: x(player.time, width))
                 }
@@ -76,7 +89,17 @@ struct MeetingPlayerStrip: View {
             .frame(width: width, height: stripHeight, alignment: .topLeading)
             .contentShape(Rectangle())
             // Clicking plays from that moment: on the clicked lane's own track when it was talking there, else both.
+            .onContinuousHover { phase in
+                guard let screens, case .active(let point) = phase, point.y >= screensY - 3 else { hoveredScreen = nil; return }
+                hoveredScreen = nearest(screens, to: point.x, width)
+            }
+            .overlay(alignment: .topLeading) {
+                if let screens, let hit = hoveredScreen { preview(hit.screen, at: hit.at, screens, width) }
+            }
             .gesture(SpatialTapGesture().onEnded { tap in
+                if let screens, tap.location.y >= screensY - 3, let hit = nearest(screens, to: tap.location.x, width) {
+                    return screens.onPlay(hit.at)
+                }
                 let seconds = max(0, min(length, Double(tap.location.x / max(width, 1)) * length))
                 let row = Int(((tap.location.y - 4) / (Self.laneHeight + Self.laneGap)).rounded(.down))
                 let lane = lanes.indices.contains(row) ? lanes[row] : nil
@@ -95,4 +118,59 @@ struct MeetingPlayerStrip: View {
     }
 
     private func x(_ seconds: Double, _ width: CGFloat) -> CGFloat { CGFloat(seconds / length) * width }
+
+    /// A band per share at low opacity in the sharer's colour, and a tick each time a screen showed.
+    private func screensLane(_ screens: MeetingScreensContext, _ width: CGFloat) -> some View {
+        ZStack(alignment: .topLeading) {
+            ForEach(screens.runs) { run in
+                RoundedRectangle(cornerRadius: 3, style: .continuous).fill(screens.color(run.sharer).opacity(0.22))
+                    .frame(width: max(4, x(run.end - run.start, width)), height: Self.screensHeight)
+                    .offset(x: x(run.start, width))
+            }
+            ForEach(screens.screens) { screen in
+                ForEach(screen.spans, id: \.start) { span in
+                    RoundedRectangle(cornerRadius: 1).fill(screens.color(screen.sharer))
+                        .frame(width: 2, height: Self.screensHeight)
+                        .offset(x: x(span.start, width) - 1)
+                }
+            }
+        }
+        .offset(y: screensY)
+        .accessibilityHidden(true)
+    }
+
+    /// The screen under the pointer and when that showing of it began: the nearest tick within a few points, or the
+    /// showing there. A screen gone back to later plays from that later showing.
+    private func nearest(_ screens: MeetingScreensContext, to pointX: CGFloat, _ width: CGFloat) -> (screen: MeetingScreen, at: Double)? {
+        let seconds = Double(pointX / max(width, 1)) * length
+        let ticks = screens.screens.flatMap { screen in screen.spans.map { (screen: screen, at: $0.start) } }
+        if let closest = ticks.min(by: { abs(x($0.at, width) - pointX) < abs(x($1.at, width) - pointX) }), abs(x(closest.at, width) - pointX) <= 6 {
+            return closest
+        }
+        guard let screen = screens.showing(at: seconds), let span = screen.spans.first(where: { $0.start <= seconds && seconds < $0.end }) else { return nil }
+        return (screen, span.start)
+    }
+
+    /// The hovered screen over the strip: its picture, whose it is, and when.
+    private func preview(_ screen: MeetingScreen, at: Double, _ screens: MeetingScreensContext, _ width: CGFloat) -> some View {
+        let cardWidth: CGFloat = 228
+        return VStack(alignment: .leading, spacing: 6) {
+            ScreenThumbnail(url: screens.url(screen), pixels: 480, size: CGSize(width: screen.width, height: screen.height), aspect: 1.6, radius: 6)
+            HStack(alignment: .firstTextBaseline) {
+                Text(screens.whose(screen)).font(.status.weight(.semibold)).lineLimit(1)
+                Spacer(minLength: 6)
+                Text(MeetingTimeline.clock(at)).font(.meta).monospacedDigit().foregroundStyle(GoblinBrand.mossText)
+            }
+            .padding(.horizontal, 2)
+        }
+        .padding(8)
+        .frame(width: cardWidth)
+        .background(GoblinBrand.plate, in: RoundedRectangle(cornerRadius: Radius.plate, style: .continuous))
+        .overlay { RoundedRectangle(cornerRadius: Radius.plate, style: .continuous).strokeBorder(.primary.opacity(0.12), lineWidth: 0.5) }
+        .shadow(color: .black.opacity(0.16), radius: 14, y: 6)
+        .alignmentGuide(.bottom) { $0[.bottom] }
+        .offset(x: min(max(0, x(at, width) - cardWidth / 2), max(0, width - cardWidth)), y: -cardWidth / 1.6 - 50)
+        .allowsHitTesting(false)
+        .transition(.opacity)
+    }
 }
