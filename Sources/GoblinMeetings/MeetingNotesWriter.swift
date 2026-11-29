@@ -112,7 +112,8 @@ public enum MeetingNotesWriter {
         var request = try prepare(directory: directory, settings: settings, vocabulary: vocabulary)
         request.model.proceed = proceed
         let started = Date()
-        log("writing notes with \(settings.tool.title) \(settings.model ?? "default") \(settings.effort ?? "") (\(request.input.characters) characters)")
+        log("writing notes with \(settings.tool.title) \(settings.model ?? "default") \(settings.effort ?? "") (\(request.input.characters) characters"
+            + (request.input.screens.isEmpty ? ")" : ", \(request.input.screens.count) screens, \(request.model.images.count) images)"))
         let answer = try await runner(request.model)
         let seconds = Date().timeIntervalSince(started)
         var provenance = MeetingNotes.Provenance(tool: settings.tool, model: settings.model, effort: settings.effort,
@@ -172,16 +173,20 @@ public enum MeetingNotesWriter {
         let recorded = session?.title ?? MeetingStorage.title(fromFolderName: directory.lastPathComponent)
         let typed = MeetingMetadata.read(directory).title
         let title = typed ?? recorded
+        let screens = MeetingScreens.load(from: directory)
         let input = MeetingNotesPrompt.input(turns: turns, recordedTitle: title, titleIsGeneric: typed == nil && MeetingTitles.isGeneric(recorded),
                                              session: session, participants: participants, marks: MeetingMark.read(directory),
-                                             typedNotes: MeetingTypedNotes.read(from: directory), vocabulary: vocabulary)
+                                             typedNotes: MeetingTypedNotes.read(from: directory), vocabulary: vocabulary,
+                                             screens: screens)
         guard input.characters >= MeetingNotesPrompt.minimumCharacters else { throw MeetingNotesError.tooShort }
         let known = MeetingNotesPrompt.knownNames(vocabulary: vocabulary, participants: participants,
                                                   speakers: turns.map(\.speaker).filter { !MeetingTimeline.isUnnamed($0) }, title: title)
         let instructions = MeetingNotesPrompt.instructions(template: settings.template, style: settings.style,
-                                                           transcriptCharacters: input.characters, ask: settings.ask)
-        return Prepared(model: NotesModelRequest(instructions: instructions, input: input.text, model: settings.model, effort: settings.effort),
-                        input: input, known: known, sourceHash: sourceHash,
+                                                           transcriptCharacters: input.characters, ask: settings.ask, screens: !screens.isEmpty)
+        var model = NotesModelRequest(instructions: instructions, input: input.text, schema: MeetingNotesPrompt.schemaData(screens: !screens.isEmpty),
+                                      model: settings.model, effort: settings.effort)
+        model.images = input.images.map { NotesModelRequest.Image(label: "[F\($0.id)]", url: MeetingScreens.imageURL($0, in: directory)) }
+        return Prepared(model: model, input: input, known: known, sourceHash: sourceHash,
                         names: Dictionary(named.map { ($0.label ?? $0.speaker, $0.speaker) }, uniquingKeysWith: { first, _ in first }))
     }
 
@@ -233,6 +238,31 @@ public enum MeetingNotesWriter {
         let match = shown.indices.contains(index) && same(shown[index]) ? index : matches.count == 1 ? matches[0] : nil
         guard let match else { return }
         notes.actionItems[match].done = done ? true : nil
+        try MeetingNotesFile.write(notes, to: directory)
+    }
+
+    /// Takes a screen out of every section it was placed under, saved in place like a ticked action item, without
+    /// writing the notes again; its caption stays. Returns the sections as they were, for Undo with `restoreScreens`;
+    /// nil when it wasn't under any.
+    @discardableResult
+    public static func removeScreen(_ id: Int, directory: URL) throws -> [MeetingNotes.Section]? {
+        guard var notes = MeetingNotesFile.stored(directory), notes.sections.contains(where: { $0.screens?.contains(id) == true }) else { return nil }
+        let before = notes.sections
+        for index in notes.sections.indices {
+            let rest = notes.sections[index].screens?.filter { $0 != id }
+            notes.sections[index].screens = rest?.isEmpty == true ? nil : rest
+        }
+        try MeetingNotesFile.write(notes, to: directory)
+        return before
+    }
+
+    /// Undo of `removeScreen`: each section still in the same place under the same heading gets its screens back.
+    /// Notes written again meanwhile keep their own.
+    public static func restoreScreens(_ sections: [MeetingNotes.Section], directory: URL) throws {
+        guard var notes = MeetingNotesFile.stored(directory) else { return }
+        for (index, old) in sections.enumerated() where notes.sections.indices.contains(index) && notes.sections[index].heading == old.heading {
+            notes.sections[index].screens = old.screens
+        }
         try MeetingNotesFile.write(notes, to: directory)
     }
 

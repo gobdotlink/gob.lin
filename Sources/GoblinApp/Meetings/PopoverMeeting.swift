@@ -119,9 +119,8 @@ private struct PopoverRecording: View {
                 .help("Drop a bookmark here (\(MeetingMarkHotkey.title)). Label it in the Sidekick or later.")
                 Button(meetings.sidekickVisible ? "Hide Sidekick" : "Show Sidekick") { meetings.setSidekickVisible(!meetings.sidekickVisible) }
                 Spacer(minLength: 0)
-                if !recording.marks.isEmpty {
-                    Text("\(recording.marks.count) \(recording.marks.count == 1 ? "mark" : "marks")")
-                        .font(.meta).foregroundStyle(.secondary).monospacedDigit()
+                if let counts = Self.counts(recording) {
+                    Text(counts).font(.meta).foregroundStyle(.secondary).monospacedDigit()
                 }
             }
             .buttonBorderShape(.capsule).controlSize(.small)
@@ -188,6 +187,14 @@ private struct PopoverRecording: View {
             }
         }
         .accessibilityElement(children: .combine)
+    }
+
+    /// "2 marks · 3 screens": what's been kept so far, each only once there is one.
+    static func counts(_ recording: MeetingsController.Recording) -> String? {
+        let marks = recording.marks.count, screens = recording.screens.count
+        let parts = [marks > 0 ? "\(marks) \(marks == 1 ? "mark" : "marks")" : nil,
+                     screens > 0 ? "\(screens) \(screens == 1 ? "screen" : "screens")" : nil].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 }
 

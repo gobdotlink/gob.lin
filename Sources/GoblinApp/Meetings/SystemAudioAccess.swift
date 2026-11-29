@@ -156,3 +156,46 @@ import GoblinMeetings
         return (try? process.run()) != nil
     }
 }
+
+/// Screen Recording, for Settings › Meeting Recording › Keep shared screens, which asks for it as it goes on. macOS
+/// applies a switch changed in System Settings only to an app opened afterwards, so coming back from asking still
+/// without it offers to reopen gob.lin, as System Audio Recording does.
+@MainActor final class ScreenRecordingAccess: ObservableObject {
+    static let shared = ScreenRecordingAccess()
+
+    @Published private(set) var granted = false
+    @Published private(set) var needsReopen = false
+    /// Captures set this, since they can't ask TCC for the real answer.
+    var override: Bool? { didSet { refresh() } }
+    private var asked = false
+
+    private init() { refresh() }
+
+    func refresh() {
+        granted = override ?? ScreenCaptureAccess.isGranted
+        if granted { needsReopen = false }
+    }
+
+    /// gob.lin came forward again, such as back from System Settings.
+    func cameForward() {
+        refresh()
+        if !granted, asked { needsReopen = true }
+    }
+
+    /// macOS shows its own prompt only the first time it's asked, and says no while it's up, so the first ask this run
+    /// only asks; the amber row's Open System Settings is right below if macOS stays quiet. Asking again opens System
+    /// Settings.
+    func request() {
+        refresh()
+        guard !granted else { return }
+        if asked { return openSettings() }
+        asked = true
+        ScreenCaptureAccess.request()
+        refresh()
+    }
+
+    func openSettings() {
+        asked = true
+        NSWorkspace.shared.open(ScreenCaptureAccess.settingsURL)
+    }
+}

@@ -1,7 +1,8 @@
 import ApplicationServices
 import Foundation
 
-/// Reads the call app's Accessibility tree about once a second for its mute state and who's in the call. Keeps
+/// Reads the call app's Accessibility tree about once a second for its mute state, who's in the call and whether
+/// someone is sharing their screen (`share`, by `ShareSignals`). Keeps
 /// mute.jsonl and participants.json; the window's raw text goes to accessibility.jsonl only with `MeetingStorage.debugLogging` on, for test captures.
 /// The call app's `AccessibilityScope` says which windows and elements are walked.
 /// Made without a folder (while a call is offered) it keeps mute changes in memory and writes nothing, not even the
@@ -38,6 +39,9 @@ public final class AccessibilityProbe: @unchecked Sendable {
     /// When a pass first saw no mute signal while the state was known; it goes unknown `staleAfter` later.
     private var signalLostAt: Date?
     private var timeline = MuteTimeline()
+    private var shares = ShareSignals.Tracker()
+    /// The host of the meeting page found in the window being walked, which picks the share phrases in a browser.
+    private var pageHost: String?
 
     public convenience init(pid: pid_t, isBrowser: Bool, directory: URL, sessionStart: Date,
                             rawLog: Bool = MeetingStorage.debugLogging) {
@@ -203,6 +207,9 @@ public final class AccessibilityProbe: @unchecked Sendable {
         return changes
     }
 
+    /// What the call window says about screen sharing as of the last pass; `.none` until it says anything.
+    public var share: CallShare { lock.withLock { shares.share } }
+
     /// The call's mute state as last read, or nil before the call app showed one.
     public var isMuted: Bool? { lock.withLock { muted } }
 
@@ -261,7 +268,9 @@ public final class AccessibilityProbe: @unchecked Sendable {
         var logging: URL?
         while lock.withLock({ running }) {
             let started = Date()
-            var lines: [String] = []
+            var read: [(title: String, lines: [String], phrases: ShareSignals.Phrases?)] = []
+            // Windows whose walk ran out of budget or time, for the raw log: a share's words may lie past where it stopped.
+            var cut: [String] = []
             var windows: CFTypeRef?
             if AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &windows) == .success,
                let windows = windows as? [AXUIElement] {
@@ -271,17 +280,31 @@ public final class AccessibilityProbe: @unchecked Sendable {
                     AXUIElementCopyMultipleAttributeValues(window, Self.windowAttributes, [], &values)
                     let array = (values as? [Any]) ?? []
                     func string(_ index: Int) -> String { index < array.count ? (array[index] as? String) ?? "" : "" }
-                    guard scope.reads(CallWindow(role: string(0), subrole: string(1), title: string(2))) else { continue }
+                    let callWindow = CallWindow(role: string(0), subrole: string(1), title: string(2))
+                    guard scope.reads(callWindow) else { continue }
                     var budget = scope.budget
                     var visited: Set<Int> = []
-                    walk(window, depth: 0, inWeb: scope.readsWholeWindow, into: &lines, budget: &budget, visited: &visited)
+                    var windowLines: [String] = []
+                    pageHost = nil
+                    walk(window, depth: 0, inWeb: scope.readsWholeWindow, into: &windowLines, budget: &budget, visited: &visited)
+                    if budget == 0 { cut.append(callWindow.shape) }
+                    read.append((callWindow.title, windowLines, ShareSignals.phrases(for: scope, pageHost: pageHost)))
                 }
             }
+            let lines = read.flatMap(\.lines)
             let duration = Date().timeIntervalSince(started)
             if readsCallState { updateMute(Self.muteState(lines), at: started) }
             let current = Set(lines)
             let added = lines.filter { !previous.contains($0) }
             collector.add(added)
+            // Read whatever `readsCallState` says: a wrong share costs a few kept frames, never the person's own lines.
+            let reading = ShareSignals.share(in: read.compactMap { window in window.phrases.map { (window.title, window.lines, $0) } },
+                                             me: collector.participants.me)
+            let (shareBefore, shareNow) = lock.withLock { () -> (CallShare, CallShare) in
+                let before = shares.share
+                shares.update(reading, at: started)
+                return (before, shares.share)
+            }
             saveParticipantsIfChanged()
             let raw = lock.withLock { files?.raw }
             if raw != logging { logging = raw; lastFull = .distantPast }
@@ -289,10 +312,14 @@ public final class AccessibilityProbe: @unchecked Sendable {
                 let now = Date()
                 if now.timeIntervalSince(lastFull) >= 60 {
                     lastFull = now
-                    append(["t": now.timeIntervalSince1970, "kind": "full", "ms": Int(duration * 1_000), "lines": lines])
+                    append(["t": now.timeIntervalSince1970, "kind": "full", "ms": Int(duration * 1_000), "lines": lines, "cut": cut])
                 } else if current != previous {
                     append(["t": now.timeIntervalSince1970, "kind": "diff", "ms": Int(duration * 1_000),
-                            "added": added, "removed": previous.subtracting(current).sorted()])
+                            "added": added, "removed": previous.subtracting(current).sorted(), "cut": cut])
+                }
+                if shareNow != shareBefore {
+                    append(["t": now.timeIntervalSince1970, "share": ["active": shareNow.active, "sharer": shareNow.sharer ?? "",
+                            "self": shareNow.isSelf, "window": CallWindow.titleShape(shareNow.windowTitle ?? "")]])
                 }
             }
             previous = current
@@ -323,7 +350,11 @@ public final class AccessibilityProbe: @unchecked Sendable {
         let text = [string(2), string(3), string(4), string(5)].filter { !$0.isEmpty }.joined(separator: " | ")
         if scope.skips(role: role, insidePage: inWeb) { return }
         // In a browser, a page counts only when its address is a meeting provider's; nothing in any other page is read.
-        if scope == .meetingPages, role == "AXWebArea", !AccessibilityScope.isMeetingPage(Self.url(of: element)) { return }
+        if scope == .meetingPages, role == "AXWebArea" {
+            let url = Self.url(of: element)
+            guard AccessibilityScope.isMeetingPage(url) else { return }
+            pageHost = url?.host
+        }
         let inside = inWeb || role == "AXWebArea"
         if inside, !text.isEmpty { lines.append("\(depth) \(role)\(subrole.isEmpty ? "" : "/" + subrole): \(text)") }
         if array.count > 6, let children = array[6] as? [AXUIElement] {

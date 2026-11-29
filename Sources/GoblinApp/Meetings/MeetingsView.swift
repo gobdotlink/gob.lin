@@ -16,6 +16,7 @@ struct MeetingsView: View {
     @State private var search = ""
     @State private var filter = Filter.all
     @State private var audioBytes = 0
+    @State private var screenBytes = 0
     @State private var revision = 0
     @State private var copied = false
     @State private var deleting: Deletion?
@@ -228,7 +229,8 @@ struct MeetingsView: View {
     private var storageFooter: some View {
         Button { model.settingsSelection = .meetingRecording } label: {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text("Audio kept 1 week · \(ByteCountFormatter.string(fromByteCount: Int64(audioBytes), countStyle: .file))")
+                Text("Audio kept 1 week · \(ByteCountFormatter.string(fromByteCount: Int64(audioBytes), countStyle: .file))"
+                     + (screenBytes > 0 ? " · screens \(ByteCountFormatter.string(fromByteCount: Int64(screenBytes), countStyle: .file))" : ""))
                     .font(.meta).foregroundStyle(.secondary).monospacedDigit()
                 Spacer(minLength: 0)
                 Text("Change…").font(.meta).foregroundStyle(GoblinBrand.mossText)
@@ -311,6 +313,7 @@ struct MeetingsView: View {
     private func reload() async {
         let next = await store.list()
         audioBytes = await store.audioBytes()
+        screenBytes = await store.screenBytes()
         if next != list { list = next }
         if selectedID == nil || !next.contains(where: { $0.id == selectedID }) { selectedID = shown.first?.id }
         loaded = true
@@ -371,6 +374,7 @@ private struct MeetingRow: View {
                     Text(MeetingTimeline.length(meeting.duration)).monospacedDigit()
                     Text("·")
                     Text(MeetingsView.sourceName(meeting))
+                    if let screens = meeting.screens, screens > 0 { Text("· \(screens == 1 ? "1 screen" : "\(screens) screens")").monospacedDigit() }
                     ForEach(badges, id: \.self) { badge in
                         switch badge {
                         case .needsNames:

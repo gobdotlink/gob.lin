@@ -67,6 +67,46 @@ private let settings = NotesSettings(tool: .codex, model: "gpt-6.2-sol", effort:
 
 // MARK: Writing
 
+@Test func sharedScreensGoWithTheNotes() async throws {
+    let root = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let (store, id, directory) = try await planningMeeting(in: root)
+    let requests = RequestLog()
+    try await store.writeNotes(id, settings: settings, vocabulary: [], runner: runner(planningAnswer(), requests: requests))
+    // No screens: the request is as it always was.
+    let plain = try #require(requests.all.first)
+    #expect(plain.images.isEmpty && plain.schema == MeetingNotesPrompt.schemaData && !plain.input.contains("shared_screens"))
+
+    let screens = (1...2).map { MeetingScreen(id: $0, file: MeetingScreen.fileName(for: $0), spans: [.init(start: Double($0) * 8, end: 20)],
+                                              sharer: "Speaker 1", source: "Google Meet", width: 1920, height: 1080) }
+    try MeetingScreens.save(screens, to: directory)
+    var answer = try #require(try JSONSerialization.jsonObject(with: planningAnswer()) as? [String: Any])
+    answer["sections"] = [["heading": "Release", "items": [["text": "Tests gate the release.", "line": 1]], "screens": [2, 5]]]
+    answer["screens"] = [["id": 1, "caption": "The release checklist."], ["id": 2, "caption": "The pricing page."]]
+    let notes = try await store.writeNotes(id, settings: settings, vocabulary: [], runner: runner(JSONSerialization.data(withJSONObject: answer),
+                                                                                                  requests: requests))
+    let request = try #require(requests.all.last)
+    #expect(request.images.map(\.label) == ["[F1]", "[F2]"])
+    #expect(request.images.last?.url == MeetingScreens.imageURL(screens[1], in: directory))
+    #expect(request.schema == MeetingNotesPrompt.schemaData(screens: true))
+    #expect(request.input.contains("<shared_screens>") && request.instructions.contains("<shared_screens>"))
+    #expect(notes.sections.map(\.screens) == [[2]] && notes.screens?.count == 2)
+    #expect(try await !store.notesAreStale(id))
+
+    // Remove From Notes takes it out of its section in place; the caption stays, and Undo puts it back.
+    let before = try await store.removeScreenFromNotes(id, screen: 2)
+    #expect(try await store.notes(id)?.sections.map(\.screens) == [nil])
+    #expect(try await store.notes(id)?.screens?.count == 2)
+    #expect(MeetingNotesHistory.read(directory).count == 1)
+    try await store.restoreScreensInNotes(id, sections: try #require(before))
+    #expect(try await store.notes(id)?.sections.map(\.screens) == [[2]])
+    #expect(try await !store.notesAreStale(id))
+
+    // Deleting a screen doesn't make the notes stale: its picture just drops out of them.
+    try MeetingScreens.save([screens[0]], to: directory)
+    #expect(try await !store.notesAreStale(id))
+}
+
 @Test func notesAreCheckedAgainstTheTranscriptBeforeTheyAreKept() async throws {
     let root = try Fixtures.temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }

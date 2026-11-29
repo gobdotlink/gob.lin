@@ -470,8 +470,10 @@ final class SidekickController: NSObject, NSWindowDelegate {
 
     private func showMenu(from view: NSView?) {
         let menu = NSMenu()
-        let items: [(String, Selector?)] = [("Copy New Lines", #selector(MenuTarget.copyNew)), ("Copy All", #selector(MenuTarget.copyAll)),
-                                            ("", nil), (model.expanded ? "Hide Notes" : "Show Notes", #selector(MenuTarget.toggleNotes)),
+        // Keep Screen Now on any call recording with Keep shared screens on and Screen Recording allowed, share seen or not.
+        let keep: [(String, Selector?)] = meetings.canKeepScreen ? [("", nil), ("Keep Screen Now", #selector(MenuTarget.keepScreen))] : []
+        let items: [(String, Selector?)] = [("Copy New Lines", #selector(MenuTarget.copyNew)), ("Copy All", #selector(MenuTarget.copyAll))] + keep
+                                         + [("", nil), (model.expanded ? "Hide Notes" : "Show Notes", #selector(MenuTarget.toggleNotes)),
                                             ("Keep on Top", #selector(MenuTarget.toggleOnTop)),
                                             ("Collapse to Pill", #selector(MenuTarget.collapse)),
                                             ("Hide Until the Call Ends", #selector(MenuTarget.hide)),
@@ -551,6 +553,7 @@ final class SidekickController: NSObject, NSWindowDelegate {
     fileprivate func collapse() { setCollapsed(true) }
     fileprivate func hide() { meetings.setSidekickVisible(false) }
     fileprivate func stop() { meetings.stop() }
+    fileprivate func keepScreen() { meetings.keepScreenNow() }
 
     func shutdown() {
         subscriptions.removeAll()
@@ -575,5 +578,6 @@ private final class MenuTarget: NSObject {
     @objc func collapse() { controller?.collapse() }
     @objc func hide() { controller?.hide() }
     @objc func stop() { controller?.stop() }
+    @objc func keepScreen() { controller?.keepScreen() }
     @objc func pickMicrophone(_ sender: NSMenuItem) { controller?.pickMicrophone(sender.representedObject as? MicrophoneRanking.Entry) }
 }

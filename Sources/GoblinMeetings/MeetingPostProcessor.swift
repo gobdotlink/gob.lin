@@ -400,6 +400,9 @@ public enum MeetingPostProcessor {
         let rendered = try render(directory: directory)
         log("wrote \(rendered.count) turns; \(Set(rendered.map(\.speaker)).count) speakers; dropped \(echoDropped) echo words, "
             + "\(dictationDropped) dictation and \(mutedDropped) muted lines")
+        // After the transcript is written, and before the notes are (they're written once this returns), so the notes
+        // and search have what was on screen.
+        await ScreenText.fill(directory, log: log)
         return rendered
     }
 

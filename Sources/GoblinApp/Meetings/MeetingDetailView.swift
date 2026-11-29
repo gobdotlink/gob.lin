@@ -45,6 +45,11 @@ struct MeetingDetailView: View {
     @State private var editingTemplates = false
     /// A moment to show in the transcript once it's open.
     @State private var transcriptFocus: MeetingTranscriptPanel.Focus?
+    /// The shared screens kept in this meeting, and Quick Look over them.
+    @State private var screens: [MeetingScreen] = []
+    @State private var preview = ScreenPreview()
+    /// The screen Delete Screen… asks about.
+    @State private var deletingScreen: MeetingScreen?
     @FocusState private var titleFocused: Bool
     /// The last name change being saved. Each waits for the one before, so a voice renamed again before its first name
     /// is saved takes its Undo from the names that save left.
@@ -81,20 +86,36 @@ struct MeetingDetailView: View {
         meeting.state == .ready ? lanes.filter(\.needsName).sorted { $0.talkSeconds > $1.talkSeconds } : []
     }
 
+    /// The screens as the notes, the transcript and the strip draw them.
+    private func screensContext(_ colors: VoiceColors) -> MeetingScreensContext? {
+        guard !screens.isEmpty else { return nil }
+        // Notes gone stale by a deleted screen still caption and place the rest.
+        let notes = savedNotes
+        return MeetingScreensContext(
+            directory: meeting.directory, screens: screens, colors: colors, you: you, preview: preview,
+            captions: Dictionary((notes?.screens ?? []).map { ($0.id, $0.caption) }, uniquingKeysWith: { first, _ in first }),
+            placed: Set(notes?.sections.flatMap { $0.screens ?? [] } ?? []),
+            onMoment: { showMoment($0) },
+            onPlay: { at in if player.hasAudio { player.play(at...(at + 3_600)) } },
+            onShowInTranscript: { showMoment($0, play: false) },
+            onRemoveFromNotes: removeFromNotes, onDelete: { deletingScreen = $0 })
+    }
+
     var body: some View {
         // Once per redraw for the cast, the strip and the transcript, which redraw as playback moves.
         let colors = voiceColors
+        let shared = screensContext(colors)
         return GeometryReader { geometry in
             // Beside the page while the notes keep a readable width; on a narrower window it floats over the page's edge.
             let beside = geometry.size.width - MeetingTranscriptPanel.width >= 380
             // One panel, always in the same place, so resizing across the two layouts keeps its search and scroll.
             HStack(spacing: 0) {
-                document(colors)
+                document(colors, shared)
                 if showsTranscript, beside { Color.clear.frame(width: MeetingTranscriptPanel.width) }
             }
             .overlay(alignment: .trailing) {
                 if showsTranscript {
-                    transcriptPanel(colors)
+                    transcriptPanel(colors, shared)
                         .shadow(color: .black.opacity(beside ? 0 : 0.18), radius: 16, x: -4)
                         .transition(.opacity)
                 }
@@ -119,13 +140,26 @@ struct MeetingDetailView: View {
             onAskedWho()
         }
         .sheet(isPresented: $editingTemplates) { NotesTemplatesSheet(model: notesModel) { editingTemplates = false } }
+        .background {
+            QuickLookAnchor(preview: preview, items: shared.map { context in
+                context.screens.map { ScreenPreview.Item(id: $0.id, url: context.url($0), title: context.title($0)) }
+            } ?? [])
+        }
+        .confirmationDialog("Delete this screen?", isPresented: Binding(get: { deletingScreen != nil }, set: { if !$0 { deletingScreen = nil } }),
+                            presenting: deletingScreen) { screen in
+            // Chosen on purpose from the menu, so the button isn't styled destructive and Return confirms it.
+            Button("Delete Screen") { deleteScreen(screen) }
+            Button("Cancel", role: .cancel) {}
+        } message: { screen in
+            Text("\(shared?.whose(screen) ?? "The screen") at \(MeetingTimeline.clock(screen.at)) goes from this meeting. You can undo this.")
+        }
     }
 
-    private func document(_ colors: VoiceColors) -> some View {
+    private func document(_ colors: VoiceColors, _ shared: MeetingScreensContext?) -> some View {
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
                 ScrollView {
-                    page(colors)
+                    page(colors, shared)
                         .padding(.horizontal, 32).padding(.top, 24).padding(.bottom, 28)
                         .frame(maxWidth: 760, alignment: .leading)
                         .frame(maxWidth: .infinity, alignment: .center)
@@ -138,7 +172,7 @@ struct MeetingDetailView: View {
             if meeting.state != .recording, detail != nil {
                 MeetingAskBar(meeting: meeting, notes: savedNotes, model: notesModel,
                               strip: MeetingPlayerStrip(duration: meeting.duration, lanes: lanes, marks: detail?.marks ?? [], colors: colors,
-                                                        player: player,
+                                                        player: player, screens: shared,
                                                         audioDeleted: detail.map { $0.microphoneAudio == nil && $0.systemAudio == nil } ?? false),
                               onWrite: write, onEditTemplates: { editingTemplates = true })
             }
@@ -146,8 +180,8 @@ struct MeetingDetailView: View {
         .frame(maxWidth: .infinity)
     }
 
-    private func transcriptPanel(_ colors: VoiceColors) -> some View {
-        MeetingTranscriptPanel(turns: turns, marks: detail?.marks ?? [], colors: colors, unnamed: Set(lanes.filter(\.needsName).map(\.name)),
+    private func transcriptPanel(_ colors: VoiceColors, _ shared: MeetingScreensContext?) -> some View {
+        MeetingTranscriptPanel(turns: turns, marks: detail?.marks ?? [], screens: shared, colors: colors, unnamed: Set(lanes.filter(\.needsName).map(\.name)),
                                you: you, finished: detail != nil && meeting.state == .ready,
                                player: player, summary: transcriptLine, focus: $transcriptFocus,
                                onName: { who($0) }, onCorrect: correct, onPutBack: putBack,
@@ -156,7 +190,7 @@ struct MeetingDetailView: View {
 
     // MARK: Page
 
-    private func page(_ colors: VoiceColors) -> some View {
+    private func page(_ colors: VoiceColors, _ shared: MeetingScreensContext?) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             header
             if !lanes.isEmpty { cast(colors).padding(.top, 12).id("cast") }
@@ -178,7 +212,7 @@ struct MeetingDetailView: View {
                                         // After a failure, Try Again asks for what failed; otherwise it's a plain write.
                                         let failed = notesModel.failures[meeting.id] != nil ? notesModel.failedRequests[meeting.id] : nil
                                         write(template: failed?.template, ask: failed?.ask)
-                                    })
+                                    }, screens: shared)
                     .padding(.top, 26)
             }
         }
@@ -313,6 +347,8 @@ struct MeetingDetailView: View {
         let stale = (try? await store.notesAreStale(meeting.id)) ?? false
         let earlier = (try? await store.earlierNotes(meeting.id)) ?? []
         let fixes = (try? await store.corrections(meeting.id)) ?? []
+        let directory = meeting.directory
+        let kept = await Task.detached { MeetingScreens.load(from: directory) }.value
         if detail?.microphoneAudio != next.microphoneAudio || detail?.systemAudio != next.systemAudio || detail == nil {
             player.load(microphone: next.microphoneAudio, system: next.systemAudio)
         }
@@ -324,6 +360,7 @@ struct MeetingDetailView: View {
         notesStale = stale
         earlierNotes = earlier
         corrections = fixes
+        screens = kept
         // A meeting that can't get notes opens on its transcript, the one thing to read, unless the person has chosen.
         if first, notes == nil, meeting.state == .ready, notesModel.settings == nil, !next.turns.isEmpty,
            UserDefaults.standard.object(forKey: MeetingsView.showsTranscriptKey) == nil { showsTranscript = true }
@@ -549,6 +586,54 @@ struct MeetingDetailView: View {
         showsTranscript = true
         transcriptFocus = MeetingTranscriptPanel.Focus(at: at, line: line)
         if play, player.hasAudio { player.play(max(0, at - 1)...(at + 30)) }
+    }
+
+    // MARK: Screens
+
+    /// Takes a screen out of the notes' sections; it stays in Shared Screens. Undo puts it back where it was.
+    private func removeFromNotes(_ screen: MeetingScreen) {
+        Task {
+            do {
+                guard let before = try await store.removeScreenFromNotes(meeting.id, screen: screen.id) else { return }
+                let revert = { restoreScreensInNotes(before) }
+                undo = Undo(message: "Removed the screen from the notes. It's still in Shared Screens.", revert: revert)
+                registerUndo("Remove From Notes", revert)
+            } catch { failure = error.localizedDescription }
+            reloads += 1
+            onEdited()
+        }
+    }
+
+    private func restoreScreensInNotes(_ sections: [MeetingNotes.Section]) {
+        undo = nil
+        Task {
+            do { try await store.restoreScreensInNotes(meeting.id, sections: sections) } catch { failure = error.localizedDescription }
+            reloads += 1
+            onEdited()
+        }
+    }
+
+    /// Deletes a screen's image and its place in the index; Undo writes both back.
+    private func deleteScreen(_ screen: MeetingScreen) {
+        Task {
+            do {
+                let (removed, image) = try await store.deleteScreen(meeting.id, screen: screen.id)
+                let revert = { restoreScreen(removed, image: image) }
+                undo = Undo(message: "Deleted the screen.", revert: revert)
+                registerUndo("Delete Screen", revert)
+            } catch { failure = error.localizedDescription }
+            reloads += 1
+            onEdited()
+        }
+    }
+
+    private func restoreScreen(_ screen: MeetingScreen, image: Data) {
+        undo = nil
+        Task {
+            do { try await store.restoreScreen(meeting.id, screen: screen, image: image) } catch { failure = error.localizedDescription }
+            reloads += 1
+            onEdited()
+        }
     }
 
     // MARK: Spelling

@@ -62,6 +62,13 @@ final class MeetingsController: ObservableObject {
         var systemAudioLost = false
         /// Nil while the live transcript keeps up.
         var captions: Captions?
+        /// Screens kept from shares so far, in the order kept; their images are in `folder`.
+        var screens: [MeetingScreen] = []
+        /// The meeting's folder.
+        var folder: URL?
+        /// Whose share is being watched right now: the call app's name for them, "You", or "" when it doesn't say.
+        /// Nil while nobody shares or shared screens aren't kept.
+        var watching: String?
 
         /// Seconds of auto-stop countdown left, while the call app has let go of the mic.
         func autoStopRemaining(at date: Date = Date()) -> TimeInterval? {
@@ -257,6 +264,12 @@ final class MeetingsController: ObservableObject {
     private var notedSpeechSource: String?
     private var session: MeetingSession?
     private var probe: AccessibilityProbe?
+    /// Keeps what's shared on a recorded call, made on the first tick with Keep shared screens on and Screen Recording
+    /// allowed, so turning either on mid-call works; and the call app's process, whose window it watches.
+    private var screenRecorder: ScreenShareRecorder?
+    private var screenCallPID: pid_t?
+    /// events.log has said this call's screens aren't kept for want of Screen Recording.
+    private var screenPermissionNoted = false
     private var timer: Timer?
     private var starting = false {
         didSet {
@@ -821,6 +834,72 @@ final class MeetingsController: ObservableObject {
         self.markedAt = markedAt
     }
 
+    // MARK: Shared screens
+
+    /// Starts keeping shared screens on a call recording, once Keep shared screens is on. Without Screen Recording it
+    /// says so once in events.log and tries again on the next tick, in case it's allowed mid-call.
+    private func startKeepingScreens(_ session: MeetingSession, appName: String) {
+        guard screenCallPID != nil else { return }
+        guard ScreenCaptureAccess.isGranted else {
+            if !screenPermissionNoted { session.note("shared screens: Screen Recording is off, so I'm not keeping any") }
+            screenPermissionNoted = true
+            return
+        }
+        session.note("shared screens: keeping them")
+        let token = liveToken
+        screenRecorder = ScreenShareRecorder(directory: session.directory, sessionStart: session.startedAt, source: appName,
+            onKept: { [weak self] screen in Task { @MainActor in self?.kept(screen, token: token) } },
+            onEvent: { message in session.note(message) })
+    }
+
+    /// A screen was kept, or one kept before showed again: the Sidekick and the popover count it.
+    private func kept(_ screen: MeetingScreen, token: UUID) {
+        guard token == liveToken, case .recording(var recording) = phase else { return }
+        if let index = recording.screens.firstIndex(where: { $0.id == screen.id }) {
+            recording.screens[index] = screen
+        } else {
+            recording.screens.append(screen)
+        }
+        phase = .recording(recording)
+    }
+
+    /// The call window while someone else shares; the shared display while you do, if your own shares are kept.
+    nonisolated static func watchTarget(_ share: CallShare, pid: pid_t, includeOwn: Bool) -> ScreenShareTarget? {
+        guard share.active else { return nil }
+        if share.isSelf { return includeOwn ? .sharedDisplay(callPID: pid, callTitle: share.windowTitle) : nil }
+        return .callWindow(pid: pid, title: share.windowTitle)
+    }
+
+    /// Whether Keep Screen Now is offered: this call records with Keep shared screens on and Screen Recording allowed,
+    /// whether or not a share has been seen, since it's the way to keep one the call app didn't show.
+    var canKeepScreen: Bool { screenRecorder != nil }
+
+    /// The Sidekick's Keep Screen Now, for a share detection missed: your display while you're the one sharing, else
+    /// the call window, the one the share shows in when that's known.
+    func keepScreenNow() {
+        guard let screenRecorder, let pid = screenCallPID else { return }
+        let share = probe?.share ?? .none
+        let own = share.active && share.isSelf
+        let target: ScreenShareTarget = own ? .sharedDisplay(callPID: pid, callTitle: share.windowTitle)
+                                            : .callWindow(pid: pid, title: share.windowTitle)
+        let sharer = share.active ? (own ? "You" : share.sharer) : nil
+        Task { await screenRecorder.keepOnce(target, sharer: sharer) }
+    }
+
+    /// Takes the screen recorder away and starts it stopping, and clears whose share is watched on every way a recording
+    /// ends. Returns the stop, for the caller to give a deadline; nil when no screens were kept.
+    private func stopKeepingScreens() -> Task<Void, Never>? {
+        let recorder = screenRecorder
+        screenRecorder = nil
+        screenCallPID = nil
+        screenPermissionNoted = false
+        if case .recording(var recording) = phase, recording.watching != nil {
+            recording.watching = nil
+            phase = .recording(recording)
+        }
+        return recorder.map { recorder in Task { await recorder.stop() } }
+    }
+
     // MARK: Marks
 
     /// Mark This: a bookmark at this moment, labelled now or later. Returns its ID, or nil when nothing records.
@@ -831,6 +910,8 @@ final class MeetingsController: ObservableObject {
         recording.marks.append(mark)
         phase = .recording(recording)
         markedAt = Date()
+        // A mark during a share keeps the screen on show too.
+        screenRecorder?.keepNow()
         saveMarks(recording)
         return mark.id
     }
@@ -1134,6 +1215,7 @@ final class MeetingsController: ObservableObject {
                 probe.start()
                 self.probe = probe
             }
+            screenCallPID = pid
         }
         unrecordedCall = nil
         sidekickVisible = showSidekick
@@ -1143,6 +1225,7 @@ final class MeetingsController: ObservableObject {
         if target != .none { refreshSystemAudioPermission() }
         var recording = Recording(title: title, app: appName, bundleID: candidate?.app.bundleID, startedAt: session.startedAt)
         recording.meetingID = folder
+        recording.folder = session.directory
         recording.inPerson = target == .none
         if candidate?.app.callApp?.kind == .browser { recording.releaseTimeout = Self.browserReleaseTimeout }
         if let candidate {
@@ -1355,6 +1438,15 @@ final class MeetingsController: ObservableObject {
         recording.microphoneSilence = trouble.microphoneSilence
         recording.systemAudioLost = trouble.systemAudioLost
         recording.muted = probe?.isMuted
+        if keepScreens, screenRecorder == nil { startKeepingScreens(session, appName: recording.app) }
+        // Turned off mid-call, it stops watching; what it kept is still written at Stop.
+        if let screenRecorder, let pid = screenCallPID {
+            let share = probe?.share ?? .none
+            let sharer = share.isSelf ? "You" : share.sharer
+            let target = keepScreens ? Self.watchTarget(share, pid: pid, includeOwn: includeOwnShares) : nil
+            screenRecorder.watch(target, sharer: sharer)
+            recording.watching = target == nil ? nil : sharer ?? ""
+        }
         if let timeline = probe?.muteTimeline, timeline != appliedMute {
             appliedMute = timeline
             dropMutedLines(from: &recording, timeline: timeline)
@@ -1514,6 +1606,8 @@ final class MeetingsController: ObservableObject {
         timer = nil
         probe?.stop()
         probe = nil
+        // Started now, beside the audio's stop, never before it: audio never waits on screens.
+        let screensStopped = stopKeepingScreens()
         quietQuestion = nil
         phase = .processing(title: recording.title, meetingID: recording.meetingID)
         annotateDictation(session, reason: reason)
@@ -1534,6 +1628,8 @@ final class MeetingsController: ObservableObject {
         let marks = pendingMarkWrite, typedNotesWrite = pendingTypedNotesWrite
         stopping = Task {
             _ = await session.stop()
+            // screens.json is whole once the recorder has stopped; one that stalls gets 3 s, and processing reads what's there.
+            if let screensStopped { _ = await Self.finishes(screensStopped, within: .seconds(3)) }
             await marks?.value
             await typedNotesWrite?.value
             await self.engine?.unload()
@@ -1727,6 +1823,7 @@ final class MeetingsController: ObservableObject {
         timer = nil
         probe?.stop()
         probe = nil
+        let screensStopped = stopKeepingScreens()
         interruptionDelivery?.cancel()
         // Dictation is ending too; let the meeting's last chunks through.
         gate.endAllForeground()
@@ -1741,6 +1838,7 @@ final class MeetingsController: ObservableObject {
             // then what's queued goes to deferred.jsonl for the next launch, since the app won't wait for it.
             if await !Self.finishes(stopping, within: .seconds(2)) { session.leaveQueuedForLater() }
         }
+        if let screensStopped { _ = await Self.finishes(screensStopped, within: .seconds(1)) }
         await pendingMarkWrite?.value
         await pendingTypedNotesWrite?.value
         if let stopping { _ = await Self.finishes(stopping, within: .seconds(1)) }
@@ -1838,6 +1936,20 @@ extension MeetingCopy {
             return "I lost \(recording.app)'s sound, so I'm only recording your mic. I'll keep trying."
         }
         return nil
+    }
+
+    /// Whose screen, in the Sidekick's words: "your screen" for your own share, "Sam's screen" for Sam Okafor's (a
+    /// first name, as the captions are read), or "the shared screen" when the call app didn't say who.
+    static func screen(of sharer: String?) -> String {
+        guard let sharer, let first = sharer.split(separator: " ").first else { return "the shared screen" }
+        return sharer == "You" ? "your screen" : "\(first)'s screen"
+    }
+
+    /// A kept row: "Kept Sam's screen", "Kept 2 of Sam's screens", "Kept a shared screen", "Kept 2 shared screens".
+    static func kept(_ count: Int, of sharer: String?) -> String {
+        let one = screen(of: sharer)
+        if count == 1 { return "Kept " + (one == "the shared screen" ? "a shared screen" : one) }
+        return one == "the shared screen" ? "Kept \(count) shared screens" : "Kept \(count) of \(one)s"
     }
 
     /// The line for a live transcript that left speech for after the call.

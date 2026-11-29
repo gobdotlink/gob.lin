@@ -4,7 +4,8 @@ import SwiftUI
 
 /// The transcript beside a meeting's notes, as a script: the time in a gutter, the name in the voice's colour when the
 /// speaker changes, then the words. Marks sit between the lines as candle flags. Words I respelled have a dotted
-/// underline; a line's context menu corrects a word by hand or puts a respelled one back. Clicking a line plays it,
+/// underline; a line's context menu corrects a word by hand or puts a respelled one back. Shared screens sit between
+/// the lines at the time they were kept, and the one on show while playing gets the moss ring. Clicking a line plays it,
 /// and the line playing takes the moss selection tint. Opened from the toolbar, or at a moment from a time in the
 /// notes.
 struct MeetingTranscriptPanel: View {
@@ -12,6 +13,8 @@ struct MeetingTranscriptPanel: View {
 
     let turns: [TranscriptTurn]
     let marks: [MeetingMark]
+    /// The meeting's shared screens, placed between the lines.
+    var screens: MeetingScreensContext? = nil
     let colors: VoiceColors
     /// Voices the person can name from here: a name that needs one opens Who's This?.
     let unnamed: Set<String>
@@ -44,26 +47,23 @@ struct MeetingTranscriptPanel: View {
     private enum Row: Identifiable {
         case turn(TranscriptTurn, showsName: Bool, showsTime: Bool)
         case mark(MeetingMark, Int)
+        case screen(MeetingScreen)
 
         var id: String {
             switch self {
             case .turn(let turn, _, _): turn.id.uuidString
             case .mark(let mark, let index): "mark-\(index)-\(mark.t)"
-            }
-        }
-        var start: Double {
-            switch self {
-            case .turn(let turn, _, _): turn.start
-            case .mark(let mark, _): mark.t
+            case .screen(let screen): "screen-\(screen.id)"
             }
         }
     }
 
-    /// Turns with each mark placed before the first turn after it; the name when the speaker changes, the time then
-    /// too, or once it has moved a minute.
+    /// Turns with each mark and screen placed before the first turn after it; the name when the speaker changes, the
+    /// time then too, or once it has moved a minute.
     private var rows: [Row] {
         let query = search.trimmingCharacters(in: .whitespaces)
         var marks = self.marks.enumerated().map { ($0.element, $0.offset) }[...]
+        var screens = (self.screens?.screens ?? []).sorted { $0.at < $1.at }[...]
         var rows: [Row] = []
         var previous: String?
         var shownTime = -Double.infinity
@@ -72,6 +72,10 @@ struct MeetingTranscriptPanel: View {
                 if query.isEmpty { rows.append(.mark(next.0, next.1)) }
                 marks.removeFirst()
             }
+            while let next = screens.first, next.at <= turn.start {
+                if query.isEmpty { rows.append(.screen(next)) }
+                screens.removeFirst()
+            }
             if !query.isEmpty, !turn.text.localizedCaseInsensitiveContains(query), !turn.speaker.localizedCaseInsensitiveContains(query) { continue }
             let showsName = previous != turn.speaker
             let showsTime = showsName || turn.start - shownTime >= 60
@@ -79,13 +83,14 @@ struct MeetingTranscriptPanel: View {
             rows.append(.turn(turn, showsName: showsName, showsTime: showsTime))
             previous = turn.speaker
         }
-        if query.isEmpty { rows += marks.map { .mark($0.0, $0.1) } }
+        if query.isEmpty { rows += marks.map { .mark($0.0, $0.1) } + screens.map { .screen($0) } }
         return rows
     }
 
     var body: some View {
         // Once per redraw: playback redraws the panel, and the rows only change with the lines, marks and search.
         let rows = self.rows
+        let showing = player.playing ? screens?.showing(at: player.time)?.id : nil
         return VStack(spacing: 0) {
             header
             ScrollViewReader { proxy in
@@ -102,6 +107,8 @@ struct MeetingTranscriptPanel: View {
                             switch row {
                             case .turn(let turn, let showsName, let showsTime): line(turn, showsName: showsName, showsTime: showsTime).id(row.id)
                             case .mark(let mark, _): markRow(mark).id(row.id)
+                            case .screen(let screen):
+                                if let screens { TranscriptScreenRow(screen: screen, context: screens, current: screen.id == showing).id(row.id) }
                             }
                         }
                     }

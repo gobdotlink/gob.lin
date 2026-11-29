@@ -28,6 +28,8 @@ struct MeetingNotesSection: View {
     var onDone: (Int, Bool) -> Void = { _, _ in }
     var onRestore: (String) -> Void = { _ in }
     var onWrite: () -> Void = {}
+    /// The meeting's shared screens: figures under the sections the notes placed them in, and Shared Screens at the end.
+    var screens: MeetingScreensContext? = nil
 
     private var writing: Bool { model.writing.contains(meeting.id) }
 
@@ -57,7 +59,6 @@ struct MeetingNotesSection: View {
             }
             if let notes {
                 content(notes).opacity(writing ? 0.4 : 1).animation(.easeOut(duration: 0.16), value: writing)
-                byline(notes).padding(.top, 22)
             } else if writing {
                 MeetingPlaceholderLines()
             } else if failure == nil {
@@ -66,6 +67,8 @@ struct MeetingNotesSection: View {
             if notes == nil, let typed = typedNotes?.trimmingCharacters(in: .whitespacesAndNewlines), !typed.isEmpty {
                 yourNotes(typed).padding(.top, 22)
             }
+            if let screens, !screens.screens.isEmpty { SharedScreensSection(context: screens).padding(.top, 22) }
+            if let notes { byline(notes).padding(.top, 22) }
         }
         // Links are the voices that need a name: moss, like every interactive job.
         .tint(GoblinBrand.mossText)
@@ -160,6 +163,7 @@ struct MeetingNotesSection: View {
                 ForEach(Array(section.items.enumerated()), id: \.offset) { _, item in
                     line(at: item.at) { Text("•").foregroundStyle(.secondary) } text: { Text(linked(notes.resolve(item.text, names: shown))) }
                 }
+                if let ids = section.screens, let screens { ScreenFigures(ids: ids, context: screens) }
             }
             if !notes.marks.isEmpty {
                 heading("Your marks")
@@ -238,7 +242,7 @@ struct MeetingNotesSection: View {
 
     private func byline(_ notes: MeetingNotes) -> some View {
         HStack(spacing: 6) {
-            Text(MeetingNotesSection.byline(notes.written, model: model)).font(.meta).foregroundStyle(.secondary)
+            Text(MeetingNotesSection.byline(notes.written, model: model, screens: notes.screens?.count ?? 0)).font(.meta).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 8)
             if !earlier.isEmpty {
@@ -256,12 +260,14 @@ struct MeetingNotesSection: View {
         .overlay(alignment: .top) { Hairline() }
     }
 
-    /// "Written with GPT-6.2-Sol through Codex · Auto template · 21:50", and what was asked when there was an ask.
-    static func byline(_ written: MeetingNotes.Provenance, model: MeetingNotesModel) -> String {
+    /// "Written with GPT-6.2-Sol through Codex · Auto template · 21:50", what was asked when there was an ask, and
+    /// "from the transcript and 12 screens" when the notes saw shared screens.
+    static func byline(_ written: MeetingNotes.Provenance, model: MeetingNotesModel, screens: Int = 0) -> String {
         let name = written.model.flatMap { id in model.option(written.tool, id)?.title } ?? written.model
         let by = name.map { "Written with \($0) through \(written.tool.title)" } ?? "Written with \(written.tool.title)"
         var parts = [by, "\(written.template.name) template", written.createdAt.formatted(date: .omitted, time: .shortened)]
         if let ask = written.ask { parts.insert("asked: “\(ask)”", at: 2) }
+        if screens > 0 { parts.insert("from the transcript and \(screens == 1 ? "1 screen" : "\(screens) screens")", at: parts.count - 1) }
         return parts.joined(separator: " · ")
     }
 

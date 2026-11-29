@@ -31,6 +31,21 @@ extension MeetingsController {
         set { objectWillChange.send(); defaults.set(newValue, forKey: Self.setupFinishedKey) }
     }
 
+    /// Settings › Meeting Recording › Keep shared screens: off until turned on, since it needs Screen Recording.
+    static let keepScreensKey = "meetings.keepScreens"
+    /// Settings › Meeting Recording › Include my own shares: on unless turned off.
+    static let includeOwnSharesKey = "meetings.includeOwnShares"
+
+    var keepScreens: Bool {
+        get { defaults.bool(forKey: Self.keepScreensKey) }
+        set { objectWillChange.send(); defaults.set(newValue, forKey: Self.keepScreensKey) }
+    }
+
+    var includeOwnShares: Bool {
+        get { defaults.object(forKey: Self.includeOwnSharesKey) as? Bool ?? true }
+        set { objectWillChange.send(); defaults.set(newValue, forKey: Self.includeOwnSharesKey) }
+    }
+
     /// A row's policy: its first bundle's, since Settings always sets a row's bundles together.
     func policy(for row: CallAppRow) -> CallPolicy { policy(for: row.bundleIDs[0]) }
 
