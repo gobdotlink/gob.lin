@@ -192,6 +192,111 @@ import Testing
     #expect(collector.participants.me == "Sam Rivera")
 }
 
+@Test func teamsTilesNameEveryoneOnlyOnTeamsPages() {
+    let tiles = [
+        "8 AXWebArea: Weekly sync | Microsoft Teams",
+        "19 AXMenuItem: Robin Hale",
+        "24 AXStaticText: Robin Hale",
+        "19 AXMenuItem: Casey Moreau More options",
+        "24 AXStaticText: Casey Moreau",
+        // Teams' own menus: a label beside the same text isn't a person, nor is a menu item with no tile text.
+        "19 AXMenuItem: Gallery",
+        "24 AXStaticText: Gallery",
+        "17 AXMenuItem: Together mode",
+    ]
+    var collector = MeetingParticipants.Collector()
+    collector.add(tiles, site: .teams)
+    #expect(collector.participants.all == ["Robin Hale", "Casey Moreau"])
+
+    // The same lines on another site name nobody.
+    collector = MeetingParticipants.Collector()
+    collector.add(tiles)
+    #expect(collector.participants.all.isEmpty)
+
+    // A tile's halves can arrive in different passes: the window as it stands pairs them.
+    collector = MeetingParticipants.Collector()
+    collector.add(["24 AXStaticText: Robin Hale"], snapshot: ["24 AXStaticText: Robin Hale"], site: .teams)
+    collector.add(["19 AXMenuItem: Robin Hale"], snapshot: ["24 AXStaticText: Robin Hale", "19 AXMenuItem: Robin Hale"], site: .teams)
+    #expect(collector.participants.all == ["Robin Hale"])
+}
+
+@Test func teamsNamesComeFromProfilePicturesAndJoinLines() {
+    var collector = MeetingParticipants.Collector()
+    collector.add([
+        "23 AXImage: /defaultProfilePictureV2?displayName=Robin%20Hale&size=HR196x196",
+        "23 AXImage: /defaultProfilePictureV2?displayName=Dana%20O%27Neill&size=HR196x196",
+        "11 AXStaticText: 3 participants joined the call",
+        "11 AXStaticText: Casey Moreau joined the call",
+        "11 AXStaticText: Morgan Patel left the call",
+        "11 AXStaticText: You left the call",
+        "14 AXStaticText: ok I joined the call",
+        "14 AXStaticText: She left the call",
+        "23 AXImage: /defaultProfilePictureV2?displayName=Jamie%20Tr…",
+        "18 AXButton: Casey Moreau see you soon Mute these notifications",
+    ], site: .teams)
+    #expect(collector.participants.all == ["Robin Hale", "Dana O'Neill", "Casey Moreau", "Morgan Patel"])
+}
+
+@Test func aTeamsGuestsLobbyNameIsThemOverTheMacUserName() {
+    let lines = [
+        "11 AXHeading: Hi, Robin Hale. Someone will let you in shortly. | Hi, Robin Hale. Someone will let you in shortly.",
+        "11 AXTextField: Type your name | Robin Hale",
+    ]
+    var collector = MeetingParticipants.Collector()
+    collector.add(lines, site: .teams)
+    #expect(collector.participants.me == "Robin Hale")
+    #expect(collector.participants.all == ["Robin Hale"])
+
+    // The greeting beats a "(me)" the page might show, and once in the call their own tile isn't listed twice.
+    collector.add(["3 AXStaticText: Robin H (me)", "19 AXMenuItem: Robin Hale", "24 AXStaticText: Robin Hale",
+                   "19 AXMenuItem: Casey Moreau", "24 AXStaticText: Casey Moreau"], site: .teams)
+    #expect(collector.participants.me == "Robin Hale")
+    #expect(collector.participants.all == ["Robin Hale", "Casey Moreau"])
+    #expect(collector.participants.others == ["Casey Moreau"])
+}
+
+@Test func aTeamsLogIsReadWithTeamsRules() {
+    // An older log has no hosts: the page's own title line says it's Teams. A diff pairs with the window as it stood.
+    let older = MeetingParticipants.parse("""
+    {"t":1,"kind":"full","lines":["8 AXWebArea: Weekly sync | Microsoft Teams","24 AXStaticText: Robin Hale"]}
+    {"t":2,"kind":"diff","added":["19 AXMenuItem: Robin Hale"],"removed":[]}
+    """)
+    #expect(older.all == ["Robin Hale"])
+    // A newer log keeps the hosts it read; a pass with none isn't Teams.
+    let newer = MeetingParticipants.parse("""
+    {"t":1,"kind":"full","lines":["19 AXMenuItem: Robin Hale","24 AXStaticText: Robin Hale"],"hosts":["teams.cloud.microsoft"]}
+    {"t":2,"kind":"full","lines":["19 AXMenuItem: Casey Moreau","24 AXStaticText: Casey Moreau"],"hosts":[]}
+    """)
+    #expect(newer.all == ["Robin Hale"])
+    #expect(AccessibilityScope.site(host: "teams.microsoft.com") == .teams)
+    #expect(AccessibilityScope.site(host: "Teams.Live.com") == .teams)
+    #expect(AccessibilityScope.site(host: "teams.cloud.microsoft") == .teams)
+    #expect(AccessibilityScope.site(host: "meet.google.com") == nil)
+}
+
+@Test func teamsMicButtonGivesTheStateOnlyOnTeamsPages() throws {
+    #expect(AccessibilityProbe.muteState(["15 AXButton: Unmute mic | Unmute mic"], site: .teams) == true)
+    #expect(AccessibilityProbe.muteState(["15 AXButton: Mute mic | Mute mic"], site: .teams) == false)
+    #expect(AccessibilityProbe.muteState(["15 AXButton: Mute mic (⇧ ⌘ M)"], site: .teams) == false)
+    #expect(AccessibilityProbe.muteState(["15 AXButton: Unmute mic"]) == nil)
+    // The lobby's switch keeps its label whichever way it's set, and a notification's button isn't the mic.
+    #expect(AccessibilityProbe.muteState(["16 AXCheckBox/AXSwitch: Mute mic (⇧ ⌘ M) | Mute mic (⇧ ⌘ M)"], site: .teams) == nil)
+    #expect(AccessibilityProbe.muteState(["18 AXButton: Casey Moreau hi Mute these notifications"], site: .teams) == nil)
+    #expect(AccessibilityProbe.muteState(["7 AXStaticText: Unmute mic"], site: .teams) == nil)
+
+    // A log replayed into mute.jsonl knows it's Teams from its hosts.
+    let directory = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    try """
+    {"t":1005,"lines":["15 AXButton: Unmute mic"],"hosts":["teams.microsoft.com"]}
+    {"t":1009,"added":["15 AXButton: Mute mic"],"removed":["15 AXButton: Unmute mic"],"hosts":["teams.microsoft.com"]}
+
+    """.write(to: directory.appendingPathComponent(MeetingStorage.accessibilityFile), atomically: true, encoding: .utf8)
+    #expect(try AccessibilityProbe.rebuildMuteLog(directory: directory, sessionStart: Date(timeIntervalSince1970: 1_000)) == 2)
+    #expect(try String(contentsOf: directory.appendingPathComponent(MeetingStorage.muteFile), encoding: .utf8)
+        == "{\"t\":5.00,\"muted\":true}\n{\"t\":9.00,\"muted\":false}\n")
+}
+
 @Test func theRawCallWindowLogIsOnlyKeptWhenAskedFor() throws {
     let directory = try Fixtures.temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }

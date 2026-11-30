@@ -102,10 +102,32 @@ public enum AccessibilityScope: Sendable, Hashable {
         return hosts.contains(host) || host == "zoom.us" || host.hasSuffix(".zoom.us")
     }
 
+    /// The meeting site whose page a browser window shows, by host, when it has wording of its own.
+    public static func site(host: String?) -> MeetingSite? {
+        guard let host = host?.lowercased() else { return nil }
+        return ["teams.microsoft.com", "teams.live.com", "teams.cloud.microsoft"].contains(host) ? .teams : nil
+    }
+
     /// Electron apps (Slack) build their web content's Accessibility tree only when asked with `AXManualAccessibility`.
     public var needsManualAccessibility: Bool {
         if case .callWindows = self { return true }
         return false
+    }
+}
+
+/// A meeting site read in a browser whose names and mute button are worded its own way, so its rules apply only on its
+/// own pages (`AccessibilityScope.site(host:)`).
+public enum MeetingSite: String, Sendable, Hashable {
+    case teams
+
+    /// The site a raw accessibility log was read from, for a log written before rows kept the page's host: the page's
+    /// own line, `"<depth> AXWebArea: <tab title>"`, which Teams ends with "| Microsoft Teams". Only meeting pages are
+    /// ever walked, so no other page's title is in the log.
+    static func inLog<S: Sequence>(_ lines: S) -> MeetingSite? where S.Element == String {
+        lines.contains { line in
+            let (role, text) = AccessibilityProbe.parse(line)
+            return role == "AXWebArea" && text.components(separatedBy: " | ").contains("microsoft teams")
+        } ? .teams : nil
     }
 }
 

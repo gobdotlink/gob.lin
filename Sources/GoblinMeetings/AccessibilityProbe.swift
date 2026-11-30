@@ -120,17 +120,22 @@ public final class AccessibilityProbe: @unchecked Sendable {
     /// audio", the "You are muted now" banner, and the self tile "<my name>, Computer audio muted" (other people's
     /// tiles say the same about them, so the self name comes from "<name> (Host, me)" or the account
     /// button "Zoom, <name>, In a Zoom Meeting"). Meet: the "Turn on microphone" / "Turn off microphone" button.
+    /// Teams, on its own pages (`site`): the "Unmute mic" / "Mute mic" button, only as an AXButton, since the lobby's
+    /// "Mute mic" switch keeps its label whichever way it's set.
     /// Toolbar phrases count only on a control (`controlRoles`), and the banner only as a whole element's text.
     /// Order-free, since a snapshot replayed from diffs has no order.
-    public static func muteState<S: Sequence>(_ lines: S) -> Bool? where S.Element == String {
+    public static func muteState<S: Sequence>(_ lines: S, site: MeetingSite? = nil) -> Bool? where S.Element == String {
         let elements = lines.map(parse)
         let texts = elements.map(\.text)
         let controls = elements.filter { controlRoles.contains($0.role) }.map(\.text)
         let rules: [(String, Bool)] = [("unmute my audio", true), ("mute my audio", false),
                                        ("turn on microphone", true), ("turn off microphone", false)]
+        let buttons = site == .teams ? elements.filter { $0.role == "AXButton" }.map(\.text) : []
+        let teamsRules: [(String, Bool)] = [("unmute mic", true), ("mute mic", false)]
         // A participant's name can read like a control ("More options for Unmute my audio", or a tile's button named
         // "Unmute my audio"), so controls that disagree say nothing, and the signals below decide.
-        let said = Set(rules.filter { phrase, _ in controls.contains { isControl($0, phrase) } }.map(\.1))
+        let said = Set(rules.filter { phrase, _ in controls.contains { isControl($0, phrase) } }.map(\.1)
+            + teamsRules.filter { phrase, _ in buttons.contains { isControl($0, phrase) } }.map(\.1))
         if said.count == 1, let muted = said.first { return muted }
         // An element's text joins its title, description, value and identifier with " | ".
         let banner = texts.contains { text in
@@ -198,7 +203,10 @@ public final class AccessibilityProbe: @unchecked Sendable {
             if let lines = row["lines"] as? [String] { current = Set(lines) }
             current.subtract((row["removed"] as? [String]) ?? [])
             current.formUnion((row["added"] as? [String]) ?? [])
-            if let muted = muteState(current) {
+            // The pass's meeting pages, or for a log from before rows kept them, the page's own title line.
+            let site = (row["hosts"] as? [String]).map { $0.lazy.compactMap(AccessibilityScope.site(host:)).first }
+                ?? MeetingSite.inLog(current)
+            if let muted = muteState(current, site: site) {
                 lostAt = nil
                 if muted != state {
                     state = muted
@@ -284,7 +292,7 @@ public final class AccessibilityProbe: @unchecked Sendable {
         var logging: URL?
         while lock.withLock({ running }) {
             let started = Date()
-            var read: [(title: String, lines: [String], phrases: ShareSignals.Phrases?)] = []
+            var read: [(title: String, lines: [String], phrases: ShareSignals.Phrases?, host: String?)] = []
             // Windows whose walk ran out of budget or time, for the raw log: a share's words may lie past where it stopped.
             var cut: [String] = []
             // In a browser, every window's own interface, for its sharing bar.
@@ -308,15 +316,21 @@ public final class AccessibilityProbe: @unchecked Sendable {
                     pageHost = nil
                     walk(window, depth: 0, inWeb: scope.readsWholeWindow, into: &windowLines, budget: &budget, visited: &visited)
                     if budget == 0 { cut.append(callWindow.shape) }
-                    read.append((callWindow.title, windowLines, ShareSignals.phrases(for: scope, pageHost: pageHost)))
+                    read.append((callWindow.title, windowLines, ShareSignals.phrases(for: scope, pageHost: pageHost), pageHost))
                 }
             }
             let lines = read.flatMap(\.lines)
             let duration = Date().timeIntervalSince(started)
-            if readsCallState { updateMute(Self.muteState(lines), at: started) }
+            // The meeting pages read this pass, whose own wording applies to their windows (Teams' names and mute).
+            let hosts = read.compactMap(\.host)
+            let site = hosts.lazy.compactMap(AccessibilityScope.site(host:)).first
+            if readsCallState { updateMute(Self.muteState(lines, site: site), at: started) }
             let current = Set(lines)
             let added = lines.filter { !previous.contains($0) }
-            collector.add(added)
+            for window in read {
+                collector.add(window.lines.filter { !previous.contains($0) }, snapshot: window.lines,
+                              site: AccessibilityScope.site(host: window.host))
+            }
             // Read whatever `readsCallState` says: a wrong share costs a few kept frames, never the person's own lines.
             let reading = ShareSignals.share(in: read.compactMap { window in window.phrases.map { (window.title, window.lines, $0) } },
                                              me: collector.participants.me)
@@ -332,10 +346,11 @@ public final class AccessibilityProbe: @unchecked Sendable {
                 let now = Date()
                 if now.timeIntervalSince(lastFull) >= 60 {
                     lastFull = now
-                    append(["t": now.timeIntervalSince1970, "kind": "full", "ms": Int(duration * 1_000), "lines": lines, "cut": cut])
+                    append(["t": now.timeIntervalSince1970, "kind": "full", "ms": Int(duration * 1_000), "lines": lines, "cut": cut,
+                            "hosts": hosts])
                 } else if current != previous {
                     append(["t": now.timeIntervalSince1970, "kind": "diff", "ms": Int(duration * 1_000),
-                            "added": added, "removed": previous.subtracting(current).sorted(), "cut": cut])
+                            "added": added, "removed": previous.subtracting(current).sorted(), "cut": cut, "hosts": hosts])
                 }
                 if shareNow != shareBefore {
                     append(["t": now.timeIntervalSince1970, "share": ["active": shareNow.active, "sharer": shareNow.sharer ?? "",
