@@ -16,7 +16,7 @@ public enum UpdateBlocker: String, Sendable {
         switch self {
         case .quitting: "gob.lin is quitting. Open it again to install the update."
         case .dictating: "Finish this dictation, then install the update."
-        case .unsavedHistory: "Some dictations haven’t been saved. Retry or copy them in History, then install the update."
+        case .unsavedHistory: "Some dictations haven’t been saved. Retry saving them in History, then install the update."
         case .notInstalled: "I can’t update myself from this folder. Move gob.lin to Applications, open it from there, and try again."
         }
     }

@@ -399,24 +399,12 @@ final class TextInsertionService: ObservableObject {
         }
     }
 
-    /// Before relaunching into an update. While the clipboard still holds the transcript, what was copied before goes back
-    /// (the transcript stays in History). Once something newer was copied, the recovery copy goes, as quitting does.
-    /// False only when the clipboard couldn't be put back, so the update waits and nothing is lost.
-    func settleRecoveryBeforeRelaunch() -> Bool {
-        guard !busy, let recovery else { return !busy }
-        if unverifiedChangeCount == pasteboard.changeCount {
-            guard recovery.restore(to: pasteboard) else {
-                unverifiedChangeCount = pasteboard.changeCount
-                setStatus("Clipboard restore failed; recovery remains available", outcome: .failure(.insertionClipboardBusy))
-                return false
-            }
-            setStatus("Previous clipboard restored before updating", outcome: .success)
-        }
-        self.recovery = nil
+    /// Once the update installer is running, as Quit Anyway does: the clipboard is left alone, so a transcript still on
+    /// it survives the relaunch (`shutdown` keeps it), and the recovery copy of what was copied before is let go.
+    /// Ownership stays recorded so `shutdown` can still keep the transcript.
+    func releaseRecoveryForRelaunch() {
+        recovery = nil
         hasRecoveryClipboard = false
-        unverifiedChangeCount = nil
-        providers.removeAll()
-        return true
     }
 
     func shutdown() {

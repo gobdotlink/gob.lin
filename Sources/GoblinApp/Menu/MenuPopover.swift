@@ -149,8 +149,8 @@ private struct PopoverNotices: View {
     var body: some View {
         ForEach(diagnostics.warnings, id: \.area) { problem($0) }
         if AppModel.runsFromDiskImage {
-            moduleRow(symbol: "externaldrive", attention: true, title: "I'm running from the disk image",
-                      detail: "Quit, drag gob.lin to Applications, and open it from there. I can't update until then.") { EmptyView() }
+            moduleRow(symbol: "externaldrive", attention: true, title: "Move me to Applications",
+                      detail: "I can't update from where I'm running. Quit, move gob.lin to Applications, and open it from there.") { EmptyView() }
             .moduleBackground(attention: true)
         }
         if insertion.hasRecoveryClipboard {
@@ -167,7 +167,7 @@ private struct PopoverNotices: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("gob.lin \(version) is ready").font(.row.weight(.semibold))
                     // Say what's in the way, rather than only greying out Restart.
-                    Text(blocker?.message ?? installFailure ?? "Restarting takes a second.").font(.meta).foregroundStyle(.secondary)
+                    Text(restartDetail(blocker)).font(.meta).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 6)
@@ -178,8 +178,12 @@ private struct PopoverNotices: View {
         }
     }
 
-    private var installFailure: String? {
-        if case .failed(let message) = updates.phase { message } else { nil }
+    private func restartDetail(_ blocker: UpdateBlocker?) -> String {
+        if let blocker { return blocker.message }
+        if let failure = updates.installFailure { return failure }
+        // Restarting lets the recovery copy go, as Quit Anyway does; say so while Restore is still a click away.
+        if insertion.hasRecoveryClipboard { return "Restarting lets go of what you'd copied before. Restore it first to keep it." }
+        return "Restarting takes a second."
     }
 
     private func problem(_ failure: DiagnosticFailure) -> some View {

@@ -4,7 +4,7 @@ import GoblinCore
 
 enum UpdateFailure: Error, LocalizedError {
     case authentication, noReleases, http(Int), invalidRelease, invalidArchive, signature, incompatible
-    case notPackaged, notInstalled, busy(UpdateBlocker), clipboard, command, checksum
+    case notPackaged, notInstalled, busy(UpdateBlocker), command, checksum
 
     var errorDescription: String? {
         switch self {
@@ -18,7 +18,6 @@ enum UpdateFailure: Error, LocalizedError {
         case .notPackaged: "Run a certificate-signed copy of gob.lin to install updates."
         case .notInstalled: UpdateBlocker.notInstalled.message
         case .busy(let blocker): blocker.message
-        case .clipboard: "I couldn’t put back what you’d copied before your last dictation. Restore it from the menu, then try again."
         case .command: "The update could not be prepared. The installed app has not changed."
         case .checksum: "The update download failed its integrity check. Try again."
         }
@@ -72,10 +71,12 @@ final class UpdateChecker: ObservableObject {
     private static let tokenKey = "updateGitHubToken"
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var ghAuthenticated = false
+    /// Why the last install attempt failed, other than a blocker (which the menu reads live). A failed check isn't one.
+    @Published private(set) var installFailure: String?
     /// What stops a relaunch right now. Unset, nothing has said one is safe.
     var blocker: () -> UpdateBlocker? = { .dictating }
-    /// Called just before handing off to the installer, to settle anything a relaunch would strand. False stops the update.
-    var prepareRelaunch: () -> Bool = { true }
+    /// Called once the installer is running, just before quitting, to let go of anything that would otherwise ask to stay.
+    var beforeRelaunch: () -> Void = {}
     /// Each check or install that fails, as its step and `UpdateFailure.kind(of:)`.
     var onFailure: (_ step: String, _ kind: String) -> Void = { _, _ in }
     private var timer: Timer?
@@ -129,6 +130,7 @@ final class UpdateChecker: ObservableObject {
                 guard let version = latest.version, latest.archive != nil,
                       let current = ReleaseVersion(currentVersion) else { throw UpdateFailure.invalidRelease }
                 release = version > current ? latest : nil
+                installFailure = nil
                 phase = release == nil ? .upToDate : .available(version.description)
             } catch is CancellationError { phase = .idle }
             catch { fail(error, step: "check") }
@@ -137,6 +139,7 @@ final class UpdateChecker: ObservableObject {
 
     func install() {
         guard !isBusy, let release, let asset = release.archive, let version = release.version else { return }
+        installFailure = nil
         if let blocker = blocker() { fail(UpdateFailure.busy(blocker), step: "install"); return }
         phase = .downloading
         task = Task { [weak self] in
@@ -164,9 +167,9 @@ final class UpdateChecker: ObservableObject {
                 }.value
                 try Task.checkCancellation()
                 if let blocker = blocker() { throw UpdateFailure.busy(blocker) }
-                guard prepareRelaunch() else { throw UpdateFailure.clipboard }
                 try UpdateInstaller.launchHelper(in: directory, replacing: bundle)
                 handedOff = true
+                beforeRelaunch()
                 phase = .installing
                 Self.requestTermination()
             } catch is CancellationError { phase = .idle }
@@ -175,7 +178,13 @@ final class UpdateChecker: ObservableObject {
     }
 
     private func fail(_ error: Error, step: String) {
+        // Quitting cancels a check or download; that isn't a failure to show or log.
+        if Task.isCancelled || (error as? URLError)?.code == .cancelled { phase = .idle; return }
         phase = .failed(message(error))
+        // A blocker comes and goes; the menu reads it live instead.
+        if step == "install" {
+            if case .busy = error as? UpdateFailure {} else { installFailure = message(error) }
+        }
         onFailure(step, UpdateFailure.kind(of: error))
     }
 

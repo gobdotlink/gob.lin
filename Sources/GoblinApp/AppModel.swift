@@ -248,8 +248,11 @@ final class AppModel: ObservableObject {
         }
         refreshConfiguration()
         refreshDiagnostics()
-        updates.blocker = { [weak self] in self?.updateBlocker ?? .quitting }
-        updates.prepareRelaunch = { [weak self] in self?.insertion.settleRecoveryBeforeRelaunch() ?? false }
+        updates.blocker = { [weak self] in
+            guard let self else { return .quitting }
+            return self.updateBlocker
+        }
+        updates.beforeRelaunch = { [weak self] in self?.insertion.releaseRecoveryForRelaunch() }
         updates.onFailure = { [weak self] step, kind in
             var details = DevelopmentDetails()
             details.updateStep = step
@@ -1013,7 +1016,8 @@ final class AppModel: ObservableObject {
         overlay.hide(after: 4, session: session)
     }
 
-    /// A held recovery clipboard doesn't block an update: installing settles it first (see `settleRecoveryBeforeRelaunch`).
+    /// A held recovery clipboard doesn't block an update: once the installer is running it's let go, as Quit Anyway does
+    /// (see `releaseRecoveryForRelaunch`).
     var updateBlocker: UpdateBlocker? {
         UpdateBlocker.first(quitting: shuttingDown,
                             dictating: !dictationSessions.isEmpty || activeCapture != nil || insertionTask != nil || insertion.busy,

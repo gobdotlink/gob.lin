@@ -43,7 +43,8 @@ struct UpdateChecks {
                 "Translocated copy not recognised")
         // The log names what stopped an update, never anything secret.
         require(UpdateFailure.busy(.unsavedHistory).kind == "busy.unsavedHistory", "Busy failure doesn't name its blocker")
-        require(UpdateFailure.busy(.dictating).localizedDescription == UpdateBlocker.dictating.message, "Busy message lists more than its blocker")
+        require(UpdateFailure.busy(.dictating).localizedDescription == "Finish this dictation, then install the update.",
+                "Busy message lists more than its blocker")
         require(UpdateFailure.http(502).kind == "http.502" && UpdateFailure.notInstalled.kind == "notInstalled", "Failure kinds changed")
         require(UpdateFailure.kind(of: URLError(.notConnectedToInternet)) == "network.-1009", "Network failure kind changed")
 
