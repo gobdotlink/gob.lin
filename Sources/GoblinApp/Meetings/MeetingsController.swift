@@ -276,6 +276,8 @@ final class MeetingsController: ObservableObject {
     private var shareLog: ShareLog?
     /// events.log has said this call's screens aren't kept for want of Screen Recording.
     private var screenPermissionNoted = false
+    /// A share the call shows that nothing is captured of, said once in events.log.
+    private var unkeptShare = UnkeptShare()
     private var timer: Timer?
     private var starting = false {
         didSet {
@@ -911,6 +913,7 @@ final class MeetingsController: ObservableObject {
         shareLog?.stop()
         shareLog = nil
         screenPermissionNoted = false
+        unkeptShare = UnkeptShare()
         if case .recording(var recording) = phase, recording.watching != nil {
             recording.watching = nil
             phase = .recording(recording)
@@ -1477,6 +1480,10 @@ final class MeetingsController: ObservableObject {
             let sharer = Self.sharer(share, surface: surface)
             let target = keepScreens ? share.watchTarget(callPID: pid, includeOwn: includeOwnShares, surface: surface) : nil
             screenRecorder.watch(target, sharer: sharer)
+            if unkeptShare.update(seen: keepScreens && share.isSeen(surface: surface), capturing: screenRecorder.isCapturing,
+                                  at: Date()) {
+                session.note(share.unkeptNote(includeOwn: includeOwnShares, surface: surface, target: target))
+            }
             // The footer names a screen only while its stream runs: not while someone else's share is out of sight, while
             // the stream can't start, or after it was stopped from the menu bar.
             recording.watching = target != nil && screenRecorder.isCapturing ? sharer ?? "" : nil

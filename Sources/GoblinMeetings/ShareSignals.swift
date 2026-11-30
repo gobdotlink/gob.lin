@@ -40,6 +40,16 @@ enum ShareSignals {
         ownControls: ["stop sharing"],
         others: ["(?<name>.+) is sharing their screen", "(?<name>.+) is sharing"])
 
+    /// Teams in a browser, as seen in a real call: during your own share the toolbar's "Share" button reads "Stop
+    /// sharing". Its "Shared content view" landmark is there whether or not anyone shares, so it says nothing. A tab
+    /// you share is also found by the browser's own bar (`sharedTab`), which makes the same share yours, not a second one.
+    /// TODO: someone else's share (`others`, `otherControls`) once a raw log shows how Teams words it; until then it
+    /// isn't detected in Teams.
+    static let teams = Phrases(ownControls: ["stop sharing"])
+
+    /// The pages Teams meets on in a browser.
+    static let teamsHosts: Set<String> = ["teams.microsoft.com", "teams.live.com", "teams.cloud.microsoft"]
+
     /// The table for what the probe reads: the native app's (Zoom reads the whole app, Slack its huddle windows), or in
     /// a browser the meeting page's, by its host. Nil when there's no table for it.
     static func phrases(for scope: AccessibilityScope, pageHost: String?) -> Phrases? {
@@ -51,6 +61,7 @@ enum ShareSignals {
             guard let host = pageHost?.lowercased() else { return nil }
             if host == "meet.google.com" { return meet }
             if host == "app.slack.com" { return slack }
+            if teamsHosts.contains(host) { return teams }
             return host == "zoom.us" || host.hasSuffix(".zoom.us") ? zoom : nil
         }
     }

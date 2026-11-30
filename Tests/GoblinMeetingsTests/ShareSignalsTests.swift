@@ -55,7 +55,7 @@ private func share(_ lines: [String], _ phrases: ShareSignals.Phrases = ShareSig
     #expect(ShareSignals.phrases(for: .meetingPages, pageHost: "meet.google.com")?.own == ShareSignals.meet.own)
     #expect(ShareSignals.phrases(for: .meetingPages, pageHost: "acme.zoom.us")?.own == ShareSignals.zoom.own)
     #expect(ShareSignals.phrases(for: .meetingPages, pageHost: "app.slack.com")?.own == ShareSignals.slack.own)
-    #expect(ShareSignals.phrases(for: .meetingPages, pageHost: "teams.microsoft.com") == nil)
+    #expect(ShareSignals.phrases(for: .meetingPages, pageHost: "example.com") == nil)
     #expect(ShareSignals.phrases(for: .meetingPages, pageHost: nil) == nil)
     #expect(ShareSignals.phrases(for: .wholeApp, pageHost: nil)?.own == ShareSignals.zoom.own)
     #expect(ShareSignals.phrases(for: .callWindows(.slackHuddle), pageHost: nil)?.own == ShareSignals.slack.own)
@@ -255,4 +255,112 @@ private let sharedElsewhere = ["1 AXStaticText: Sharing Quarterly Plan | Example
     let meet = CallShare(active: true, sharer: "You", isSelf: true, windowTitle: "Meet - abc-defg-hij")
     tracker.update(meet, at: start + 11)
     #expect(tracker.share == meet)
+}
+
+// Teams in a browser, in a real call's shape: the toolbar's "Share" reads "Stop sharing" while you share.
+@Test func teamsPagesSayYourOwnShare() {
+    for host in ["teams.microsoft.com", "Teams.Live.com", "teams.cloud.microsoft"] {
+        #expect(ShareSignals.phrases(for: .meetingPages, pageHost: host)?.ownControls == ShareSignals.teams.ownControls)
+    }
+    let title = "Weekly sync | Microsoft Teams"
+    let yours = CallShare(active: true, sharer: "You", isSelf: true, windowTitle: title)
+    #expect(share(["14 AXButton: Stop sharing | Stop sharing", "12 AXGroup/AXLandmarkMain: Shared content view"],
+                  ShareSignals.teams, title: title) == yours)
+    // The landmark is there whether or not anyone shares, and the plain "Share" button says nothing.
+    #expect(share(["14 AXButton: Share | Share", "12 AXGroup/AXLandmarkMain: Shared content view | Shared content view"],
+                  ShareSignals.teams, title: title) == .none)
+    // Words only a control may say, and someone else's share, whose wording isn't known yet, say nothing.
+    #expect(share(["20 AXStaticText: Stop sharing"], ShareSignals.teams, title: title) == .none)
+    #expect(share(["20 AXStaticText: Alex Kim is sharing"], ShareSignals.teams, title: title) == .none)
+}
+
+@Test func teamsOwnTabShareIsOneShareFromTheBarAndThePage() {
+    let start = Date(timeIntervalSince1970: 1_000)
+    let title = "Weekly sync | Microsoft Teams"
+    var tracker = ShareSignals.Tracker()
+    // On the Teams tab the page says "Stop sharing" and the browser's bar names the shared tab elsewhere.
+    let page = ShareSignals.share(in: [(title, ["14 AXButton: Stop sharing"], ShareSignals.teams)], me: nil)
+    let tab = CallShare.SharedTab(windowTitle: title, visible: false, title: "Roadmap")
+    tracker.update(page, tab: tab, at: start)
+    #expect(tracker.share == CallShare(active: true, sharer: "You", isSelf: true, windowTitle: title, sharedTab: tab))
+    // Your own share is watched as the tab, never as someone else's share in the call window as well.
+    #expect(tracker.share.watchTarget(callPID: 7, includeOwn: true, surface: nil) == nil)
+    #expect(tracker.share.watchTarget(callPID: 7, includeOwn: false, surface: nil) == nil)
+    var shown = tab
+    shown.visible = true
+    tracker.update(nil, tab: shown, at: start + 1)
+    #expect(tracker.share.watchTarget(callPID: 7, includeOwn: true, surface: nil) == .sharedTab(pid: 7, title: title))
+}
+
+// The bar walk over a made-up tree, in the shape a browser window gives.
+private final class Element {
+    let role: String, subrole: String, text: String
+    var children: [Element]
+    init(_ role: String, _ subrole: String = "", _ text: String = "", _ children: [Element] = []) {
+        (self.role, self.subrole, self.text, self.children) = (role, subrole, text, children)
+    }
+}
+
+/// A chain of plain groups `levels` deep, ending in `leaf`.
+private func nested(_ levels: Int, _ leaf: [Element]) -> [Element] {
+    levels == 0 ? leaf : [Element("AXGroup", "", "", nested(levels - 1, leaf))]
+}
+
+private func bar(_ window: Element, depth: Int = AccessibilityProbe.barDepth, budget: Int = AccessibilityProbe.barBudget,
+                 stopAt: String? = nil) -> [String] {
+    AccessibilityProbe.readBar(window, depth: depth, budget: budget) { element in
+        if element.text == stopAt { return .stop }
+        return .element(role: element.role, subrole: element.subrole, text: element.text, children: element.children)
+    }
+}
+
+/// Helium's window as a real call logged it: the infobar holding the sharing bar sits at depth 5, the bar and its
+/// button at depth 8, beside the page; the vertical tab strip's tabs, each with a close button, at depth 11.
+private func heliumWindow(tabs: Int = 60) -> Element {
+    let infobar = Element("AXGroup", "AXApplicationGroup", "Infobar Container | Infobar Container", [
+        Element("AXGroup", "AXApplicationAlertDialog", "Infobar", [
+            Element("AXGroup", "", "", [
+                Element("AXGroup", "AXApplicationGroup", "Sharing this tab to teams.microsoft.com | Sharing this tab to teams.microsoft.com",
+                        [Element("AXButton", "", "")]),
+                Element("AXButton", "", "Stop sharing | Stop sharing"),
+            ]),
+        ]),
+    ])
+    let page = Element("AXWebArea", "", "Roadmap", [Element("AXButton", "", "Stop sharing")])
+    let toolbar = nested(2, [Element("AXGroup", "", "", [Element("AXButton", "", "Back"), page])])
+    let tabStrip = nested(5, [Element("AXGroup", "", "", (0..<tabs).map { index in
+        Element("AXRadioButton", "AXTabButton", "Tab \(index)", [Element("AXButton", "", "Close")])
+    })])
+    return Element("AXWindow", "AXStandardWindow", "Roadmap - Helium", [
+        Element("AXGroup", "", "Roadmap - Helium", nested(3, [infobar] + toolbar + tabStrip)),
+    ])
+}
+
+@Test func heliumsSharingBarAtDepthEightIsRead() {
+    let lines = bar(heliumWindow())
+    #expect(lines.contains("8 AXGroup/AXApplicationGroup: Sharing this tab to teams.microsoft.com | Sharing this tab to teams.microsoft.com"))
+    #expect(lines.contains("8 AXButton: Stop sharing | Stop sharing"))
+    #expect(ShareSignals.sharedTab(in: [("Roadmap - Helium", lines)])
+            == CallShare.SharedTab(windowTitle: "Roadmap - Helium", visible: true))
+    // The page is never entered, and the tabs, past the depth read, stay out.
+    #expect(!lines.contains { $0.hasPrefix("9 ") && $0.contains("Stop sharing") })
+    #expect(!lines.contains { $0.contains("Tab ") })
+    // The old depth (0–7) missed it, as in the call that kept no screens.
+    #expect(ShareSignals.sharedTab(in: [("Roadmap - Helium", bar(heliumWindow(), depth: 8))]) == nil)
+}
+
+@Test func aLongTabStripAboveTheBarDoesntUseUpTheBudget() {
+    // Tabs shallower than the bar, as a horizontal tab strip may be: each costs one element, its close button none.
+    let tabs = (0..<300).map { Element("AXRadioButton", "AXTabButton", "Tab \($0)", [Element("AXButton", "", "Close")]) }
+    let window = Element("AXWindow", "AXStandardWindow", "Docs", [Element("AXGroup", "", "", tabs)] + heliumWindow().children)
+    let lines = bar(window)
+    #expect(lines.contains("2 AXRadioButton/AXTabButton: Tab 299"))
+    #expect(!lines.contains { $0.contains("Close") })
+    #expect(ShareSignals.sharedTab(in: [("Docs", lines)])?.visible == true)
+}
+
+@Test func theBarWalkStopsWhenTheAppStopsAnswering() {
+    #expect(bar(heliumWindow(), stopAt: "Infobar") == ["0 AXWindow/AXStandardWindow: Roadmap - Helium", "1 AXGroup: Roadmap - Helium",
+                                                       "5 AXGroup/AXApplicationGroup: Infobar Container | Infobar Container"])
+    #expect(bar(heliumWindow(), budget: 3) == ["0 AXWindow/AXStandardWindow: Roadmap - Helium", "1 AXGroup: Roadmap - Helium"])
 }

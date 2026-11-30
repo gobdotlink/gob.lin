@@ -449,32 +449,62 @@ public final class AccessibilityProbe: @unchecked Sendable {
         } catch {}
     }
 
-    /// How far into a browser window its sharing bar is looked for: the bar sits near the top (Dia's at depth 1).
-    static let barDepth = 8
+    /// How far into a browser window its sharing bar is looked for, in levels from the window (0): Dia's bar sits at
+    /// depth 1, Helium's (Chromium's infobar, under its vertical tab strip's layout) at depth 8. Depths 0–10 are read,
+    /// leaving two levels for a Chromium browser that nests its bar deeper; Helium's tabs, at depth 11, stay unread.
+    static let barDepth = 11
+    /// Elements read per window per pass. The walk is breadth first, so the bar at depth d is read once every element
+    /// at depths 0…d fits, whatever lies deeper; a tab's own children are skipped (`readBar`), so a long tab strip
+    /// above the bar costs one element per tab.
     static let barBudget = 400
+
+    /// One element as the sharing bar's walk reads it: its role, subrole, text ("<title> | <description> | …") and
+    /// children, or why it couldn't be read.
+    enum BarElement<Node> {
+        case element(role: String, subrole: String, text: String, children: [Node])
+        /// Couldn't be read: left out, with everything under it.
+        case unreadable
+        /// The app stopped answering: the walk ends with what it has.
+        case stop
+    }
 
     /// A browser window's own interface, shallowest first (breadth first, so a long tab strip can't use up the budget
     /// before the bar's level), never inside a web page. Kept in memory for the sharing bar only.
     private static func readBar(_ window: AXUIElement) -> [String] {
+        readBar(window) { element in
+            AXUIElementSetMessagingTimeout(element, messagingTimeout)
+            var values: CFArray?
+            let status = AXUIElementCopyMultipleAttributeValues(element, attributes as CFArray, [], &values)
+            if status == .cannotComplete { return .stop }
+            guard status == .success, let array = values as? [Any] else { return .unreadable }
+            func string(_ index: Int) -> String { index < array.count ? (array[index] as? String) ?? "" : "" }
+            let text = [string(2), string(3), string(4), string(5)].filter { !$0.isEmpty }.joined(separator: " | ")
+            return .element(role: string(0), subrole: string(1), text: text,
+                            children: array.count > 6 ? (array[6] as? [AXUIElement]) ?? [] : [])
+        }
+    }
+
+    /// The level-by-level walk behind `readBar`, over any tree `read` can open, as the probe's lines. A web page is
+    /// neither logged nor entered, and a tab is logged but not entered: its close button and icons never hold the bar.
+    static func readBar<Node>(_ window: Node, depth maxDepth: Int = barDepth, budget: Int = barBudget,
+                              read: (Node) -> BarElement<Node>) -> [String] {
         var lines: [String] = []
         var level = [window]
-        var budget = barBudget
-        for depth in 0..<barDepth {
-            var next: [AXUIElement] = []
-            for element in level {
+        var budget = budget
+        for depth in 0..<maxDepth {
+            var next: [Node] = []
+            for node in level {
                 guard budget > 0 else { return lines }
                 budget -= 1
-                AXUIElementSetMessagingTimeout(element, messagingTimeout)
-                var values: CFArray?
-                let status = AXUIElementCopyMultipleAttributeValues(element, attributes as CFArray, [], &values)
-                if status == .cannotComplete { return lines }
-                guard status == .success, let array = values as? [Any] else { continue }
-                func string(_ index: Int) -> String { index < array.count ? (array[index] as? String) ?? "" : "" }
-                let role = string(0), subrole = string(1)
+                let role: String, subrole: String, text: String, children: [Node]
+                switch read(node) {
+                case let .element(r, s, t, c): (role, subrole, text, children) = (r, s, t, c)
+                case .unreadable: continue
+                case .stop: return lines
+                }
                 if role == "AXWebArea" { continue }
-                let text = [string(2), string(3), string(4), string(5)].filter { !$0.isEmpty }.joined(separator: " | ")
                 if !text.isEmpty { lines.append("\(depth) \(role)\(subrole.isEmpty ? "" : "/" + subrole): \(text)") }
-                if array.count > 6, let children = array[6] as? [AXUIElement] { next += children }
+                if subrole != "AXTabButton" { next += children }
             }
             level = next
         }
