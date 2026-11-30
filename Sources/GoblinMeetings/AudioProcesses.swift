@@ -209,7 +209,7 @@ public struct AudioClientApp: Sendable, Hashable, Identifiable {
         return bundleID
     }
 
-    private static func parentPID(_ pid: pid_t) -> pid_t? {
+    static func parentPID(_ pid: pid_t) -> pid_t? {
         var info = proc_bsdshortinfo()
         let size = Int32(MemoryLayout.size(ofValue: info))
         guard proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &info, size) == size else { return nil }
