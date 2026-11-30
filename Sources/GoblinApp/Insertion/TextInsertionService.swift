@@ -399,6 +399,16 @@ final class TextInsertionService: ObservableObject {
         }
     }
 
+    /// Once the update installer is running, as Quit Anyway does: the clipboard is left alone, so a transcript still on
+    /// it survives the relaunch (`shutdown` keeps it), and the recovery copy of what was copied before is let go.
+    /// Ownership stays recorded so `shutdown` can still keep the transcript.
+    func releaseRecoveryForRelaunch() {
+        // Settle the transcript now, as `shutdown` would, in case shutdown runs out of time before it gets there.
+        if unverifiedChangeCount == pasteboard.changeCount { _ = pasteboard.string(forType: .string) }
+        recovery = nil
+        hasRecoveryClipboard = false
+    }
+
     func shutdown() {
         if unverifiedChangeCount == pasteboard.changeCount {
             // Materialize promised text before the provider process exits; this never restores recovery.

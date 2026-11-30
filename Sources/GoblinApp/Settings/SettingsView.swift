@@ -106,7 +106,7 @@ struct SettingsView: View {
                 model.settingsSelection = .meetings
             })
         case .diagnostics: DiagnosticsView(model: model.diagnostics)
-        case .about: AboutSettingsView(updates: model.updates, history: model.history, speechModels: model.speechModels, eyes: eyes)
+        case .about: AboutSettingsView(updates: model.updates, history: model.history, speechModels: model.speechModels, insertion: model.insertion, eyes: eyes)
         }
     }
 }
@@ -405,6 +405,7 @@ private struct AboutSettingsView: View {
     @ObservedObject var updates: UpdateChecker
     @ObservedObject var history: HistoryModel
     @ObservedObject var speechModels: SpeechModelService
+    let insertion: TextInsertionService
     let eyes: GoblinEyes
     @State private var totalWords: Int?
     @State private var modelSize: String?
@@ -467,7 +468,7 @@ private struct AboutSettingsView: View {
         }
         .containerValue(\.plateless, true)
         // Only when there's something to do: an update to install, a failure, or a token to save.
-        UpdateSettingsView(updates: updates)
+        UpdateSettingsView(updates: updates, insertion: insertion)
     }
 
     private var versionLine: String {

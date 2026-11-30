@@ -148,6 +148,11 @@ private struct PopoverNotices: View {
 
     var body: some View {
         ForEach(diagnostics.warnings, id: \.area) { problem($0) }
+        if AppModel.runsFromDiskImage {
+            moduleRow(symbol: "externaldrive", attention: true, title: "Move me to Applications",
+                      detail: "I can't update from where I'm running. Quit, move gob.lin to Applications, and open it from there.") { EmptyView() }
+            .moduleBackground(attention: true)
+        }
         if insertion.hasRecoveryClipboard {
             moduleRow(symbol: "doc.on.clipboard", attention: true, title: "Your last dictation is on the clipboard",
                       detail: "What you'd copied before is kept.") {
@@ -156,18 +161,30 @@ private struct PopoverNotices: View {
             .moduleBackground(attention: true)
         }
         if let version = updates.availableVersion {
+            let blocker = model.updateBlocker
             HStack(spacing: 10) {
                 circle("arrow.down.circle", on: false)
                 VStack(alignment: .leading, spacing: 1) {
                     Text("gob.lin \(version) is ready").font(.row.weight(.semibold))
-                    Text("Restarting takes a second.").font(.meta).foregroundStyle(.secondary)
+                    // Say what's in the way, rather than only greying out Restart.
+                    Text(restartDetail(blocker)).font(.meta).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 6)
                 Button("Restart") { updates.install() }
-                    .prominent().buttonBorderShape(.capsule).disabled(updates.isBusy || !model.canInstallUpdate)
+                    .prominent().buttonBorderShape(.capsule).disabled(updates.isBusy || blocker != nil)
             }
             .moduleBackground()
         }
+    }
+
+    private func restartDetail(_ blocker: UpdateBlocker?) -> String {
+        if let blocker { return blocker.message }
+        // Restarting lets the recovery copy go, as Quit Anyway does; say so while Restore is still a click away,
+        // under the last install failure when there is one.
+        let recovery = insertion.hasRecoveryClipboard ? "Restarting lets go of what you'd copied before. Restore it first to keep it." : nil
+        let lines = [updates.installFailure, recovery].compactMap { $0 }
+        return lines.isEmpty ? "Restarting takes a second." : lines.joined(separator: " ")
     }
 
     private func problem(_ failure: DiagnosticFailure) -> some View {

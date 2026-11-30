@@ -4,9 +4,16 @@ import GoblinCore
 import Security
 
 enum UpdateInstaller {
+    /// Running straight from a disk image, or from the read-only copy macOS makes of a downloaded app it moved
+    /// nowhere: gob.lin can't replace itself there, and a disk image's copy disappears when it's ejected.
+    static func runsFromDiskImage(_ bundle: URL = Bundle.main.bundleURL) -> Bool {
+        bundle.pathComponents.contains("AppTranslocation")
+            || (try? bundle.resourceValues(forKeys: [.volumeIsReadOnlyKey]).volumeIsReadOnly) == true
+    }
+
     static func stagingDirectory(for bundle: URL) throws -> URL {
         let manager = FileManager.default
-        guard bundle.pathExtension == "app", !bundle.pathComponents.contains("AppTranslocation"),
+        guard bundle.pathExtension == "app", !runsFromDiskImage(bundle),
               try bundle.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true,
               manager.isWritableFile(atPath: bundle.path),
               manager.isWritableFile(atPath: bundle.deletingLastPathComponent().path) else { throw UpdateFailure.notInstalled }

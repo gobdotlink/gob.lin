@@ -35,6 +35,8 @@ public enum DevelopmentEventName: String {
     case screenContextRead
     /// Key-up to text stages: capture closed, transcript known, draft cleanup kept or redone, paste keystroke sent.
     case captureStopped, transcriptReady, draftCleanupUsed, draftCleanupDiscarded, pasteSent
+    /// An update check or install that didn't finish, with what stopped it.
+    case updateFailed
 }
 public enum DevelopmentReason: String {
     case user, restart, selectionChanged, viewClosed, permissionLost, configurationChanged, startFailed, shutdown
@@ -82,6 +84,9 @@ public struct DevelopmentDetails {
     public var bufferMilliseconds: Double?
     /// A capture failure's kind and the file:line that raised it.
     public var captureFailure: String?
+    /// An update's step (check or install) and the kind of failure, such as `busy.dictating` or `http.502`. Never a token.
+    public var updateStep: String?
+    public var updateFailure: String?
     public init(reason: DevelopmentReason? = nil) { self.reason = reason }
 
     fileprivate var fields: [String: Any] {
@@ -111,6 +116,8 @@ public struct DevelopmentDetails {
         fields["secureInput"] = secureInput
         fields["failure"] = failure?.message
         fields["captureFailure"] = captureFailure
+        fields["updateStep"] = updateStep
+        fields["updateFailure"] = updateFailure
         fields["succeeded"] = succeeded
         fields["timings"] = timings.map(DiagnosticsReport.timingLines)
         if let underlyingError {
