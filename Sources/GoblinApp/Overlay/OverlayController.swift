@@ -319,6 +319,17 @@ final class OverlayController {
         }
     }
 
+    /// A treasure takes over its dictation's inserted chip while that's still up. Otherwise it shows on its own: now if
+    /// the overlay is free, or after whatever is on screen.
+    func showTreasure(_ treasure: Treasure, after session: UUID) {
+        if session == sessionID, case .inserted = model.phase {
+            update(.treasure(treasure), session: session)
+            hide(after: Self.lingers(.treasure(treasure)), session: session)
+        } else {
+            showCompletion(.treasure(treasure), session: UUID())
+        }
+    }
+
     /// Offer a word learned from a fix. Waits for any dictation on screen, like other late results.
     func showSuggestion(_ suggestion: TermSuggestion) {
         showCompletion(.termSuggestion(suggestion), session: UUID())
@@ -346,7 +357,7 @@ final class OverlayController {
         case .newMicrophone, .meetingOffer, .meetingInterrupted: 12
         case .meetingQuiet: 20
         case .meetingReady: 4
-        case .meetingRecording: 2.5
+        case .meetingRecording, .treasure: 2.5
         case .termSuggestion: suggestionSeconds
         default: 3
         }
