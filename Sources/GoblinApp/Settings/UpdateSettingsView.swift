@@ -21,7 +21,7 @@ struct UpdateSettingsView: View {
                         Button("Restore Previous Clipboard") { insertion.restorePreviousClipboard() }.disabled(insertion.busy)
                     } label: {
                         Text("Previous clipboard")
-                        Text("Relaunching lets go of what you’d copied before your last dictation.")
+                        Text("Relaunching lets go of what you’d copied before your last dictation. Restoring it replaces the dictation on the clipboard, so check it arrived first.")
                     }
                 }
                 if !updates.ghAuthenticated {
