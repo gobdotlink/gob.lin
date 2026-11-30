@@ -245,7 +245,7 @@ import Testing
     #expect(collector.participants.me == nil)
 }
 
-@Test func aTeamsReplayNamesPeopleInTheOrderTheyWereRead() {
+@Test func aTeamsReplayNamesPeopleInAFullSnapshotsOrder() {
     let parsed = MeetingParticipants.parse("""
     {"t":1,"kind":"full","lines":["8 AXWebArea: Weekly sync | Microsoft Teams","19 AXMenuItem: Robin Hale","24 AXStaticText: Robin Hale","19 AXMenuItem: Casey Moreau","24 AXStaticText: Casey Moreau","19 AXMenuItem: Morgan Patel","24 AXStaticText: Morgan Patel","19 AXMenuItem: Dana Vale","24 AXStaticText: Dana Vale"]}
     """)

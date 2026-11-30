@@ -41,7 +41,8 @@ public struct MeetingParticipants: Codable, Sendable, Hashable {
     /// page's title in it.
     static func parse(_ text: String) -> MeetingParticipants {
         var collector = Collector()
-        // In the order the lines were read, so a replay names people in the order the live pass did.
+        // A full snapshot keeps its order and later additions are appended in log order (a diff has no positions), so
+        // a replay always names people in the same order, though not always the order the live pass did.
         var current: [String] = []
         for line in text.split(separator: "\n") {
             guard let row = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { continue }
