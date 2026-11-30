@@ -1089,7 +1089,7 @@ final class AppModel: ObservableObject {
         var delivered = false
         var deliverySeconds = 0.0
         var readyToPaste = false
-        var pasteUnverified = false
+        var pasteUnverifiable = false
         var deliveryApplication = session.destination == .originalField ? session.target : nil
         if !text.isEmpty {
             lastTranscript = result.finalText
@@ -1152,7 +1152,7 @@ final class AppModel: ObservableObject {
                         warningFailure = nil
                     }
                     else if case .unverified = insertion.outcome {
-                        pasteUnverified = true
+                        pasteUnverifiable = insertion.unverifiable
                         warning = warning ?? insertion.status
                     }
                     diagnostics.developmentLog.record(.insertionFinished, area: .insertion, operation: session.id, details: details)
@@ -1208,9 +1208,9 @@ final class AppModel: ObservableObject {
             } else if let warning {
                 overlay.update(.error(OverlayNotice(message: warning, failure: warningFailure)), session: overlayID)
                 overlay.hide(after: 4, session: overlayID)
-                // Sent but not confirmed, as in apps that don't expose their text: it still counts, so a treasure
-                // follows the notice.
-                if saved, pasteUnverified, result.warning == nil { await celebrateTreasure(after: overlayID) }
+                // An app that doesn't expose its text can't confirm a paste, but it landed, so a treasure follows the
+                // notice. One whose check ran out may not have landed, so it waits.
+                if saved, pasteUnverifiable, result.warning == nil { await celebrateTreasure(after: overlayID) }
             } else {
                 overlay.hide(after: 0.8, session: overlayID)
                 if saved, insertionAttempted { await celebrateTreasure(after: overlayID) }
@@ -1220,13 +1220,17 @@ final class AppModel: ObservableObject {
 
     /// Celebrates at most one treasure a day after a dictation lands. The save's own recount files the dictation; this
     /// waits for it. The count can outlast the inserted chip, so the treasure replaces the chip if it's still up and
-    /// otherwise shows on its own. Nothing is celebrated while a meeting records.
+    /// otherwise shows once the overlay is free. It's picked, and the day's moment spent, only when it can show, so
+    /// nothing is celebrated while a meeting records or after celebrations are turned off.
     private func celebrateTreasure(after overlayID: UUID) async {
         if meetings.isRecording { hoard.notice(.lurker); return }
         guard hoard.celebrates else { return }
         await hoard.refresh()
-        guard !Task.isCancelled, !shuttingDown, !meetings.isRecording, let treasure = hoard.celebration() else { return }
-        overlay.showTreasure(treasure, after: overlayID)
+        guard !Task.isCancelled, !shuttingDown else { return }
+        overlay.showTreasure(after: overlayID) { [weak self] in
+            guard let self, !self.shuttingDown, !self.meetings.isRecording else { return nil }
+            return self.hoard.celebration()
+        }
     }
 
     private static func milliseconds(since start: ContinuousClock.Instant) -> Double {

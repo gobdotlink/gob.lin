@@ -30,6 +30,9 @@ final class TextInsertionService: ObservableObject {
     @Published private(set) var busy = false
     @Published private(set) var hasRecoveryClipboard = false
     @Published private(set) var outcome: InsertionOutcome = .idle
+    /// The paste went to an app that doesn't expose its text, so there was nothing to check, rather than one whose check
+    /// ran out without seeing it land.
+    private(set) var unverifiable = false
     @Published private(set) var shortcutFailure: DiagnosticFailure?
     var lastTranscript: (() -> String?)?
     var onPasteRequested: (() -> Void)?
@@ -284,7 +287,7 @@ final class TextInsertionService: ObservableObject {
                await confirmForwardedPaste(text, lead: lead, from: target, provider: provider, ownedCount: ownedCount, snapshot: snapshot, quirks: quirks) {
                 return
             }
-            setStatus("Paste sent; this app does not expose edit verification. Transcript remains on clipboard; your previous clipboard is recoverable", outcome: .unverified)
+            setStatus("Paste sent; this app does not expose edit verification. Transcript remains on clipboard; your previous clipboard is recoverable", outcome: .unverified, unverifiable: true)
             return
         }
         let deadline = ProcessInfo.processInfo.systemUptime + 3
@@ -498,9 +501,10 @@ final class TextInsertionService: ObservableObject {
         if result != noErr { setStatus("Paste-last shortcut is already in use; use the menu item", outcome: .failure(.hotkeyUnavailable)) }
     }
 
-    private func setStatus(_ message: String, outcome: InsertionOutcome) {
+    private func setStatus(_ message: String, outcome: InsertionOutcome, unverifiable: Bool = false) {
         status = message
         self.outcome = outcome
+        self.unverifiable = unverifiable
     }
 }
 
