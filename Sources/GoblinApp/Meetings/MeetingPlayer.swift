@@ -1,29 +1,31 @@
 import AVFoundation
 import Foundation
 import GoblinMeetings
+import Observation
 
 /// Plays a meeting from its WAV files: a stretch or clip from its own track, or the whole meeting with both
 /// tracks together from the playhead. In-person meetings have only the microphone.
-@MainActor final class MeetingPlayer: ObservableObject {
+@Observable @MainActor final class MeetingPlayer {
     /// Seconds into the meeting.
-    @Published private(set) var time: Double = 0
-    @Published private(set) var playing = false
+    private(set) var time: Double = 0
+    private(set) var playing = false
     /// What's playing when it's a stretch or a clip, so its row and block can show it.
-    @Published private(set) var playingRange: ClosedRange<Double>?
+    private(set) var playingRange: ClosedRange<Double>?
+    private(set) var hasAudio = false
 
-    private var files: [MeetingTrack: URL] = [:]
-    private var players: [AVAudioPlayer] = []
-    private var stopAt: Double?
-    private var timer: Timer?
-
-    var hasAudio: Bool { !files.isEmpty }
+    @ObservationIgnored private var files: [MeetingTrack: URL] = [:]
+    @ObservationIgnored private var players: [AVAudioPlayer] = []
+    @ObservationIgnored private var stopAt: Double?
+    @ObservationIgnored private var timer: Timer?
 
     func load(microphone: URL?, system: URL?) {
         stop()
-        time = 0
+        if time != 0 { time = 0 }
         files = [:]
         if let microphone { files[.microphone] = microphone }
         if let system { files[.system] = system }
+        let next = !files.isEmpty
+        if hasAudio != next { hasAudio = next }
     }
 
     /// Plays `range` from one track, or every track when `track` is nil.
@@ -40,7 +42,8 @@ import GoblinMeetings
     func seek(_ seconds: Double) {
         let wasPlaying = playing && playingRange == nil
         stop()
-        time = max(0, seconds)
+        let clamped = max(0, seconds)
+        if time != clamped { time = clamped }
         if wasPlaying { toggle() }
     }
 
@@ -66,9 +69,9 @@ import GoblinMeetings
             player.play(atTime: at)
         }
         players = opened
-        time = seconds
+        if time != seconds { time = seconds }
         stopAt = end
-        playing = true
+        if !playing { playing = true }
         let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.tick() } }
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
@@ -76,7 +79,7 @@ import GoblinMeetings
 
     private func tick() {
         guard let lead = players.max(by: { $0.duration < $1.duration }) else { return }
-        if lead.isPlaying { time = lead.currentTime }
+        if lead.isPlaying, time != lead.currentTime { time = lead.currentTime }
         // A track that reached its end stops playing on its own.
         if let stopAt, time >= stopAt { stop() } else if !players.contains(where: \.isPlaying) { stop() }
     }
@@ -85,8 +88,8 @@ import GoblinMeetings
         timer?.invalidate()
         timer = nil
         players = []
-        playing = false
+        if playing { playing = false }
         stopAt = nil
-        playingRange = nil
+        if playingRange != nil { playingRange = nil }
     }
 }

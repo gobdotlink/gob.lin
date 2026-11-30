@@ -28,7 +28,7 @@ struct MeetingDetailView: View {
 
     @Environment(\.undoManager) private var undoManager
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @StateObject private var player = MeetingPlayer()
+    @State private var player = MeetingPlayer()
     @State private var detail: MeetingDetail?
     @State private var lanes: [MeetingLane] = []
     @State private var naming: Naming?
@@ -105,20 +105,23 @@ struct MeetingDetailView: View {
     }
 
     var body: some View {
-        // Once per redraw for the cast, the strip and the transcript, which redraw as playback moves.
+        // Once per redraw for the cast, the strip and the transcript.
         let colors = voiceColors
         let shared = screensContext(colors)
         return GeometryReader { geometry in
             // Beside the page while the notes keep a readable width; on a narrower window it floats over the page's edge.
             let beside = geometry.size.width - MeetingTranscriptPanel.width >= 380
             // One panel, always in the same place, so resizing across the two layouts keeps its search and scroll.
-            HStack(spacing: 0) {
-                document(colors, shared)
-                if showsTranscript, beside { Color.clear.frame(width: MeetingTranscriptPanel.width) }
-            }
-            .overlay(alignment: .trailing) {
+            // Concrete bounds avoid an overlay sizing pass querying the lazy transcript's content.
+            ZStack(alignment: .trailing) {
+                HStack(spacing: 0) {
+                    document(colors, shared)
+                    if showsTranscript, beside { Color.clear.frame(width: MeetingTranscriptPanel.width) }
+                }
+                .frame(width: geometry.size.width, height: geometry.size.height)
                 if showsTranscript {
                     transcriptPanel(colors, shared)
+                        .frame(width: MeetingTranscriptPanel.width, height: geometry.size.height)
                         .shadow(color: .black.opacity(beside ? 0 : 0.18), radius: 16, x: -4)
                         .transition(.opacity)
                 }

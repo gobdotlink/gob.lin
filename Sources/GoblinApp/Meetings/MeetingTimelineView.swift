@@ -12,7 +12,7 @@ struct MeetingPlayerStrip: View {
     let lanes: [MeetingLane]
     let marks: [MeetingMark]
     let colors: VoiceColors
-    @ObservedObject var player: MeetingPlayer
+    let player: MeetingPlayer
     var screens: MeetingScreensContext? = nil
     let audioDeleted: Bool
 
@@ -51,8 +51,7 @@ struct MeetingPlayerStrip: View {
                 .keyboardShortcut(.space, modifiers: .option)
                 .help(player.playing ? "Pause (⌥Space)" : "Play (⌥Space)")
                 .accessibilityLabel(player.playing ? "Pause" : "Play from \(MeetingTimeline.clock(player.time))")
-                Text("\(MeetingTimeline.clock(player.time)) / \(MeetingTimeline.clock(length))")
-                    .font(.meta).foregroundStyle(.secondary).monospacedDigit().fixedSize()
+                PlayerClock(length: length, player: player)
                 strip
             }
         }
@@ -66,6 +65,7 @@ struct MeetingPlayerStrip: View {
                 ForEach(Array(lanes.enumerated()), id: \.element.id) { index, lane in
                     let y = 4 + CGFloat(index) * (Self.laneHeight + Self.laneGap)
                     Capsule().fill(.primary.opacity(0.07)).frame(width: width, height: Self.laneHeight).offset(y: y)
+                        .accessibilityHidden(true)
                     ForEach(lane.stretches) { stretch in
                         let on = player.playingRange == stretch.start...max(stretch.start, stretch.end)
                         Capsule()
@@ -73,6 +73,7 @@ struct MeetingPlayerStrip: View {
                             .frame(width: max(3, x(stretch.end - stretch.start, width)), height: Self.laneHeight)
                             .offset(x: x(stretch.start, width), y: y)
                             .help("\(lane.name) · \(MeetingTimeline.clock(stretch.start))–\(MeetingTimeline.clock(stretch.end))")
+                            .accessibilityHidden(true)
                     }
                 }
                 ForEach(Array(marks.enumerated()), id: \.offset) { _, mark in
@@ -82,9 +83,7 @@ struct MeetingPlayerStrip: View {
                         .accessibilityHidden(true)
                 }
                 if let screens { screensLane(screens, width) }
-                if player.playing || player.time > 0 {
-                    Rectangle().fill(GoblinBrand.mossText).frame(width: 1.5, height: stripHeight).offset(x: x(player.time, width))
-                }
+                PlayerPlayhead(length: length, width: width, height: stripHeight, player: player)
             }
             .frame(width: width, height: stripHeight, alignment: .topLeading)
             .contentShape(Rectangle())
@@ -108,13 +107,6 @@ struct MeetingPlayerStrip: View {
             })
         }
         .frame(height: stripHeight)
-        .accessibilityElement()
-        .accessibilityLabel("Meeting timeline")
-        .accessibilityValue("\(MeetingTimeline.clock(player.time)) of \(MeetingTimeline.clock(length))")
-        .accessibilityAdjustableAction { direction in
-            let step = 15.0
-            player.seek(max(0, min(length, player.time + (direction == .increment ? step : -step))))
-        }
     }
 
     private func x(_ seconds: Double, _ width: CGFloat) -> CGFloat { CGFloat(seconds / length) * width }
@@ -172,5 +164,43 @@ struct MeetingPlayerStrip: View {
         .offset(x: min(max(0, x(at, width) - cardWidth / 2), max(0, width - cardWidth)), y: -cardWidth / 1.6 - 50)
         .allowsHitTesting(false)
         .transition(.opacity)
+    }
+}
+
+/// The playhead clock; isolated so 20 Hz time ticks don't redraw the timeline's speaker stretches.
+private struct PlayerClock: View {
+    let length: Double
+    let player: MeetingPlayer
+
+    var body: some View {
+        Text("\(MeetingTimeline.clock(player.time)) / \(MeetingTimeline.clock(length))")
+            .font(.meta).foregroundStyle(.secondary).monospacedDigit().fixedSize()
+    }
+}
+
+/// The moss playhead line and timeline accessibility element; isolated so 20 Hz time ticks only move this line.
+private struct PlayerPlayhead: View {
+    let length: Double
+    let width: CGFloat
+    let height: CGFloat
+    let player: MeetingPlayer
+
+    var body: some View {
+        Color.clear
+            .overlay(alignment: .topLeading) {
+                if player.playing || player.time > 0 {
+                    Rectangle().fill(GoblinBrand.mossText).frame(width: 1.5, height: height)
+                        .offset(x: CGFloat(player.time / length) * width)
+                }
+            }
+            .frame(width: width, height: height)
+            .allowsHitTesting(false)
+            .accessibilityElement()
+            .accessibilityLabel("Meeting timeline")
+            .accessibilityValue("\(MeetingTimeline.clock(player.time)) of \(MeetingTimeline.clock(length))")
+            .accessibilityAdjustableAction { direction in
+                let step = 15.0
+                player.seek(max(0, min(length, player.time + (direction == .increment ? step : -step))))
+            }
     }
 }
