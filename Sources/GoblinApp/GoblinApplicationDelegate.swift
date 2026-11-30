@@ -17,6 +17,20 @@ final class GoblinApplicationDelegate: NSObject, NSApplicationDelegate {
         // (System Settings' Quit & Reopen, logging out) come here instead, so they close the sheets first.
         NSAppleEventManager.shared().setEventHandler(self, andSelector: #selector(handleQuit(_:reply:)),
                                                      forEventClass: AEEventClass(kCoreEventClass), andEventID: AEEventID(kAEQuitApplication))
+        if AppModel.runsFromDiskImage { DispatchQueue.main.async { [weak self] in self?.warnAboutDiskImage() } }
+    }
+
+    /// Opened straight from the disk image, gob.lin can't update and stops working once the image is ejected.
+    private func warnAboutDiskImage() {
+        NSApp.activate()
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Move gob.lin to Applications"
+        alert.informativeText = "gob.lin is running from its disk image, so it can’t update itself and stops working when the disk image is ejected. Quit, drag gob.lin to the Applications folder, and open it from there."
+        alert.addButton(withTitle: "Quit")
+        alert.addButton(withTitle: "Keep Running")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        quit()
     }
 
     @objc private func handleQuit(_ event: NSAppleEventDescriptor, reply: NSAppleEventDescriptor) {

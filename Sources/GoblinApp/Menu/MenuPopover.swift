@@ -148,6 +148,11 @@ private struct PopoverNotices: View {
 
     var body: some View {
         ForEach(diagnostics.warnings, id: \.area) { problem($0) }
+        if AppModel.runsFromDiskImage {
+            moduleRow(symbol: "externaldrive", attention: true, title: "I'm running from the disk image",
+                      detail: "Quit, drag gob.lin to Applications, and open it from there. I can't update until then.") { EmptyView() }
+            .moduleBackground(attention: true)
+        }
         if insertion.hasRecoveryClipboard {
             moduleRow(symbol: "doc.on.clipboard", attention: true, title: "Your last dictation is on the clipboard",
                       detail: "What you'd copied before is kept.") {
@@ -156,18 +161,25 @@ private struct PopoverNotices: View {
             .moduleBackground(attention: true)
         }
         if let version = updates.availableVersion {
+            let blocker = model.updateBlocker
             HStack(spacing: 10) {
                 circle("arrow.down.circle", on: false)
                 VStack(alignment: .leading, spacing: 1) {
                     Text("gob.lin \(version) is ready").font(.row.weight(.semibold))
-                    Text("Restarting takes a second.").font(.meta).foregroundStyle(.secondary)
+                    // Say what's in the way, rather than only greying out Restart.
+                    Text(blocker?.message ?? installFailure ?? "Restarting takes a second.").font(.meta).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 6)
                 Button("Restart") { updates.install() }
-                    .prominent().buttonBorderShape(.capsule).disabled(updates.isBusy || !model.canInstallUpdate)
+                    .prominent().buttonBorderShape(.capsule).disabled(updates.isBusy || blocker != nil)
             }
             .moduleBackground()
         }
+    }
+
+    private var installFailure: String? {
+        if case .failed(let message) = updates.phase { message } else { nil }
     }
 
     private func problem(_ failure: DiagnosticFailure) -> some View {

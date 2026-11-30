@@ -248,7 +248,14 @@ final class AppModel: ObservableObject {
         }
         refreshConfiguration()
         refreshDiagnostics()
-        updates.canInstall = { [weak self] in self?.canInstallUpdate == true }
+        updates.blocker = { [weak self] in self?.updateBlocker ?? .quitting }
+        updates.prepareRelaunch = { [weak self] in self?.insertion.settleRecoveryBeforeRelaunch() ?? false }
+        updates.onFailure = { [weak self] step, kind in
+            var details = DevelopmentDetails()
+            details.updateStep = step
+            details.updateFailure = kind
+            self?.diagnostics.developmentLog.record(.updateFailed, area: .application, severity: .warning, details: details)
+        }
         if servicesEnabled { speechModels.preload(); updates.start() }
         Task { [weak self] in
             guard let self else { return }
@@ -1006,10 +1013,16 @@ final class AppModel: ObservableObject {
         overlay.hide(after: 4, session: session)
     }
 
-    var canInstallUpdate: Bool {
-        !shuttingDown && dictationSessions.isEmpty && activeCapture == nil &&
-        insertionTask == nil && !insertion.busy && history.pending.isEmpty && !insertion.hasRecoveryClipboard
+    /// A held recovery clipboard doesn't block an update: installing settles it first (see `settleRecoveryBeforeRelaunch`).
+    var updateBlocker: UpdateBlocker? {
+        UpdateBlocker.first(quitting: shuttingDown,
+                            dictating: !dictationSessions.isEmpty || activeCapture != nil || insertionTask != nil || insertion.busy,
+                            unsavedHistory: !history.pending.isEmpty,
+                            notInstalled: Self.runsFromDiskImage)
     }
+
+    /// Where gob.lin runs from doesn't change while it runs.
+    static let runsFromDiskImage = UpdateInstaller.runsFromDiskImage()
 
     func shutdown() async {
         guard !shuttingDown else { return }

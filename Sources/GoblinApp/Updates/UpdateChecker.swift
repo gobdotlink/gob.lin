@@ -4,7 +4,7 @@ import GoblinCore
 
 enum UpdateFailure: Error, LocalizedError {
     case authentication, noReleases, http(Int), invalidRelease, invalidArchive, signature, incompatible
-    case notPackaged, notInstalled, busy, command, checksum
+    case notPackaged, notInstalled, busy(UpdateBlocker), clipboard, command, checksum
 
     var errorDescription: String? {
         switch self {
@@ -16,10 +16,29 @@ enum UpdateFailure: Error, LocalizedError {
         case .signature: "The update does not match this app’s signing identity. Install a trusted release manually when changing certificates."
         case .incompatible: "This release requires a newer macOS version or a different Mac architecture."
         case .notPackaged: "Run a certificate-signed copy of gob.lin to install updates."
-        case .notInstalled: "I can’t update myself from this folder. Move gob.lin to Applications, open it from there, and try again."
-        case .busy: "Finish dictation, retry unsaved history, and restore any recovery clipboard before updating."
+        case .notInstalled: UpdateBlocker.notInstalled.message
+        case .busy(let blocker): blocker.message
+        case .clipboard: "I couldn’t put back what you’d copied before your last dictation. Restore it from the menu, then try again."
         case .command: "The update could not be prepared. The installed app has not changed."
         case .checksum: "The update download failed its integrity check. Try again."
+        }
+    }
+
+    /// For the development log: the case, plus a blocker or status, and nothing a person typed.
+    var kind: String {
+        switch self {
+        case .busy(let blocker): "busy.\(blocker.rawValue)"
+        case .http(let status): "http.\(status)"
+        default: String(describing: self)
+        }
+    }
+
+    static func kind(of error: Error) -> String {
+        switch error {
+        case let error as UpdateFailure: error.kind
+        case let error as URLError: "network.\(error.code.rawValue)"
+        case is DecodingError: "decoding"
+        default: "other"
         }
     }
 }
@@ -53,7 +72,12 @@ final class UpdateChecker: ObservableObject {
     private static let tokenKey = "updateGitHubToken"
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var ghAuthenticated = false
-    var canInstall: () -> Bool = { false }
+    /// What stops a relaunch right now. Unset, nothing has said one is safe.
+    var blocker: () -> UpdateBlocker? = { .dictating }
+    /// Called just before handing off to the installer, to settle anything a relaunch would strand. False stops the update.
+    var prepareRelaunch: () -> Bool = { true }
+    /// Each check or install that fails, as its step and `UpdateFailure.kind(of:)`.
+    var onFailure: (_ step: String, _ kind: String) -> Void = { _, _ in }
     private var timer: Timer?
     private var task: Task<Void, Never>?
     private var release: GitHubRelease?
@@ -107,13 +131,13 @@ final class UpdateChecker: ObservableObject {
                 release = version > current ? latest : nil
                 phase = release == nil ? .upToDate : .available(version.description)
             } catch is CancellationError { phase = .idle }
-            catch { phase = .failed(message(error)) }
+            catch { fail(error, step: "check") }
         }
     }
 
     func install() {
         guard !isBusy, let release, let asset = release.archive, let version = release.version else { return }
-        guard canInstall() else { phase = .failed(UpdateFailure.busy.localizedDescription); return }
+        if let blocker = blocker() { fail(UpdateFailure.busy(blocker), step: "install"); return }
         phase = .downloading
         task = Task { [weak self] in
             guard let self else { return }
@@ -139,14 +163,20 @@ final class UpdateChecker: ObservableObject {
                                                 version: version, requirement: requirement)
                 }.value
                 try Task.checkCancellation()
-                guard canInstall() else { throw UpdateFailure.busy }
+                if let blocker = blocker() { throw UpdateFailure.busy(blocker) }
+                guard prepareRelaunch() else { throw UpdateFailure.clipboard }
                 try UpdateInstaller.launchHelper(in: directory, replacing: bundle)
                 handedOff = true
                 phase = .installing
                 Self.requestTermination()
             } catch is CancellationError { phase = .idle }
-            catch { phase = .failed(message(error)) }
+            catch { fail(error, step: "install") }
         }
+    }
+
+    private func fail(_ error: Error, step: String) {
+        phase = .failed(message(error))
+        onFailure(step, UpdateFailure.kind(of: error))
     }
 
     /// The app's own quit, set by its delegate: it closes any sheet first, since AppKit ignores a terminate while

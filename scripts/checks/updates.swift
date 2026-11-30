@@ -37,6 +37,16 @@ struct UpdateChecks {
         let insecure = await redirects.urlSession(session, task: task, willPerformHTTPRedirection: response, newRequest: request)
         require(insecure == nil, "Reject insecure redirects")
 
+        // A copy in a writable folder can update itself; macOS's read-only translocated copy can't.
+        require(!UpdateInstaller.runsFromDiskImage(FileManager.default.temporaryDirectory), "Writable folder taken for a disk image")
+        require(UpdateInstaller.runsFromDiskImage(URL(fileURLWithPath: "/private/var/folders/x/AppTranslocation/ABC/d/gob.lin.app")),
+                "Translocated copy not recognised")
+        // The log names what stopped an update, never anything secret.
+        require(UpdateFailure.busy(.unsavedHistory).kind == "busy.unsavedHistory", "Busy failure doesn't name its blocker")
+        require(UpdateFailure.busy(.dictating).localizedDescription == UpdateBlocker.dictating.message, "Busy message lists more than its blocker")
+        require(UpdateFailure.http(502).kind == "http.502" && UpdateFailure.notInstalled.kind == "notInstalled", "Failure kinds changed")
+        require(UpdateFailure.kind(of: URLError(.notConnectedToInternet)) == "network.-1009", "Network failure kind changed")
+
         // Optional signed fixture exercises actual code-signing trust, without launching or requesting grants.
         if let path = CommandLine.arguments.dropFirst().first {
             let app = URL(fileURLWithPath: path)

@@ -399,6 +399,26 @@ final class TextInsertionService: ObservableObject {
         }
     }
 
+    /// Before relaunching into an update. While the clipboard still holds the transcript, what was copied before goes back
+    /// (the transcript stays in History). Once something newer was copied, the recovery copy goes, as quitting does.
+    /// False only when the clipboard couldn't be put back, so the update waits and nothing is lost.
+    func settleRecoveryBeforeRelaunch() -> Bool {
+        guard !busy, let recovery else { return !busy }
+        if unverifiedChangeCount == pasteboard.changeCount {
+            guard recovery.restore(to: pasteboard) else {
+                unverifiedChangeCount = pasteboard.changeCount
+                setStatus("Clipboard restore failed; recovery remains available", outcome: .failure(.insertionClipboardBusy))
+                return false
+            }
+            setStatus("Previous clipboard restored before updating", outcome: .success)
+        }
+        self.recovery = nil
+        hasRecoveryClipboard = false
+        unverifiedChangeCount = nil
+        providers.removeAll()
+        return true
+    }
+
     func shutdown() {
         if unverifiedChangeCount == pasteboard.changeCount {
             // Materialize promised text before the provider process exits; this never restores recovery.
