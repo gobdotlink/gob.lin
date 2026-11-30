@@ -163,6 +163,7 @@ struct MeetingPlayerStrip: View {
         .alignmentGuide(.bottom) { $0[.bottom] }
         .offset(x: min(max(0, x(at, width) - cardWidth / 2), max(0, width - cardWidth)), y: -cardWidth / 1.6 - 50)
         .allowsHitTesting(false)
+        .accessibilityHidden(true)
         .transition(.opacity)
     }
 }

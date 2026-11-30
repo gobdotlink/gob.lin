@@ -115,9 +115,11 @@ struct MeetingTranscriptPanel: View {
                             ForEach(rows) { row in
                                 TranscriptRow(row: row, screens: screens, colors: colors, unnamed: unnamed, you: you, player: player,
                                               correcting: correcting == row.turnID,
-                                              turns: correcting == row.turnID ? turns : [],
+                                              turns: turns,
                                               onName: onName, onStartCorrecting: { correcting = $0 },
-                                              onCorrect: onCorrect, onDoneCorrecting: { correcting = nil }, onPutBack: onPutBack)
+                                              onCorrect: onCorrect,
+                                              onDoneCorrecting: { if correcting == row.turnID { correcting = nil } },
+                                              onPutBack: onPutBack)
                             }
                         }
                         .padding(.horizontal, 8).padding(.vertical, 8)
