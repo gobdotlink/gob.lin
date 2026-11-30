@@ -21,7 +21,7 @@ struct MeetingNotesSection: View {
     /// Shown names that need a name: written as links that ask who they are.
     var unnamed: Set<String> = []
     @ObservedObject var model: MeetingNotesModel
-    @ObservedObject var player: MeetingPlayer
+    let player: MeetingPlayer
     var onName: (String) -> Void = { _ in }
     /// A time in the notes: play from it and show it in the transcript.
     var onMoment: (Double) -> Void = { _ in }
@@ -472,7 +472,7 @@ struct MeetingNeedsYou: View {
     /// Voices that need a name, longest talker first.
     let unnamed: [MeetingLane]
     @ObservedObject var model: MeetingNotesModel
-    @ObservedObject var player: MeetingPlayer
+    let player: MeetingPlayer
     let onWho: () -> Void
     /// Adds spellings to the Dictionary; says what happened.
     var addToDictionary: ([String]) -> String? = { _ in nil }

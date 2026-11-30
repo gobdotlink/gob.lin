@@ -9,7 +9,7 @@ struct PeopleSettingsView: View {
     /// Opens a meeting on the Meetings page.
     let openMeeting: (String) -> Void
 
-    @StateObject private var player = MeetingPlayer()
+    @State private var player = MeetingPlayer()
     @State private var playing: UUID?
     @State private var renaming: Person?
     @State private var newName = ""
@@ -125,7 +125,7 @@ private struct PersonRow: View {
     let person: Person
     let title: String
     let others: [Person]
-    @ObservedObject var player: MeetingPlayer
+    let player: MeetingPlayer
     @Binding var playing: UUID?
     let onRename: () -> Void
     let onMerge: (Person) -> Void
@@ -181,7 +181,7 @@ private struct PersonRow: View {
 private struct SampleRow: View {
     let sample: VoiceSample
     let root: URL
-    @ObservedObject var player: MeetingPlayer
+    let player: MeetingPlayer
     @Binding var playing: UUID?
     let onRemove: () -> Void
     let onOpen: () -> Void

@@ -22,7 +22,7 @@ struct MeetingTranscriptPanel: View {
     let you: Set<String>
     /// Processing is done: no lines means nobody said anything, not that they're still coming.
     var finished = false
-    @ObservedObject var player: MeetingPlayer
+    let player: MeetingPlayer
     /// How many lines and how long the audio is kept.
     let summary: String?
     /// The moment to show: set from a time in the notes, then scrolled to once.
@@ -43,19 +43,29 @@ struct MeetingTranscriptPanel: View {
         var line: UUID? = nil
         var screen: Int? = nil
     }
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private enum Row: Identifiable {
+    fileprivate enum RowID: Hashable {
+        case turn(UUID)
+        case mark(Int, Double)
+        case screen(Int)
+    }
+
+    fileprivate enum Row: Identifiable {
         case turn(TranscriptTurn, showsName: Bool, showsTime: Bool)
         case mark(MeetingMark, Int)
         case screen(MeetingScreen)
 
-        var id: String {
+        var id: RowID {
             switch self {
-            case .turn(let turn, _, _): turn.id.uuidString
-            case .mark(let mark, let index): "mark-\(index)-\(mark.t)"
-            case .screen(let screen): "screen-\(screen.id)"
+            case .turn(let turn, _, _): .turn(turn.id)
+            case .mark(let mark, let index): .mark(index, mark.t)
+            case .screen(let screen): .screen(screen.id)
             }
+        }
+
+        var turnID: UUID? {
+            if case .turn(let turn, _, _) = self { return turn.id }
+            return nil
         }
     }
 
@@ -87,52 +97,52 @@ struct MeetingTranscriptPanel: View {
     }
 
     var body: some View {
-        // Once per redraw: playback redraws the panel, and the rows only change with the lines, marks and search.
         let rows = self.rows
-        let showing = player.playing ? screens?.showing(at: player.time)?.id : nil
         return VStack(spacing: 0) {
             header
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        if turns.isEmpty {
-                            Text(finished ? "Nobody said anything I could make out." : "The transcript comes once I've sorted out who said what.")
-                                .font(.status).foregroundStyle(.secondary)
-                                .padding(12)
-                        } else if rows.isEmpty {
-                            Text("No lines with “\(search)”.").font(.status).foregroundStyle(.secondary).padding(12)
-                        }
-                        ForEach(rows) { row in
-                            switch row {
-                            case .turn(let turn, let showsName, let showsTime): line(turn, showsName: showsName, showsTime: showsTime).id(row.id)
-                            case .mark(let mark, _): markRow(mark).id(row.id)
-                            case .screen(let screen):
-                                if let screens { TranscriptScreenRow(screen: screen, context: screens, current: screen.id == showing).id(row.id) }
+            // Isolates the lazy scroll view from stack/overlay size queries that can otherwise loop on variable-height rows.
+            GeometryReader { geometry in
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            if turns.isEmpty {
+                                Text(finished ? "Nobody said anything I could make out." : "The transcript comes once I've sorted out who said what.")
+                                    .font(.status).foregroundStyle(.secondary)
+                                    .padding(12)
+                            } else if rows.isEmpty {
+                                Text("No lines with “\(search)”.").font(.status).foregroundStyle(.secondary).padding(12)
+                            }
+                            ForEach(rows) { row in
+                                TranscriptRow(row: row, screens: screens, colors: colors, unnamed: unnamed, you: you, player: player,
+                                              correcting: correcting == row.turnID,
+                                              turns: turns,
+                                              onName: onName, onStartCorrecting: { correcting = $0 },
+                                              onCorrect: onCorrect,
+                                              onDoneCorrecting: { if correcting == row.turnID { correcting = nil } },
+                                              onPutBack: onPutBack)
                             }
                         }
+                        .padding(.horizontal, 8).padding(.vertical, 8)
                     }
-                    .padding(.horizontal, 8).padding(.vertical, 8)
-                }
-                .scrollEdgeEffectStyle(.hard, for: .top)
-                .onChange(of: focus, initial: true) { _, wanted in
-                    guard let wanted else { return }
-                    focus = nil
-                    // A screen's own row: a search hides every screen, so it's cleared.
-                    if let screen = wanted.screen {
-                        let id = "screen-\(screen)"
-                        if !rows.contains(where: { $0.id == id }) { search = "" }
-                        DispatchQueue.main.async {
-                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { proxy.scrollTo(id, anchor: .center) }
+                    .frame(width: geometry.size.width, height: geometry.size.height)
+                    .scrollEdgeEffectStyle(.hard, for: .top)
+                    .onChange(of: focus, initial: true) { _, wanted in
+                        guard let wanted else { return }
+                        focus = nil
+                        // A screen's own row: a search hides every screen, so it's cleared.
+                        if let screen = wanted.screen {
+                            let id = RowID.screen(screen)
+                            if !rows.contains(where: { $0.id == id }) { search = "" }
+                            DispatchQueue.main.async { proxy.scrollTo(id, anchor: .center) }
+                            return
                         }
-                        return
-                    }
-                    // The clip's own line, or the line being said at that moment, found in the whole transcript. A
-                    // search is cleared only when it hides that line; the scroll waits for the row to be there.
-                    guard let turn = wanted.line.flatMap({ id in turns.first { $0.id == id } })
-                            ?? turns.last(where: { $0.start <= wanted.at + 0.01 }) ?? turns.first else { return }
-                    if !search.isEmpty, !rows.contains(where: { $0.id == turn.id.uuidString }) { search = "" }
-                    DispatchQueue.main.async {
-                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { proxy.scrollTo(turn.id.uuidString, anchor: .center) }
+                        // The clip's own line, or the line being said at that moment, found in the whole transcript. A
+                        // search is cleared only when it hides that line; the scroll waits for the row to be there.
+                        guard let turn = wanted.line.flatMap({ id in turns.first { $0.id == id } })
+                                ?? turns.last(where: { $0.start <= wanted.at + 0.01 }) ?? turns.first else { return }
+                        let id = RowID.turn(turn.id)
+                        if !search.isEmpty, !rows.contains(where: { $0.id == id }) { search = "" }
+                        DispatchQueue.main.async { proxy.scrollTo(id, anchor: .center) }
                     }
                 }
             }
@@ -160,20 +170,87 @@ struct MeetingTranscriptPanel: View {
         .overlay(alignment: .bottom) { Hairline() }
     }
 
-    private func line(_ turn: TranscriptTurn, showsName: Bool, showsTime: Bool) -> some View {
-        let playing = player.playing && player.time >= turn.start - 0.1 && player.time <= turn.end + 0.1
-        let unnamedVoice = unnamed.contains(turn.speaker)
-        let respelled = turn.respelled ?? []
-        return VStack(alignment: .leading, spacing: 2) {
+    /// The words, with each respelled one given a dotted underline.
+    static func marked(_ text: String, respelled: [TranscriptTurn.Respelling]) -> AttributedString {
+        var result = AttributedString(text)
+        for fix in respelled {
+            var searchStart = result.startIndex
+            while searchStart < result.endIndex,
+                  let range = result[searchStart...].range(of: fix.meant, options: [.caseInsensitive]) {
+                result[range].underlineStyle = Text.LineStyle(pattern: .dot, color: GoblinBrand.mossText)
+                searchStart = range.upperBound
+            }
+        }
+        return result
+    }
+}
+
+/// One row in the transcript's lazy stack. Wrapping the switch in a concrete view keeps `ForEach` flat, and pushes
+/// playback observation down to each visible row's highlight instead of redrawing the whole panel at 20 Hz.
+private struct TranscriptRow: View {
+    let row: MeetingTranscriptPanel.Row
+    let screens: MeetingScreensContext?
+    let colors: VoiceColors
+    let unnamed: Set<String>
+    let you: Set<String>
+    let player: MeetingPlayer
+    let correcting: Bool
+    let turns: [TranscriptTurn]
+    let onName: (String) -> Void
+    let onStartCorrecting: (UUID) -> Void
+    let onCorrect: (_ heard: String, _ meant: String, _ addToDictionary: Bool) async -> Bool
+    let onDoneCorrecting: () -> Void
+    let onPutBack: (TranscriptTurn.Respelling) -> Void
+
+    var body: some View {
+        switch row {
+        case .turn(let turn, let showsName, let showsTime):
+            TranscriptTurnRow(turn: turn, showsName: showsName, showsTime: showsTime,
+                              speakerColor: you.contains(turn.speaker) ? GoblinBrand.mossText : colors(turn.speaker) ?? .secondary,
+                              unnamed: unnamed.contains(turn.speaker),
+                              player: player, correcting: correcting, turns: turns,
+                              onName: onName, onStartCorrecting: onStartCorrecting,
+                              onCorrect: onCorrect, onDoneCorrecting: onDoneCorrecting, onPutBack: onPutBack)
+        case .mark(let mark, _):
+            TranscriptMarkRow(mark: mark, player: player)
+        case .screen(let screen):
+            if let screens { TranscriptScreenItem(screen: screen, context: screens, player: player) }
+        }
+    }
+}
+
+private struct TranscriptTurnRow: View {
+    let turn: TranscriptTurn
+    let showsName: Bool
+    let showsTime: Bool
+    let speakerColor: Color
+    let unnamed: Bool
+    let player: MeetingPlayer
+    let correcting: Bool
+    let turns: [TranscriptTurn]
+    let onName: (String) -> Void
+    let onStartCorrecting: (UUID) -> Void
+    let onCorrect: (_ heard: String, _ meant: String, _ addToDictionary: Bool) async -> Bool
+    let onDoneCorrecting: () -> Void
+    let onPutBack: (TranscriptTurn.Respelling) -> Void
+
+    private var respelled: [TranscriptTurn.Respelling] { turn.respelled ?? [] }
+    private var words: Text {
+        respelled.isEmpty ? Text(turn.text) : Text(MeetingTranscriptPanel.marked(turn.text, respelled: respelled))
+    }
+
+    var body: some View {
+        let respelled = self.respelled
+        VStack(alignment: .leading, spacing: 2) {
             if showsName {
                 Group {
-                    if unnamedVoice {
-                        Button { onName(turn.speaker) } label: { speakerName(turn.speaker, unnamed: true) }
+                    if unnamed {
+                        Button { onName(turn.speaker) } label: { speakerName }
                             .buttonStyle(.plain)
                             .help("Who's This?")
                             .accessibilityLabel("\(turn.speaker), no name yet. Who's This?")
                     } else {
-                        speakerName(turn.speaker, unnamed: false)
+                        speakerName
                     }
                 }
                 .padding(.leading, 46)
@@ -183,7 +260,7 @@ struct MeetingTranscriptPanel: View {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text(showsTime ? MeetingTimeline.clock(turn.start) : "").font(.meta).foregroundStyle(.secondary).monospacedDigit()
                         .frame(width: 38, alignment: .leading)
-                    Text(Self.marked(turn.text, respelled: respelled)).font(.row).lineSpacing(2).foregroundStyle(.primary)
+                    words.font(.row).lineSpacing(2).foregroundStyle(.primary)
                         .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -192,15 +269,15 @@ struct MeetingTranscriptPanel: View {
             .buttonStyle(.plain)
             .accessibilityLabel("\(turn.speaker) at \(MeetingTimeline.clock(turn.start)): \(turn.text)")
             .accessibilityHint(player.hasAudio ? "Plays this line" : "")
-            .accessibilityAction(named: "Correct Spelling") { correcting = turn.id }
+            .accessibilityAction(named: "Correct Spelling") { onStartCorrecting(turn.id) }
         }
         .padding(.horizontal, 6).padding(.vertical, showsName ? 6 : 3)
-        .background(playing ? AnyShapeStyle(GoblinBrand.selection) : AnyShapeStyle(.clear), in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
+        .background { TranscriptLineHighlight(start: turn.start, end: turn.end, player: player) }
         .help(respelled.isEmpty ? "" : respelled.map { "I respelled “\($0.heard)” as \($0.meant)." }.joined(separator: " "))
         .contextMenu {
             if player.hasAudio { Button("Play From Here") { player.play(turn.start...(turn.start + 3_600), track: turn.track) } }
-            if unnamedVoice { Button("Who's This?…") { onName(turn.speaker) } }
-            Button("Correct Spelling…") { correcting = turn.id }
+            if unnamed { Button("Who's This?…") { onName(turn.speaker) } }
+            Button("Correct Spelling…") { onStartCorrecting(turn.id) }
             if !respelled.isEmpty {
                 Section("Respelled") {
                     ForEach(respelled, id: \.self) { fix in Button("Put Back “\(fix.heard)”") { onPutBack(fix) } }
@@ -212,17 +289,35 @@ struct MeetingTranscriptPanel: View {
                 NSPasteboard.general.setString("\(turn.speaker): \(turn.text)", forType: .string)
             }
         }
-        .popover(isPresented: Binding(get: { correcting == turn.id }, set: { if !$0 { correcting = nil } }), arrowEdge: .leading) {
-            CorrectSpellingView(turn: turn, turns: turns, onCorrect: onCorrect) { correcting = nil }
+        .popover(isPresented: Binding(get: { correcting }, set: { if !$0 { onDoneCorrecting() } }), arrowEdge: .leading) {
+            CorrectSpellingView(turn: turn, turns: turns, onCorrect: onCorrect, onDone: onDoneCorrecting)
         }
     }
 
-    private func speakerName(_ name: String, unnamed: Bool) -> some View {
-        Text(name).font(.meta.weight(.semibold)).foregroundStyle(you.contains(name) ? GoblinBrand.mossText : colors(name) ?? .secondary)
+    private var speakerName: some View {
+        Text(turn.speaker).font(.meta.weight(.semibold)).foregroundStyle(speakerColor)
             .underline(unnamed, pattern: .dash)
     }
+}
 
-    private func markRow(_ mark: MeetingMark) -> some View {
+/// The moss selection tint behind the line currently playing; isolated so playback ticks only repaint this leaf shape.
+private struct TranscriptLineHighlight: View {
+    let start: Double
+    let end: Double
+    let player: MeetingPlayer
+
+    var body: some View {
+        let playing = player.playing && player.time >= start - 0.1 && player.time <= end + 0.1
+        RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
+            .fill(playing ? AnyShapeStyle(GoblinBrand.selection) : AnyShapeStyle(.clear))
+    }
+}
+
+private struct TranscriptMarkRow: View {
+    let mark: MeetingMark
+    let player: MeetingPlayer
+
+    var body: some View {
         Button { player.seek(mark.t) } label: {
             HStack(spacing: 8) {
                 Text(MeetingTimeline.clock(mark.t)).font(.meta).monospacedDigit().frame(width: 38, alignment: .leading)
@@ -237,19 +332,16 @@ struct MeetingTranscriptPanel: View {
         .accessibilityLabel("Mark at \(MeetingTimeline.clock(mark.t)): \(mark.label ?? "no label")")
         .accessibilityHint("Moves the playhead here")
     }
+}
 
-    /// The words, with each respelled one given a dotted underline.
-    static func marked(_ text: String, respelled: [TranscriptTurn.Respelling]) -> AttributedString {
-        var result = AttributedString(text)
-        for fix in respelled {
-            var searchStart = result.startIndex
-            while searchStart < result.endIndex,
-                  let range = result[searchStart...].range(of: fix.meant, options: [.caseInsensitive]) {
-                result[range].underlineStyle = Text.LineStyle(pattern: .dot, color: GoblinBrand.mossText)
-                searchStart = range.upperBound
-            }
-        }
-        return result
+private struct TranscriptScreenItem: View {
+    let screen: MeetingScreen
+    let context: MeetingScreensContext
+    let player: MeetingPlayer
+
+    var body: some View {
+        let current = player.playing && context.showing(at: player.time)?.id == screen.id
+        TranscriptScreenRow(screen: screen, context: context, current: current)
     }
 }
 

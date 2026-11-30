@@ -23,7 +23,7 @@ struct WhoIsThisView: View {
     var renaming = false
     /// "1 of 3" while walking through several voices; nil for one.
     var position: (index: Int, count: Int)? = nil
-    @ObservedObject var player: MeetingPlayer
+    let player: MeetingPlayer
     let onName: (String) -> Void
     var onSkip: (() -> Void)? = nil
     /// The clip's own line, shown in the transcript.
