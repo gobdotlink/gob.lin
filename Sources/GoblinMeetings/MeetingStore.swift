@@ -40,6 +40,8 @@ public struct MeetingSummary: Codable, Sendable, Identifiable, Hashable {
     /// A call, or a conversation in the room recorded from the mic alone. Sessions from before in-person
     /// recording existed are calls.
     public var kind: MeetingKind = .call
+    /// How many shared screens were kept (`MeetingScreens`); nil or 0 when nobody shared.
+    public var screens: Int? = nil
 }
 
 public struct MeetingDetail: Codable, Sendable {
@@ -70,6 +72,12 @@ public enum MeetingStoreError: Error, LocalizedError, Equatable {
     case destinationNotEmpty(String)
     /// Remember voices was turned off, but these voiceprints couldn't be deleted (meeting titles, or "People").
     case voicesNotForgotten([String])
+    /// A spelling correction with nothing on one side, too long a side, or the same words on both.
+    case invalidCorrection
+    /// No earlier version of the notes to go back to.
+    case noEarlierNotes
+    /// No shared screen with this number in the meeting.
+    case screenNotFound(Int)
 
     public var errorDescription: String? {
         switch self {
@@ -79,6 +87,9 @@ public enum MeetingStoreError: Error, LocalizedError, Equatable {
         case .speakerNotFound(let name): "No speaker called \(name) in this meeting."
         case .destinationNotEmpty(let path): "\(path) already exists and is not empty."
         case .voicesNotForgotten(let places): "Some voiceprints couldn't be deleted: \(places.joined(separator: ", "))."
+        case .invalidCorrection: "Type what was heard and how it should be spelled, up to \(MeetingCorrections.maximumLength) characters each."
+        case .noEarlierNotes: "There's no earlier version of these notes."
+        case .screenNotFound(let screen): "This meeting has no shared screen \(screen)."
         }
     }
 }
@@ -130,7 +141,7 @@ public actor MeetingStore {
     public nonisolated let root: URL
     private let options: MeetingPostProcessOptions
     private var recording: Set<String> = []
-    private var processing: Set<String> = []
+    private(set) var processing: Set<String> = []
     /// Whether each transcript.json decodes, keyed by path and remembered until the file changes.
     private var transcriptChecks: [String: (stamp: TranscriptStamp, readable: Bool)] = [:]
 
@@ -201,18 +212,38 @@ public actor MeetingStore {
         MeetingMarkdown.export(try detail(id))
     }
 
-    /// The whole meeting as Markdown: the front matter, the notes and what was typed during the call, then the
-    /// transcript under its own heading. Without either kind of notes it's `markdown(_:)`.
+    /// The transcript as Markdown, or nil when the meeting has no lines to copy.
+    public func transcriptMarkdown(_ id: String) throws -> String? {
+        let detail = try detail(id)
+        return detail.turns.isEmpty ? nil : MeetingMarkdown.export(detail)
+    }
+
+    /// The notes alone as Markdown, with what was typed during the call; nil without notes.
+    public func notesMarkdown(_ id: String) throws -> String? {
+        let directory = try directory(for: id)
+        guard let notes = MeetingNotesFile.read(directory) else {
+            // Only what was typed during the call: that's the notes there are, as Copy All has them.
+            guard let typed = MeetingTypedNotes.read(from: directory)?.trimmingCharacters(in: .whitespacesAndNewlines), !typed.isEmpty else { return nil }
+            return "## Your notes\n\n" + typed + "\n"
+        }
+        return MeetingNotesFile.markdown(notes, title: try detail(id).summary.title, names: MeetingNotesFile.names(for: notes, directory: directory),
+                                         typedNotes: MeetingTypedNotes.read(from: directory))
+    }
+
+    /// The whole meeting as Markdown: the front matter, the notes and what was typed during the call, the shared screens,
+    /// then the transcript under its own heading. Without notes or screens it's `markdown(_:)`.
     public func fullMarkdown(_ id: String) throws -> String {
         let detail = try detail(id)
         let directory = try directory(for: id)
-        let notes: String? = if let written = MeetingNotesFile.read(directory) {
+        let written = MeetingNotesFile.read(directory)
+        let notes: String? = if let written {
             MeetingNotesFile.markdown(written, title: detail.summary.title, names: MeetingNotesFile.names(for: written, directory: directory),
                                       typedNotes: detail.typedNotes)
         } else if let typed = detail.typedNotes, !typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             "## Your notes\n\n" + typed
         } else { nil }
-        return MeetingMarkdown.export(detail, notes: notes)
+        let screens = MeetingMarkdown.screens(MeetingScreens.load(from: directory), captions: written?.screens ?? [])
+        return MeetingMarkdown.export(detail, notes: [notes, screens].compactMap { $0 }.joined(separator: "\n\n"))
     }
 
     // MARK: Editing
@@ -292,6 +323,19 @@ public actor MeetingStore {
     }
 
     // MARK: Voices
+
+    /// The person says a voice I named from People is right: it stops reading as a guess. The name, and what People
+    /// learned from it, stay as they are.
+    public func confirmVoice(_ id: String, name: String) throws {
+        let directory = try directory(for: id)
+        guard var voices = MeetingVoices.read(directory) else { return }
+        let names = MeetingPostProcessor.speakerNames(directory)
+        // Only the guesses of this very name: a voice merged in under another guess keeps its own.
+        let guessed = voices.matches.filter { label, match in match.named && match.name == name && names[label] == name }.map(\.key)
+        guard !guessed.isEmpty else { return }
+        for label in guessed { voices.matches[label] = nil }
+        try voices.write(directory)
+    }
 
     /// People learns the meeting's names as they now stand, from its voiceprints; nothing without Remember voices.
     /// After names are saved: People follows them first, then the transcript. The transcript is written even when People
@@ -430,6 +474,15 @@ public actor MeetingStore {
         }
     }
 
+    /// Bytes of shared-screen images kept across every meeting, for the storage lines beside the audio's.
+    public func screenBytes() -> Int {
+        list().reduce(0) { total, meeting in
+            let folder = MeetingScreens.folderURL(in: meeting.directory)
+            let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.fileSizeKey])) ?? []
+            return total + files.reduce(0) { $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+        }
+    }
+
     public func setStarred(_ id: String, _ starred: Bool) throws {
         let directory = try directory(for: id)
         var metadata = MeetingMetadata.read(directory)
@@ -445,7 +498,33 @@ public actor MeetingStore {
         try FileManager.default.removeItem(at: directory)
     }
 
-    /// Deletes both tracks' audio, keeping the transcript and everything else.
+    /// Deletes one shared screen: its image and its entry in screens.json. Returns both, for `restoreScreen` to undo it.
+    @discardableResult
+    public func deleteScreen(_ id: String, screen: Int) throws -> (MeetingScreen, Data) {
+        let directory = try directory(for: id)
+        try ensureIdle(id, directory)
+        var screens = MeetingScreens.load(from: directory)
+        guard let index = screens.firstIndex(where: { $0.id == screen }) else { throw MeetingStoreError.screenNotFound(screen) }
+        let removed = screens.remove(at: index)
+        let url = MeetingScreens.imageURL(removed, in: directory)
+        let image = try Data(contentsOf: url)
+        try MeetingScreens.save(screens, to: directory)
+        // ponytail: the index is what lists a screen, so once it's saved the screen is gone; an image left behind is only
+        // bytes, counted in the storage line.
+        try? FileManager.default.removeItem(at: url)
+        return (removed, image)
+    }
+
+    /// Puts back a screen `deleteScreen` removed, image and entry.
+    public func restoreScreen(_ id: String, screen: MeetingScreen, image: Data) throws {
+        let directory = try directory(for: id)
+        try ensureIdle(id, directory)
+        try FileManager.default.createDirectory(at: MeetingScreens.folderURL(in: directory), withIntermediateDirectories: true)
+        try image.write(to: MeetingScreens.imageURL(screen, in: directory), options: .atomic)
+        try MeetingScreens.save(MeetingScreens.load(from: directory).filter { $0.id != screen.id } + [screen], to: directory)
+    }
+
+    /// Deletes both tracks' audio, keeping the transcript, the shared screens and everything else.
     public func deleteAudio(_ id: String) throws {
         let directory = try directory(for: id)
         try ensureIdle(id, directory)
@@ -583,7 +662,7 @@ public actor MeetingStore {
 
     /// Copies what a benchmark needs to replay post-processing into `destination` (created; must be
     /// new or empty): both WAVs and timing files, live and echo-cancelled segments, session, transcript and its labels,
-    /// speakers.json, participants, mute changes and dictation spans. The raw accessibility log is not
+    /// speakers.json, participants, mute changes, dictation spans and the shared screens. The raw accessibility log is not
     /// copied, only the participant names parsed from it. Returns the files written.
     @discardableResult
     public func exportFixture(_ id: String, to destination: URL) async throws -> [String] {
@@ -604,7 +683,7 @@ public actor MeetingStore {
         files += [MeetingStorage.segmentsFile, MeetingStorage.echoCancelledSegmentsFile, MeetingStorage.sessionFile,
                   MeetingStorage.transcriptFile, MeetingStorage.attributedFile, MeetingStorage.speakersFile, MeetingStorage.muteFile,
                   MeetingStorage.diarizationFile, MeetingStorage.microphoneDiarizationFile, MeetingStorage.reportFile,
-                  MeetingStorage.deferredFile]
+                  MeetingStorage.deferredFile, MeetingScreens.indexFile, MeetingScreens.folder]
         var written: [String] = []
         for file in files where manager.fileExists(atPath: directory.appendingPathComponent(file).path) {
             try manager.copyItem(at: directory.appendingPathComponent(file), to: destination.appendingPathComponent(file))
@@ -691,6 +770,8 @@ public actor MeetingStore {
                   let turns = try? JSONDecoder.meeting.decode([TranscriptTurn].self, from: data) {
             for turn in turns where !speakers.contains(turn.speaker) { speakers.append(turn.speaker) }
         }
+        // Only the index is read; the images aren't touched.
+        let screenCount = MeetingScreens.load(from: directory).count
         let title = MeetingTitles.display(typed: metadata.title, recorded: session?.title ?? MeetingStorage.title(fromFolderName: id),
                                           generated: MeetingNotesFile.read(directory)?.title)
         return MeetingSummary(id: id, title: title,
@@ -701,7 +782,8 @@ public actor MeetingStore {
                                   Self.audioBytes(directory.appendingPathComponent(MeetingStorage.audioFile($0))) > 44
                               },
                               starred: metadata.starred, failure: failure, directory: directory,
-                              stopReason: session?.stopReason, kind: session?.kind ?? .call)
+                              stopReason: session?.stopReason, kind: session?.kind ?? .call,
+                              screens: screenCount > 0 ? screenCount : nil)
     }
 
     /// Decodes transcript.json once per version of the file; a list refresh only checks its date and size.

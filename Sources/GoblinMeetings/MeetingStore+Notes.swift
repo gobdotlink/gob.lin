@@ -7,7 +7,8 @@ extension MeetingStore {
         MeetingNotesFile.read(try directory(for: id))
     }
 
-    /// Whether the meeting was processed again after its notes were written.
+    /// Whether the meeting was processed again after its notes were written. A deleted screen doesn't count: its
+    /// picture just drops out of the notes.
     public func notesAreStale(_ id: String) throws -> Bool {
         let directory = try directory(for: id)
         guard let notes = MeetingNotesFile.read(directory) else { return false }
@@ -42,9 +43,76 @@ extension MeetingStore {
         try MeetingNotesWriter.suggestFixes(heard, directory: try directory(for: id))
     }
 
+    /// Earlier versions of the notes, newest first, each with the id that restores it.
+    public func earlierNotes(_ id: String) throws -> [MeetingNotesHistory.Version] {
+        MeetingNotesHistory.read(try directory(for: id))
+    }
+
+    /// Back to an earlier version of the notes, by its id; the current ones are kept in its place.
+    public func restoreNotes(_ id: String, version: String) throws {
+        try MeetingNotesWriter.restore(version, directory: try directory(for: id))
+    }
+
+    /// Remove From Notes: the screen leaves every section it was placed under; the notes aren't written again.
+    /// Returns where it was, for Undo with `restoreScreenInNotes`.
+    @discardableResult
+    public func removeScreenFromNotes(_ meetingID: String, screen: Int) throws -> MeetingNotesWriter.ScreenRemoval? {
+        try MeetingNotesWriter.removeScreen(screen, directory: try directory(for: meetingID))
+    }
+
+    public func restoreScreenInNotes(_ meetingID: String, _ removal: MeetingNotesWriter.ScreenRemoval) throws {
+        try MeetingNotesWriter.restoreScreen(removal, directory: try directory(for: meetingID))
+    }
+
+    public func setActionItemDone(_ id: String, item index: Int, shown item: MeetingNotes.ActionItem, done: Bool) throws {
+        try MeetingNotesWriter.setDone(done, item: index, shown: item, directory: try directory(for: id))
+    }
+
+    /// The person's own fix of a misheard word: every place it was heard takes the new spelling, notes included.
+    /// Returns the entry it replaced, for Undo.
+    @discardableResult
+    public func correctSpelling(_ id: String, heard: String, meant: String) throws -> MeetingNotes.SpellingFix? {
+        let directory = try directory(for: id)
+        guard !processing.contains(id) else { throw MeetingStoreError.busy(id) }
+        let previous = MeetingCorrections.entry(heard: heard, in: directory)
+        try MeetingCorrections.set(heard: heard, meant: meant, in: directory)
+        try MeetingPostProcessor.render(directory: directory)
+        return previous
+    }
+
+    /// Removes the person's correction of `heard` altogether, as if it was never made: Undo of a first correction.
+    public func removeCorrection(_ id: String, heard: String) throws {
+        try restoreCorrection(id, heard: heard, to: nil)
+    }
+
+    /// Puts back what a correction of `heard` replaced (nil: nothing), for Undo.
+    public func restoreCorrection(_ id: String, heard: String, to previous: MeetingNotes.SpellingFix?) throws {
+        let directory = try directory(for: id)
+        guard !processing.contains(id) else { throw MeetingStoreError.busy(id) }
+        try MeetingCorrections.replace(heard: heard, with: previous, in: directory)
+        try MeetingPostProcessor.render(directory: directory)
+    }
+
+    /// Put Back: the word reads as heard. The correction stays, turned down, so it still keeps the notes' own fix
+    /// and the Dictionary from respelling the word again.
+    public func putBackCorrection(_ id: String, heard: String) throws {
+        let directory = try directory(for: id)
+        guard !processing.contains(id) else { throw MeetingStoreError.busy(id) }
+        guard var entry = MeetingCorrections.entry(heard: heard, in: directory) else { return }
+        entry.dismissed = true
+        try MeetingCorrections.replace(heard: heard, with: entry, in: directory)
+        try MeetingPostProcessor.render(directory: directory)
+    }
+
+    /// The person's corrections, as kept.
+    public func corrections(_ id: String) throws -> [MeetingNotes.SpellingFix] {
+        MeetingCorrections.read(try directory(for: id))
+    }
+
     public func deleteNotes(_ id: String) throws {
         let directory = try directory(for: id)
         try MeetingNotesFile.delete(in: directory)
+        try MeetingNotesHistory.delete(directory)
         if FileManager.default.fileExists(atPath: directory.appendingPathComponent(MeetingStorage.transcriptFile).path) {
             try MeetingPostProcessor.render(directory: directory)
         }

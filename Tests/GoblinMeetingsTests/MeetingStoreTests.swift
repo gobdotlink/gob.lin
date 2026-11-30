@@ -66,6 +66,8 @@ private func transcript(_ directory: URL) throws -> [TranscriptTurn] {
                                     startedAt: Date(timeIntervalSince1970: 1_800_200_000), ended: false)
     try FileManager.default.createDirectory(at: root.appendingPathComponent("not a meeting"), withIntermediateDirectories: true)
     let store = MeetingStore(root: root, options: Fixtures.options(spans: threeVoiceSpans))
+    // Mark the live recording active so slow parallel test runs can't age it past `liveWriteWindow` while `older` processes.
+    await store.setRecording(live.lastPathComponent, true)
     _ = try await store.process(older.lastPathComponent)
 
     try await store.rename(older.lastPathComponent, title: "Weekly sync with Alex")
@@ -202,6 +204,20 @@ private func transcript(_ directory: URL) throws -> [TranscriptTurn] {
     _ = try await working.process(directory.lastPathComponent)
     #expect(try await working.summary(directory.lastPathComponent).state == .ready)
     #expect(try await working.summary(directory.lastPathComponent).failure == nil)
+}
+
+@Test func aQuitAfterTheTranscriptLeavesTheMeetingPending() async throws {
+    let root = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let id = try threeVoiceMeeting(in: root).lastPathComponent
+    // Quit lands late in the run, past every step that stops on it before the screens' text is read.
+    let store = MeetingStore(root: root, options: MeetingPostProcessOptions(diarizer: { _, _ in
+        withUnsafeCurrentTask { $0?.cancel() }
+        return DiarizationResult(spans: threeVoiceSpans)
+    }, dictationSpans: { _ in [] }))
+    let run = Task { try await store.process(id) }
+    await #expect(throws: CancellationError.self) { try await run.value }
+    #expect(try await store.summary(id).state == .processing)
 }
 
 @Test func mutedAndDictatedMicrophoneLinesAreDropped() async throws {

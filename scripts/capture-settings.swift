@@ -2,7 +2,9 @@ import AppKit
 import GoblinCore
 import GoblinEngines
 import GoblinMeetings
+import ImageIO
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Production views with isolated synthetic data and no system services: Settings, History, the
 /// popover, first run and every overlay phase, in light and dark.
@@ -27,13 +29,24 @@ struct SettingsCapture {
         // Meetings on, so the popover and the menu-bar mark have something to show; nothing records.
         defaults.set(true, forKey: MeetingsController.enabledKey)
         try RewriteSettingsStore.save(RewriteSettings(enabled: false, baseURL: "https://provider.invalid/v1", model: "example-model", cleanup: .light), defaults: defaults)
+        // The starters with a few apps each, one of them sorted by gob.lin, and a profile with its own prompt.
+        var profiles = CleanupProfiles(sortsApps: true, sorter: .openRouter)
+        for (app, profile, automatic) in [("com.apple.Terminal", "code", false), ("com.apple.dt.Xcode", "code", true), ("com.apple.MobileSMS", "chat", false),
+                                          ("com.apple.mail", "email", false), ("com.apple.Notes", "email", true)] {
+            profiles.apps[app] = AppPlacement(profile: profile, automatic: automatic)
+        }
+        profiles.put(CleanupProfile(id: "tweets", name: "Posts", purpose: "Short public posts.", tone: .veryCasual,
+                                    customPrompt: "Clean a speech-to-text transcript into one short post under 280 characters. Keep the speaker's words and voice."))
+        try CleanupProfileStore.save(profiles, defaults: defaults)
         defaults.set(true, forKey: MeetingsController.enabledKey)
         defaults.set(true, forKey: MeetingsController.setupFinishedKey)
         defaults.set(["com.apple.FaceTime": "always"], forKey: MeetingsController.appPoliciesKey)
         defaults.set(["com.hnc.Discord"], forKey: MeetingsController.neverAskKey)
         defaults.set(true, forKey: MeetingsController.rememberVoicesKey)
+        defaults.set(true, forKey: MeetingsController.keepScreensKey)
         try seedHoard(defaults)
         SystemAudioAccess.shared.override = .granted
+        ScreenRecordingAccess.shared.override = true
         let sampleMeetings = try SampleMeetings.write(in: directory.appendingPathComponent("Meetings", isDirectory: true))
         // Notes were said yes to once, so the weekly sync has them; the design crit shows what writing them looks like.
         defaults.set(true, forKey: MeetingNotesModel.consentKey)
@@ -99,6 +112,16 @@ struct SettingsCapture {
                         model.settingsSelection = page
                         try await shoot("settings-\(page.rawValue.lowercased().replacingOccurrences(of: " ", with: "-"))-dark", SettingsView(model: model, speechModels: model.speechModels), size: NSSize(width: 1040, height: 1080), dark: true)
                     }
+                    // A starter profile, and one with its own prompt.
+                    model.settingsSelection = .cleanup
+                    for profile in ["code", "tweets"] {
+                        model.cleanupProfileFocus = profile
+                        for dark in [false, true] {
+                            try await shoot("settings-cleanup-\(profile)\(dark ? "-dark" : "")", SettingsView(model: model, speechModels: model.speechModels),
+                                            size: NSSize(width: 1040, height: 2200), dark: dark)
+                        }
+                    }
+                    model.cleanupProfileFocus = nil
                     empty.settingsSelection = .dictionary
                     try await shoot("settings-dictionary-empty-dark", SettingsView(model: empty, speechModels: empty.speechModels), size: NSSize(width: 1040, height: 1080), dark: true)
                     model.diagnostics.resolve(.model)
@@ -183,15 +206,17 @@ struct SettingsCapture {
                 if wanted("meetings") {
                     model.meetings.refreshList()
                     let meetingsSize = NSSize(width: 1180, height: 860)
-                    for (name, id) in [("meetings", sampleMeetings.weekly), ("meetings-in-person", sampleMeetings.inPerson),
-                                       ("meetings-stopped", sampleMeetings.stopped)] {
-                        for dark in [false, true] where name == "meetings" || !dark {
+                    for (name, id, transcript) in [("meetings", sampleMeetings.weekly, false), ("meetings-transcript", sampleMeetings.weekly, true),
+                                                   ("meetings-in-person", sampleMeetings.inPerson, true), ("meetings-stopped", sampleMeetings.stopped, false)] {
+                        for dark in [false, true] {
+                            defaults.set(transcript, forKey: MeetingsView.showsTranscriptKey)
                             model.settingsSelection = .meetings
                             model.meetings.focusedMeetingID = id
                             try await shoot(name + (dark ? "-dark" : ""), SettingsView(model: model, speechModels: model.speechModels),
                                             size: meetingsSize, dark: dark, settle: .milliseconds(1_200))
                         }
                     }
+                    defaults.set(false, forKey: MeetingsView.showsTranscriptKey)
                     let store = model.meetings.library.store
                     for (name, id, voice) in [("meetings-who", sampleMeetings.weekly, "Speaker 3"),
                                               ("meetings-who-in-person", sampleMeetings.inPerson, "Speaker 2")] {
@@ -199,12 +224,15 @@ struct SettingsCapture {
                         let lanes = MeetingTimeline.lanes(detail.turns, kind: detail.summary.kind)
                         let player = MeetingPlayer()
                         player.load(microphone: detail.microphoneAudio, system: detail.systemAudio)
-                        let sheet = WhoIsThisSheet(meeting: detail.summary, lane: lanes.first { $0.name == voice }!, lanes: lanes, turns: detail.turns,
-                                                   participants: detail.participants, voiceSuggestions: detail.voiceSuggestions[voice] ?? [],
-                                                   remembersVoices: true, player: player, onName: { _ in }, onClose: {})
+                        let unnamed = lanes.filter(\.needsName)
+                        let sheet = WhoIsThisView(meeting: detail.summary, lane: lanes.first { $0.name == voice }!, lanes: lanes, turns: detail.turns,
+                                                  participants: detail.participants, voiceSuggestions: detail.voiceSuggestions[voice] ?? [],
+                                                  people: ["Ana Ruiz", "Mira Sol"], remembersVoices: true,
+                                                  position: unnamed.count > 1 ? (unnamed.firstIndex { $0.name == voice } ?? 0, unnamed.count) : nil,
+                                                  player: player, onName: { _ in }, onSkip: {}, onClose: {})
                             .background(Color(nsColor: .windowBackgroundColor))
                         for dark in [false, true] {
-                            try await shoot(name + (dark ? "-dark" : ""), sheet, size: NSSize(width: 540, height: name == "meetings-who" ? 700 : 560), dark: dark)
+                            try await shoot(name + (dark ? "-dark" : ""), sheet, size: NSSize(width: 400, height: name == "meetings-who" ? 520 : 440), dark: dark)
                         }
                     }
                     // Someone heard beside you on the call's own mic: no participant list, no laptop card.
@@ -216,11 +244,18 @@ struct SettingsCapture {
                         let lanes = MeetingTimeline.lanes(turns, kind: .call)
                         let player = MeetingPlayer()
                         player.load(microphone: detail.microphoneAudio, system: detail.systemAudio)
-                        let sheet = WhoIsThisSheet(meeting: detail.summary, lane: lanes.first { $0.name == "Speaker 4" }!, lanes: lanes, turns: turns,
-                                                   participants: detail.participants, remembersVoices: true, player: player, onName: { _ in }, onClose: {})
+                        let sheet = WhoIsThisView(meeting: detail.summary, lane: lanes.first { $0.name == "Speaker 4" }!, lanes: lanes, turns: turns,
+                                                  participants: detail.participants, remembersVoices: true, player: player, onName: { _ in }, onClose: {})
                             .background(Color(nsColor: .windowBackgroundColor))
                         for dark in [false, true] {
-                            try await shoot("meetings-who-beside-you" + (dark ? "-dark" : ""), sheet, size: NSSize(width: 540, height: 330), dark: dark)
+                            try await shoot("meetings-who-beside-you" + (dark ? "-dark" : ""), sheet, size: NSSize(width: 400, height: 330), dark: dark)
+                        }
+                        // Correcting a word by hand, from a transcript line's context menu.
+                        let line = detail.turns.first { $0.text.contains("Okafur") } ?? detail.turns[0]
+                        let correct = CorrectSpellingView(turn: line, turns: detail.turns, onCorrect: { _, _, _ in true }, onDone: {})
+                            .background(Color(nsColor: .windowBackgroundColor))
+                        for dark in [false, true] {
+                            try await shoot("meetings-correct" + (dark ? "-dark" : ""), correct, size: NSSize(width: 340, height: 300), dark: dark)
                         }
                     }
                     // Settings › Meeting Recording › AI apps, below the fold of the page shot: connected, not connected, not
@@ -244,16 +279,19 @@ struct SettingsCapture {
                         player.load(microphone: detail.microphoneAudio, system: detail.systemAudio)
                         if name == "meetings-notes-offer" { defaults.set(false, forKey: MeetingNotesModel.consentKey) }
                         let section = MeetingNotesSection(meeting: detail.summary, notes: notes, stale: false, names: detail.speakerNames,
-                                                          model: model.meetings.notes, player: player, onChanged: {})
-                            .padding(28).frame(width: 820, alignment: .topLeading).background(GoblinBrand.caseBackground)
+                                                          typedNotes: detail.typedNotes, unnamed: Set(detail.turns.map(\.speaker).filter(MeetingTimeline.isUnnamed)),
+                                                          model: model.meetings.notes, player: player,
+                                                          screens: SampleMeetings.sampleScreens(detail, notes))
+                            .padding(28).frame(width: 820, alignment: .topLeading).background(GoblinBrand.plate)
                         for dark in [false, true] {
-                            try await shoot(name + (dark ? "-dark" : ""), section, size: NSSize(width: 820, height: name == "meetings-notes" ? 880 : 200), dark: dark)
+                            try await shoot(name + (dark ? "-dark" : ""), section, size: NSSize(width: 820, height: name == "meetings-notes" ? 1_560 : 200),
+                                            dark: dark, settle: .milliseconds(1_200))
                         }
                         defaults.set(true, forKey: MeetingNotesModel.consentKey)
                     }
-                    let mergeLine = MeetingChangeLine(message: "Merged Speaker 3 into Priya Shah.",
-                                                      warning: SpeakerSuggestions.mergeWarning(unmatched: ["Sam Okafor"]),
-                                                      missing: "Sam Okafor", onUndo: {})
+                    let mergeLine = MeetingChangeLine(message: "Speaker 3 is now part of Priya Shah.",
+                                                      warning: "Sam Okafor doesn't have a voice yet.",
+                                                      action: "Name Speaker 3 Sam Okafor Instead", onAction: {}, onUndo: {})
                         .padding(20).frame(width: 760, alignment: .leading).background(Color(nsColor: .windowBackgroundColor))
                     for dark in [false, true] {
                         try await shoot("meetings-merge" + (dark ? "-dark" : ""), mergeLine, size: NSSize(width: 760, height: 100), dark: dark)
@@ -273,8 +311,25 @@ struct SettingsCapture {
                     }
                     for dark in [false, true] {
                         model.settingsSelection = .meetingRecording
+                        ScreenRecordingAccess.shared.override = true
                         try await shoot("meeting-recording" + (dark ? "-dark" : ""), SettingsView(model: model, speechModels: model.speechModels),
-                                        size: NSSize(width: 1040, height: 1180), dark: dark, settle: .milliseconds(1_000))
+                                        size: NSSize(width: 1040, height: 1340), dark: dark, settle: .milliseconds(1_000))
+                        // Shared screens: switched off, then each step of turning it on without Screen Recording.
+                        let screens = ScreenRecordingAccess.shared
+                        model.meetings.keepScreens = false
+                        try await shoot("meeting-recording-screens-off" + (dark ? "-dark" : ""), SettingsView(model: model, speechModels: model.speechModels),
+                                        size: NSSize(width: 1040, height: 820), dark: dark)
+                        screens.override = false
+                        model.meetings.keepScreensPending = true
+                        for step in [ScreenRecordingAccess.Step.ask, .waiting, .reopen] {
+                            screens.step = step
+                            try await shoot("meeting-recording-screens-\(step)" + (dark ? "-dark" : ""), SettingsView(model: model, speechModels: model.speechModels),
+                                            size: NSSize(width: 1040, height: 820), dark: dark)
+                        }
+                        screens.step = .ask
+                        screens.override = true
+                        model.meetings.keepScreensPending = false
+                        model.meetings.keepScreens = true
                         SystemAudioAccess.shared.override = .denied
                         try await shoot("meeting-recording-permission-off" + (dark ? "-dark" : ""), SettingsView(model: model, speechModels: model.speechModels),
                                         size: NSSize(width: 1040, height: 560), dark: dark)
@@ -468,6 +523,31 @@ struct SettingsCapture {
                       line(473, "", "Can someone put it on the calendar?")]
         var quietRoom = room
         quietRoom.microphoneLevel = -100
+        // Sam shares: one screen kept between his lines, then two within a minute that share a row. The pictures are the
+        // weekly sync's own.
+        let shown = await meetings.library.store.list().first { ($0.screens ?? 0) >= 3 }
+        let pictures = shown.map { MeetingScreens.load(from: $0.directory) } ?? []
+        func kept(_ index: Int, at t: Double) -> [MeetingScreen] {
+            guard index < pictures.count else { return [] }
+            var screen = pictures[index]
+            screen.spans = [.init(start: t, end: t + 20)]
+            return [screen]
+        }
+        var sharing = named
+        sharing.folder = shown?.directory
+        sharing.watching = "Sam Okafor"
+        sharing.lines = [line(500, "Sam Okafor", "Okay, here's the new one."),
+                         line(503, "Sam Okafor", "Export lives on one page now."),
+                         line(530, "Sam Okafor", "CSV is on, PDF says next sprint."),
+                         line(538, "You", "Nice. Can you show the release notes?")]
+        sharing.screens = kept(0, at: 520)
+        sharing.marks = []
+        var sharingMore = sharing
+        sharingMore.lines = [line(600, "Priya Shah", "Do the docs say CSV is the only format?"),
+                             line(612, "Sam Okafor", "They will. Here's the draft, and the API page."),
+                             line(700, "You", "And the promo for PDF? Where does that go?")]
+        sharingMore.screens = kept(0, at: 520) + kept(1, at: 640) + kept(2, at: 670)
+        sharingMore.marks = call.marks
         let zoom = MeetingCandidate(app: AudioClientApp(bundleID: "us.zoom.xos", name: "Zoom", pid: nil, processes: [],
                                                         callApp: CallApp.matching(bundleID: "us.zoom.xos")),
                                     since: Date(), meetingTitle: "Weekly sync", isLikelyMeeting: true)
@@ -477,6 +557,7 @@ struct SettingsCapture {
             ("muted", { meetings.preview(.recording(muted), sidekickVisible: false) }),
             ("mic-silent", { meetings.preview(.recording(silent)) }),
             ("ending", { meetings.preview(.recording(ending)) }),
+            ("screens", { meetings.preview(.recording(sharingMore)) }),
             ("in-person", { meetings.preview(.recording(room)) }),
             ("in-person-quiet", { meetings.preview(.recording(quietRoom), quiet: true) }),
             ("processing", { meetings.preview(.processing(title: "Weekly sync", meetingID: "preview")) }),
@@ -494,6 +575,8 @@ struct SettingsCapture {
         let sidekicks: [(String, () -> Void)] = [
             ("call", { meetings.preview(.recording(call)) }),
             ("names", { meetings.preview(.recording(named)) }),
+            ("screens", { meetings.preview(.recording(sharing)) }),
+            ("screens-grouped", { meetings.preview(.recording(sharingMore)) }),
             ("scrolled-back", { meetings.preview(.recording(call)) }),
             ("marking", { meetings.preview(.recording(call), markedAt: Date().addingTimeInterval(600)) }),
             ("muted", { meetings.preview(.recording(muted)) }),
@@ -516,7 +599,7 @@ struct SettingsCapture {
                 sidekick.push(microphone: name.contains("muted") || name.contains("silent") || name.contains("ending") || name.contains("quiet") ? -100 : microphone,
                               system: name.contains("in-person") || name.contains("ending") ? -100 : system)
             }
-            if name == "call" || name == "names" || name == "expanded" { sidekick.showsConsent = false }
+            if ["call", "names", "expanded", "screens", "screens-grouped"].contains(name) { sidekick.showsConsent = false }
             if name == "scrolled-back" { sidekick.previewScrolledBack = true }
             meetings.setTypedNotes(name == "expanded" ? """
                 Pricing: free tier stays at three tools a month. Revisit once lending is steady.
@@ -597,6 +680,7 @@ struct SettingsCapture {
             return model
         }
         let words = "Cut the export redesign instead. Keep the onboarding, it's what people"
+        let choices = ([CleanupProfile.everywhere()] + CleanupProfile.starters).map { ProfileQuestion.Choice(id: $0.id, name: $0.name) }
         let long = "so the build goes out tonight. Keep the onboarding, it's what people see first, and we'll move export to next week, because the copy pass on the menu still needs a day"
         return [
             ("arming", make(.arming)),
@@ -632,6 +716,12 @@ struct SettingsCapture {
                     sentence: "Recording stopped because the Mac went to sleep, so I kept the first 31 minutes.",
                     detail: "slept at 10:31", canRecordRest: true)))),
                 ("meeting-quiet\(suffix)", make(.meetingQuiet(minutes: 10))),
+                ("inserted-profile\(suffix)", make(.inserted(OverlayResult(application: "Ghostty", words: 23, seconds: 0.59, profile: "Code")))),
+                ("polishing-profile\(suffix)", make(.polishing, committed: "run slash review triage on PR hash nine seven five") { $0.cleanupLabel = "Code · Light · Cerebras" }),
+                ("profile-guess\(suffix)", make(.profileQuestion(ProfileQuestion(bundleIdentifier: "com.linear", application: "Linear",
+                    guess: .init(id: "code", name: "Code"), choices: choices)))),
+                ("profile-choose\(suffix)", make(.profileQuestion(ProfileQuestion(bundleIdentifier: "com.figma.Desktop", application: "Figma",
+                    guess: nil, choices: choices)))),
                 ("treasure\(suffix)", make(.treasure(Hoard.treasure("words-100000")!))),
                 ("treasure-secret\(suffix)", make(.treasure(Hoard.treasure("secret-cackle")!))),
             ]
@@ -745,11 +835,11 @@ private enum SampleMeetings {
             ("Speaker 2", 0.62, "All good."),
             ("Speaker 1", 4.03, "Export first. Is it still on for this sprint?"),
             ("You", 4.15, "It's close. The CSV path works, but the PDF one still drops page breaks."),
-            ("Speaker 2", 4.4, "I'd ship CSV on its own and move PDF to next sprint."),
+            ("Speaker 2", 4.4, "I'd ship CSV on its own, Pria, and move PDF to next sprint."),
             ("Speaker 3", 4.52, "I can pick up the page-break fix. I'm next to Sam today, same laptop."),
             ("Speaker 1", 7.3, "Good. Then the release notes say CSV now, PDF in two weeks, and nobody is surprised."),
             ("Speaker 2", 9.1, "I'll write the changelog entry and link the tracking issue so support can point people at it."),
-            ("Speaker 1", 11.67, "Great, let's do that. Sam, how's the API timeline looking?"),
+            ("Speaker 1", 11.67, "Great, let's do that. Sam Okafur, how's the API timeline looking?"),
             ("Speaker 2", 11.8, "Fine, as long as we freeze the schema by Thursday."),
             ("You", 12.07, "Thursday works. I'll send the field list tonight."),
             ("Speaker 2", 15.4, "The one open question is pagination. Cursor or page numbers, I don't mind, but we pick one."),
@@ -796,7 +886,8 @@ private enum SampleMeetings {
             ("Speaker 2", 2, "I'd still move forward. The take-home was the best we've seen."),
             ("You", 4, "Same. Let's do the final round next week."),
         ])
-        try writeNotes(in: root.appendingPathComponent(weekly, isDirectory: true))
+        let screens = try writeScreens(in: root.appendingPathComponent(weekly, isDirectory: true))
+        try writeNotes(in: root.appendingPathComponent(weekly, isDirectory: true), screens: screens)
         try seedPeople(root: root, weekly: weekly, crit: design, stopped: stopped, debrief: debrief, inPerson: inPerson)
         return IDs(weekly: weekly, inPerson: inPerson, stopped: stopped, design: design)
     }
@@ -815,7 +906,7 @@ private enum SampleMeetings {
     ]
 
     /// Synthetic notes for the weekly sync: what a model would write from its lines above.
-    static func writeNotes(in directory: URL) throws {
+    static func writeNotes(in directory: URL, screens: [MeetingScreen] = []) throws {
         let notes = MeetingNotes(
             title: "CSV export, API schema and launch copy",
             summary: "Export ships as CSV this sprint, with PDF two weeks later. The API schema freezes on Thursday with cursor pagination, and [S4] takes the first pass at the launch copy.",
@@ -828,10 +919,10 @@ private enum SampleMeetings {
                           MeetingNotes.ActionItem(task: "First pass at the launch copy", owner: "S4", due: nil, at: 38 * 60 + 27)],
             sections: [MeetingNotes.Section(heading: "Export", items: [
                            MeetingNotes.Item(text: "The CSV path works; PDF still drops page breaks.", at: 4 * 60 + 9),
-                           MeetingNotes.Item(text: "Release notes will say CSV now and PDF in two weeks.", at: 7 * 60 + 18)]),
+                           MeetingNotes.Item(text: "Release notes will say CSV now and PDF in two weeks.", at: 7 * 60 + 18)], screens: [1, 2]),
                        MeetingNotes.Section(heading: "API timeline", items: [
                            MeetingNotes.Item(text: "The timeline holds if the schema freezes by Thursday.", at: 11 * 60 + 48),
-                           MeetingNotes.Item(text: "Cursor matches the mobile client; page numbers break when rows are deleted.", at: 16 * 60 + 12)])],
+                           MeetingNotes.Item(text: "Cursor matches the mobile client; page numbers break when rows are deleted.", at: 16 * 60 + 12)], screens: [3])],
             marks: [MeetingNotes.MarkNote(t: 4 * 60 + 26, label: "Ship CSV first", note: "[S3] suggested shipping CSV alone and moving PDF to the next sprint."),
                     MeetingNotes.MarkNote(t: 12 * 60 + 6, label: nil, note: "You agreed to the Thursday freeze and to send the field list tonight.")],
             fixes: [MeetingNotes.SpellingFix(heard: "Post grass", meant: "Postgres", count: 2, kind: .applied),
@@ -841,8 +932,128 @@ private enum SampleMeetings {
             written: MeetingNotes.Provenance(tool: .codex, model: "gpt-6.2-sol", effort: "medium", template: .auto, style: .concise,
                                              createdAt: Date(), seconds: 18, transcriptHash: MeetingNotesFile.sourceHash(directory),
                                              promptVersion: MeetingNotesPrompt.version))
-        try MeetingNotesFile.write(notes, to: directory)
+        var withScreens = notes
+        if !screens.isEmpty {
+            withScreens.screens = [MeetingNotes.ScreenNote(id: 1, caption: "Export offers CSV now; PDF is greyed out until next sprint."),
+                                   MeetingNotes.ScreenNote(id: 2, caption: "The changelog entry Sam drafted, linking the tracking issue."),
+                                   MeetingNotes.ScreenNote(id: 3, caption: "The schema to freeze on Thursday, with a cursor on every list."),
+                                   MeetingNotes.ScreenNote(id: 4, caption: "Requests per minute against today's rate limit."),
+                                   MeetingNotes.ScreenNote(id: 5, caption: "Most clients stay well under the limit.")]
+        }
+        try MeetingNotesFile.write(withScreens, to: directory)
         try MeetingPostProcessor.render(directory: directory)
+    }
+
+    /// The page's view of a sample meeting's shared screens, as the meeting page builds it; nil when it has none.
+    @MainActor static func sampleScreens(_ detail: MeetingDetail, _ notes: MeetingNotes?) -> MeetingScreensContext? {
+        let screens = MeetingScreens.load(from: detail.summary.directory)
+        guard !screens.isEmpty else { return nil }
+        return MeetingScreensContext(directory: detail.summary.directory, screens: screens, colors: VoiceColors(detail.turns.map(\.speaker)),
+                                     you: ["You"], preview: ScreenPreview(),
+                                     captions: Dictionary((notes?.screens ?? []).map { ($0.id, $0.caption) }, uniquingKeysWith: { first, _ in first }),
+                                     placed: Set(notes?.sections.flatMap { $0.screens ?? [] } ?? []))
+    }
+
+    /// Five shared screens for the weekly sync, drawn here: Sam shows the export page, the changelog and the schema,
+    /// Priya two charts. Saved as HEIC with screens.json, as a call would leave them.
+    static func writeScreens(in directory: URL) throws -> [MeetingScreen] {
+        let folder = MeetingScreens.folderURL(in: directory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let width = 1600, height = 1000
+        func color(_ hex: UInt32, _ alpha: CGFloat = 1) -> CGColor {
+            CGColor(srgbRed: CGFloat(hex >> 16 & 0xFF) / 255, green: CGFloat(hex >> 8 & 0xFF) / 255, blue: CGFloat(hex & 0xFF) / 255, alpha: alpha)
+        }
+        func text(_ string: String, _ size: CGFloat, _ x: CGFloat, _ y: CGFloat, weight: NSFont.Weight = .regular, hex: UInt32 = 0x222222,
+                  mono: Bool = false, in context: CGContext) {
+            let font = mono ? NSFont.monospacedSystemFont(ofSize: size, weight: weight) : NSFont.systemFont(ofSize: size, weight: weight)
+            let line = CTLineCreateWithAttributedString(NSAttributedString(string: string, attributes: [.font: font, .foregroundColor: NSColor(cgColor: color(hex))!]))
+            context.textPosition = CGPoint(x: x, y: CGFloat(height) - y)
+            CTLineDraw(line, context)
+        }
+        func box(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat, _ hex: UInt32, radius: CGFloat = 10, in context: CGContext) {
+            context.setFillColor(color(hex))
+            context.addPath(CGPath(roundedRect: CGRect(x: x, y: CGFloat(height) - y - h, width: w, height: h), cornerWidth: radius, cornerHeight: radius, transform: nil))
+            context.fillPath()
+        }
+        /// A browser window around `draw`, with a tab and an address.
+        func browser(_ url: String, _ tab: String, _ draw: (CGContext) -> Void) -> CGImage {
+            let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            box(0, 0, 1600, 1000, 0xFFFFFF, radius: 0, in: context)
+            box(0, 0, 1600, 96, 0xDFE2E7, radius: 0, in: context)
+            for (index, hex) in [0xFF5F57, 0xFEBC2E, 0x28C840].enumerated() { box(21 + CGFloat(index) * 24, 21, 14, 14, UInt32(hex), radius: 7, in: context) }
+            box(110, 10, 330, 38, 0xFFFFFF, in: context)
+            text(tab, 17, 130, 36, in: context)
+            box(20, 56, 1560, 32, 0xFFFFFF, radius: 16, in: context)
+            text(url, 17, 52, 78, hex: 0x555555, in: context)
+            draw(context)
+            return context.makeImage()!
+        }
+        let export = browser("app.northwind.dev/settings/export", "Export · Northwind") { context in
+            text("Export", 40, 80, 190, weight: .bold, hex: 0x111111, in: context)
+            text("Download every project as a file you can open anywhere.", 20, 80, 236, hex: 0x666666, in: context)
+            for (index, (name, detail, on)) in [("CSV", "Spreadsheets, one row per task", true), ("PDF", "Coming next sprint", false)].enumerated() {
+                let y = 300 + CGFloat(index) * 130
+                box(80, y, 900, 104, on ? 0xEEF6F1 : 0xF4F4F4, radius: 14, in: context)
+                text(name, 26, 120, y + 46, weight: .semibold, hex: on ? 0x111111 : 0xAAAAAA, in: context)
+                text(detail, 18, 120, y + 80, hex: on ? 0x555555 : 0xAAAAAA, in: context)
+                box(830, y + 30, 120, 44, on ? 0x2B7D4F : 0xDDDDDD, radius: 10, in: context)
+                text(on ? "Export" : "Soon", 18, 856, y + 59, weight: .semibold, hex: on ? 0xFFFFFF : 0x999999, in: context)
+            }
+            box(1060, 300, 460, 234, 0xF6F6F4, radius: 16, in: context)
+            text("Last export", 22, 1092, 350, weight: .semibold, hex: 0x111111, in: context)
+            text("tasks-2026-11-16.csv · 2.4 MB", 18, 1092, 392, hex: 0x555555, in: context)
+            text("412 projects · 18,230 tasks", 18, 1092, 426, hex: 0x555555, in: context)
+        }
+        let changelog = browser("github.com/northwind/app/releases/new", "New release") { context in
+            text("Release notes", 36, 80, 180, weight: .bold, hex: 0x111111, in: context)
+            box(80, 220, 1440, 640, 0xF6F8FA, radius: 12, in: context)
+            for (index, line) in ["## Export", "- Export any project as **CSV**: one row per task, ready for a spreadsheet.",
+                                  "- PDF export follows in two weeks (#2184).", "", "## API", "- The v2 schema is frozen; lists page with a cursor.",
+                                  "- Rate limits stay as they are for the beta."].enumerated() {
+                text(line, 22, 120, 280 + CGFloat(index) * 52, hex: line.hasPrefix("##") ? 0x111111 : 0x333333, mono: true, in: context)
+            }
+        }
+        let schema = browser("docs.northwind.dev/api/v2/tasks", "API v2 · Tasks") { context in
+            text("GET /v2/tasks", 34, 80, 180, weight: .bold, hex: 0x111111, mono: true, in: context)
+            text("Lists tasks, newest first. Pass the cursor from the last page to get the next one.", 20, 80, 226, hex: 0x555555, in: context)
+            box(80, 270, 1440, 560, 0x1E1F21, radius: 12, in: context)
+            for (index, (line, hex)) in [("{", 0xE6E6E6), ("  \"data\": [ { \"id\": \"tsk_81\", \"title\": \"Fix PDF page breaks\" } ],", 0xE6E6E6),
+                                         ("  \"next_cursor\": \"eyJpZCI6InRza184MSJ9\",", 0x62C78A), ("  \"has_more\": true", 0xE6E6E6), ("}", 0xE6E6E6)].enumerated() {
+                text(line, 22, 120, 330 + CGFloat(index) * 46, hex: UInt32(hex), mono: true, in: context)
+            }
+        }
+        func chart(_ title: String, _ bars: [Double], limit: Double?) -> CGImage {
+            browser("grafana.northwind.dev/d/api-traffic", "API traffic") { context in
+                text(title, 32, 80, 180, weight: .bold, hex: 0x111111, in: context)
+                box(80, 220, 1440, 680, 0xF7F7F5, radius: 14, in: context)
+                for (index, value) in bars.enumerated() {
+                    let h = CGFloat(value) * 520
+                    box(140 + CGFloat(index) * 110, 860 - h, 70, h, value > (limit ?? 2) ? 0xE5484D : 0x3E63DD, radius: 6, in: context)
+                }
+                if let limit {
+                    box(120, 860 - CGFloat(limit) * 520, 1380, 3, 0xF2A417, radius: 1, in: context)
+                    text("Rate limit", 18, 1380, 846 - CGFloat(limit) * 520, weight: .semibold, hex: 0xB26B0F, in: context)
+                }
+            }
+        }
+        let images = [(export, "Sam Okafor", 250.0, 330.0), (changelog, "Sam Okafor", 440, 560), (schema, "Sam Okafor", 708, 1000),
+                      (chart("Requests per minute", [0.32, 0.41, 0.38, 0.55, 0.62, 0.48, 0.71, 0.9, 0.66, 0.52, 0.44, 0.39], limit: 0.8),
+                       "Priya Shah", 1758, 1840),
+                      (chart("Requests per client, p95", [0.2, 0.18, 0.3, 0.26, 0.22, 0.35, 0.28, 0.24, 0.31, 0.19, 0.27, 0.23], limit: nil),
+                       "Priya Shah", 1840, 2000)]
+        var screens: [MeetingScreen] = []
+        for (index, (image, sharer, start, end)) in images.enumerated() {
+            let id = index + 1
+            let url = folder.appendingPathComponent(MeetingScreen.fileName(for: id))
+            guard let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.heic.identifier as CFString, 1, nil) else { continue }
+            CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.7] as CFDictionary)
+            CGImageDestinationFinalize(destination)
+            screens.append(MeetingScreen(id: id, file: MeetingScreen.fileName(for: id), spans: [.init(start: start, end: end)], sharer: sharer,
+                                         source: "Zoom", width: width, height: height, text: id == 3 ? "GET /v2/tasks" : nil))
+        }
+        try MeetingScreens.save(screens, to: directory)
+        return screens
     }
 
     /// People known by voice, from synthetic voiceprints: who each named meeting taught, Sam named from his voice in the

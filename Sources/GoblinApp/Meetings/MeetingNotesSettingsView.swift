@@ -6,6 +6,8 @@ import SwiftUI
 /// template and style, whether notes come after each call, and what's on this Mac.
 struct MeetingNotesSettingsSection: View {
     @ObservedObject var model: MeetingNotesModel
+    /// Keep shared screens is on, so screens go to the notes model with the transcript.
+    var keepsScreens = false
     @State private var editingTemplates = false
 
     var body: some View {
@@ -89,14 +91,15 @@ struct MeetingNotesSettingsSection: View {
 
     /// What leaves the Mac, in one line.
     private var modelLine: String {
-        if model.choice == .none { return "Off. Transcripts stay on this Mac." }
+        let what = keepsScreens ? "Transcripts and shared screens" : "Transcripts"
+        if model.choice == .none { return "Off. \(what) stay on this Mac." }
         guard let settings = model.settings else {
             if model.scanning { return "Looking for Codex and Claude Code…" }
             if let tool = model.unlistedTool { return "\(tool.title) is signed in, but I couldn't get its models. Check Again below." }
             return "Needs Codex or Claude Code, installed and signed in."
         }
         let prefix = model.choice == .automatic ? "\(model.describe(settings)). " : ""
-        return prefix + "Transcripts go to \(settings.tool.company)."
+        return prefix + "\(what) go to \(settings.tool.company)."
     }
 
     @ViewBuilder private var statusRow: some View {

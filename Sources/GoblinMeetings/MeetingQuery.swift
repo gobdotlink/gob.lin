@@ -13,9 +13,10 @@ public actor MeetingQuery {
         self.timeZone = timeZone
     }
 
-    /// One readable line of a meeting: a transcript turn, a line of its notes, or a paragraph the person typed.
+    /// One readable line of a meeting: a transcript turn, a line of its notes, a paragraph the person typed, or the text
+    /// on a screen someone shared.
     struct Passage: Sendable {
-        enum Source: String, Sendable { case transcript, notes, typedNotes = "your notes" }
+        enum Source: String, Sendable { case transcript, notes, typedNotes = "your notes", screen = "shared screen" }
         var source: Source
         var speaker: String?
         /// The person who recorded the meeting ("You"), whatever name they were later given; what You and Them filter on.
@@ -241,6 +242,22 @@ public actor MeetingQuery {
             lines += ["", "## Moments marked during the meeting", ""]
             lines += marks.map { "- [\(Self.clock($0.t))]" + ($0.label.map { " \($0)" } ?? "") }
         }
+        let screens = MeetingScreens.load(from: directory)
+        if !screens.isEmpty {
+            found = true
+            // Text only: what the screen said and the notes' caption for it, never the image.
+            let captions = Dictionary((MeetingNotesFile.read(directory)?.screens ?? []).map { ($0.id, $0.caption) }) { first, _ in first }
+            lines += ["", "## Screens shared during the meeting"]
+            for screen in screens {
+                lines += ["", "### [\(Self.clock(screen.at))] Screen \(screen.id)" + (screen.sharer.map { ", shared by \($0)" } ?? "")]
+                if let caption = captions[screen.id] { lines.append(caption) }
+                if let text = screen.text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+                    lines += ["", "Text on screen:", "", text]
+                } else if screen.text == nil {
+                    lines.append("(Its text hasn't been read yet.)")
+                }
+            }
+        }
         if !found {
             lines.append("No notes are stored for this meeting. Notes are written in gob.lin; this tool never writes them. Read the transcript with get_transcript instead.")
         }
@@ -321,7 +338,7 @@ public actor MeetingQuery {
         let directory = meeting.directory
         let files = [MeetingStorage.transcriptFile, MeetingStorage.segmentsFile, MeetingNotesFile.markdownFile, MeetingStorage.typedNotesFile,
                      MeetingStorage.marksFile, MeetingStorage.muteFile, MeetingStorage.dictationsFile, MeetingStorage.liveDictationsFile,
-                     MeetingStorage.sessionFile]
+                     MeetingStorage.sessionFile, MeetingScreens.indexFile]
         let stamp = files.map { name -> Stamp in
             let values = try? directory.appendingPathComponent(name).resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
             return Stamp(modified: values?.contentModificationDate, size: values?.fileSize)
@@ -383,6 +400,12 @@ public actor MeetingQuery {
             if let label = mark.label, !label.isEmpty {
                 notes.append(Passage(source: .notes, speaker: nil, start: mark.t, end: nil, text: "Marked moment: \(label)"))
             }
+        }
+        // One passage per screen, at the time it first showed, so a word that was only on screen finds the meeting.
+        for screen in MeetingScreens.load(from: directory) {
+            guard let text = screen.text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { continue }
+            notes.append(Passage(source: .screen, speaker: screen.sharer, start: screen.at, end: nil,
+                                 text: text.split(whereSeparator: \.isNewline).joined(separator: " ")))
         }
         return MeetingContent(turns: turns, provisional: provisional, notes: notes)
     }

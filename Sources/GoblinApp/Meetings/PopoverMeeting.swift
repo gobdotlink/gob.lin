@@ -91,8 +91,11 @@ private struct PopoverRecording: View {
                 }
                 Spacer(minLength: 6)
                 Elapsed(start: recording.startedAt).font(.cardTitle)
-                Button { meetings.stop() } label: { Label("Stop", systemImage: "stop.fill") }
-                    .buttonBorderShape(.capsule).controlSize(.small)
+                // While the countdown asks, its own Stop Now is the one Stop.
+                if recording.autoStopRemaining() == nil {
+                    Button { meetings.stop() } label: { Label("Stop", systemImage: "stop.fill") }
+                        .buttonBorderShape(.capsule).controlSize(.small)
+                }
             }
             Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
                 if recording.inPerson {
@@ -116,9 +119,8 @@ private struct PopoverRecording: View {
                 .help("Drop a bookmark here (\(MeetingMarkHotkey.title)). Label it in the Sidekick or later.")
                 Button(meetings.sidekickVisible ? "Hide Sidekick" : "Show Sidekick") { meetings.setSidekickVisible(!meetings.sidekickVisible) }
                 Spacer(minLength: 0)
-                if !recording.marks.isEmpty {
-                    Text("\(recording.marks.count) \(recording.marks.count == 1 ? "mark" : "marks")")
-                        .font(.meta).foregroundStyle(.secondary).monospacedDigit()
+                if let counts = Self.counts(recording) {
+                    Text(counts).font(.meta).foregroundStyle(.secondary).monospacedDigit()
                 }
             }
             .buttonBorderShape(.capsule).controlSize(.small)
@@ -173,16 +175,26 @@ private struct PopoverRecording: View {
             } else {
                 HStack(spacing: 0) {
                     ForEach(Array(levels.enumerated()), id: \.offset) { _, level in
-                        Capsule().fill(level > 0.02 ? AnyShapeStyle(GoblinBrand.moss) : AnyShapeStyle(.tertiary))
+                        // Quiet stretches sit on the baseline; only sound rises above it.
+                        Capsule().fill(level > 0.02 ? AnyShapeStyle(GoblinBrand.moss) : AnyShapeStyle(.clear))
                             .frame(width: 3, height: 3 + level * 13)
                             .frame(maxWidth: .infinity)
                     }
                 }
                 .frame(height: 16)
+                .background { Capsule().fill(.quaternary).frame(height: 1.5) }
                 .accessibilityHidden(true)
             }
         }
         .accessibilityElement(children: .combine)
+    }
+
+    /// "2 marks · 3 screens": what's been kept so far, each only once there is one.
+    static func counts(_ recording: MeetingsController.Recording) -> String? {
+        let marks = recording.marks.count, screens = recording.screens.count
+        let parts = [marks > 0 ? "\(marks) \(marks == 1 ? "mark" : "marks")" : nil,
+                     screens > 0 ? "\(screens) \(screens == 1 ? "screen" : "screens")" : nil].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 }
 
@@ -361,7 +373,7 @@ private struct PopoverMeetingRow: View {
                 if meeting.state == .processing || meeting.state == .interrupted {
                     HStack(spacing: 4) { StatusLight(state: .waiting); Text("Processing") }.font(.meta).foregroundStyle(.secondary)
                 } else if toName > 0 {
-                    HStack(spacing: 4) { StatusLight(state: .waiting); Text("\(toName) to name") }.font(.meta).foregroundStyle(.secondary)
+                    HStack(spacing: 4) { StatusLight(state: .waiting); Text(toName == 1 ? "1 voice to name" : "\(toName) voices to name") }.font(.meta).foregroundStyle(.secondary)
                 }
             }
             .font(.row)

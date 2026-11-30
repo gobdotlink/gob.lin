@@ -400,6 +400,11 @@ public enum MeetingPostProcessor {
         let rendered = try render(directory: directory)
         log("wrote \(rendered.count) turns; \(Set(rendered.map(\.speaker)).count) speakers; dropped \(echoDropped) echo words, "
             + "\(dictationDropped) dictation and \(mutedDropped) muted lines")
+        // After the transcript is written, and before the notes are (they're written once this returns), so the notes
+        // and search have what was on screen.
+        await ScreenText.fill(directory, log: log)
+        // A quit while reading them keeps the meeting pending, so the next launch reads the rest and writes the notes.
+        try Task.checkCancellation()
         return rendered
     }
 
@@ -423,8 +428,8 @@ public enum MeetingPostProcessor {
         let participants = MeetingParticipants.read(directory)
         let vocabulary = MeetingVocabulary(dictionary: MeetingVocabulary.dictionary(),
                                            names: participants.all + names.values + MeetingVocabulary.peopleNames(),
-                                           protecting: MeetingNotesFile.stored(directory)?.fixes
-                                            .flatMap { $0.dismissed ? [$0.heard] : [$0.heard, $0.meant] } ?? [])
+                                           protecting: ((MeetingNotesFile.stored(directory)?.fixes ?? []) + MeetingCorrections.read(directory))
+                                            .flatMap { $0.dismissed ? [$0.heard] : [$0.heard, $0.meant] })
         // Joined into paragraphs first, then corrected: a phrase the notes protect can span two lines.
         let named = merge(base.map { turn in
             var turn = turn

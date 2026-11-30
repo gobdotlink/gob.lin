@@ -62,9 +62,11 @@ struct MeetingRecordingSettingsView: View {
     /// Shows the People page.
     var openPeople: () -> Void = {}
     @ObservedObject private var systemAudio = SystemAudioAccess.shared
+    @ObservedObject private var screenRecording = ScreenRecordingAccess.shared
     @State private var showingSetup = false
     @State private var confirmingForget = false
     @State private var audioBytes: Int?
+    @State private var screenBytes = 0
     @State private var count = 0
 
     var body: some View {
@@ -98,11 +100,33 @@ struct MeetingRecordingSettingsView: View {
         }
         .disabled(!meetings.enabled)
         Section {
+            // On only with Screen Recording allowed; turned on without it, the rows below walk through System Settings,
+            // and clicking it again then turns it off, so it never switches itself on later.
+            Toggle(isOn: Binding(get: { meetings.keepsScreensNow },
+                                 set: { meetings.setKeepScreens($0 && !meetings.keepScreens && !meetings.keepScreensPending) })) {
+                Text("Keep shared screens")
+                Text("When someone shares, I keep what's on screen and give it to the notes model.").rowDetail()
+                Text("While someone shares in a call I'm recording, I watch the call window and keep each screen once it settles. Mark This keeps the one on show. The notes model sees them with the transcript and puts the ones that matter beside what was said. Nothing is kept in the room.")
+            }
+            // Your own shares are found in the system log, which only an administrator account can read.
+            Toggle(isOn: Binding(get: { meetings.includeOwnShares },
+                                 set: { meetings.includeOwnShares = $0 })) {
+                Text("Include my own shares")
+                Text(MeetingsController.canReadShareLog ? "So the notes can show what you presented."
+                                        : "Needs an administrator account on this Mac, so I can see what you share.").rowDetail()
+            }
+            .disabled(!meetings.keepsScreensNow || !MeetingsController.canReadShareLog)
+            if meetings.keepScreens || meetings.keepScreensPending { screensStatusRow }
+        } header: { CapsHeader("Shared screens") } footer: {
+            Text("Screens stay with the meeting, like its notes, until you delete it. Turning this on needs Screen Recording, which you turn on for gob.lin in System Settings.")
+        }
+        .disabled(!meetings.enabled)
+        Section {
             LabeledContent {
-                EmptyView()
+                Button("Record Conversation") { meetings.startConversation() }.disabled(!meetings.canStart)
             } label: {
                 Text("Record a conversation")
-                Text("For people in the room with you: Record Conversation in the menu bar uses only your mic.").rowDetail()
+                Text("For people in the room with you. It uses only your mic, and it's in the menu bar too.").rowDetail()
                 Text("I split the voices afterwards and call them Speaker 1, Speaker 2 and so on, until you name them.")
             }
         } header: { CapsHeader("In the room") }
@@ -140,7 +164,7 @@ struct MeetingRecordingSettingsView: View {
                 }
             }
         } header: { CapsHeader("Speakers") }
-        MeetingNotesSettingsSection(model: meetings.notes)
+        MeetingNotesSettingsSection(model: meetings.notes, keepsScreens: meetings.keepScreens)
             .disabled(!meetings.enabled)
         AIAppsSettingsSection(model: meetings.aiApps)
         Section {
@@ -169,15 +193,62 @@ struct MeetingRecordingSettingsView: View {
             let store = meetings.library.store
             count = await store.list().count
             audioBytes = await store.audioBytes()
+            screenBytes = await store.screenBytes()
         }
         .onAppear {
             systemAudio.refresh()
+            meetings.checkScreenRecording()
             Task { await meetings.refreshNotificationStatus() }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             systemAudio.refresh()
             Task { await meetings.refreshNotificationStatus() }
         }
+        // gob.lin coming forward is the controller's; a window becoming key reads Screen Recording again here.
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in meetings.checkScreenRecording() }
+    }
+
+    /// Whether Screen Recording lets me keep screens, with the last meeting that kept any; or, while it's off, the walk
+    /// through System Settings: open the pane, turn gob.lin on, then reopen, since macOS only tells a reopened app.
+    @ViewBuilder private var screensStatusRow: some View {
+        if meetings.keepsScreensNow {
+            StatusRow(.ready, Text("Screen Recording is on.")) {
+                if let last = meetings.meetings.first(where: { ($0.screens ?? 0) > 0 }), let count = last.screens {
+                    Text("Last: \(count) \(count == 1 ? "screen" : "screens") in \(last.title)").lineLimit(1)
+                }
+            }
+        } else {
+            switch screenRecording.step {
+            case .ask:
+                StatusRow(.waiting, Text("I need Screen Recording to see what people share.")) {
+                    HStack(spacing: 6) {
+                        turnOffScreens
+                        Button("Open System Settings") { screenRecording.openSettings() }.prominent()
+                    }
+                }
+            case .waiting:
+                StatusRow(.waiting, Text("Waiting for System Settings. Turn gob.lin on, then come back. I'll notice.")) {
+                    HStack(spacing: 6) {
+                        turnOffScreens
+                        Button("Open System Settings") { screenRecording.openSettings() }
+                    }
+                }
+            case .reopen:
+                StatusRow(.waiting, Text("Still off here. If gob.lin is already on in System Settings, macOS only tells me once I reopen.")) {
+                    HStack(spacing: 6) {
+                        turnOffScreens
+                        Button("Open Settings") { screenRecording.openSettings() }
+                            .accessibilityLabel("Open Screen Recording Settings")
+                        Button("Reopen gob.lin") { Relaunch.now() }.prominent()
+                    }
+                }
+            }
+        }
+    }
+
+    /// Gives up on turning Keep shared screens on, so it doesn't go on by itself once access comes.
+    private var turnOffScreens: some View {
+        Button("Turn Off") { meetings.setKeepScreens(false) }.accessibilityLabel("Turn Off Keep Shared Screens")
     }
 
     private var speakersLine: String {
@@ -192,10 +263,11 @@ struct MeetingRecordingSettingsView: View {
 
     private var storageLine: String {
         let size = ByteCountFormatter.string(fromByteCount: Int64(audioBytes ?? 0), countStyle: .file)
+        let screens = screenBytes > 0 ? " and \(ByteCountFormatter.string(fromByteCount: Int64(screenBytes), countStyle: .file)) of screens" : ""
         switch count {
         case 0: return "No meetings yet."
-        case 1: return "1 meeting uses \(size) of audio."
-        default: return "\(count) meetings use \(size) of audio."
+        case 1: return "1 meeting uses \(size) of audio\(screens)."
+        default: return "\(count) meetings use \(size) of audio\(screens)."
         }
     }
 

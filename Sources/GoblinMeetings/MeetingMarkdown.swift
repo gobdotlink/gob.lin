@@ -32,6 +32,18 @@ public enum MeetingMarkdown {
         return lines.joined(separator: "\n")
     }
 
+    /// "## Shared screens" and one line per screen: its time, who shared it, and the notes' caption or else the first line
+    /// of its text. No images. Nil without screens.
+    public static func screens(_ screens: [MeetingScreen], captions: [MeetingNotes.ScreenNote] = []) -> String? {
+        guard !screens.isEmpty else { return nil }
+        let lines = screens.map { screen in
+            let about = captions.first { $0.id == screen.id }?.caption
+                ?? screen.text?.split(whereSeparator: \.isNewline).first.map(String.init)
+            return "- [\(WordAssembly.timestamp(screen.at))] " + (screen.sharer ?? "Shared screen") + (about.map { ": \($0)" } ?? "")
+        }
+        return (["## Shared screens", ""] + lines).joined(separator: "\n")
+    }
+
     /// "**Name** [00:01:02]" then the turn's text and a blank line.
     static func turnLines(_ turns: [TranscriptTurn]) -> [String] {
         turns.flatMap { turn in

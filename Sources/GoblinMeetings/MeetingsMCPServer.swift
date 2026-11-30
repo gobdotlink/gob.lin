@@ -310,7 +310,7 @@ public actor MeetingsMCPServer {
          "annotations": readOnly],
         ["name": "search_meetings",
          "title": "Search meetings",
-         "description": "Searches what was said in meetings, and their notes, for words or \"quoted phrases\". Returns the best passages with the meeting, the time, the speaker and the lines either side. Tolerates misheard spellings and word forms.",
+         "description": "Searches what was said in meetings, their notes, and the text on screens shared in them, for words or \"quoted phrases\". Returns the best passages with the meeting, the time, the speaker and the lines either side. Tolerates misheard spellings and word forms.",
          "inputSchema": ["type": "object", "additionalProperties": false, "required": ["query"], "properties": [
             "query": ["type": "string", "description": "Words to find; any may match, and passages with more of them rank higher. Put a phrase in double quotes to require it as written."],
             "since": sinceProperty,
@@ -336,7 +336,7 @@ public actor MeetingsMCPServer {
          "annotations": readOnly],
         ["name": "get_notes",
          "title": "Read meeting notes",
-         "description": "Reads a meeting's notes as gob.lin stored them: the summary, decisions, action items with owners, the template's sections, anything typed during the meeting, and marked moments, each with its time. Never writes notes; says so when there are none.",
+         "description": "Reads a meeting's notes as gob.lin stored them: the summary, decisions, action items with owners, the template's sections, anything typed during the meeting, marked moments, and screens shared (who shared, the caption, the text read from the screen; no images), each with its time. Never writes notes; says so when there are none.",
          "inputSchema": ["type": "object", "additionalProperties": false, "required": ["meeting_id"], "properties": [
             "meeting_id": ["type": "string", "description": "From list_meetings or search_meetings."],
          ]],
