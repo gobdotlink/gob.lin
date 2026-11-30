@@ -242,6 +242,8 @@ final class OverlayController {
     private var screen: NSScreen?
     private var displayObserver: NSObjectProtocol?
     private var completionNotices: [OverlayPhase] = []
+    /// Picks a treasure once the overlay is free, after anything on screen or waiting.
+    private var treasureWaiting: (() -> Treasure?)?
     var position: OverlayPosition = .bottom { didSet { model.edge = position; reposition() } }
 
     init() {
@@ -334,7 +336,25 @@ final class OverlayController {
             if !self.completionNotices.isEmpty {
                 let notice = self.completionNotices.removeFirst()
                 self.showCompletion(notice, session: UUID())
+            } else if let pick = self.treasureWaiting {
+                self.treasureWaiting = nil
+                if let treasure = pick() { self.showCompletion(.treasure(treasure), session: UUID()) }
             }
+        }
+    }
+
+    /// A treasure takes over its dictation's inserted chip while that's still up. Otherwise it shows on its own: now if
+    /// the overlay is free, or after whatever is on screen or waiting. `pick` runs only when it can show, so whether to
+    /// celebrate, and what, is decided then.
+    func showTreasure(after session: UUID, pick: @escaping () -> Treasure?) {
+        if session == sessionID, case .inserted = model.phase {
+            guard let treasure = pick() else { return }
+            update(.treasure(treasure), session: session)
+            hide(after: Self.lingers(.treasure(treasure)), session: session)
+        } else if model.phase == .hidden, completionNotices.isEmpty {
+            if let treasure = pick() { showCompletion(.treasure(treasure), session: UUID()) }
+        } else {
+            treasureWaiting = pick
         }
     }
 
@@ -365,7 +385,7 @@ final class OverlayController {
         case .newMicrophone, .meetingOffer, .meetingInterrupted: 12
         case .meetingQuiet: 20
         case .meetingReady: 4
-        case .meetingRecording: 2.5
+        case .meetingRecording, .treasure: 2.5
         case .termSuggestion, .profileQuestion: suggestionSeconds
         default: 3
         }
@@ -409,6 +429,7 @@ final class OverlayController {
 
     func shutdown() {
         completionNotices.removeAll()
+        treasureWaiting = nil
         hide()
         orderOutTask?.cancel()
         panel.orderOut(nil)
