@@ -2,6 +2,7 @@ import SwiftUI
 
 struct UpdateSettingsView: View {
     @ObservedObject var updates: UpdateChecker
+    @ObservedObject var insertion: TextInsertionService
     @State private var token = ""
 
     var body: some View {
@@ -12,6 +13,15 @@ struct UpdateSettingsView: View {
                     if updates.isBusy { ProgressView().controlSize(.small) }
                     else if let version = updates.availableVersion {
                         Button("Install v\(version) & Relaunch") { updates.install() }.prominent()
+                    }
+                }
+                // Relaunching lets the recovery copy go, as Quit Anyway does; offer Restore while it's still there.
+                if updates.availableVersion != nil, insertion.hasRecoveryClipboard {
+                    LabeledContent {
+                        Button("Restore Previous Clipboard") { insertion.restorePreviousClipboard() }.disabled(insertion.busy)
+                    } label: {
+                        Text("Previous clipboard")
+                        Text("Relaunching lets go of what you’d copied before your last dictation.")
                     }
                 }
                 if !updates.ghAuthenticated {

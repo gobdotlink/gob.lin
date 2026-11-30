@@ -180,9 +180,9 @@ private struct PopoverNotices: View {
 
     private func restartDetail(_ blocker: UpdateBlocker?) -> String {
         if let blocker { return blocker.message }
-        if let failure = updates.installFailure { return failure }
         // Restarting lets the recovery copy go, as Quit Anyway does; say so while Restore is still a click away.
         if insertion.hasRecoveryClipboard { return "Restarting lets go of what you'd copied before. Restore it first to keep it." }
+        if let failure = updates.installFailure { return failure }
         return "Restarting takes a second."
     }
 
