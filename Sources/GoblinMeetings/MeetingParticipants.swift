@@ -3,7 +3,10 @@ import Foundation
 /// Who the call app said was in the meeting, gathered from the call window while recording and kept in participants.json.
 /// Zoom: tiles "<name>, Computer audio muted" and "More options for <name>"; Meet: "More options for <name>",
 /// or a whole tile read as one group, "Pin <name> to your main screen … More options for <name> <name>".
-/// Self is "<name> (Host, me)", Zoom's account button "Zoom, <name>, In a Zoom Meeting", or this Mac's user name.
+/// Teams, on its own pages only: tiles, a menu item "<name>" (or "<name> More options") with the same text as an
+/// AXStaticText; profile pictures ".../defaultProfilePictureV2?displayName=<name>"; "<name> joined the call" and
+/// "<name> left the call". Self is "<name> (Host, me)", Zoom's account button "Zoom, <name>, In a Zoom Meeting", a Teams
+/// guest's lobby greeting "Hi, <name>. Someone will let you in shortly.", or this Mac's user name.
 /// A recording with the raw accessibility log (`meetingsDebugAccessibilityLog`) is re-read from that log instead,
 /// so changed rules apply to old test captures.
 public struct MeetingParticipants: Codable, Sendable, Hashable {
@@ -22,15 +25,37 @@ public struct MeetingParticipants: Codable, Sendable, Hashable {
                   let saved = try? JSONDecoder().decode(MeetingParticipants.self, from: data) else { return MeetingParticipants() }
             return saved
         }
-        return parse(text)
+        var parsed = parse(text)
+        // The raw log starts when the recording does, after a guest's lobby greeting may already have named them.
+        if parsed.me == nil, let data = try? Data(contentsOf: directory.appendingPathComponent(MeetingStorage.participantsFile)),
+           let saved = try? JSONDecoder().decode(MeetingParticipants.self, from: data), let me = saved.me {
+            var all = parsed.all
+            if !all.contains(where: { $0.caseInsensitiveCompare(me) == .orderedSame }) { all.insert(me, at: 0) }
+            parsed = MeetingParticipants(all: all, me: me)
+        }
+        return parsed
     }
 
-    /// Parses accessibility.jsonl rows (`lines` of full snapshots, `added` of diffs).
+    /// Parses accessibility.jsonl rows (`lines` of full snapshots, `added` and `removed` of diffs), keeping the window
+    /// as it stood so Teams tiles pair as they did live. The site is the row's page `hosts`, or for an older log, the
+    /// page's title in it.
     static func parse(_ text: String) -> MeetingParticipants {
         var collector = Collector()
+        // A full snapshot keeps its order and later additions are appended in log order (a diff has no positions), so
+        // a replay always names people in the same order, though not always the order the live pass did.
+        var current: [String] = []
         for line in text.split(separator: "\n") {
             guard let row = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { continue }
-            collector.add(((row["lines"] as? [String]) ?? []) + ((row["added"] as? [String]) ?? []))
+            let full = row["lines"] as? [String]
+            let added = (row["added"] as? [String]) ?? []
+            if let full { current = full }
+            let removed = Set((row["removed"] as? [String]) ?? [])
+            if !removed.isEmpty { current.removeAll { removed.contains($0) } }
+            var present = Set(current)
+            for line in added where present.insert(line).inserted { current.append(line) }
+            let site = (row["hosts"] as? [String]).map { $0.lazy.compactMap(AccessibilityScope.site(host:)).first }
+                ?? MeetingSite.inLog(current)
+            collector.add((full ?? []) + added, snapshot: site == nil ? nil : current, site: site)
         }
         return collector.participants
     }
@@ -40,10 +65,17 @@ public struct MeetingParticipants: Codable, Sendable, Hashable {
     public struct Collector: Sendable {
         private var names: [String] = []
         private var me: String?
+        /// Your own name from a Teams guest's lobby greeting: what you typed to join, so it beats any other reading.
+        private var greeted: String?
 
         public init() {}
 
-        public mutating func add<S: Sequence>(_ entries: S) where S.Element == String {
+        /// Reads the lines new since the last pass. `snapshot` is the whole window as it stands now (the new lines when
+        /// nil), which a Teams tile's two halves are paired in; `site` is the meeting page's, so its rules apply only there.
+        public mutating func add<S: Sequence>(_ entries: S, snapshot: [String]? = nil, site: MeetingSite? = nil)
+            where S.Element == String {
+            let entries = Array(entries)
+            if site == .teams { addTeams(entries, snapshot: snapshot ?? entries) }
             for entry in entries {
                 guard let colon = entry.range(of: ": ") else { continue }
                 let role = entry[..<colon.lowerBound]
@@ -71,6 +103,74 @@ public struct MeetingParticipants: Codable, Sendable, Hashable {
             }
         }
 
+        /// Teams' page. A tile is a menu item named for the person, sometimes "<name> More options", over an AXStaticText
+        /// of the name; Teams' own More and View menus are menu items too, so a name needs both halves in the window and
+        /// mustn't be one of `teamsMenuLabels`. A tile's halves can come in different passes, so pairing looks at the
+        /// whole window, but only when a pass brings a menu item or a static text.
+        private mutating func addTeams(_ entries: [String], snapshot: [String]) {
+            let elements = entries.map(Self.element)
+            if elements.contains(where: { $0.role == "AXMenuItem" || $0.role == "AXStaticText" }) {
+                let window = snapshot.map(Self.element)
+                let texts = Set(window.filter { $0.role == "AXStaticText" }.map { $0.value.components(separatedBy: " | ").first ?? "" })
+                for item in window where item.role == "AXMenuItem" {
+                    var name = item.value.components(separatedBy: " | ").first ?? ""
+                    if name.hasSuffix(" More options") { name = String(name.dropLast(" More options".count)) }
+                    guard texts.contains(name), !Self.teamsMenuLabels.contains(name.lowercased()) else { continue }
+                    add(name: name)
+                }
+            }
+            for (role, value) in elements {
+                // Profile pictures while joining: "/defaultProfilePictureV2?displayName=<URL-encoded name>&size=…".
+                // Only the picture itself: a pasted link in the chat names nobody in the call.
+                if role == "AXImage", let start = value.range(of: "defaultProfilePictureV2?displayName=") {
+                    let encoded = value[start.upperBound...].prefix { $0 != "&" && $0 != " " && $0 != "|" }
+                    // A long line is cut with "…", which may fall inside the name.
+                    if !encoded.contains("…"), let name = String(encoded).replacingOccurrences(of: "+", with: " ").removingPercentEncoding {
+                        add(name: name)
+                    }
+                }
+                guard role == "AXStaticText" || role == "AXHeading" else { continue }
+                for part in value.components(separatedBy: " | ") {
+                    let part = part.trimmingCharacters(in: .whitespaces)
+                    // The lobby's own heading, not the same words quoted in the chat.
+                    if role == "AXHeading", let match = part.wholeMatch(of: /Hi, (.+)\. Someone will let you in shortly\.?/) {
+                        greeted = String(match.1).trimmingCharacters(in: .whitespaces)
+                    } else if let match = part.wholeMatch(of: /(.+) (?:joined|left) the call\.?/) {
+                        // "3 participants joined the call" and "You left the call" name nobody, nor does a chat line
+                        // such as "ok I joined the call": a name starts with a letter that isn't lower case (a capital,
+                        // or one with no case, as in Chinese or Japanese) and has a few words at most.
+                        let name = String(match.1)
+                        guard let initial = name.first, initial.isLetter, !initial.isLowercase, name.split(separator: " ").count <= 5,
+                              name.wholeMatch(of: /(?i)\d+ (?:participants?|people|others?)|you|i|he|she|they|we|someone|everyone/) == nil
+                        else { continue }
+                        add(name: name)
+                    }
+                }
+            }
+        }
+
+        /// Teams' own menu items that could sit beside the same text somewhere on the page: the More, View and tile
+        /// menus. Taken from Teams' documented menus, not a capture: no log yet has one of these menus open.
+        static let teamsMenuLabels: Set<String> = [
+            "gallery", "large gallery", "together mode", "speaker", "focus on content", "full screen", "exit full screen",
+            "settings", "device settings", "audio settings", "video settings", "meeting options", "meeting info",
+            "record and transcribe", "start recording", "stop recording", "start transcription", "stop transcription",
+            "turn on live captions", "turn off live captions", "captions", "language and speech", "video effects",
+            "video effects and settings", "call health", "help", "report a problem", "turn off incoming video",
+            "don't show chat bubbles", "pin", "pin for me", "unpin", "unpin for me", "spotlight", "spotlight for everyone",
+            "stop spotlighting", "mute", "mute participant", "disable mic", "disable camera", "remove from meeting",
+            "hide for me", "make an attendee", "make a presenter", "fit to frame", "fill frame", "view", "more", "people",
+            "chat", "share", "raise", "react", "leave", "camera", "mic", "rooms", "apps", "notes", "breakout rooms",
+        ]
+
+        /// One line's role (without its subrole) and text.
+        private static func element(_ line: String) -> (role: String, value: String) {
+            guard let colon = line.range(of: ": ") else { return ("", "") }
+            let head = line[..<colon.lowerBound]
+            let role = head.split(separator: " ", maxSplits: 1).last.map { $0.split(separator: "/").first.map(String.init) ?? "" } ?? ""
+            return (role, String(line[colon.upperBound...]))
+        }
+
         private mutating func add(name: String) {
             // Zoom tiles can read "<name> (Host, me), Computer audio muted"; the role is not part of the name.
             let name = name.replacingOccurrences(of: "\\s\\((Host|Co-host|Guest|me|Host, me|Co-host, me)\\)$", with: "",
@@ -80,10 +180,11 @@ public struct MeetingParticipants: Codable, Sendable, Hashable {
             names.append(name)
         }
 
-        /// Everyone seen so far, this Mac's person first when the call never said who they were.
+        /// Everyone seen so far, this Mac's person first when the call never said who they were. A Teams guest's name
+        /// from the lobby is what they joined as, so it beats the other readings and this Mac's user name.
         public var participants: MeetingParticipants {
             var names = names
-            let me = me ?? names.first { $0.caseInsensitiveCompare(NSFullUserName()) == .orderedSame }
+            let me = greeted ?? me ?? names.first { $0.caseInsensitiveCompare(NSFullUserName()) == .orderedSame }
             if let me, !names.contains(where: { $0.caseInsensitiveCompare(me) == .orderedSame }) { names.insert(me, at: 0) }
             return MeetingParticipants(all: names, me: me)
         }

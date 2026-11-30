@@ -6,12 +6,14 @@ import Synchronization
 public enum MeetingCaptureError: Error, LocalizedError {
     case coreAudio(String, OSStatus)
     case noOutputDevice
+    case noCallAppAudio
     case microphone(String)
 
     public var errorDescription: String? {
         switch self {
         case .coreAudio(let step, let status): "Core Audio failed to \(step) (\(status))."
         case .noOutputDevice: "There is no audio output device to tap."
+        case .noCallAppAudio: "The call app has no audio processes to tap."
         case .microphone(let detail): "The microphone could not start: \(detail)"
         }
     }
@@ -70,6 +72,8 @@ public final class SystemAudioTap: @unchecked Sendable {
     static let stallTimeout: TimeInterval = 3
     /// Rebuilds that brought no audio back before the controller is told the call's sound is lost.
     static let stallsBeforeLost = 3
+    /// While audio arrives, how often the call app's processes are looked at for one playing that the tap doesn't hear.
+    static let processLookInterval: TimeInterval = 5
 
     private let target: SystemAudioTarget
     /// Starting, stopping and rebuilding; the device-change listener runs here too.
@@ -98,6 +102,14 @@ public final class SystemAudioTap: @unchecked Sendable {
     private var watchdog: DispatchSourceTimer?
     /// Rebuilds in a row that brought no audio.
     private var stalls = 0
+    /// The process objects this build hears, for a call app's tap.
+    private var tapped: Set<AudioObjectID> = []
+    /// When the watchdog last listed the call app's processes, in host seconds.
+    private var lastProcessLook = 0.0
+    /// The watchdog said the call app is playing nothing; said once until audio arrives.
+    private var notedSilence = false
+    /// The current run of failed builds, if any.
+    private var outage = SystemAudioRecovery.Outage()
     private var handler: (@Sendable (CapturedBuffer) -> Void)?
     private var onEvent: (@Sendable (String) -> Void)?
     private var onProblem: (@Sendable (MeetingCaptureProblem) -> Void)?
@@ -124,7 +136,7 @@ public final class SystemAudioTap: @unchecked Sendable {
             self.onEvent = onEvent
             self.onProblem = onProblem
             stopped = false
-            try build()
+            try build(initial: true)
         }
         // Rebuild on output device changes (AirPods connecting), since the aggregate wraps the old device.
         let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
@@ -166,50 +178,66 @@ public final class SystemAudioTap: @unchecked Sendable {
         }
     }
 
-    /// On `queue`: tears the old tap down and builds a new one, retrying with a backoff, then every few seconds once
-    /// the controller has been told the call's sound is lost.
+    /// On `queue`: tears the old tap down and builds a new one, retrying with a backoff, then every few seconds for as
+    /// long as the recording lasts; `outage` decides what of that events.log hears.
     private func rebuild(generation attempt: Int, failures: Int) {
         guard !stopped, generation == attempt else { return }
         teardown()
         do {
-            // Said by the watchdog once audio arrives, not here: a tap can build and still deliver nothing.
+            // Audio arriving is said by the watchdog, not here: a tap can build and still deliver nothing.
             try build()
+            if let recovered = outage.built(at: HostClock.now) { onEvent?(recovered) }
         } catch {
-            if failures + 1 == Self.rebuildAttempts {
-                onEvent?("tap rebuild failed: \(error.localizedDescription); trying every \(Int(Self.slowRebuildInterval)) s")
+            let failure = outage.failed(attempt: failures + 1, at: HostClock.now, error: error.localizedDescription)
+            if let message = failure.message { onEvent?(message) }
+            if failure.announcesLoss, !lost {
                 lost = true
                 onProblem?(.systemAudioLost)
             }
-            let delay = failures + 1 < Self.rebuildAttempts ? 0.5 * pow(2, Double(failures)) : Self.slowRebuildInterval
-            queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            queue.asyncAfter(deadline: .now() + failure.retryIn) { [weak self] in
                 self?.rebuild(generation: attempt, failures: failures + 1)
             }
         }
     }
 
-    private func makeDescription() -> CATapDescription {
+    /// The tap to build and the processes it hears. A call app's processes are listed afresh every time, helpers
+    /// included: the ones the recording started with may have ended, and a tap on a process object that's gone fails
+    /// with `kAudioHardwareBadObjectError`. Only the first build falls back to the processes the call was found with.
+    private func makeDescription(initial: Bool) throws -> (CATapDescription, heard: SystemAudioTarget) {
         let description: CATapDescription
+        let heard: SystemAudioTarget
         switch target {
         case .everything:
             let me = AudioProcess.objectID(forPID: ProcessInfo.processInfo.processIdentifier).map { [$0] } ?? []
             description = CATapDescription(monoGlobalTapButExcludeProcesses: me)
+            heard = target
         case .none:
             preconditionFailure("A microphone-only session never builds a tap")
-        case .app(let bundleIDs, let processes):
+        case .app(let bundleIDs, let given):
+            var processes = given
+            if !bundleIDs.isEmpty {
+                let current = SystemAudioRecovery.callAppProcesses(bundleIDs: bundleIDs).map(\.objectID)
+                if !current.isEmpty {
+                    processes = current
+                } else if !initial {
+                    throw MeetingCaptureError.noCallAppAudio
+                }
+            }
             description = CATapDescription(monoMixdownOfProcesses: processes)
             if !bundleIDs.isEmpty {
                 description.bundleIDs = bundleIDs
                 description.isProcessRestoreEnabled = true
             }
+            heard = .app(bundleIDs: bundleIDs, processes: processes)
         }
         description.name = "gob.lin meeting tap"
         description.isPrivate = true
         description.muteBehavior = .unmuted
-        return description
+        return (description, heard)
     }
 
-    private func build() throws {
-        let description = makeDescription()
+    private func build(initial: Bool = false) throws {
+        let (description, heard) = try makeDescription(initial: initial)
         var tap = AudioObjectID(kAudioObjectUnknown)
         var status = AudioHardwareCreateProcessTap(description, &tap)
         guard status == noErr else { throw MeetingCaptureError.coreAudio("create the process tap", status) }
@@ -267,7 +295,9 @@ public final class SystemAudioTap: @unchecked Sendable {
         status = AudioDeviceStart(aggregateID, proc)
         guard status == noErr else { teardown(); throw MeetingCaptureError.coreAudio("start the aggregate device", status) }
         builtAt = HostClock.now
-        onEvent?("system tap started: \(target), \(formatDescription)")
+        lastProcessLook = builtAt
+        if case .app(_, let processes) = heard { tapped = Set(processes) }
+        onEvent?("system tap started: \(heard), \(formatDescription)")
     }
 
     /// On `queue`: rebuilds when the output device's sample rate moves away from the one the tap was built on, as a
@@ -307,28 +337,56 @@ public final class SystemAudioTap: @unchecked Sendable {
         queue.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.rebuild(generation: attempt, failures: 0) }
     }
 
-    /// On `queue`, every second: a tap that has delivered nothing for `stallTimeout` is rebuilt, and after
-    /// `stallsBeforeLost` such rebuilds the controller is told; once audio arrives again it's told that too. While a
-    /// build is failing, `rebuild`'s own retries own the tap.
+    /// On `queue`, every second: a tap that has delivered nothing for `stallTimeout` while there's sound to hear is
+    /// rebuilt, and after `stallsBeforeLost` such rebuilds the controller is told; once audio arrives again it's told
+    /// that too. A call app playing nothing (a lobby) leaves the tap alone, and one that starts playing from a process
+    /// the tap doesn't hear has it rebuilt; see `SystemAudioRecovery.verdict`. While a build is failing, `rebuild`'s
+    /// own retries own the tap.
     private func checkAudioArrives() {
         guard !stopped, aggregateID != kAudioObjectUnknown else { return }
-        let last = HostClock.seconds(heartbeat.ticks.load(ordering: .relaxed))
+        let now = HostClock.now
+        var last = HostClock.seconds(heartbeat.ticks.load(ordering: .relaxed))
         if last > builtAt {
             stalls = 0
+            // A new quiet stretch may be noted again once audio has come back.
+            if now - last < Self.stallTimeout { notedSilence = false }
             if lost {
                 lost = false
                 onEvent?("call audio arriving again")
                 onProblem?(.systemAudioRestored)
             }
         }
-        let quiet = HostClock.now - max(last, builtAt)
-        guard quiet >= (lost ? Self.slowRebuildInterval : Self.stallTimeout) else { return }
-        stalls += 1
-        onEvent?("no call audio for \(Int(quiet)) s; rebuilding the tap")
-        if stalls == Self.stallsBeforeLost, !lost {
-            lost = true
-            onProblem?(.systemAudioLost)
+        var quiet = now - max(last, builtAt)
+        // Listing the processes asks coreaudiod, so a tap that's delivering looks only every few seconds.
+        var current: [AudioProcess]?
+        if case .app(let bundleIDs, _) = target, !bundleIDs.isEmpty,
+           quiet >= Self.stallTimeout || now - lastProcessLook >= Self.processLookInterval {
+            lastProcessLook = now
+            current = SystemAudioRecovery.callAppProcesses(bundleIDs: bundleIDs)
+            // Audio that arrived during the lookup means the tap works: judge on that, not the quiet before it.
+            last = HostClock.seconds(heartbeat.ticks.load(ordering: .relaxed))
+            quiet = max(0, HostClock.now - max(last, builtAt))
         }
+        switch SystemAudioRecovery.verdict(quiet: quiet, lost: lost, tapped: tapped, current: current) {
+        case .fine:
+            return
+        case .appSilent:
+            if !notedSilence {
+                notedSilence = true
+                onEvent?("no call audio for \(Int(quiet)) s; the call app is playing nothing, so the tap is kept")
+            }
+            return
+        case .newProcessPlaying:
+            onEvent?("the call app is playing from a process the tap doesn't hear; rebuilding the tap")
+        case .stalled:
+            stalls += 1
+            onEvent?("no call audio for \(Int(quiet)) s; rebuilding the tap")
+            if stalls == Self.stallsBeforeLost, !lost {
+                lost = true
+                onProblem?(.systemAudioLost)
+            }
+        }
+        notedSilence = false
         generation += 1
         rebuild(generation: generation, failures: 0)
     }
@@ -378,6 +436,7 @@ public final class SystemAudioTap: @unchecked Sendable {
         aggregateID = AudioObjectID(kAudioObjectUnknown)
         if tapID != kAudioObjectUnknown { AudioHardwareDestroyProcessTap(tapID) }
         tapID = AudioObjectID(kAudioObjectUnknown)
+        tapped = []
     }
 }
 

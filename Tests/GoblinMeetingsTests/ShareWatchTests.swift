@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import GoblinMeetings
 
@@ -53,4 +54,52 @@ private let tab = CallShare.SharedTab(windowTitle: "Roadmap - Dia", visible: tru
 
 @Test func nothingIsWatchedWithoutAShare() {
     #expect(CallShare.none.watchTarget(callPID: 7, includeOwn: true, surface: nil) == nil)
+}
+
+/// One tick of `unkept`, outside `#expect`, which can't mutate.
+private func said(_ unkept: inout UnkeptShare, seen: Bool, capturing: Bool, at date: Date) -> Bool {
+    unkept.update(seen: seen, capturing: capturing, at: date)
+}
+
+@Test func aShareWithNothingCapturedIsSaidOnce() {
+    let start = Date(timeIntervalSince1970: 1_000)
+    var unkept = UnkeptShare()
+    #expect(!said(&unkept, seen: true, capturing: false, at: start))
+    #expect(!said(&unkept, seen: true, capturing: false, at: start + UnkeptShare.after - 1))
+    #expect(said(&unkept, seen: true, capturing: false, at: start + UnkeptShare.after))
+    #expect(!said(&unkept, seen: true, capturing: false, at: start + 60))
+    // A new share is said again.
+    #expect(!said(&unkept, seen: false, capturing: false, at: start + 61))
+    #expect(!said(&unkept, seen: true, capturing: false, at: start + 62))
+    #expect(said(&unkept, seen: true, capturing: false, at: start + 62 + UnkeptShare.after))
+}
+
+@Test func aShareThatWasCapturedIsntSaid() {
+    let start = Date(timeIntervalSince1970: 1_000)
+    var unkept = UnkeptShare()
+    #expect(!said(&unkept, seen: true, capturing: false, at: start))
+    #expect(!said(&unkept, seen: true, capturing: true, at: start + 2))
+    // Lost later in the same share: the recorder says so, not this.
+    #expect(!said(&unkept, seen: true, capturing: false, at: start + 30))
+    // Nothing seen, nothing said.
+    var quiet = UnkeptShare()
+    #expect(!said(&quiet, seen: false, capturing: false, at: start))
+    #expect(!said(&quiet, seen: false, capturing: false, at: start + 60))
+}
+
+@Test func theUnkeptLineSaysWhyAndNamesNoOne() {
+    let other = CallShare(active: true, sharer: "Sam Okafor", windowTitle: "Meet - abc", callVisible: false)
+    #expect(other.isSeen(surface: nil))
+    let line = other.unkeptNote(includeOwn: true, surface: nil, target: nil)
+    #expect(line.hasPrefix("shared screens: someone's share") && line.hasSuffix("the call isn't on show") && !line.contains("Sam"))
+    var hidden = tab
+    hidden.visible = false
+    let background = CallShare(active: true, isSelf: true, sharedTab: hidden)
+    #expect(background.unkeptNote(includeOwn: true, surface: nil, target: nil).hasSuffix("the tab you share isn't on show"))
+    #expect(background.unkeptNote(includeOwn: false, surface: nil, target: nil).hasSuffix("your own shares aren't kept"))
+    #expect(CallShare(active: true, isSelf: true).unkeptNote(includeOwn: true, surface: nil, target: nil)
+            .hasSuffix("couldn't tell which window or screen you share"))
+    #expect(CallShare.none.unkeptNote(includeOwn: true, surface: .display(3), target: .display(3))
+            == "shared screens: your share showed for 10 s with nothing captured; the capture didn't start")
+    #expect(!CallShare.none.isSeen(surface: nil))
 }
