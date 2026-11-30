@@ -345,23 +345,27 @@ public final class SystemAudioTap: @unchecked Sendable {
     private func checkAudioArrives() {
         guard !stopped, aggregateID != kAudioObjectUnknown else { return }
         let now = HostClock.now
-        let last = HostClock.seconds(heartbeat.ticks.load(ordering: .relaxed))
+        var last = HostClock.seconds(heartbeat.ticks.load(ordering: .relaxed))
         if last > builtAt {
             stalls = 0
-            notedSilence = false
+            // A new quiet stretch may be noted again once audio has come back.
+            if now - last < Self.stallTimeout { notedSilence = false }
             if lost {
                 lost = false
                 onEvent?("call audio arriving again")
                 onProblem?(.systemAudioRestored)
             }
         }
-        let quiet = now - max(last, builtAt)
+        var quiet = now - max(last, builtAt)
         // Listing the processes asks coreaudiod, so a tap that's delivering looks only every few seconds.
         var current: [AudioProcess]?
         if case .app(let bundleIDs, _) = target, !bundleIDs.isEmpty,
            quiet >= Self.stallTimeout || now - lastProcessLook >= Self.processLookInterval {
             lastProcessLook = now
             current = SystemAudioRecovery.callAppProcesses(bundleIDs: bundleIDs)
+            // Audio that arrived during the lookup means the tap works: judge on that, not the quiet before it.
+            last = HostClock.seconds(heartbeat.ticks.load(ordering: .relaxed))
+            quiet = max(0, HostClock.now - max(last, builtAt))
         }
         switch SystemAudioRecovery.verdict(quiet: quiet, lost: lost, tapped: tapped, current: current) {
         case .fine:

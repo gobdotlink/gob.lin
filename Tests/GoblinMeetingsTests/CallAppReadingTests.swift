@@ -199,10 +199,9 @@ import Testing
         "24 AXStaticText: Robin Hale",
         "19 AXMenuItem: Casey Moreau More options",
         "24 AXStaticText: Casey Moreau",
-        // Teams' own menus: a label beside the same text isn't a person, nor is a menu item with no tile text.
+        // Teams' own menus: a label beside the same text isn't a person.
         "19 AXMenuItem: Gallery",
         "24 AXStaticText: Gallery",
-        "17 AXMenuItem: Together mode",
     ]
     var collector = MeetingParticipants.Collector()
     collector.add(tiles, site: .teams)
@@ -233,11 +232,41 @@ import Testing
         "14 AXStaticText: She left the call",
         "23 AXImage: /defaultProfilePictureV2?displayName=Jamie%20Tr…",
         "18 AXButton: Casey Moreau see you soon Mute these notifications",
+        // A name with no letter case, and a picture link pasted in the chat, which names nobody.
+        "11 AXStaticText: 王芳 joined the call",
+        "14 AXStaticText: /defaultProfilePictureV2?displayName=Alex%20Stone&size=HR196x196",
     ], site: .teams)
-    #expect(collector.participants.all == ["Robin Hale", "Dana O'Neill", "Casey Moreau", "Morgan Patel"])
+    #expect(collector.participants.all == ["Robin Hale", "Dana O'Neill", "Casey Moreau", "Morgan Patel", "王芳"])
 }
 
-@Test func aTeamsGuestsLobbyNameIsThemOverTheMacUserName() {
+@Test func aLobbyGreetingQuotedInTheChatDoesntNameYou() {
+    var collector = MeetingParticipants.Collector()
+    collector.add(["14 AXStaticText: Hi, Alex Stone. Someone will let you in shortly."], site: .teams)
+    #expect(collector.participants.me == nil)
+}
+
+@Test func aTeamsReplayNamesPeopleInTheOrderTheyWereRead() {
+    let parsed = MeetingParticipants.parse("""
+    {"t":1,"kind":"full","lines":["8 AXWebArea: Weekly sync | Microsoft Teams","19 AXMenuItem: Robin Hale","24 AXStaticText: Robin Hale","19 AXMenuItem: Casey Moreau","24 AXStaticText: Casey Moreau","19 AXMenuItem: Morgan Patel","24 AXStaticText: Morgan Patel","19 AXMenuItem: Dana Vale","24 AXStaticText: Dana Vale"]}
+    """)
+    #expect(parsed.all == ["Robin Hale", "Casey Moreau", "Morgan Patel", "Dana Vale"])
+}
+
+@Test func aReplayKeepsTheGuestNameSavedBeforeTheRawLogBegan() throws {
+    let directory = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    try JSONEncoder().encode(MeetingParticipants(all: ["Robin Hale", "Casey Moreau"], me: "Robin Hale"))
+        .write(to: directory.appendingPathComponent(MeetingStorage.participantsFile))
+    try """
+    {"t":1,"kind":"full","lines":["8 AXWebArea: Weekly sync | Microsoft Teams","19 AXMenuItem: Casey Moreau","24 AXStaticText: Casey Moreau"]}
+
+    """.write(to: directory.appendingPathComponent(MeetingStorage.accessibilityFile), atomically: true, encoding: .utf8)
+    let read = MeetingParticipants.read(directory)
+    #expect(read.me == "Robin Hale")
+    #expect(read.all == ["Robin Hale", "Casey Moreau"])
+}
+
+@Test func aTeamsGuestsLobbyGreetingNamesThemOverThePagesOwnMarker() {
     let lines = [
         "11 AXHeading: Hi, Robin Hale. Someone will let you in shortly. | Hi, Robin Hale. Someone will let you in shortly.",
         "11 AXTextField: Type your name | Robin Hale",

@@ -11,7 +11,7 @@ enum SystemAudioRecovery {
     /// refuses the whole tap.
     static func callAppProcesses(bundleIDs: [String],
                                  excludingPID excluded: pid_t = ProcessInfo.processInfo.processIdentifier) -> [AudioProcess] {
-        let running = bundleIDs.flatMap { bundleID in
+        let running = hostBundleIDs(for: bundleIDs).flatMap { bundleID in
             NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).map {
                 AudioClientApp.Running(bundleID: bundleID, name: $0.localizedName, pid: $0.processIdentifier)
             }
@@ -19,6 +19,13 @@ enum SystemAudioRecovery {
         let processes = AudioProcess.all().filter { $0.pid != excluded && $0.pid > 0 }
         return callAppProcesses(bundleIDs: bundleIDs, processes: processes, running: running,
                                 parentPID: AudioClientApp.parentPID)
+    }
+
+    /// The apps whose running instances group the call app's processes: the call app and every call app gob.lin knows.
+    /// A helper whose bundle ID two browsers share (Arc's and Dia's) goes to the one that launched it only when that
+    /// one is listed; left out, another browser's helper would be counted as the call app's.
+    static func hostBundleIDs(for bundleIDs: [String]) -> [String] {
+        Array(Set(bundleIDs + CallApp.known.flatMap(\.bundleIDs))).sorted()
     }
 
     /// The processes among `processes` that belong to the call app named by `bundleIDs`, with `running` the app's own

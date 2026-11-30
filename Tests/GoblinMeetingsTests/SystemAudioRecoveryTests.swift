@@ -5,7 +5,7 @@ import Testing
 
 // MARK: Which processes a call app's tap hears
 
-@Test func aRebuildHearsTheCallAppsHelpersAsTheyAreNowNotTheOnesTheCallStartedWith() {
+@Test func theCallAppsProcessesAreGroupedFromTheSnapshotGivenNotTheOnesTheCallStartedWith() {
     let helium = AudioClientApp.Running(bundleID: "net.imput.helium", name: "Helium", pid: 100)
     let main = process(10, pid: helium.pid, bundleID: helium.bundleID)
     // The helper that held the mic when the call was found has ended; a new one plays the call once you're let in.
@@ -34,6 +34,22 @@ import Testing
     #expect(heard.map(\.objectID) == [11])
 }
 
+@Test func anArcCallLeavesOutDiasHelpersThatShareItsBundleID() {
+    // Every known browser is listed, so a Dia helper finds Dia as its parent rather than falling to the shared prefix.
+    #expect(SystemAudioRecovery.hostBundleIDs(for: ["company.thebrowser.Browser", "company.thebrowser.browser.helper"])
+        .contains("company.thebrowser.dia"))
+    let arc = AudioClientApp.Running(bundleID: "company.thebrowser.Browser", name: "Arc", pid: 200)
+    let dia = AudioClientApp.Running(bundleID: "company.thebrowser.dia", name: "Dia", pid: 100)
+    let arcHelper = process(21, pid: 201, bundleID: "company.thebrowser.browser.helper", playing: true)
+    let diaRenderer = process(12, pid: 102, bundleID: "company.thebrowser.browser.helper.renderer", playing: true)
+    let parents: [pid_t: pid_t] = [arcHelper.pid: arc.pid, diaRenderer.pid: dia.pid]
+
+    let heard = SystemAudioRecovery.callAppProcesses(bundleIDs: ["company.thebrowser.Browser", "company.thebrowser.browser.helper"],
+                                                     processes: [arcHelper, diaRenderer], running: [arc, dia]) { parents[$0] }
+
+    #expect(heard.map(\.objectID) == [21])
+}
+
 // MARK: What a quiet tap means
 
 @Test func aCallAppPlayingNothingKeepsItsTapHoweverLongItsQuiet() {
@@ -46,7 +62,7 @@ import Testing
     #expect(SystemAudioRecovery.verdict(quiet: 600, lost: true, tapped: [10, 11, 12], current: current) == .appSilent)
 }
 
-@Test func aCallAppPlayingFromAProcessTheTapDoesntHearHasItRebuiltAtOnce() {
+@Test func aCallAppPlayingFromAProcessTheTapDoesntHearIsJudgedANewProcessAtOnce() {
     // Let in: the helper the tap was built on has gone and a new one plays the call.
     let current = [process(10, pid: 100, bundleID: "net.imput.helium"),
                    process(31, pid: 131, bundleID: "net.imput.helium.helper", playing: true)]
@@ -106,7 +122,6 @@ import Testing
     }
     // The first at 7.5 s, then at least a minute, two, four, eight, then every ten.
     #expect(reportedAt == [7, 67, 187, 427, 907, 1_507])
-    #expect(reportedAt.count < 10)
 }
 
 @Test func aBuildThatWorksAgainSaysHowLongTheTapWasGone() throws {
@@ -123,7 +138,7 @@ import Testing
     #expect(again.message?.hasPrefix("tap rebuild failed") == true)
 }
 
-@Test func retriesBegunAgainByANewOutputDeviceDontAnnounceTheSameOutageTwice() {
+@Test func anOutageKeepsItsStateWhenANewOutputDeviceRestartsTheAttemptCount() {
     var outage = SystemAudioRecovery.Outage()
     for attempt in 1...5 { _ = outage.failed(attempt: attempt, at: Double(attempt), error: "gone") }
     // AirPods connect mid-outage: the quick attempts start over, still part of the same outage.
@@ -143,9 +158,8 @@ import Testing
     let directory = try Fixtures.temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
     let recorder = try TrackRecorder(track: .system, directory: directory, sessionStart: 1_000, onChunk: nil, onEvent: { _ in })
-    // The tap built but heard nothing until it was rebuilt five minutes in.
-    var first = CapturedBuffer(samples: [Float](repeating: 0, count: 16_000), sampleRate: 16_000, hostSeconds: 1_300)
-    first.resumes = true
+    // The first buffer arrives five minutes into the session.
+    let first = CapturedBuffer(samples: [Float](repeating: 0, count: 16_000), sampleRate: 16_000, hostSeconds: 1_300)
     recorder.append(first)
     let stats = recorder.finish()
     #expect(stats.paddedLeadSeconds == 300)

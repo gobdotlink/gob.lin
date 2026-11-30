@@ -25,7 +25,15 @@ public struct MeetingParticipants: Codable, Sendable, Hashable {
                   let saved = try? JSONDecoder().decode(MeetingParticipants.self, from: data) else { return MeetingParticipants() }
             return saved
         }
-        return parse(text)
+        var parsed = parse(text)
+        // The raw log starts when the recording does, after a guest's lobby greeting may already have named them.
+        if parsed.me == nil, let data = try? Data(contentsOf: directory.appendingPathComponent(MeetingStorage.participantsFile)),
+           let saved = try? JSONDecoder().decode(MeetingParticipants.self, from: data), let me = saved.me {
+            var all = parsed.all
+            if !all.contains(where: { $0.caseInsensitiveCompare(me) == .orderedSame }) { all.insert(me, at: 0) }
+            parsed = MeetingParticipants(all: all, me: me)
+        }
+        return parsed
     }
 
     /// Parses accessibility.jsonl rows (`lines` of full snapshots, `added` and `removed` of diffs), keeping the window
@@ -33,17 +41,20 @@ public struct MeetingParticipants: Codable, Sendable, Hashable {
     /// page's title in it.
     static func parse(_ text: String) -> MeetingParticipants {
         var collector = Collector()
-        var current: Set<String> = []
+        // In the order the lines were read, so a replay names people in the order the live pass did.
+        var current: [String] = []
         for line in text.split(separator: "\n") {
             guard let row = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { continue }
             let full = row["lines"] as? [String]
             let added = (row["added"] as? [String]) ?? []
-            if let full { current = Set(full) }
-            current.subtract((row["removed"] as? [String]) ?? [])
-            current.formUnion(added)
+            if let full { current = full }
+            let removed = Set((row["removed"] as? [String]) ?? [])
+            if !removed.isEmpty { current.removeAll { removed.contains($0) } }
+            var present = Set(current)
+            for line in added where present.insert(line).inserted { current.append(line) }
             let site = (row["hosts"] as? [String]).map { $0.lazy.compactMap(AccessibilityScope.site(host:)).first }
                 ?? MeetingSite.inLog(current)
-            collector.add((full ?? []) + added, snapshot: site == nil ? nil : Array(current), site: site)
+            collector.add((full ?? []) + added, snapshot: site == nil ? nil : current, site: site)
         }
         return collector.participants
     }
@@ -109,7 +120,8 @@ public struct MeetingParticipants: Codable, Sendable, Hashable {
             }
             for (role, value) in elements {
                 // Profile pictures while joining: "/defaultProfilePictureV2?displayName=<URL-encoded name>&size=…".
-                if let start = value.range(of: "defaultProfilePictureV2?displayName=") {
+                // Only the picture itself: a pasted link in the chat names nobody in the call.
+                if role == "AXImage", let start = value.range(of: "defaultProfilePictureV2?displayName=") {
                     let encoded = value[start.upperBound...].prefix { $0 != "&" && $0 != " " && $0 != "|" }
                     // A long line is cut with "…", which may fall inside the name.
                     if !encoded.contains("…"), let name = String(encoded).replacingOccurrences(of: "+", with: " ").removingPercentEncoding {
@@ -119,13 +131,15 @@ public struct MeetingParticipants: Codable, Sendable, Hashable {
                 guard role == "AXStaticText" || role == "AXHeading" else { continue }
                 for part in value.components(separatedBy: " | ") {
                     let part = part.trimmingCharacters(in: .whitespaces)
-                    if let match = part.wholeMatch(of: /Hi, (.+)\. Someone will let you in shortly\.?/) {
+                    // The lobby's own heading, not the same words quoted in the chat.
+                    if role == "AXHeading", let match = part.wholeMatch(of: /Hi, (.+)\. Someone will let you in shortly\.?/) {
                         greeted = String(match.1).trimmingCharacters(in: .whitespaces)
                     } else if let match = part.wholeMatch(of: /(.+) (?:joined|left) the call\.?/) {
                         // "3 participants joined the call" and "You left the call" name nobody, nor does a chat line
-                        // such as "ok I joined the call": a name starts with a capital and has a few words at most.
+                        // such as "ok I joined the call": a name starts with a letter that isn't lower case (a capital,
+                        // or one with no case, as in Chinese or Japanese) and has a few words at most.
                         let name = String(match.1)
-                        guard name.first?.isUppercase == true, name.split(separator: " ").count <= 5,
+                        guard let initial = name.first, initial.isLetter, !initial.isLowercase, name.split(separator: " ").count <= 5,
                               name.wholeMatch(of: /(?i)\d+ (?:participants?|people|others?)|you|i|he|she|they|we|someone|everyone/) == nil
                         else { continue }
                         add(name: name)
