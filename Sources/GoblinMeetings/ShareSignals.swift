@@ -19,15 +19,22 @@ enum ShareSignals {
         var others: [String] = []
         /// Someone else's share, said only by a control, which doesn't name them.
         var otherControls: [String] = []
+        /// Controls only the tile showing someone else's share has, there whether or not the pointer is over it: when
+        /// the page has them, only that tile is kept (`tile(control:holders:)`), never the whole window.
+        var tileControls: [String] = []
     }
 
     /// Meet's "Present now" button is there whenever nobody presents, so it says nothing. "You're presenting" can go on
-    /// with what's shown ("You're presenting a tab").
+    /// with what's shown ("You're presenting a tab"). Every tile's mute button reads "You can't unmute someone else's
+    /// presentation" on the presentation, so "'s presentation" goes last and never names "someone else". The
+    /// presentation's tile alone has "Open in new window" and "Enter full screen" all the time; its pin button shows
+    /// only under the pointer.
     static let meet = Phrases(
         own: ["you are presenting", "you're presenting( .+)?"],
         ownControls: ["stop presenting"],
-        others: ["(?<name>.+) is presenting", "(?<name>.+) \\(presentation\\)", "(?<name>.+) \\(presenting\\)",
-                 "(?<name>.+)'s presentation"])
+        others: ["(?<name>.+) is presenting", "(?<name>.+) \\(presentation\\)", "(?<name>.+) \\(presenting(, .+)?\\)",
+                 "(?<name>.+)'s presentation (to|from) your main screen", "(?<name>.+)'s presentation"],
+        tileControls: ["open in new window", "enter full screen", "exit full screen"])
 
     static let zoom = Phrases(
         own: ["you are screen sharing"],
@@ -193,8 +200,22 @@ enum ShareSignals {
         }) {
             name = String(name.dropFirst(prefix.count))
         }
-        guard !name.isEmpty, name.count <= 60, !name.contains(":") else { return nil }
+        guard !name.isEmpty, name.count <= 60, !name.contains(":"), !name.localizedCaseInsensitiveContains("someone else") else {
+            return nil
+        }
         return name
+    }
+
+    /// The smallest tile worth keeping, in points: anything smaller is too small to read (`ScreenSignatureReader`).
+    static let smallestTile = CGSize(width: 160, height: 90)
+
+    /// The tile a share shows in, from the frame of one of its `tileControls` and the frames of the elements holding
+    /// that control, nearest first (all in screen points): the nearest at least three times the control's size each
+    /// way, past the bar of buttons it sits in, and no smaller than `smallestTile`. Nil when none is.
+    static func tile(control: CGRect, holders: [CGRect]) -> CGRect? {
+        holders.first {
+            $0.width >= max(control.width * 3, smallestTile.width) && $0.height >= max(control.height * 3, smallestTile.height)
+        }
     }
 
     /// Keeps a share through a pass or two that misses its words, and ends it once passes that could read the call
@@ -204,6 +225,8 @@ enum ShareSignals {
         static let endsAfter: TimeInterval = 3
         private(set) var share = CallShare.none
         private var seen = Date.distantPast
+        /// When the share's tile was last found, so a missed pass keeps it for `endsAfter` and no longer.
+        private var tileSeen = Date.distantPast
 
         /// `reading` is nil for a pass that couldn't read the call. `tab` is the tab the browser's sharing bar says
         /// you're sharing: your own share whether or not the call's page can be read, since you're often on that tab.
@@ -225,13 +248,20 @@ enum ShareSignals {
                 share.callVisible = reading != nil
                 return
             }
-            guard let reading else {
+            guard var reading else {
                 share.callVisible = false
                 // The wait to end starts again once the call can be read, so a page come back to gets its own passes.
                 seen = date
                 return
             }
             if reading.active { seen = date }
+            // A pass or two that miss the tile keep the one found before, so the crop holds rather than the capture
+            // stopping; past `endsAfter` it's gone (moved, popped out), and nothing is kept until it's found again.
+            if reading.tile != nil {
+                tileSeen = date
+            } else if reading.inTile, share.active, !share.isSelf, date.timeIntervalSince(tileSeen) < Self.endsAfter {
+                reading.tile = share.tile
+            }
             // A share kept through a pass that misses its words keeps its `callVisible`: one last seen while the call
             // was out of sight stays out of sight until its words are read again, so the plain call isn't kept for it.
             if reading.active || !share.active || date.timeIntervalSince(seen) >= Self.endsAfter { share = reading }

@@ -95,15 +95,22 @@ public struct CallShare: Sendable, Equatable {
     public var callVisible: Bool
     /// A browser tab you're sharing, as the browser's own sharing bar says; nil when you aren't sharing a tab.
     public var sharedTab: SharedTab?
+    /// The call page shows someone else's share in a tile of its own (Meet's presentation), so only that tile is kept,
+    /// never the whole browser window.
+    public var inTile: Bool
+    /// Where that tile is, in screen points, as last found; nil before it's been found.
+    public var tile: CGRect?
 
     public init(active: Bool, sharer: String? = nil, isSelf: Bool = false, windowTitle: String? = nil, callVisible: Bool = true,
-                sharedTab: SharedTab? = nil) {
+                sharedTab: SharedTab? = nil, inTile: Bool = false, tile: CGRect? = nil) {
         self.active = active
         self.sharer = sharer
         self.isSelf = isSelf
         self.windowTitle = windowTitle
         self.callVisible = callVisible
         self.sharedTab = sharedTab
+        self.inTile = inTile
+        self.tile = tile
     }
 
     public static let none = CallShare(active: false)

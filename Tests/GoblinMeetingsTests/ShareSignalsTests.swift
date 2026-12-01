@@ -26,6 +26,39 @@ private func share(_ lines: [String], _ phrases: ShareSignals.Phrases = ShareSig
     #expect(share(["15 AXButton: Unpin Alex Kim's presentation | Pin Alex Kim's presentation"]).sharer == "Alex Kim")
 }
 
+@Test func meetNamesThePresenterNotTheMuteButton() {
+    // Lines from a real Meet presentation: the mute button names nobody, the heading and pin button do.
+    let mute = "15 AXButton: You can't unmute someone else's presentation | You can't unmute someone else's presentation"
+    #expect(share([mute]) == .none)
+    #expect(share([mute, "14 AXHeading: Alex Kim (Presenting, annotating)"]).sharer == "Alex Kim")
+    #expect(share([mute, "15 AXPopUpButton: Unpin Alex Kim's presentation from your main screen"]).sharer == "Alex Kim")
+}
+
+@Test func theShareTileIsTheNearestHolderWellBeyondTheControl() {
+    let control = CGRect(x: 1200, y: 160, width: 40, height: 40)
+    let bar = CGRect(x: 1100, y: 160, width: 140, height: 40)
+    let strip = CGRect(x: 250, y: 150, width: 1040, height: 60)
+    let tile = CGRect(x: 250, y: 150, width: 1040, height: 610)
+    let stage = CGRect(x: 240, y: 140, width: 1060, height: 1200)
+    #expect(ShareSignals.tile(control: control, holders: [bar, strip, tile, stage]) == tile)
+    #expect(ShareSignals.tile(control: control, holders: [bar, strip]) == nil)
+    // A small control's small overlay is never the tile: too small to read, it would keep nothing.
+    let dot = CGRect(x: 1200, y: 160, width: 10, height: 10)
+    #expect(ShareSignals.tile(control: dot, holders: [CGRect(x: 1180, y: 150, width: 120, height: 60), tile]) == tile)
+}
+
+@Test func aMissedTileIsKeptBrieflyThenDropped() {
+    let tile = CGRect(x: 250, y: 150, width: 1040, height: 610)
+    let start = Date(timeIntervalSince1970: 1_000)
+    var tracker = ShareSignals.Tracker()
+    tracker.update(CallShare(active: true, sharer: "Alex Kim", inTile: true, tile: tile), at: start)
+    tracker.update(CallShare(active: true, sharer: "Alex Kim", inTile: true), at: start + 1)
+    #expect(tracker.share.tile == tile)
+    // Moved or popped out: past the grace, nothing is cropped to where it used to be.
+    tracker.update(CallShare(active: true, sharer: "Alex Kim", inTile: true), at: start + 4)
+    #expect(tracker.share.tile == nil)
+}
+
 @Test func meetSaysYourOwnPresentation() {
     let yours = CallShare(active: true, sharer: "You", isSelf: true, windowTitle: "Meet - abc-defg-hij")
     #expect(share(["9 AXButton: Stop presenting"]) == yours)

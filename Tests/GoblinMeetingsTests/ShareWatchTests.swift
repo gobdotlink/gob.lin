@@ -52,6 +52,27 @@ private let tab = CallShare.SharedTab(windowTitle: "Roadmap - Dia", visible: tru
     #expect(hidden.watchTarget(callPID: 7, includeOwn: true, surface: nil) == nil)
 }
 
+@Test func someoneElsesShareInATileKeepsOnlyTheTile() {
+    let tile = CGRect(x: 250, y: 150, width: 1040, height: 610)
+    let found = CallShare(active: true, sharer: "Sam Okafor", windowTitle: "Meet - abc", inTile: true, tile: tile)
+    #expect(found.watchTarget(callPID: 7, includeOwn: false, surface: nil) == .callWindow(pid: 7, title: "Meet - abc", crop: tile))
+    // Never the whole browser window while the tile isn't found.
+    let lost = CallShare(active: true, sharer: "Sam Okafor", windowTitle: "Meet - abc", inTile: true)
+    #expect(lost.watchTarget(callPID: 7, includeOwn: false, surface: nil) == nil)
+    #expect(lost.unkeptNote(includeOwn: false, surface: nil, target: nil).hasSuffix("couldn't find the shared screen in the call page"))
+    // A moved tile is the same thing to watch: the stream follows it.
+    #expect(ScreenShareTarget.callWindow(pid: 7, title: "Meet - abc", crop: tile)
+        .watchesSame(as: .callWindow(pid: 7, title: "Meet - abc", crop: tile.offsetBy(dx: 0, dy: 40))))
+}
+
+@Test func theCropMustLieInTheWindow() {
+    let window = CGRect(x: 100, y: 50, width: 1300, height: 1400)
+    #expect(ScreenShareRecorder.sourceRect(CGRect(x: 350, y: 200, width: 1040, height: 610), in: window)
+        == CGRect(x: 250, y: 150, width: 1040, height: 610))
+    // Mostly scrolled or dragged out of the window: not kept as a sliver.
+    #expect(ScreenShareRecorder.sourceRect(CGRect(x: 1000, y: 200, width: 1040, height: 610), in: window) == nil)
+}
+
 @Test func nothingIsWatchedWithoutAShare() {
     #expect(CallShare.none.watchTarget(callPID: 7, includeOwn: true, surface: nil) == nil)
 }
