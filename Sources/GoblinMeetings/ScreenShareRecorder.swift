@@ -374,7 +374,9 @@ public final class ScreenShareRecorder: @unchecked Sendable {
                 // new target in that time gets a fresh stream (`watch`), and this update lands on the old one only.
                 let claimed: Bool = await withCheckedContinuation { done in
                     queue.async { [self] in
-                        guard current === self.stream, generation == self.generation, !switching else { return done.resume(returning: false) }
+                        // A crop asked for since (even the one already applied) has its own recheck.
+                        guard current === self.stream, generation == self.generation, !switching, self.target == target,
+                              windowID == remembered else { return done.resume(returning: false) }
                         switching = true
                         done.resume(returning: true)
                     }

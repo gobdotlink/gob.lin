@@ -431,11 +431,12 @@ public final class AccessibilityProbe: @unchecked Sendable {
             var stalled = false
             for holder in holders.reversed() {
                 if let frame = Self.frame(of: holder, stalled: &stalled) { held.append(frame) }
-                // The app stopped answering: end this pass, as the walk does, rather than wait on every holder.
-                if stalled { budget = 0; return }
+                // The app stopped answering: stop asking, as the walk does, and pick from the frames already read.
+                if stalled { budget = 0; break }
             }
             tile = ShareSignals.tile(control: control, holders: held)
             tileFrames = [control] + held
+            if stalled { return }
         }
         if array.count > 6, let children = array[6] as? [AXUIElement] {
             let holds = inside && role != "AXWebArea"
