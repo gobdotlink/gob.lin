@@ -54,6 +54,10 @@ private func share(_ lines: [String], _ phrases: ShareSignals.Phrases = ShareSig
     tracker.update(CallShare(active: true, sharer: "Alex Kim", inTile: true, tile: tile), at: start)
     tracker.update(CallShare(active: true, sharer: "Alex Kim", inTile: true), at: start + 1)
     #expect(tracker.share.tile == tile)
+    // Someone else presenting now: the last presenter's tile isn't theirs.
+    var other = tracker
+    other.update(CallShare(active: true, sharer: "Sam Rivera", inTile: true), at: start + 2)
+    #expect(other.share.tile == nil)
     // Moved or popped out: past the grace, nothing is cropped to where it used to be.
     tracker.update(CallShare(active: true, sharer: "Alex Kim", inTile: true), at: start + 4)
     #expect(tracker.share.tile == nil)

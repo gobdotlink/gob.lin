@@ -359,14 +359,32 @@ public final class ScreenShareRecorder: @unchecked Sendable {
         nonisolated(unsafe) let current = stream
         let applied = crop
         Task { [self] in
-            guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) else { return }
+            guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) else {
+                // Couldn't list the windows: tried again shortly, so a new crop isn't left unapplied.
+                queue.asyncAfter(deadline: .now() + Self.retryInterval) { [self] in
+                    if generation == self.generation { recheck(generation) }
+                }
+                return
+            }
             let found = Self.filter(for: target, in: content, window: remembered)
             if let found, found.window == remembered {
                 let moved = found.crop
                 guard moved != applied else { return }
+                // Held as a switch while the stream is reconfigured, so no move or other target touches it meanwhile: a
+                // new target in that time gets a fresh stream (`watch`), and this update lands on the old one only.
+                let claimed: Bool = await withCheckedContinuation { done in
+                    queue.async { [self] in
+                        guard current === self.stream, generation == self.generation, !switching else { return done.resume(returning: false) }
+                        switching = true
+                        done.resume(returning: true)
+                    }
+                }
+                guard claimed else { return }
                 let updated = (try? await current.updateConfiguration(Self.configuration(for: found.filter, crop: moved))) != nil
                 queue.async { [self] in
-                    guard current === self.stream, generation == self.generation else { return }
+                    guard current === self.stream else { return }
+                    switching = false
+                    guard generation == self.generation else { return }
                     if updated {
                         crop = moved
                         // Frames from before the move aren't the share's any more.
@@ -421,6 +439,8 @@ public final class ScreenShareRecorder: @unchecked Sendable {
                     windowID = window
                     self.crop = crop
                     onEvent(Self.watching(target))
+                    // A new crop or title that came during the move was skipped (`recheck` waits out a switch).
+                    if self.target != target { recheck(generation) }
                 }
             } catch {
                 let gone = error is NotFound

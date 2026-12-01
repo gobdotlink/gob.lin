@@ -60,7 +60,7 @@ private let tab = CallShare.SharedTab(windowTitle: "Roadmap - Dia", visible: tru
     let lost = CallShare(active: true, sharer: "Sam Okafor", windowTitle: "Meet - abc", inTile: true)
     #expect(lost.watchTarget(callPID: 7, includeOwn: false, surface: nil) == nil)
     #expect(lost.unkeptNote(includeOwn: false, surface: nil, target: nil).hasSuffix("couldn't find the shared screen in the call page"))
-    // A moved tile is the same thing to watch: the stream follows it.
+    // A moved tile is still the same call window to watch, so the stream isn't restarted for it.
     #expect(ScreenShareTarget.callWindow(pid: 7, title: "Meet - abc", crop: tile)
         .watchesSame(as: .callWindow(pid: 7, title: "Meet - abc", crop: tile.offsetBy(dx: 0, dy: 40))))
 }

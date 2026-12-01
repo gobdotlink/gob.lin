@@ -427,7 +427,13 @@ public final class AccessibilityProbe: @unchecked Sendable {
         if inside, !text.isEmpty { lines.append("\(depth) \(role)\(subrole.isEmpty ? "" : "/" + subrole): \(text)") }
         if tile == nil, inside, Self.controlRoles.contains(role), tileControls.contains(where: { Self.isControl(text.lowercased(), $0) }),
            let control = Self.frame(of: element) {
-            let held = holders.reversed().compactMap(Self.frame(of:))
+            var held: [CGRect] = []
+            var stalled = false
+            for holder in holders.reversed() {
+                if let frame = Self.frame(of: holder, stalled: &stalled) { held.append(frame) }
+                // The app stopped answering: end this pass, as the walk does, rather than wait on every holder.
+                if stalled { budget = 0; return }
+            }
             tile = ShareSignals.tile(control: control, holders: held)
             tileFrames = [control] + held
         }
@@ -443,10 +449,18 @@ public final class AccessibilityProbe: @unchecked Sendable {
 
     nonisolated(unsafe) private static let frameAttributes = [kAXPositionAttribute, kAXSizeAttribute] as CFArray
 
-    /// An element's frame in screen points (top left of the main display), or nil when it doesn't give one.
+    /// An element's frame in screen points (top left of the main display), or nil when it doesn't give one; `stalled`
+    /// is set when the app stopped answering.
     private static func frame(of element: AXUIElement) -> CGRect? {
+        var stalled = false
+        return frame(of: element, stalled: &stalled)
+    }
+
+    private static func frame(of element: AXUIElement, stalled: inout Bool) -> CGRect? {
         var values: CFArray?
-        guard AXUIElementCopyMultipleAttributeValues(element, frameAttributes, [], &values) == .success,
+        let status = AXUIElementCopyMultipleAttributeValues(element, frameAttributes, [], &values)
+        if status == .cannotComplete { stalled = true }
+        guard status == .success,
               let array = values as? [AnyObject], array.count == 2,
               CFGetTypeID(array[0]) == AXValueGetTypeID(), CFGetTypeID(array[1]) == AXValueGetTypeID() else { return nil }
         var origin = CGPoint.zero, size = CGSize.zero

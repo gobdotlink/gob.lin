@@ -259,7 +259,8 @@ enum ShareSignals {
             // stopping; past `endsAfter` it's gone (moved, popped out), and nothing is kept until it's found again.
             if reading.tile != nil {
                 tileSeen = date
-            } else if reading.inTile, share.active, !share.isSelf, date.timeIntervalSince(tileSeen) < Self.endsAfter {
+            } else if reading.inTile, share.inTile, share.active, !share.isSelf, share.sharer == reading.sharer,
+                      date.timeIntervalSince(tileSeen) < Self.endsAfter {
                 reading.tile = share.tile
             }
             // A share kept through a pass that misses its words keeps its `callVisible`: one last seen while the call
