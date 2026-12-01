@@ -561,11 +561,9 @@ final class MeetingsController: ObservableObject {
     func stop() { stop(reason: "stopped") }
 
     /// The call a Record menu offers: one on the mic that isn't recording, else the one offered or detected.
-    /// A browser call counts as soon as its meeting page has the mic, without the wait an automatic offer gives it, so
-    /// a Record chosen in its first seconds still records the call's sound.
-    var callToRecord: MeetingCandidate? {
-        unrecordedCall ?? detectedCandidate ?? detector?.candidates.first { $0.app.callApp?.kind == .browser }
-    }
+    /// A browser call only once it qualifies: a browser's mic use is the whole app's, so a meeting page beside another
+    /// tab that briefly takes the mic isn't yet a call.
+    var callToRecord: MeetingCandidate? { unrecordedCall ?? detectedCandidate }
 
     /// ⌃⌥R: stops what records; otherwise records the call on the mic, else the room. Through the same paths as the
     /// menus, so canStart holds it back while a recording starts or closes, or Meetings is off.
