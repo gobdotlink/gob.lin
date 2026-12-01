@@ -44,18 +44,22 @@ extension AppModel {
 
 extension AppModel {
     /// While Meetings is on: Stop and Mark This during a recording; otherwise Record for a call on the mic, and
-    /// Record Conversation for people talking in the room.
+    /// Record Conversation for people talking in the room. ⌃⌥R sits beside whichever one it would do.
     var meetingMenu: [[MenuCommand]] {
         guard meetings.enabled else { return [] }
+        let toggle = KeyboardShortcut("r", modifiers: [.control, .option])
         if meetings.isRecording {
-            return [[MenuCommand(title: "Mark This (\(MeetingMarkHotkey.title))") { self.meetings.mark() },
-                     MenuCommand(title: "Stop Recording") { self.meetings.stop() }], meetingsShortcuts]
+            return [[MenuCommand(title: "Mark This (\(MeetingHotkey.Shortcut.mark.title))") { self.meetings.mark() },
+                     MenuCommand(title: "Stop Recording", shortcut: toggle) { self.meetings.stop() }], meetingsShortcuts]
         }
         var items: [MenuCommand] = []
-        if let call = meetings.unrecordedCall ?? meetings.detectedCandidate {
-            items.append(MenuCommand(title: "Record \(call.app.name) Call", enabled: meetings.canStart) { self.meetings.start(call) })
+        let call = meetings.callToRecord
+        if let call {
+            items.append(MenuCommand(title: "Record \(call.app.name) Call", shortcut: toggle, enabled: meetings.canStart) { self.meetings.start(call) })
         }
-        items.append(MenuCommand(title: "Record Conversation", enabled: meetings.canStart) { self.meetings.startConversation() })
+        items.append(MenuCommand(title: "Record Conversation", shortcut: call == nil ? toggle : nil, enabled: meetings.canStart) {
+            self.meetings.startConversation()
+        })
         return [items, meetingsShortcuts]
     }
 

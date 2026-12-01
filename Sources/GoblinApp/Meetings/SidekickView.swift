@@ -142,7 +142,7 @@ struct SidekickView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "flag.fill").foregroundStyle(GoblinBrand.candle)
                         Text("Mark This")
-                        Text(MeetingMarkHotkey.title).foregroundStyle(.white.opacity(0.55)).fontWeight(.regular)
+                        Text(MeetingHotkey.Shortcut.mark.title).foregroundStyle(.white.opacity(0.55)).fontWeight(.regular)
                     }
                     .frame(maxWidth: .infinity)
                 }
@@ -253,7 +253,7 @@ struct SidekickPill: View {
                 Meter(levels: levels, idle: levels.allSatisfy { $0 < 0.02 })
                 Spacer(minLength: 0)
                 Button { meetings.mark() } label: { Image(systemName: "flag.fill").font(.system(size: 11)).foregroundStyle(GoblinBrand.candle) }
-                    .buttonStyle(OverlayIconButtonStyle()).accessibilityLabel("Mark This").help("Mark This (\(MeetingMarkHotkey.title))")
+                    .buttonStyle(OverlayIconButtonStyle()).accessibilityLabel("Mark This").help("Mark This (\(MeetingHotkey.Shortcut.mark.title))")
                 Button { model.setCollapsed(false) } label: {
                     Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 10, weight: .bold))
                 }

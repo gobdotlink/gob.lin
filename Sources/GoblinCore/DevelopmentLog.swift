@@ -87,6 +87,13 @@ public struct DevelopmentDetails {
     /// An update's step (check or install) and the kind of failure, such as `busy.dictating` or `http.502`. Never a token.
     public var updateStep: String?
     public var updateFailure: String?
+    /// Which insertion step ended a delivery and why, as a short code such as `write:ax=-25200` or `verify:context`.
+    /// Built from fixed words and numbers only, never from text.
+    public var insertionDetail: String?
+    /// The field an insertion started on or ended at: its role, DOM classes and value length, never its text.
+    public var fieldRole: String?
+    public var fieldClass: String?
+    public var fieldLength: Int?
     public init(reason: DevelopmentReason? = nil) { self.reason = reason }
 
     fileprivate var fields: [String: Any] {
@@ -118,6 +125,10 @@ public struct DevelopmentDetails {
         fields["captureFailure"] = captureFailure
         fields["updateStep"] = updateStep
         fields["updateFailure"] = updateFailure
+        fields["insertionDetail"] = insertionDetail
+        fields["fieldRole"] = fieldRole
+        fields["fieldClass"] = fieldClass
+        fields["fieldLength"] = fieldLength
         fields["succeeded"] = succeeded
         fields["timings"] = timings.map(DiagnosticsReport.timingLines)
         if let underlyingError {

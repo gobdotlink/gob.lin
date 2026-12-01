@@ -39,7 +39,73 @@ public enum InsertionPolicy {
                                            ownedChangeCount: Int, currentChangeCount: Int) -> Bool {
         guard providerRead, targetPID == focusedPID, ownedChangeCount == currentChangeCount,
               let before, let expected, before != expected, let observed else { return false }
-        return observed == expected || pastedRange(before: before, observed: observed, inserted: inserted) != nil
+        return observed == expected || landedPaste(before: before, observed: observed, inserted: inserted) != nil
+    }
+
+    /// The text a paste left in `observed` and where: `inserted` itself, or `inserted` without the spaces that ended its
+    /// lines, which Slack's message box drops from pasted text. Nil unless `observed` is `before` with one of them
+    /// pasted in.
+    public static func landedPaste(before: String, observed: String, inserted: String) -> (text: String, range: NSRange)? {
+        if let range = pastedRange(before: before, observed: observed, inserted: inserted) { return (inserted, range) }
+        let stripped = strippingTrailingSpaces(inserted)
+        guard stripped != inserted, let range = pastedRange(before: before, observed: observed, inserted: stripped) else { return nil }
+        return (stripped, range)
+    }
+
+    /// Where `inserted`, or `inserted` without the spaces ending its lines, sits in a field the app moved the paste to.
+    /// The field's previous text is unknown, so it must hold the only copy.
+    /// A copy inside a longer word ("yes" in "yesterday") isn't the paste.
+    public static func forwardedPaste(of inserted: String, in observed: String) -> (text: String, range: NSRange)? {
+        if let range = forwardedRange(of: inserted, in: observed), standsAlone(range, in: observed) { return (inserted, range) }
+        let stripped = strippingTrailingSpaces(inserted)
+        guard stripped != inserted, let range = forwardedRange(of: stripped, in: observed), standsAlone(range, in: observed) else { return nil }
+        return (stripped, range)
+    }
+
+    /// Whether `range` of `text` (UTF-16) doesn't run on into a letter or digit on either side where it starts or ends
+    /// with one.
+    static func standsAlone(_ range: NSRange, in text: String) -> Bool {
+        let value = text as NSString
+        func isWord(_ index: Int) -> Bool {
+            guard index >= 0, index < value.length else { return false }
+            let character = value.substring(with: value.rangeOfComposedCharacterSequence(at: index))
+            return character.unicodeScalars.contains { CharacterSet.alphanumerics.contains($0) }
+        }
+        guard range.length > 0 else { return false }
+        let first = range.location, last = range.location + range.length - 1
+        if isWord(first), isWord(first - 1) { return false }
+        if isWord(last), isWord(last + 1) { return false }
+        return true
+    }
+
+    public enum FocusChange: Equatable {
+        /// The paste is in the field the app now focuses: verified.
+        case forwarded
+        /// The app took the paste, then its field changed or focus moved within it, as when a message is sent at once:
+        /// it likely landed but can't be confirmed.
+        case unconfirmed
+        /// Another app is in front, the field went secure, or the app never took the paste.
+        case targetChanged
+    }
+
+    /// What a focus or field change after Command-V means. `secure`: the field now focused, or the original, is secure.
+    /// `forwardedMatch`: the field now focused holds the paste (`forwardedPaste`).
+    public static func focusChange(providerRead: Bool, sameAppFrontmost: Bool, secure: Bool, forwardedMatch: Bool) -> FocusChange {
+        guard providerRead, sameAppFrontmost, !secure else { return .targetChanged }
+        return forwardedMatch ? .forwarded : .unconfirmed
+    }
+
+    /// `text` with the spaces ending each line removed, as Slack's message box does to pasted text: only U+0020, and a
+    /// carriage return before a line break stays.
+    public static func strippingTrailingSpaces(_ text: String) -> String {
+        let lines = text.components(separatedBy: "\n")
+        return lines.enumerated().map { index, line in
+            let returns = index < lines.count - 1 && line.hasSuffix("\r")
+            var kept = Substring(line)
+            if returns { kept.removeLast() }
+            while kept.last == " " { kept.removeLast() }
+            return returns ? kept + "\r" : String(kept)
+        }.joined(separator: "\n")
     }
 
     /// Where `inserted` sits in `observed` (UTF-16) when `observed` is `before` with one stretch replaced by it. Web

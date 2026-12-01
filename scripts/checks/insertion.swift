@@ -30,6 +30,16 @@ expect(!canRestore(count: 6), "never overwrite a newer clipboard")
 expect(!canRestore(observed: nil), "unverifiable apps leave transcript available")
 expect(canRestore(observed: "transcript hello "), "a caret reported in another text space still finds the paste")
 expect(!canRestore(observed: "hello transcript! "), "a rewritten paste is not evidence")
+expect(canRestore(observed: "hello transcript"), "a paste whose trailing space the app dropped, as Slack does, still lands")
+expect(!canRestore(observed: "hello transcrip"), "only trailing spaces are forgiven")
+expect(InsertionPolicy.landedPaste(before: "\n", observed: "transcript", inserted: "transcript ")?.text == "transcript",
+       "the watched text is the text that landed")
+expect(InsertionPolicy.focusChange(providerRead: true, sameAppFrontmost: true, secure: false, forwardedMatch: false) == .unconfirmed,
+       "a field change after the app took the paste is unconfirmed, not a failure")
+expect(InsertionPolicy.focusChange(providerRead: true, sameAppFrontmost: false, secure: false, forwardedMatch: true) == .targetChanged,
+       "another app in front is still a changed target")
+expect(InsertionPolicy.focusChange(providerRead: false, sameAppFrontmost: true, secure: false, forwardedMatch: true) == .targetChanged,
+       "a paste the app never took is never forwarded")
 expect(InsertionPolicy.forwardedRange(of: "transcript ", in: "transcript ") != nil, "a page forwards the paste into an empty field")
 expect(InsertionPolicy.forwardedRange(of: "transcript ", in: "transcript transcript ") == nil, "a second copy is not evidence")
 // Electron apps paste instead of trusting an Accessibility write, including ones that rename Electron's framework.

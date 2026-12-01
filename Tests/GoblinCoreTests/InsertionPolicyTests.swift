@@ -84,3 +84,85 @@ private func pasted(_ before: String, _ observed: String, _ inserted: String) ->
     #expect(InsertionPolicy.span(of: take, at: location + 1, in: before + take) == nil)
     #expect(InsertionPolicy.span(of: ". ", at: 0, lead: 3, in: ". ") == nil)
 }
+
+@Test func aPasteWhoseTrailingSpacesWereDroppedStillLands() {
+    func restores(before: String, selection: NSRange, observed: String, inserted: String, emptyLineBreak: Bool = false) -> Bool {
+        let expected = InsertionPolicy.expectedValue(before: before, selectedRange: selection, inserted: inserted,
+                                                     replacesEmptyLineBreak: emptyLineBreak)
+        return InsertionPolicy.mayRestoreClipboard(providerRead: true, targetPID: 7, focusedPID: 7, before: before,
+                                                   expected: expected, observed: observed, inserted: inserted,
+                                                   ownedChangeCount: 3, currentChangeCount: 3)
+    }
+    // Slack's empty message box reports a line break, and drops the space a paste ends with.
+    #expect(restores(before: "\n", selection: NSRange(location: 0, length: 0), observed: "Hello there",
+                     inserted: "Hello there ", emptyLineBreak: true))
+    let landed = InsertionPolicy.landedPaste(before: "\n", observed: "Hello there", inserted: "Hello there ")
+    #expect(landed?.text == "Hello there" && landed?.range == NSRange(location: 0, length: 11))
+    // In the middle of a draft: Slack drops the pasted text's own trailing space, so it meets the word after it.
+    #expect(restores(before: "Thanks, see you", selection: NSRange(location: 8, length: 0),
+                     observed: "Thanks, that workssee you", inserted: "that works "))
+    let middle = InsertionPolicy.landedPaste(before: "Thanks, see you", observed: "Thanks, that workssee you", inserted: "that works ")
+    #expect(middle?.text == "that works" && middle?.range == NSRange(location: 8, length: 10))
+    // An app that keeps the space still matches the whole transcript.
+    #expect(InsertionPolicy.landedPaste(before: "Thanks, see you", observed: "Thanks, that works see you",
+                                        inserted: "that works ")?.text == "that works ")
+    #expect(restores(before: "Draft ", selection: NSRange(location: 6, length: 0), observed: "Draft and more",
+                     inserted: "and more "))
+    #expect(InsertionPolicy.landedPaste(before: "Draft ", observed: "Draft and more", inserted: "and more ")?.range
+        == NSRange(location: 6, length: 8))
+    // Every line loses its trailing spaces; a carriage return before a line break stays.
+    #expect(InsertionPolicy.strippingTrailingSpaces("First line  \r\nSecond line \nThird ") == "First line\r\nSecond line\nThird")
+    #expect(restores(before: "\n", selection: NSRange(location: 0, length: 0), observed: "First point.\nSecond point.",
+                     inserted: "First point. \nSecond point. ", emptyLineBreak: true))
+}
+
+@Test func onlyDroppedTrailingSpacesAreForgiven() {
+    let inserted = "Hello there "
+    // Anything else missing or changed is not the paste.
+    #expect(InsertionPolicy.landedPaste(before: "\n", observed: "Hello ther", inserted: inserted) == nil)
+    #expect(InsertionPolicy.landedPaste(before: "\n", observed: "hello there", inserted: inserted) == nil)
+    #expect(InsertionPolicy.landedPaste(before: "Draft", observed: "DraftHello there!", inserted: inserted) == nil)
+    // Leading spaces and other whitespace are kept by the apps that drop trailing ones.
+    #expect(InsertionPolicy.landedPaste(before: "a", observed: "aHello", inserted: " Hello ") == nil)
+    #expect(InsertionPolicy.strippingTrailingSpaces("tab\t") == "tab\t")
+    // A paste of nothing but spaces leaves nothing to find.
+    #expect(InsertionPolicy.landedPaste(before: "Draft old", observed: "Draft", inserted: "  ") == nil)
+    #expect(!InsertionPolicy.mayRestoreClipboard(providerRead: true, targetPID: 7, focusedPID: 7, before: "\n",
+                                                 expected: inserted, observed: "\n", inserted: inserted,
+                                                 ownedChangeCount: 3, currentChangeCount: 3))
+}
+
+@Test func aChangeAfterTheAppTookThePasteIsNotAFailure() {
+    func change(read: Bool = true, sameApp: Bool = true, secure: Bool = false, match: Bool = false) -> InsertionPolicy.FocusChange {
+        InsertionPolicy.focusChange(providerRead: read, sameAppFrontmost: sameApp, secure: secure, forwardedMatch: match)
+    }
+    // The app moved the paste into the field it now focuses.
+    #expect(change(match: true) == .forwarded)
+    // The field changed or lost focus within the app, as when the message was sent at once: likely landed, unconfirmed.
+    #expect(change() == .unconfirmed)
+    // The app never took the paste, another app is in front, or the field went secure: the target changed.
+    #expect(change(read: false) == .targetChanged)
+    #expect(change(read: false, match: true) == .targetChanged)
+    #expect(change(sameApp: false, match: true) == .targetChanged)
+    #expect(change(secure: true, match: true) == .targetChanged)
+}
+
+@Test func aForwardedPasteIsTheFieldsOnlyCopy() {
+    #expect(InsertionPolicy.forwardedPaste(of: "testing one two ", in: "testing one two ")?.text == "testing one two ")
+    // An app that drops trailing spaces as it moves the paste.
+    let stripped = InsertionPolicy.forwardedPaste(of: "testing one two ", in: "Draft: testing one two")
+    #expect(stripped?.text == "testing one two" && stripped?.range == NSRange(location: 7, length: 15))
+    #expect(InsertionPolicy.forwardedPaste(of: "hi ", in: "hi hi ") == nil)
+    #expect(InsertionPolicy.forwardedPaste(of: "testing ", in: "\n") == nil)
+    #expect(InsertionPolicy.forwardedPaste(of: "testing ", in: "") == nil)
+}
+
+@Test func aForwardedPasteIsNotPartOfALongerWord() {
+    // "yes " lands as "yes" once Slack-style trimming drops its space; "yesterday" holds it but isn't it.
+    #expect(InsertionPolicy.forwardedPaste(of: "yes ", in: "see you yesterday") == nil)
+    #expect(InsertionPolicy.forwardedPaste(of: "yes ", in: "eyes ") == nil)
+    #expect(InsertionPolicy.forwardedPaste(of: "yes ", in: "I said yes")?.text == "yes")
+    #expect(InsertionPolicy.forwardedPaste(of: "Hello there ", in: "Hello there ")?.range == NSRange(location: 0, length: 12))
+    // Punctuation at the edge doesn't need a boundary.
+    #expect(InsertionPolicy.forwardedPaste(of: "ok. ", in: "fine,ok.")?.text == "ok.")
+}

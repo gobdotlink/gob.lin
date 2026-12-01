@@ -179,16 +179,35 @@ struct FocusedText {
         return unsafeDowncast(raw, to: AXUIElement.self)
     }
 
-    func isStillFocused() -> Bool {
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
-        if applicationFallback { return true }
+    /// The field's role, value length and, when `readingClass`, its web DOM classes, for the development log. Never its
+    /// text. Reading the classes asks the app, so it's skipped wherever the app may be waiting on gob.lin.
+    func shape(readingClass: Bool = false, domClass: String? = nil) -> FieldShape {
+        var classes = domClass
+        if readingClass, !applicationFallback, !secure, let list = Self.attribute(element, "AXDOMClassList") as? [String] {
+            classes = FieldShape.classes(list)
+        }
+        return FieldShape(role: applicationFallback ? "application" : role, domClass: classes,
+                          length: secure ? nil : value.map { ($0 as NSString).length })
+    }
+
+    func isStillFocused() -> Bool { focus() == .here }
+
+    enum Focus { case here, elsewhere, unreadable }
+
+    /// Where focus is: in this field, somewhere else, or in this app but unreadable, as when the app is too busy to
+    /// answer in time.
+    func focus() -> Focus {
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return .elsewhere }
+        if applicationFallback { return .here }
         // Focus checks must not re-read the editor's value/range on every paste poll.
         let system = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(system, 0.25)
         var raw: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(system, kAXFocusedUIElementAttribute as CFString, &raw) == .success,
-              let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return false }
-        return CFEqual(raw, element)
+        let result = AXUIElementCopyAttributeValue(system, kAXFocusedUIElementAttribute as CFString, &raw)
+        // No value: nothing has focus.
+        if result == .noValue { return .elsewhere }
+        guard result == .success, let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return .unreadable }
+        return CFEqual(raw, element) ? .here : .elsewhere
     }
 }
 
@@ -211,5 +230,27 @@ enum SecureInput {
         guard IsSecureEventInputEnabled() else { return false }
         guard let holder, holder > 0 else { return true }
         return holder == pid
+    }
+}
+
+/// What the development log may say about a field: never its text.
+struct FieldShape: Equatable {
+    var role: String?
+    var domClass: String?
+    var length: Int?
+
+    /// The first few class names, which name the editor (`ProseMirror`, `ql-editor`), kept short.
+    static func classes(_ list: [String]) -> String? {
+        let joined = list.prefix(4).joined(separator: " ")
+        return joined.isEmpty ? nil : String(joined.prefix(80))
+    }
+}
+
+extension DevelopmentDetails {
+    /// The field's role, DOM classes and value length.
+    mutating func field(_ shape: FieldShape?) {
+        fieldRole = shape?.role
+        fieldClass = shape?.domClass
+        fieldLength = shape?.length
     }
 }
