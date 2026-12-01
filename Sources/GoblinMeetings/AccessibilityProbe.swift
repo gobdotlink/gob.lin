@@ -45,6 +45,14 @@ public final class AccessibilityProbe: @unchecked Sendable {
     private var shares = ShareSignals.Tracker()
     /// The host of the meeting page found in the window being walked, which picks the share phrases in a browser.
     private var pageHost: String?
+    /// That page's `ShareSignals.Phrases.tileControls`, and the tile they found in the window being walked.
+    private var tileControls: [String] = []
+    private var tile: CGRect?
+    /// For the raw log: the frames the tile was picked from, the control's first, then its holders nearest first.
+    private var tileFrames: [CGRect] = []
+    /// The meeting page's own frame in the window being walked: a page with no tile rule is kept whole, but only the
+    /// page, never the browser's tabs and toolbars around it.
+    private var pageFrame: CGRect?
 
     public convenience init(pid: pid_t, isBrowser: Bool, directory: URL, sessionStart: Date,
                             rawLog: Bool = MeetingStorage.debugLogging) {
@@ -292,7 +300,9 @@ public final class AccessibilityProbe: @unchecked Sendable {
         var logging: URL?
         while lock.withLock({ running }) {
             let started = Date()
-            var read: [(title: String, lines: [String], phrases: ShareSignals.Phrases?, host: String?)] = []
+            var read: [(title: String, lines: [String], phrases: ShareSignals.Phrases?, host: String?, tile: CGRect?,
+                        page: CGRect?)] = []
+            var frames: [CGRect] = []
             // Windows whose walk ran out of budget or time, for the raw log: a share's words may lie past where it stopped.
             var cut: [String] = []
             // In a browser, every window's own interface, for its sharing bar.
@@ -313,10 +323,18 @@ public final class AccessibilityProbe: @unchecked Sendable {
                     var budget = scope.budget
                     var visited: Set<Int> = []
                     var windowLines: [String] = []
+                    var holders: [AXUIElement] = []
                     pageHost = nil
-                    walk(window, depth: 0, inWeb: scope.readsWholeWindow, into: &windowLines, budget: &budget, visited: &visited)
+                    tileControls = []
+                    tile = nil
+                    tileFrames = []
+                    pageFrame = nil
+                    walk(window, depth: 0, inWeb: scope.readsWholeWindow, into: &windowLines, budget: &budget, visited: &visited,
+                         holders: &holders)
                     if budget == 0 { cut.append(callWindow.shape) }
-                    read.append((callWindow.title, windowLines, ShareSignals.phrases(for: scope, pageHost: pageHost), pageHost))
+                    read.append((callWindow.title, windowLines, ShareSignals.phrases(for: scope, pageHost: pageHost), pageHost, tile,
+                                 pageFrame))
+                    if !tileFrames.isEmpty { frames = tileFrames }
                 }
             }
             let lines = read.flatMap(\.lines)
@@ -332,8 +350,15 @@ public final class AccessibilityProbe: @unchecked Sendable {
                               site: AccessibilityScope.site(host: window.host))
             }
             // Read whatever `readsCallState` says: a wrong share costs a few kept frames, never the person's own lines.
-            let reading = ShareSignals.share(in: read.compactMap { window in window.phrases.map { (window.title, window.lines, $0) } },
+            var reading = ShareSignals.share(in: read.compactMap { window in window.phrases.map { (window.title, window.lines, $0) } },
                                              me: collector.participants.me)
+            // Someone else's share on a page that shows it in a tile: only the tile is kept. On a page with no tile rule,
+            // the page.
+            if let found = reading, found.active, !found.isSelf, let window = read.first(where: { $0.title == found.windowTitle }) {
+                let inTile = window.phrases?.tileControls.isEmpty == false
+                reading?.inTile = inTile
+                reading?.tile = inTile ? window.tile : window.page
+            }
             let (shareBefore, shareNow) = lock.withLock { () -> (CallShare, CallShare) in
                 let before = shares.share
                 shares.update(reading, tab: ShareSignals.sharedTab(in: bars), at: started)
@@ -357,7 +382,9 @@ public final class AccessibilityProbe: @unchecked Sendable {
                             "self": shareNow.isSelf, "visible": shareNow.callVisible,
                             "tab": shareNow.sharedTab.map { ["window": CallWindow.titleShape($0.windowTitle), "visible": $0.visible,
                                                              "title": $0.title ?? ""] } ?? [:],
-                            "window": CallWindow.titleShape(shareNow.windowTitle ?? "")]])
+                            "window": CallWindow.titleShape(shareNow.windowTitle ?? ""),
+                            "tile": shareNow.tile.map(Self.numbers) ?? [],
+                            "tileFrames": frames.map(Self.numbers)]])
                 }
             }
             previous = current
@@ -369,8 +396,9 @@ public final class AccessibilityProbe: @unchecked Sendable {
 
     /// In a browser only the page is walked (`AXWebArea` and below), never the tab strip or toolbar,
     /// so other tabs' titles stay out of the log. In a call window, lists and text entry are skipped.
+    /// `holders` are the page's elements above this one, nearest last, for finding the share's tile.
     private func walk(_ element: AXUIElement, depth: Int, inWeb: Bool, into lines: inout [String], budget: inout Int,
-                      visited: inout Set<Int>) {
+                      visited: inout Set<Int>, holders: inout [AXUIElement]) {
         // Zoom's tree has cycles (the toolbar is its own descendant), so never visit an element twice.
         guard depth < 40, budget > 0, visited.insert(Int(bitPattern: CFHash(element))).inserted else { return }
         budget -= 1
@@ -392,13 +420,58 @@ public final class AccessibilityProbe: @unchecked Sendable {
             let url = Self.url(of: element)
             guard AccessibilityScope.isMeetingPage(url) else { return }
             pageHost = url?.host
+            tileControls = ShareSignals.phrases(for: scope, pageHost: pageHost)?.tileControls ?? []
+            pageFrame = Self.frame(of: element)
         }
         let inside = inWeb || role == "AXWebArea"
         if inside, !text.isEmpty { lines.append("\(depth) \(role)\(subrole.isEmpty ? "" : "/" + subrole): \(text)") }
+        if tile == nil, inside, Self.controlRoles.contains(role), tileControls.contains(where: { Self.isControl(text.lowercased(), $0) }),
+           let control = Self.frame(of: element) {
+            var held: [CGRect] = []
+            var stalled = false
+            for holder in holders.reversed() {
+                if let frame = Self.frame(of: holder, stalled: &stalled) { held.append(frame) }
+                // The app stopped answering: stop asking, as the walk does, and pick from the frames already read.
+                if stalled { budget = 0; break }
+            }
+            tile = ShareSignals.tile(control: control, holders: held)
+            tileFrames = [control] + held
+            if stalled { return }
+        }
         if array.count > 6, let children = array[6] as? [AXUIElement] {
-            for child in children { walk(child, depth: depth + 1, inWeb: inside, into: &lines, budget: &budget, visited: &visited) }
+            let holds = inside && role != "AXWebArea"
+            if holds { holders.append(element) }
+            for child in children {
+                walk(child, depth: depth + 1, inWeb: inside, into: &lines, budget: &budget, visited: &visited, holders: &holders)
+            }
+            if holds { holders.removeLast() }
         }
     }
+
+    nonisolated(unsafe) private static let frameAttributes = [kAXPositionAttribute, kAXSizeAttribute] as CFArray
+
+    /// An element's frame in screen points (top left of the main display), or nil when it doesn't give one; `stalled`
+    /// is set when the app stopped answering.
+    private static func frame(of element: AXUIElement) -> CGRect? {
+        var stalled = false
+        return frame(of: element, stalled: &stalled)
+    }
+
+    private static func frame(of element: AXUIElement, stalled: inout Bool) -> CGRect? {
+        var values: CFArray?
+        let status = AXUIElementCopyMultipleAttributeValues(element, frameAttributes, [], &values)
+        if status == .cannotComplete { stalled = true }
+        guard status == .success,
+              let array = values as? [AnyObject], array.count == 2,
+              CFGetTypeID(array[0]) == AXValueGetTypeID(), CFGetTypeID(array[1]) == AXValueGetTypeID() else { return nil }
+        var origin = CGPoint.zero, size = CGSize.zero
+        guard AXValueGetValue(array[0] as! AXValue, .cgPoint, &origin), AXValueGetValue(array[1] as! AXValue, .cgSize, &size),
+              size.width > 0, size.height > 0 else { return nil }
+        // Whole points, so a page's sub-point wobble doesn't move the crop every pass.
+        return CGRect(origin: origin, size: size).integral
+    }
+
+    private static func numbers(_ rect: CGRect) -> [CGFloat] { [rect.minX, rect.minY, rect.width, rect.height] }
 
     /// A web area's address (`AXURL`), or nil when the browser doesn't give one.
     private static func url(of element: AXUIElement) -> URL? {

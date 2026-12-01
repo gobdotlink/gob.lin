@@ -9,8 +9,9 @@ import VideoToolbox
 /// What to watch for shared screens.
 public enum ScreenShareTarget: Sendable, Equatable {
     /// The call app's window showing someone else's share: the one window titled `title`, or with no title the app's
-    /// only window. Several candidates are never guessed between; it's looked for again.
-    case callWindow(pid: pid_t, title: String?)
+    /// only window. Several candidates are never guessed between; it's looked for again. `crop`, in screen points, is
+    /// where the share shows in that window (a call page's presentation tile): only that part is kept.
+    case callWindow(pid: pid_t, title: String?, crop: CGRect? = nil)
     /// Your own shared browser tab while it's on show: the one window of the browser titled exactly `title`. None or
     /// several such windows is never guessed at; it's looked for again.
     case sharedTab(pid: pid_t, title: String)
@@ -23,7 +24,7 @@ public enum ScreenShareTarget: Sendable, Equatable {
     /// and "Audio playing", and that mustn't restart anything.
     func watchesSame(as other: ScreenShareTarget?) -> Bool {
         switch (self, other) {
-        case (.callWindow(let pid, _), .callWindow(let otherPID, _)?): pid == otherPID
+        case (.callWindow(let pid, _, _), .callWindow(let otherPID, _, _)?): pid == otherPID
         default: self == other
         }
     }
@@ -64,6 +65,9 @@ public final class ScreenShareRecorder: @unchecked Sendable {
     private var output: StreamOutput?
     /// The call window being watched, kept by its id once found so a new title never moves to another window.
     private var windowID: CGWindowID?
+    /// The part of that window the stream keeps (`ScreenShareTarget.callWindow`'s crop, in the window's points), or nil
+    /// for all of it.
+    private var crop: CGRect?
     /// A shared window that closed: asked for again, it's ignored rather than looked for every second.
     private var goneWindow: UInt32?
     /// Moving the stream to another window: its frames are dropped until the move is done.
@@ -188,14 +192,14 @@ public final class ScreenShareRecorder: @unchecked Sendable {
             // Asked for by hand, so a call window whose title went stale (another tab on show) can still be the app's
             // only window. Never a guess between several.
             var found = Self.filter(for: target, in: content, window: nil)
-            if found == nil, case .callWindow(let pid, _?) = target {
-                found = Self.filter(for: .callWindow(pid: pid, title: nil), in: content, window: nil)
+            if found == nil, case .callWindow(let pid, _?, let crop) = target {
+                found = Self.filter(for: .callWindow(pid: pid, title: nil, crop: crop), in: content, window: nil)
             }
             guard let found else {
                 onEvent("screens: nothing to keep, couldn't tell which window to keep")
                 return
             }
-            let configuration = Self.configuration(for: found.filter)
+            let configuration = Self.configuration(for: found.filter, crop: found.crop)
             configuration.pixelFormat = kCVPixelFormatType_32BGRA
             let image = try await SCScreenshotManager.captureImage(contentFilter: found.filter, configuration: configuration)
             let source = source
@@ -264,6 +268,7 @@ public final class ScreenShareRecorder: @unchecked Sendable {
     private func forgetStream() {
         stream = nil
         output = nil
+        crop = nil
         latest = nil
         lastSignature = nil
         switching = false
@@ -278,10 +283,11 @@ public final class ScreenShareRecorder: @unchecked Sendable {
                 let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
                 guard let found = Self.filter(for: target, in: content, window: remembered) else { throw NotFound() }
                 let output = StreamOutput(recorder: self)
-                let stream = SCStream(filter: found.filter, configuration: Self.configuration(for: found.filter), delegate: output)
+                let stream = SCStream(filter: found.filter, configuration: Self.configuration(for: found.filter, crop: found.crop),
+                                      delegate: output)
                 try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: queue)
                 nonisolated(unsafe) let starting = stream
-                let window = found.window
+                let window = found.window, crop = found.crop
                 // Taken on before it starts, so a stop that comes at once is heard by `lost`.
                 let current: Bool = await withCheckedContinuation { done in
                     queue.async { [self] in
@@ -289,6 +295,7 @@ public final class ScreenShareRecorder: @unchecked Sendable {
                         self.stream = starting
                         self.output = output
                         windowID = window
+                        self.crop = crop
                         done.resume(returning: true)
                     }
                 }
@@ -345,13 +352,57 @@ public final class ScreenShareRecorder: @unchecked Sendable {
     /// A call window found by its title is then watched by its id: on a new title, makes sure that window still has it,
     /// and moves to the one that does (the call's tab dragged into a window of its own). When no single window has the
     /// title any more, the old window can't be trusted to show the share: its stream stops, and the usual retry finds
-    /// the window once only one has the title.
+    /// the window once only one has the title. A share that moved within the window (`crop`) is followed there.
     private func recheck(_ generation: Int) {
-        guard let target, case .callWindow(_, _?) = target, isCapturing, !switching, let remembered = windowID else { return }
+        guard let target, case .callWindow = target, isCapturing, !switching, let remembered = windowID,
+              let stream else { return }
+        nonisolated(unsafe) let current = stream
+        let applied = crop
         Task { [self] in
-            guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) else { return }
+            guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) else {
+                // Couldn't list the windows: tried again shortly, so a new crop isn't left unapplied.
+                queue.asyncAfter(deadline: .now() + Self.retryInterval) { [self] in
+                    if generation == self.generation { recheck(generation) }
+                }
+                return
+            }
             let found = Self.filter(for: target, in: content, window: remembered)
-            if let found, found.window == remembered { return }
+            if let found, found.window == remembered {
+                let moved = found.crop
+                guard moved != applied else { return }
+                // Held as a switch while the stream is reconfigured, so no move or other target touches it meanwhile: a
+                // new target in that time gets a fresh stream (`watch`), and this update lands on the old one only.
+                let claimed: Bool = await withCheckedContinuation { done in
+                    queue.async { [self] in
+                        // A crop asked for since (even the one already applied) has its own recheck.
+                        guard current === self.stream, generation == self.generation, !switching, self.target == target,
+                              windowID == remembered else { return done.resume(returning: false) }
+                        switching = true
+                        done.resume(returning: true)
+                    }
+                }
+                guard claimed else { return }
+                let updated = (try? await current.updateConfiguration(Self.configuration(for: found.filter, crop: moved))) != nil
+                queue.async { [self] in
+                    guard current === self.stream else { return }
+                    switching = false
+                    guard generation == self.generation else { return }
+                    if updated {
+                        crop = moved
+                        // Frames from before the move aren't the share's any more.
+                        latest = nil
+                        lastSignature = nil
+                    }
+                    // A newer crop came while this one was applied: look again, so the last word is the latest crop's.
+                    // One that failed is tried again shortly.
+                    if self.target != target {
+                        recheck(generation)
+                    } else if !updated {
+                        queue.asyncAfter(deadline: .now() + Self.retryInterval) { [self] in recheck(generation) }
+                    }
+                }
+                return
+            }
             let resolved = found != nil
             queue.async { [self] in
                 // Only for the title this lookup was for: a newer title has its own recheck.
@@ -382,13 +433,16 @@ public final class ScreenShareRecorder: @unchecked Sendable {
                 let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
                 guard let found = Self.filter(for: target, in: content, window: remembered) else { throw NotFound() }
                 try await moving.updateContentFilter(found.filter)
-                try await moving.updateConfiguration(Self.configuration(for: found.filter))
-                let window = found.window
+                try await moving.updateConfiguration(Self.configuration(for: found.filter, crop: found.crop))
+                let window = found.window, crop = found.crop
                 queue.async { [self] in
                     guard moving === self.stream, generation == self.generation else { return }
                     switching = false
                     windowID = window
+                    self.crop = crop
                     onEvent(Self.watching(target))
+                    // A new crop or title that came during the move was skipped (`recheck` waits out a switch).
+                    if self.target != target { recheck(generation) }
                 }
             } catch {
                 let gone = error is NotFound
@@ -621,30 +675,45 @@ public final class ScreenShareRecorder: @unchecked Sendable {
 
     private struct NotFound: Error {}
 
-    /// The filter for `target`, and for a call window the window it found. `window`, when given and still the app's, is
-    /// used again while it has the title asked for; otherwise the one window with that title, and with no title the
-    /// app's only window. None is found when no window, or several, fit: it's looked for again rather than guessed.
+    /// The filter for `target`, and for a call window the window it found and the part of it to keep. `window`, when
+    /// given and still the app's, is used again while it has the title asked for; otherwise the one window with that
+    /// title, and with no title the app's only window. None is found when no window, or several, fit, or when the crop
+    /// asked for isn't inside the window: it's looked for again rather than guessed.
     private static func filter(for target: ScreenShareTarget, in content: SCShareableContent, window remembered: CGWindowID?)
-        -> (filter: SCContentFilter, window: CGWindowID?)? {
+        -> (filter: SCContentFilter, window: CGWindowID?, crop: CGRect?)? {
         switch target {
-        case .callWindow(let pid, let title):
+        case .callWindow(let pid, let title, let crop):
             let same = remembered.flatMap { id in
                 content.windows.first { $0.windowID == id && $0.owningApplication?.processID == pid }
             }
             let windows = windows(of: pid, in: content)
-            let found = same.flatMap { title == nil || $0.title == title ? $0 : nil }
-                ?? only(title.map { title in windows.filter { $0.title == title } } ?? windows)
-            return found.map { (SCContentFilter(desktopIndependentWindow: $0), $0.windowID) }
+            guard let found = same.flatMap({ title == nil || $0.title == title ? $0 : nil })
+                ?? only(title.map { title in windows.filter { $0.title == title } } ?? windows) else { return nil }
+            var part: CGRect?
+            if let crop {
+                guard let inside = sourceRect(crop, in: found.frame) else { return nil }
+                part = inside
+            }
+            return (SCContentFilter(desktopIndependentWindow: found), found.windowID, part)
         case .sharedTab(let pid, let title):
             return only(windows(of: pid, in: content).filter { $0.title == title })
-                .map { (SCContentFilter(desktopIndependentWindow: $0), nil) }
+                .map { (SCContentFilter(desktopIndependentWindow: $0), nil, nil) }
         case .window(let id):
-            return content.windows.first { $0.windowID == id }.map { (SCContentFilter(desktopIndependentWindow: $0), nil) }
+            return content.windows.first { $0.windowID == id }.map { (SCContentFilter(desktopIndependentWindow: $0), nil, nil) }
         case .display(let id):
             guard let display = content.displays.first(where: { $0.displayID == id }) else { return nil }
             let own = content.applications.filter { $0.processID == getpid() }
-            return (SCContentFilter(display: display, excludingApplications: own, exceptingWindows: []), nil)
+            return (SCContentFilter(display: display, excludingApplications: own, exceptingWindows: []), nil, nil)
         }
+    }
+
+    /// `crop` (screen points) as a part of the window at `window` (screen points), in the window's own points; nil
+    /// unless nearly all of it (95%) is inside the window, so a share half scrolled away isn't kept as a sliver.
+    static func sourceRect(_ crop: CGRect, in window: CGRect) -> CGRect? {
+        let inside = crop.intersection(window)
+        guard !inside.isNull, inside.width >= 2, inside.height >= 2,
+              inside.width * inside.height >= crop.width * crop.height * 0.95 else { return nil }
+        return inside.offsetBy(dx: -window.minX, dy: -window.minY)
     }
 
     /// The app's normal-layer windows big enough to hold a call.
@@ -659,10 +728,13 @@ public final class ScreenShareRecorder: @unchecked Sendable {
         windows.count == 1 ? windows[0] : nil
     }
 
-    static func configuration(for filter: SCContentFilter) -> SCStreamConfiguration {
+    /// `crop`, in the content's points, keeps only that part of it.
+    static func configuration(for filter: SCContentFilter, crop: CGRect? = nil) -> SCStreamConfiguration {
         let configuration = SCStreamConfiguration()
         let scale = CGFloat(filter.pointPixelScale)
-        let width = max(filter.contentRect.width * scale, 2), height = max(filter.contentRect.height * scale, 2)
+        let size = crop?.size ?? filter.contentRect.size
+        if let crop { configuration.sourceRect = crop }
+        let width = max(size.width * scale, 2), height = max(size.height * scale, 2)
         let fit = min(1, maximumSize.width / width, maximumSize.height / height)
         configuration.width = max(2, Int(width * fit) & ~1)
         configuration.height = max(2, Int(height * fit) & ~1)

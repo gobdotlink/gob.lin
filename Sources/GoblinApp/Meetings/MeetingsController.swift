@@ -888,6 +888,11 @@ final class MeetingsController: ObservableObject {
     func keepScreenNow() {
         guard let screenRecorder, let pid = screenCallPID else { return }
         let (share, surface) = currentShare(pid)
+        // Someone else's share whose tile isn't found yet: never the whole browser window, even by hand.
+        if share.active, share.inTile, share.callVisible, share.tile == nil, !share.isOwn(surface: surface) {
+            session?.note("screens: nothing to keep, couldn't find the shared screen in the call page")
+            return
+        }
         let target = share.watchTarget(callPID: pid, includeOwn: includeOwnShares, surface: surface)
             ?? .callWindow(pid: pid, title: share.windowTitle)
         Task { await screenRecorder.keepOnce(target, sharer: Self.sharer(share, surface: surface)) }
