@@ -63,8 +63,13 @@ struct MeetingsView: View {
         content
             .toolbar {
                 ToolbarTitle(title: "Meetings", subtitle: subtitle, leading: 16)
+                ToolbarSpacer(.flexible)
+                // Record a call or the room, as the popover's header does: with or without a meeting on show.
+                if meetings.enabled {
+                    ToolbarItem { MeetingRecordMenu(meetings: meetings, microphones: model.microphones, placement: .toolbar) }
+                }
                 if let meeting = selected, list.contains(where: { $0.id == meeting.id }) {
-                    ToolbarSpacer(.flexible)
+                    ToolbarSpacer(.fixed)
                     ToolbarItemGroup {
                         Button(showsTranscript ? "Hide Transcript" : "Show Transcript", systemImage: "sidebar.right") { showsTranscript.toggle() }
                             .keyboardShortcut("t", modifiers: [.command, .option])
@@ -138,7 +143,7 @@ struct MeetingsView: View {
 
     @ViewBuilder private var content: some View {
         if loaded, list.isEmpty {
-            EmptyMeetingsView(enabled: meetings.enabled)
+            EmptyMeetingsView(enabled: meetings.enabled, canRecord: meetings.canStart) { meetings.startConversation() }
         } else {
             HStack(spacing: 0) {
                 VStack(spacing: 0) {
@@ -436,9 +441,12 @@ struct MeetingIcon: View {
     }
 }
 
-/// No meetings yet: a rare surface, so the full goblin, asleep.
+/// No meetings yet: a rare surface, so the full goblin, asleep. While Meetings is on, the one button records the room.
 struct EmptyMeetingsView: View {
     var enabled = true
+    /// False while a recording runs, starts or is still closing.
+    var canRecord = true
+    var recordConversation: () -> Void = {}
 
     var body: some View {
         VStack(spacing: 0) {
@@ -448,8 +456,14 @@ struct EmptyMeetingsView: View {
             Text(enabled ? "When Zoom, Meet or FaceTime picks up your mic, I'll ask before I record anything."
                          : "Turn on Meetings in General, and I'll ask before I record your next call.")
                 .foregroundStyle(.secondary).frame(maxWidth: 380).padding(.top, 4)
-            Text("Or record a conversation in the room from the menu bar. Meetings stay on this Mac.")
-                .font(.meta).foregroundStyle(.secondary).frame(maxWidth: 380).padding(.top, 16)
+            if enabled {
+                Button(action: recordConversation) { Label("Record Conversation", systemImage: "record.circle") }
+                    .prominent().controlSize(.large).buttonBorderShape(.capsule).disabled(!canRecord)
+                    .help("Record the people talking around this Mac from your mic. \(MeetingsController.consentLine)")
+                    .padding(.top, 18)
+                Text("For people in the room with you. Meetings stay on this Mac.")
+                    .font(.meta).foregroundStyle(.secondary).frame(maxWidth: 380).padding(.top, 8)
+            }
         }
         .multilineTextAlignment(.center)
         .frame(maxWidth: .infinity, maxHeight: .infinity)

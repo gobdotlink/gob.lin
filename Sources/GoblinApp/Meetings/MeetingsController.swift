@@ -559,6 +559,21 @@ final class MeetingsController: ObservableObject {
 
     func stop() { stop(reason: "stopped") }
 
+    /// The call a Record menu offers: one on the mic that isn't recording, else the one offered or detected.
+    var callToRecord: MeetingCandidate? { unrecordedCall ?? detectedCandidate }
+
+    /// ⌃⌥R: stops what records; otherwise records the call on the mic, else the room. Through the same paths as the
+    /// menus, so canStart holds it back while a recording starts or closes, or Meetings is off.
+    func toggleRecording() {
+        let call = callToRecord
+        switch MeetingRecordShortcut.action(isRecording: isRecording, canStart: canStart, callOnMic: call != nil) {
+        case .stop: stop()
+        case .recordCall: if let call { start(call) }
+        case .recordConversation: startConversation()
+        case .nothing: logger.notice("record shortcut: nothing to do while a recording starts or closes")
+        }
+    }
+
     /// After the call app let go of the mic: carry on until it's stopped by hand or the app takes the mic back.
     func keepRecording() {
         guard case .recording(var recording) = phase, recording.releasedSince != nil else { return }
@@ -1292,7 +1307,7 @@ final class MeetingsController: ObservableObject {
     /// Which mic meetings record, remembered; the Sidekick's mic menu sets it, and the recording follows within a second.
     var meetingMicrophone: MeetingMicrophonePreference {
         get { .load(defaults) }
-        set { newValue.save(defaults) }
+        set { objectWillChange.send(); newValue.save(defaults) }
     }
 
     private func speechEngine() -> MeetingSpeechEngine {

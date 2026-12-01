@@ -107,6 +107,8 @@ private struct PopoverHeader: View {
                 }
             }
             Spacer(minLength: 6)
+            // Record a call or the room, or the recording's own actions: only while Meetings is on.
+            MeetingRecordMenu(meetings: model.meetings, microphones: model.microphones, placement: .popover)
             Menu {
                 ForEach(Array(model.moreMenu.enumerated()), id: \.offset) { index, section in
                     if index > 0 { Divider() }

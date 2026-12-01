@@ -3,14 +3,16 @@ import Combine
 import Foundation
 import GoblinMeetings
 
-/// What a meeting puts on screen while it records: the overlay's questions and chips, the Sidekick, and ⌃⌥M.
+/// What a meeting puts on screen while it records: the overlay's questions and chips, the Sidekick, and ⌃⌥M; and ⌃⌥R,
+/// which starts or stops a recording while Meetings is on.
 /// It listens to `MeetingsController` and answers the overlay's meeting buttons.
 @MainActor
 final class MeetingSurfaces {
     private let meetings: MeetingsController
     private let overlay: OverlayController
     private let sidekick: SidekickController
-    private let hotkey: MeetingMarkHotkey
+    private let hotkey: MeetingHotkey
+    private let recordHotkey: MeetingHotkey
     private let openMeeting: (String) -> Void
     private var subscriptions: Set<AnyCancellable> = []
     private var offered: String?
@@ -22,7 +24,8 @@ final class MeetingSurfaces {
         self.overlay = overlay
         self.openMeeting = openMeeting
         sidekick = SidekickController(meetings: meetings, defaults: defaults, overlayPosition: { [overlay] in overlay.position })
-        hotkey = MeetingMarkHotkey { [weak meetings] in meetings?.mark() }
+        hotkey = MeetingHotkey(.mark) { [weak meetings] in meetings?.mark() }
+        recordHotkey = MeetingHotkey(.record) { [weak meetings] in meetings?.toggleRecording() }
         meetings.$phase.removeDuplicates().sink { [weak self] phase in self?.phaseChanged(phase) }.store(in: &subscriptions)
         meetings.offerRecalled.sink { [weak self] call in self?.showOffer(call) }.store(in: &subscriptions)
         meetings.$readyNotice.compactMap { $0 }.sink { [weak self] notice in self?.announce(notice) }.store(in: &subscriptions)
@@ -42,6 +45,8 @@ final class MeetingSurfaces {
     }
 
     private func phaseChanged(_ phase: MeetingsController.Phase) {
+        // ⌃⌥R works whenever Meetings is on, and leaves the combination to other apps while it's off.
+        if phase == .off { recordHotkey.unregister() } else { recordHotkey.register() }
         if case .offered(let candidate) = phase {
             if offered != candidate.id, !MeetingsController.screenLocked { showOffer(candidate) }
             offered = candidate.id
@@ -114,6 +119,7 @@ final class MeetingSurfaces {
 
     func shutdown() {
         hotkey.unregister()
+        recordHotkey.unregister()
         sidekick.shutdown()
         subscriptions.removeAll()
     }

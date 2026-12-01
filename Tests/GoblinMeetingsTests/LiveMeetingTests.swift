@@ -192,6 +192,33 @@ private func candidate(_ bundleID: String, title: String?, likely: Bool = true) 
     #expect(MeetingMarkShortcut.matches(keyCode: 41, charactersIgnoringModifiers: nil, modifierFlags: controlOption, mKeyCode: 41))
 }
 
+// MARK: ⌃⌥R
+
+@Test func recordShortcutStopsElseRecordsTheCallElseTheRoom() {
+    typealias Shortcut = MeetingRecordShortcut
+    // A running recording stops, call or not; canStart is false while one records.
+    #expect(Shortcut.action(isRecording: true, canStart: false, callOnMic: true) == .stop)
+    #expect(Shortcut.action(isRecording: true, canStart: false, callOnMic: false) == .stop)
+    // Idle: the call on the mic wins over the room.
+    #expect(Shortcut.action(isRecording: false, canStart: true, callOnMic: true) == .recordCall)
+    #expect(Shortcut.action(isRecording: false, canStart: true, callOnMic: false) == .recordConversation)
+    // Starting, still closing, or Meetings off: a press does nothing, so a double press can't start two.
+    #expect(Shortcut.action(isRecording: false, canStart: false, callOnMic: true) == .nothing)
+    #expect(Shortcut.action(isRecording: false, canStart: false, callOnMic: false) == .nothing)
+}
+
+@Test func recordShortcutIsControlOptionR() {
+    let r = MeetingRecordShortcut.ansiKeyCode
+    let controlOption = MeetingShortcut.control | MeetingShortcut.option
+    #expect(MeetingRecordShortcut.matches(keyCode: r, charactersIgnoringModifiers: "r", modifierFlags: controlOption))
+    #expect(!MeetingRecordShortcut.matches(keyCode: r, charactersIgnoringModifiers: "r", modifierFlags: controlOption | MeetingShortcut.command))
+    // ⌃⌥M isn't ⌃⌥R, and ⌃⌥R isn't Mark This.
+    #expect(!MeetingRecordShortcut.matches(keyCode: MeetingMarkShortcut.ansiKeyCode, charactersIgnoringModifiers: "m", modifierFlags: controlOption))
+    #expect(!MeetingMarkShortcut.matches(keyCode: r, charactersIgnoringModifiers: "r", modifierFlags: controlOption))
+    // Dvorak puts R on the ANSI O key.
+    #expect(MeetingRecordShortcut.matches(keyCode: 31, charactersIgnoringModifiers: "r", modifierFlags: controlOption, rKeyCode: 31))
+}
+
 // MARK: Notifications
 
 @Test func allowAsksOnceThenOpensSettings() {

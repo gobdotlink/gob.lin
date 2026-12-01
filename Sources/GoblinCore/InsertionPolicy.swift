@@ -39,7 +39,30 @@ public enum InsertionPolicy {
                                            ownedChangeCount: Int, currentChangeCount: Int) -> Bool {
         guard providerRead, targetPID == focusedPID, ownedChangeCount == currentChangeCount,
               let before, let expected, before != expected, let observed else { return false }
-        return observed == expected || pastedRange(before: before, observed: observed, inserted: inserted) != nil
+        return observed == expected || landedPaste(before: before, observed: observed, inserted: inserted) != nil
+    }
+
+    /// The text a paste left in `observed` and where: `inserted` itself, or `inserted` without the spaces that ended its
+    /// lines, which Slack's message box drops from pasted text. Nil unless `observed` is `before` with one of them
+    /// pasted in.
+    public static func landedPaste(before: String, observed: String, inserted: String) -> (text: String, range: NSRange)? {
+        if let range = pastedRange(before: before, observed: observed, inserted: inserted) { return (inserted, range) }
+        let stripped = strippingTrailingSpaces(inserted)
+        guard stripped != inserted, let range = pastedRange(before: before, observed: observed, inserted: stripped) else { return nil }
+        return (stripped, range)
+    }
+
+    /// `text` with the spaces ending each line removed, as Slack's message box does to pasted text: only U+0020, and a
+    /// carriage return before a line break stays.
+    public static func strippingTrailingSpaces(_ text: String) -> String {
+        let lines = text.components(separatedBy: "\n")
+        return lines.enumerated().map { index, line in
+            let returns = index < lines.count - 1 && line.hasSuffix("\r")
+            var kept = Substring(line)
+            if returns { kept.removeLast() }
+            while kept.last == " " { kept.removeLast() }
+            return returns ? kept + "\r" : String(kept)
+        }.joined(separator: "\n")
     }
 
     /// Where `inserted` sits in `observed` (UTF-16) when `observed` is `before` with one stretch replaced by it. Web

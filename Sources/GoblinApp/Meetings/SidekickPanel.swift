@@ -499,37 +499,19 @@ final class SidekickController: NSObject, NSWindowDelegate {
         // The lid-silenced and unplugged rows stay disabled; AppKit would otherwise enable every row with a target.
         menu.autoenablesItems = false
         let target = MenuTarget(controller: self)
-        let preference = meetings.meetingMicrophone
         let recording = meetings.recording
-        let same = NSMenuItem(title: recording.map { $0.inPerson ? "Same as Dictation" : "Same as \($0.app)" } ?? "Same as the Call",
-                              action: #selector(MenuTarget.pickMicrophone(_:)), keyEquivalent: "")
-        same.target = target
-        same.state = preference == .sameAsCall ? .on : .off
-        if preference == .sameAsCall, let microphone = recording?.microphone { same.subtitle = microphone.device.name }
-        menu.addItem(same)
-        menu.addItem(.separator())
-        let picked: MicrophoneRanking.Entry? = if case .device(let entry) = preference { entry } else { nil }
-        let devices = (try? AudioInputDevices.list()) ?? []
-        let pickedDevice = picked.flatMap { entry in MeetingMicrophone.match(entry, in: devices) }
-        // A picked mic that's away is still the choice, and wins again when it's back.
-        if let picked, pickedDevice == nil {
-            let item = NSMenuItem(title: picked.name, action: nil, keyEquivalent: "")
-            item.state = .on
-            item.isEnabled = false
-            let lookalikes = devices.contains { picked.model != nil && $0.model == picked.model && $0.name == picked.name }
-            item.subtitle = lookalikes ? "More than one is connected. Pick one." : "Not connected"
-            menu.addItem(item)
-        }
-        for device in devices {
-            let item = NSMenuItem(title: device.name, action: #selector(MenuTarget.pickMicrophone(_:)), keyEquivalent: "")
+        let choices = MeetingMicrophoneChoices(preference: meetings.meetingMicrophone, devices: (try? AudioInputDevices.list()) ?? [],
+                                               same: recording.map { $0.inPerson ? "Same as Dictation" : "Same as \($0.app)" } ?? "Same as the Call",
+                                               sameSubtitle: recording?.microphone?.device.name)
+        for (index, row) in choices.rows.enumerated() {
+            let item = NSMenuItem(title: row.title, action: #selector(MenuTarget.pickMicrophone(_:)), keyEquivalent: "")
             item.target = target
-            item.representedObject = MicrophoneRanking.Entry(uid: device.uid, name: device.name, model: device.model, kind: device.kind)
-            item.state = pickedDevice?.uid == device.uid ? .on : .off
-            if device.silencedByLid {
-                item.isEnabled = false
-                item.subtitle = "Silenced by the closed lid"
-            }
+            if case .device(let entry) = row.preference { item.representedObject = entry }
+            item.state = row.checked ? .on : .off
+            item.isEnabled = row.enabled
+            if let subtitle = row.subtitle { item.subtitle = subtitle }
             menu.addItem(item)
+            if index == 0 { menu.addItem(.separator()) }
         }
         let location = view.map { NSPoint(x: 0, y: $0.bounds.maxY + 4) } ?? NSEvent.mouseLocation
         withExtendedLifetime(target) { _ = menu.popUp(positioning: nil, at: location, in: view) }

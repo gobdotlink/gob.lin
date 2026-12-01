@@ -116,7 +116,7 @@ private struct PopoverRecording: View {
                 Button { meetings.mark() } label: {
                     Label { Text("Mark This") } icon: { Image(systemName: "flag.fill").foregroundStyle(GoblinBrand.candle) }
                 }
-                .help("Drop a bookmark here (\(MeetingMarkHotkey.title)). Label it in the Sidekick or later.")
+                .help("Drop a bookmark here (\(MeetingHotkey.Shortcut.mark.title)). Label it in the Sidekick or later.")
                 Button(meetings.sidekickVisible ? "Hide Sidekick" : "Show Sidekick") { meetings.setSidekickVisible(!meetings.sidekickVisible) }
                 Spacer(minLength: 0)
                 if let counts = Self.counts(recording) {
@@ -280,8 +280,8 @@ struct PopoverReadyMeeting: View {
 // MARK: Recent meetings
 
 /// The last week's meetings, one click from the menu bar, drawn like the dictation rows. A meeting with voices to name
-/// says how many, in amber. Record Conversation sits in the header and All Meetings opens the page; the plate is there
-/// whenever Meetings is on.
+/// says how many, in amber. All Meetings opens the page; the plate is there whenever Meetings is on. Recording starts from
+/// the Record menu in the popover's header.
 struct PopoverMeetingsList: View {
     let model: AppModel
     @ObservedObject private var meetings: MeetingsController
@@ -328,12 +328,6 @@ struct PopoverMeetingsList: View {
                 HStack(spacing: 8) {
                     CapsHeader("Meetings")
                     Spacer(minLength: 8)
-                    // People talking in the room, with no call: the mic alone.
-                    if !meetings.isRecording {
-                        Button("Record Conversation") { dismiss.then(meetings.startConversation) }
-                            .buttonBorderShape(.capsule).controlSize(.small).disabled(!meetings.canStart)
-                            .help("Record the people talking around this Mac from your mic. \(MeetingsController.consentLine)")
-                    }
                 }
                 .padding(.horizontal, PopoverModule.bleed).frame(height: PopoverModule.header).padding(.bottom, 2)
                 ForEach(shown) { meeting in

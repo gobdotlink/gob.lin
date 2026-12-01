@@ -47,4 +47,21 @@ final class TranscriptDataProvider: NSObject, NSPasteboardItemDataProvider, @unc
         read = true
         lock.unlock()
     }
+
+    enum Handoff: Equatable { case read, targetGone, clipboardChanged, timedOut }
+
+    /// Waits for the app a paste went to to read the transcript, without messaging that app. It reads the clipboard on
+    /// its main thread and waits there while this provider answers on ours, so an Accessibility call to it meanwhile
+    /// only waits out its timeout, as Slack's did, and reads as a focus change although the paste lands. `stillTarget`
+    /// must not message the app either.
+    @MainActor func waitUntilRead(until deadline: TimeInterval, clipboardIntact: () -> Bool, stillTarget: () -> Bool) async -> Handoff {
+        while !hasBeenRead {
+            guard clipboardIntact() else { return .clipboardChanged }
+            guard stillTarget() else { return .targetGone }
+            guard ProcessInfo.processInfo.systemUptime < deadline, !Task.isCancelled else { return .timedOut }
+            // Short sleeps leave this thread free to answer the app as soon as it asks.
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return .read
+    }
 }

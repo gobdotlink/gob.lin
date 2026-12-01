@@ -292,14 +292,32 @@ final class TextInsertionService: ObservableObject {
             return
         }
         let deadline = ProcessInfo.processInfo.systemUptime + 3
+        let clipboardBusy = "Another app changed the clipboard; its contents were preserved. Your previous clipboard remains recoverable"
+        let focusChanged = "Focus changed; transcript remains on clipboard and the previous clipboard is recoverable"
+        // Nothing asks the app anything until it has read the transcript: it may be waiting on this thread for it.
+        switch await provider.waitUntilRead(until: deadline, clipboardIntact: { self.pasteboard.changeCount == ownedCount },
+            stillTarget: {
+                NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid && !SecureInput.guards(target.pid)
+                    && NSRunningApplication(processIdentifier: target.pid)?.isTerminated == false
+            }) {
+        case .read, .timedOut: break
+        case .clipboardChanged: setStatus(clipboardBusy, outcome: .failure(.insertionClipboardBusy)); return
+        case .targetGone: setStatus(focusChanged, outcome: .failure(.insertionTargetChanged)); return
+        }
         while ProcessInfo.processInfo.systemUptime < deadline, !Task.isCancelled {
             guard pasteboard.changeCount == ownedCount else {
-                setStatus("Another app changed the clipboard; its contents were preserved. Your previous clipboard remains recoverable", outcome: .failure(.insertionClipboardBusy))
+                setStatus(clipboardBusy, outcome: .failure(.insertionClipboardBusy))
                 return
             }
-            guard isSafe(target, background: false, quirks: quirks) else {
-                setStatus("Focus changed; transcript remains on clipboard and the previous clipboard is recoverable", outcome: .failure(.insertionTargetChanged))
+            switch safety(target, background: false, quirks: quirks) {
+            case .safe: break
+            case .unsafe:
+                setStatus(focusChanged, outcome: .failure(.insertionTargetChanged))
                 return
+            case .focusUnreadable:
+                // A busy app can miss the timeout; that says nothing about where focus went, so ask again.
+                try? await Task.sleep(for: .milliseconds(50))
+                continue
             }
             let observed = FocusedText.read(pid: target.pid, element: target.element)
             if !quirks.remoteDesktop,
@@ -309,9 +327,12 @@ final class TextInsertionService: ObservableObject {
                 if let expected, let selection = target.selection, observed.value == expected {
                     lastAnchor = anchor(target: target, expected: expected, selection: selection, text: text, lead: lead, quirks: quirks)
                 } else if let before = target.value, let value = observed.value,
-                          let range = InsertionPolicy.pastedRange(before: before, observed: value, inserted: text) {
-                    lastAnchor = anchor(target: target, expected: value, selection: NSRange(location: range.location, length: 0),
-                                        text: text, lead: lead, quirks: quirks)
+                          let landed = InsertionPolicy.landedPaste(before: before, observed: value, inserted: text),
+                          // An app that dropped spaces may have dropped part of a restored full stop's.
+                          landed.text.hasPrefix((text as NSString).substring(to: lead)) {
+                    // The text that landed, which can be the transcript without its trailing spaces, is what's watched.
+                    lastAnchor = anchor(target: target, expected: value, selection: NSRange(location: landed.range.location, length: 0),
+                                        text: landed.text, lead: lead, quirks: quirks)
                 }
                 finishVerifiedPaste(restoring: snapshot, ownedCount: ownedCount)
                 return
@@ -367,14 +388,27 @@ final class TextInsertionService: ObservableObject {
     }
 
     private func isSafe(_ target: FocusedText, background: Bool, quirks: AppInsertionQuirks, valueInsertion: Bool = false) -> Bool {
+        safety(target, background: background, quirks: quirks, valueInsertion: valueInsertion) == .safe
+    }
+
+    private enum Safety { case safe, unsafe, focusUnreadable }
+
+    /// `focusUnreadable`: everything else held, but the app didn't say in time where its focus is.
+    private func safety(_ target: FocusedText, background: Bool, quirks: AppInsertionQuirks, valueInsertion: Bool = false) -> Safety {
         guard !Task.isCancelled, AXIsProcessTrusted(), !SecureInput.guards(target.pid),
-              let app = NSRunningApplication(processIdentifier: target.pid), !app.isTerminated else { return false }
-        if target.applicationFallback { return !background && target.isStillFocused() }
+              let app = NSRunningApplication(processIdentifier: target.pid), !app.isTerminated else { return .unsafe }
+        if target.applicationFallback { return !background && target.isStillFocused() ? .safe : .unsafe }
         let fresh = FocusedText.read(pid: target.pid, element: target.element)
-        guard target.hasSameContext(as: fresh), target.window == nil || target.hasLiveWindow else { return false }
-        if !background { return target.isStillFocused() }
+        guard target.hasSameContext(as: fresh), target.window == nil || target.hasLiveWindow else { return .unsafe }
+        if !background {
+            switch target.focus() {
+            case .here: return .safe
+            case .elsewhere: return .unsafe
+            case .unreadable: return .focusUnreadable
+            }
+        }
         return target.hasLiveWindow && fresh.value != nil && fresh.selection != nil
-            && (valueInsertion || !quirks.preferPaste || target.isApplicationFocused())
+            && (valueInsertion || !quirks.preferPaste || target.isApplicationFocused()) ? .safe : .unsafe
     }
 
     private func pasteTargetIsUnchanged(_ target: FocusedText) -> Bool {

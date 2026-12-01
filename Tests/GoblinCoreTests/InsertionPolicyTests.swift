@@ -84,3 +84,50 @@ private func pasted(_ before: String, _ observed: String, _ inserted: String) ->
     #expect(InsertionPolicy.span(of: take, at: location + 1, in: before + take) == nil)
     #expect(InsertionPolicy.span(of: ". ", at: 0, lead: 3, in: ". ") == nil)
 }
+
+@Test func aPasteWhoseTrailingSpacesWereDroppedStillLands() {
+    func restores(before: String, selection: NSRange, observed: String, inserted: String, emptyLineBreak: Bool = false) -> Bool {
+        let expected = InsertionPolicy.expectedValue(before: before, selectedRange: selection, inserted: inserted,
+                                                     replacesEmptyLineBreak: emptyLineBreak)
+        return InsertionPolicy.mayRestoreClipboard(providerRead: true, targetPID: 7, focusedPID: 7, before: before,
+                                                   expected: expected, observed: observed, inserted: inserted,
+                                                   ownedChangeCount: 3, currentChangeCount: 3)
+    }
+    // Slack's empty message box reports a line break, and drops the space a paste ends with.
+    #expect(restores(before: "\n", selection: NSRange(location: 0, length: 0), observed: "Hello there",
+                     inserted: "Hello there ", emptyLineBreak: true))
+    let landed = InsertionPolicy.landedPaste(before: "\n", observed: "Hello there", inserted: "Hello there ")
+    #expect(landed?.text == "Hello there" && landed?.range == NSRange(location: 0, length: 11))
+    // In the middle of a draft: Slack drops the pasted text's own trailing space, so it meets the word after it.
+    #expect(restores(before: "Thanks, see you", selection: NSRange(location: 8, length: 0),
+                     observed: "Thanks, that workssee you", inserted: "that works "))
+    let middle = InsertionPolicy.landedPaste(before: "Thanks, see you", observed: "Thanks, that workssee you", inserted: "that works ")
+    #expect(middle?.text == "that works" && middle?.range == NSRange(location: 8, length: 10))
+    // An app that keeps the space still matches the whole transcript.
+    #expect(InsertionPolicy.landedPaste(before: "Thanks, see you", observed: "Thanks, that works see you",
+                                        inserted: "that works ")?.text == "that works ")
+    #expect(restores(before: "Draft ", selection: NSRange(location: 6, length: 0), observed: "Draft and more",
+                     inserted: "and more "))
+    #expect(InsertionPolicy.landedPaste(before: "Draft ", observed: "Draft and more", inserted: "and more ")?.range
+        == NSRange(location: 6, length: 8))
+    // Every line loses its trailing spaces; a carriage return before a line break stays.
+    #expect(InsertionPolicy.strippingTrailingSpaces("First line  \r\nSecond line \nThird ") == "First line\r\nSecond line\nThird")
+    #expect(restores(before: "\n", selection: NSRange(location: 0, length: 0), observed: "First point.\nSecond point.",
+                     inserted: "First point. \nSecond point. ", emptyLineBreak: true))
+}
+
+@Test func onlyDroppedTrailingSpacesAreForgiven() {
+    let inserted = "Hello there "
+    // Anything else missing or changed is not the paste.
+    #expect(InsertionPolicy.landedPaste(before: "\n", observed: "Hello ther", inserted: inserted) == nil)
+    #expect(InsertionPolicy.landedPaste(before: "\n", observed: "hello there", inserted: inserted) == nil)
+    #expect(InsertionPolicy.landedPaste(before: "Draft", observed: "DraftHello there!", inserted: inserted) == nil)
+    // Leading spaces and other whitespace are kept by the apps that drop trailing ones.
+    #expect(InsertionPolicy.landedPaste(before: "a", observed: "aHello", inserted: " Hello ") == nil)
+    #expect(InsertionPolicy.strippingTrailingSpaces("tab\t") == "tab\t")
+    // A paste of nothing but spaces leaves nothing to find.
+    #expect(InsertionPolicy.landedPaste(before: "Draft", observed: "Draft", inserted: "  ") == nil)
+    #expect(!InsertionPolicy.mayRestoreClipboard(providerRead: true, targetPID: 7, focusedPID: 7, before: "\n",
+                                                 expected: inserted, observed: "\n", inserted: inserted,
+                                                 ownedChangeCount: 3, currentChangeCount: 3))
+}

@@ -179,16 +179,24 @@ struct FocusedText {
         return unsafeDowncast(raw, to: AXUIElement.self)
     }
 
-    func isStillFocused() -> Bool {
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
-        if applicationFallback { return true }
+    func isStillFocused() -> Bool { focus() == .here }
+
+    enum Focus { case here, elsewhere, unreadable }
+
+    /// Where focus is: in this field, somewhere else, or in this app but unreadable, as when the app is too busy to
+    /// answer in time.
+    func focus() -> Focus {
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return .elsewhere }
+        if applicationFallback { return .here }
         // Focus checks must not re-read the editor's value/range on every paste poll.
         let system = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(system, 0.25)
         var raw: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(system, kAXFocusedUIElementAttribute as CFString, &raw) == .success,
-              let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return false }
-        return CFEqual(raw, element)
+        let result = AXUIElementCopyAttributeValue(system, kAXFocusedUIElementAttribute as CFString, &raw)
+        // No value: nothing has focus.
+        if result == .noValue { return .elsewhere }
+        guard result == .success, let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return .unreadable }
+        return CFEqual(raw, element) ? .here : .elsewhere
     }
 }
 
