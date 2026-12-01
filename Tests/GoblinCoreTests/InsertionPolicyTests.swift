@@ -126,7 +126,7 @@ private func pasted(_ before: String, _ observed: String, _ inserted: String) ->
     #expect(InsertionPolicy.landedPaste(before: "a", observed: "aHello", inserted: " Hello ") == nil)
     #expect(InsertionPolicy.strippingTrailingSpaces("tab\t") == "tab\t")
     // A paste of nothing but spaces leaves nothing to find.
-    #expect(InsertionPolicy.landedPaste(before: "Draft", observed: "Draft", inserted: "  ") == nil)
+    #expect(InsertionPolicy.landedPaste(before: "Draft old", observed: "Draft", inserted: "  ") == nil)
     #expect(!InsertionPolicy.mayRestoreClipboard(providerRead: true, targetPID: 7, focusedPID: 7, before: "\n",
                                                  expected: inserted, observed: "\n", inserted: inserted,
                                                  ownedChangeCount: 3, currentChangeCount: 3))
@@ -155,4 +155,14 @@ private func pasted(_ before: String, _ observed: String, _ inserted: String) ->
     #expect(InsertionPolicy.forwardedPaste(of: "hi ", in: "hi hi ") == nil)
     #expect(InsertionPolicy.forwardedPaste(of: "testing ", in: "\n") == nil)
     #expect(InsertionPolicy.forwardedPaste(of: "testing ", in: "") == nil)
+}
+
+@Test func aForwardedPasteIsNotPartOfALongerWord() {
+    // "yes " lands as "yes" once Slack-style trimming drops its space; "yesterday" holds it but isn't it.
+    #expect(InsertionPolicy.forwardedPaste(of: "yes ", in: "see you yesterday") == nil)
+    #expect(InsertionPolicy.forwardedPaste(of: "yes ", in: "eyes ") == nil)
+    #expect(InsertionPolicy.forwardedPaste(of: "yes ", in: "I said yes")?.text == "yes")
+    #expect(InsertionPolicy.forwardedPaste(of: "Hello there ", in: "Hello there ")?.range == NSRange(location: 0, length: 12))
+    // Punctuation at the edge doesn't need a boundary.
+    #expect(InsertionPolicy.forwardedPaste(of: "ok. ", in: "fine,ok.")?.text == "ok.")
 }

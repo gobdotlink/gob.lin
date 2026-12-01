@@ -107,14 +107,15 @@ final class TextInsertionService: ObservableObject {
     private func insert(_ transcript: String, originalTarget: FocusedText?, automatic: Bool, after previous: PreviousTake?,
                         onPasteSent: (() -> Void)?) async {
         guard !busy else { setStatus("A paste is still awaiting confirmation", outcome: .failure(.insertionNotAcknowledged)); return }
+        // Before any early return, so a failure here never logs the last insertion's field.
+        seenField = nil
+        seenClasses = nil
+        unsafeReason = nil
         guard !transcript.isEmpty else { setStatus("No transcript to paste", outcome: .failure(.noTranscriptAvailable)); return }
         guard AXIsProcessTrusted() else { setStatus("Allow Accessibility before inserting text", outcome: .failure(.insertionPermissionMissing)); return }
         busy = true
         lastAnchor = nil
         inserting = nil
-        seenField = nil
-        seenClasses = nil
-        unsafeReason = nil
         defer { busy = false }
         let dictated = InsertionPolicy.text(transcript, trailingSpace: trailingSpace)
         var text = dictated
@@ -356,6 +357,14 @@ final class TextInsertionService: ObservableObject {
                                                     ownedChangeCount: ownedCount, currentChangeCount: pasteboard.changeCount) {
                 if let expected, let selection = target.selection, observed.value == expected {
                     lastAnchor = anchor(target: target, expected: expected, selection: selection, text: text, lead: lead, quirks: quirks)
+                } else if let before = target.value, let selection = target.selection, let value = observed.value,
+                          case let stripped = InsertionPolicy.strippingTrailingSpaces(text), stripped != text, !stripped.isEmpty,
+                          InsertionPolicy.expectedValue(before: before, selectedRange: selection, inserted: stripped,
+                                                        replacesEmptyLineBreak: quirks.emptyEditorLineBreak) == value {
+                    // Without its trailing spaces, at the caret it was pasted at: the same text earlier in the field
+                    // mustn't be taken for it.
+                    anchorLanded((stripped, NSRange(location: selection.location, length: (stripped as NSString).length)), in: value,
+                                 field: target, text: text, lead: lead, quirks: quirks)
                 } else if let before = target.value, let value = observed.value,
                           let landed = InsertionPolicy.landedPaste(before: before, observed: value, inserted: text) {
                     // The text that landed, which can be the transcript without its trailing spaces, is what's watched.
@@ -473,7 +482,11 @@ final class TextInsertionService: ObservableObject {
 
     private func safety(_ target: FocusedText, background: Bool, quirks: AppInsertionQuirks, valueInsertion: Bool = false) -> Safety {
         let result = check(target, background: background, quirks: quirks, valueInsertion: valueInsertion)
-        if case .unsafe(let reason) = result { unsafeReason = reason } else { unsafeReason = nil }
+        switch result {
+        case .safe: unsafeReason = nil
+        case .unsafe(let reason): unsafeReason = reason
+        case .focusUnreadable: unsafeReason = "focus=unreadable"
+        }
         return result
     }
 

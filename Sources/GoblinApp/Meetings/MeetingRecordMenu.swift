@@ -36,7 +36,7 @@ struct MeetingRecordMenu: View {
 
     private var help: String {
         meetings.isRecording ? "Stop, mark this moment, or show the Sidekick. \(MeetingHotkey.Shortcut.record.title) stops recording."
-            : "Record a call or a conversation in the room (\(MeetingHotkey.Shortcut.record.title))"
+            : "Record a call or a conversation in the room (\(MeetingHotkey.Shortcut.record.title)). \(MeetingsController.consentLine)"
     }
 
     // MARK: Labels
@@ -139,8 +139,10 @@ struct MeetingRecordMenu: View {
 
     /// What a conversation would record from: the picked mic while it's connected, else dictation's.
     private var roomMicrophone: String {
-        if case .device(let entry) = meetings.meetingMicrophone, MeetingMicrophone.match(entry, in: microphones.devices) != nil {
-            return entry.name
+        // A mic the closed lid silences isn't recorded from, so it isn't named.
+        if case .device(let entry) = meetings.meetingMicrophone,
+           let device = MeetingMicrophone.match(entry, in: microphones.devices.filter { !$0.silencedByLid }) {
+            return device.name
         }
         return microphones.inUse?.name ?? "your mic"
     }

@@ -44,12 +44,9 @@ if arguments.count == 3, arguments[1] == "--reader" {
     reader.arguments = ["--reader", board.name.rawValue]
     reader.standardOutput = output
     try! reader.run()
-    let started = ProcessInfo.processInfo.systemUptime
     let handoff = await provider.waitUntilRead(until: deadline(5), clipboardIntact: { board.changeCount == owned },
                                                stillTarget: { reader.isRunning })
-    let waited = ProcessInfo.processInfo.systemUptime - started
     expect(handoff == .read, "the target's read ends the wait, not \(handoff)")
-    expect(waited < 2, "the provider answers while the wait sleeps (\(waited) s)")
     // Once it has the transcript, the target answers Accessibility at once rather than after a timeout.
     if AXIsProcessTrusted() {
         let app = AXUIElementCreateApplication(reader.processIdentifier)

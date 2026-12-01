@@ -1225,7 +1225,8 @@ final class AppModel: ObservableObject {
                         insertionTarget = session.target?.isTerminated == false ? session.originalText : nil
                     }
                     var started = DevelopmentDetails()
-                    started.field(insertionTarget?.shape(readingClass: true))
+                    // No DOM class here: that read would add an Accessibility round trip before delivery.
+                    started.field(insertionTarget?.shape())
                     diagnostics.developmentLog.record(.insertionStarted, area: .insertion, operation: session.id, details: started)
                     let showChip = { [weak self] in
                         guard !chipShown, result.warning == nil, let self, let overlayID = session.overlayID else { return }

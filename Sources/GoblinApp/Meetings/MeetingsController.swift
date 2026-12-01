@@ -280,6 +280,7 @@ final class MeetingsController: ObservableObject {
     private var unkeptShare = UnkeptShare()
     private var timer: Timer?
     private var starting = false {
+        willSet { if newValue != starting { objectWillChange.send() } }
         didSet {
             if MeetingOfferGate.blockerCleared(from: Self.offerBlocker(phase, starting: oldValue), to: offerBlocker) {
                 scheduleOfferCheck()
@@ -560,7 +561,11 @@ final class MeetingsController: ObservableObject {
     func stop() { stop(reason: "stopped") }
 
     /// The call a Record menu offers: one on the mic that isn't recording, else the one offered or detected.
-    var callToRecord: MeetingCandidate? { unrecordedCall ?? detectedCandidate }
+    /// A browser call counts as soon as its meeting page has the mic, without the wait an automatic offer gives it, so
+    /// a Record chosen in its first seconds still records the call's sound.
+    var callToRecord: MeetingCandidate? {
+        unrecordedCall ?? detectedCandidate ?? detector?.candidates.first { $0.app.callApp?.kind == .browser }
+    }
 
     /// ⌃⌥R: stops what records; otherwise records the call on the mic, else the room. Through the same paths as the
     /// menus, so canStart holds it back while a recording starts or closes, or Meetings is off.

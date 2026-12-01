@@ -216,7 +216,7 @@ private func candidate(_ bundleID: String, title: String?, likely: Bool = true) 
     #expect(!MeetingRecordShortcut.matches(keyCode: MeetingMarkShortcut.ansiKeyCode, charactersIgnoringModifiers: "m", modifierFlags: controlOption))
     #expect(!MeetingMarkShortcut.matches(keyCode: r, charactersIgnoringModifiers: "r", modifierFlags: controlOption))
     // Dvorak puts R on the ANSI O key.
-    #expect(MeetingRecordShortcut.matches(keyCode: 31, charactersIgnoringModifiers: "r", modifierFlags: controlOption, rKeyCode: 31))
+    #expect(MeetingRecordShortcut.matches(keyCode: 31, charactersIgnoringModifiers: nil, modifierFlags: controlOption, rKeyCode: 31))
 }
 
 // MARK: Notifications

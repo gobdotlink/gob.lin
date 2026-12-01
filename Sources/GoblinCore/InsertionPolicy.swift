@@ -54,11 +54,28 @@ public enum InsertionPolicy {
 
     /// Where `inserted`, or `inserted` without the spaces ending its lines, sits in a field the app moved the paste to.
     /// The field's previous text is unknown, so it must hold the only copy.
+    /// A copy inside a longer word ("yes" in "yesterday") isn't the paste.
     public static func forwardedPaste(of inserted: String, in observed: String) -> (text: String, range: NSRange)? {
-        if let range = forwardedRange(of: inserted, in: observed) { return (inserted, range) }
+        if let range = forwardedRange(of: inserted, in: observed), standsAlone(range, in: observed) { return (inserted, range) }
         let stripped = strippingTrailingSpaces(inserted)
-        guard stripped != inserted, let range = forwardedRange(of: stripped, in: observed) else { return nil }
+        guard stripped != inserted, let range = forwardedRange(of: stripped, in: observed), standsAlone(range, in: observed) else { return nil }
         return (stripped, range)
+    }
+
+    /// Whether `range` of `text` (UTF-16) doesn't run on into a letter or digit on either side where it starts or ends
+    /// with one.
+    static func standsAlone(_ range: NSRange, in text: String) -> Bool {
+        let value = text as NSString
+        func isWord(_ index: Int) -> Bool {
+            guard index >= 0, index < value.length else { return false }
+            let character = value.substring(with: value.rangeOfComposedCharacterSequence(at: index))
+            return character.unicodeScalars.contains { CharacterSet.alphanumerics.contains($0) }
+        }
+        guard range.length > 0 else { return false }
+        let first = range.location, last = range.location + range.length - 1
+        if isWord(first), isWord(first - 1) { return false }
+        if isWord(last), isWord(last + 1) { return false }
+        return true
     }
 
     public enum FocusChange: Equatable {
