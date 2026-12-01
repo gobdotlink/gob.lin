@@ -131,3 +131,28 @@ private func pasted(_ before: String, _ observed: String, _ inserted: String) ->
                                                  expected: inserted, observed: "\n", inserted: inserted,
                                                  ownedChangeCount: 3, currentChangeCount: 3))
 }
+
+@Test func aChangeAfterTheAppTookThePasteIsNotAFailure() {
+    func change(read: Bool = true, sameApp: Bool = true, secure: Bool = false, match: Bool = false) -> InsertionPolicy.FocusChange {
+        InsertionPolicy.focusChange(providerRead: read, sameAppFrontmost: sameApp, secure: secure, forwardedMatch: match)
+    }
+    // The app moved the paste into the field it now focuses.
+    #expect(change(match: true) == .forwarded)
+    // The field changed or lost focus within the app, as when the message was sent at once: likely landed, unconfirmed.
+    #expect(change() == .unconfirmed)
+    // The app never took the paste, another app is in front, or the field went secure: the target changed.
+    #expect(change(read: false) == .targetChanged)
+    #expect(change(read: false, match: true) == .targetChanged)
+    #expect(change(sameApp: false, match: true) == .targetChanged)
+    #expect(change(secure: true, match: true) == .targetChanged)
+}
+
+@Test func aForwardedPasteIsTheFieldsOnlyCopy() {
+    #expect(InsertionPolicy.forwardedPaste(of: "testing one two ", in: "testing one two ")?.text == "testing one two ")
+    // An app that drops trailing spaces as it moves the paste.
+    let stripped = InsertionPolicy.forwardedPaste(of: "testing one two ", in: "Draft: testing one two")
+    #expect(stripped?.text == "testing one two" && stripped?.range == NSRange(location: 7, length: 15))
+    #expect(InsertionPolicy.forwardedPaste(of: "hi ", in: "hi hi ") == nil)
+    #expect(InsertionPolicy.forwardedPaste(of: "testing ", in: "\n") == nil)
+    #expect(InsertionPolicy.forwardedPaste(of: "testing ", in: "") == nil)
+}

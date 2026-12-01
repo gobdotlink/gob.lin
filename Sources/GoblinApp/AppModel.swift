@@ -291,6 +291,7 @@ final class AppModel: ObservableObject {
             var details = DevelopmentDetails()
             if case .failure(let failure) = self.insertion.outcome { details.failure = failure; details.succeeded = false }
             else if case .success = self.insertion.outcome { details.succeeded = true }
+            details.insertion(self.insertion)
             self.diagnostics.developmentLog.record(.insertionFinished, area: .insertion, operation: operation, details: details)
             self.insertionTask = nil
         }
@@ -1215,7 +1216,6 @@ final class AppModel: ObservableObject {
                 let insertionStart = ContinuousClock.now
                 if !insertion.busy && insertionTask == nil {
                     insertionAttempted = true
-                    diagnostics.developmentLog.record(.insertionStarted, area: .insertion, operation: session.id)
                     let insertionTarget: FocusedText?
                     if session.destination == .currentField {
                         let focused = FocusedText.capture(timeout: 0.05)
@@ -1224,6 +1224,9 @@ final class AppModel: ObservableObject {
                     } else {
                         insertionTarget = session.target?.isTerminated == false ? session.originalText : nil
                     }
+                    var started = DevelopmentDetails()
+                    started.field(insertionTarget?.shape(readingClass: true))
+                    diagnostics.developmentLog.record(.insertionStarted, area: .insertion, operation: session.id, details: started)
                     let showChip = { [weak self] in
                         guard !chipShown, result.warning == nil, let self, let overlayID = session.overlayID else { return }
                         chipShown = true
@@ -1264,6 +1267,7 @@ final class AppModel: ObservableObject {
                         pasteUnverifiable = insertion.unverifiable
                         warning = warning ?? insertion.status
                     }
+                    details.insertion(insertion)
                     diagnostics.developmentLog.record(.insertionFinished, area: .insertion, operation: session.id, details: details)
                 } else {
                     let failure: DiagnosticFailure = .insertionNotAcknowledged

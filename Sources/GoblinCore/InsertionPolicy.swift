@@ -52,6 +52,32 @@ public enum InsertionPolicy {
         return (stripped, range)
     }
 
+    /// Where `inserted`, or `inserted` without the spaces ending its lines, sits in a field the app moved the paste to.
+    /// The field's previous text is unknown, so it must hold the only copy.
+    public static func forwardedPaste(of inserted: String, in observed: String) -> (text: String, range: NSRange)? {
+        if let range = forwardedRange(of: inserted, in: observed) { return (inserted, range) }
+        let stripped = strippingTrailingSpaces(inserted)
+        guard stripped != inserted, let range = forwardedRange(of: stripped, in: observed) else { return nil }
+        return (stripped, range)
+    }
+
+    public enum FocusChange: Equatable {
+        /// The paste is in the field the app now focuses: verified.
+        case forwarded
+        /// The app took the paste, then its field changed or focus moved within it, as when a message is sent at once:
+        /// it likely landed but can't be confirmed.
+        case unconfirmed
+        /// Another app is in front, the field went secure, or the app never took the paste.
+        case targetChanged
+    }
+
+    /// What a focus or field change after Command-V means. `secure`: the field now focused, or the original, is secure.
+    /// `forwardedMatch`: the field now focused holds the paste (`forwardedPaste`).
+    public static func focusChange(providerRead: Bool, sameAppFrontmost: Bool, secure: Bool, forwardedMatch: Bool) -> FocusChange {
+        guard providerRead, sameAppFrontmost, !secure else { return .targetChanged }
+        return forwardedMatch ? .forwarded : .unconfirmed
+    }
+
     /// `text` with the spaces ending each line removed, as Slack's message box does to pasted text: only U+0020, and a
     /// carriage return before a line break stays.
     public static func strippingTrailingSpaces(_ text: String) -> String {

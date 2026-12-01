@@ -33,6 +33,15 @@ final class TextInsertionService: ObservableObject {
     /// The paste went to an app that doesn't expose its text, so there was nothing to check, rather than one whose check
     /// ran out without seeing it land.
     private(set) var unverifiable = false
+    /// For the development log, when the last insertion didn't succeed: which step ended it and why, as a short code
+    /// (`write:ax=-25200`, `verify:context`), and the field it ended at. Never text from the field or the transcript.
+    private(set) var failureDetail: String?
+    private(set) var failureField: FieldShape?
+    /// The field the insertion under way last saw, and its DOM classes, read once before anything was sent.
+    private var seenField: FieldShape?
+    private var seenClasses: String?
+    /// Why `safety` last found the target unsafe.
+    private var unsafeReason: String?
     @Published private(set) var shortcutFailure: DiagnosticFailure?
     var lastTranscript: (() -> String?)?
     var onPasteRequested: (() -> Void)?
@@ -103,6 +112,9 @@ final class TextInsertionService: ObservableObject {
         busy = true
         lastAnchor = nil
         inserting = nil
+        seenField = nil
+        seenClasses = nil
+        unsafeReason = nil
         defer { busy = false }
         let dictated = InsertionPolicy.text(transcript, trailingSpace: trailingSpace)
         var text = dictated
@@ -143,6 +155,9 @@ final class TextInsertionService: ObservableObject {
         guard !SecureInput.guards(target.pid) else {
             setStatus("Secure Input is on in this app; no text was inserted", outcome: .failure(.secureInputEnabled)); return
         }
+        // Read before anything is sent, while the app can't be waiting on gob.lin.
+        seenClasses = target.shape(readingClass: true).domClass
+        seenField = target.shape(domClass: seenClasses)
         let application = NSRunningApplication(processIdentifier: target.pid)
         let quirks = AppInsertionQuirks.forBundle(application?.bundleIdentifier ?? "", at: application?.bundleURL)
         let background = !target.isStillFocused()
@@ -188,7 +203,8 @@ final class TextInsertionService: ObservableObject {
             let fresh = FocusedText.read(pid: target.pid, element: target.element)
             guard fresh.value == expected, fresh.selection == selection, !fresh.secure,
                   isSafe(target, background: background, quirks: quirks) else {
-                setStatus("The target changed before confirming the matching text; clipboard preserved", outcome: .failure(.insertionTargetChanged)); return
+                setStatus("The target changed before confirming the matching text; clipboard preserved", outcome: .failure(.insertionTargetChanged),
+                          detail: "matched:before"); return
             }
             // Use the unchanged, validated selection's UTF-16 end; equivalent text can have different lengths.
             var caret = CFRange(location: selection.location + selection.length, length: 0)
@@ -198,7 +214,8 @@ final class TextInsertionService: ObservableObject {
             let observed = FocusedText.read(pid: target.pid, element: target.element)
             guard observed.value == expected, !observed.secure,
                   isSafe(target, background: background, quirks: quirks) else {
-                setStatus("The target changed while confirming the matching text; clipboard preserved", outcome: .failure(.insertionTargetChanged)); return
+                setStatus("The target changed while confirming the matching text; clipboard preserved", outcome: .failure(.insertionTargetChanged),
+                          detail: "matched:after"); return
             }
             lastAnchor = anchor(target: target, expected: expected, selection: selection, text: text, lead: lead, quirks: quirks)
             let caretConfirmed = observed.selection == NSRange(location: caret.location, length: 0)
@@ -211,10 +228,12 @@ final class TextInsertionService: ObservableObject {
             var settable = DarwinBoolean(false)
             let attribute = valueInsertion ? kAXValueAttribute : kAXSelectedTextAttribute
             if AXUIElementIsAttributeSettable(target.element, attribute as CFString, &settable) == .success, settable.boolValue {
+                unsafeReason = nil
                 let fresh = FocusedText.read(pid: target.pid, element: target.element)
                 guard target.hasSameContext(as: fresh), fresh.value == target.value, fresh.selection == target.selection,
                       isSafe(target, background: background, quirks: quirks, valueInsertion: valueInsertion) else {
-                    setStatus("Focus or Secure Input changed before insertion", outcome: .failure(.insertionTargetChanged)); return
+                    setStatus("Focus or Secure Input changed before insertion", outcome: .failure(.insertionTargetChanged),
+                              detail: "write:before:" + (unsafeReason ?? "value")); return
                 }
                 let result = AXUIElementSetAttributeValue(target.element, attribute as CFString, text as CFString)
                 if result == .success {
@@ -240,36 +259,42 @@ final class TextInsertionService: ObservableObject {
                         let caretStatus = caretConfirmed ? "" : " · caret placement was not confirmed"
                         setStatus("Text landed in \(NSRunningApplication(processIdentifier: target.pid)?.localizedName ?? "the original app") · clipboard preserved\(caretStatus)", outcome: .success)
                     } else {
-                        setStatus("The app accepted an Accessibility write but did not confirm the edit; no duplicate paste was attempted", outcome: .failure(.insertionNotAcknowledged))
+                        // The value never matched, or a check after the write failed and says why.
+                        setStatus("The app accepted an Accessibility write but did not confirm the edit; no duplicate paste was attempted",
+                                  outcome: .failure(.insertionNotAcknowledged), detail: "write:unconfirmed:" + (unsafeReason ?? "value"))
                     }
                     return
                 }
                 // A timeout may have applied the write: never retry a possibly successful insertion.
                 guard result == .attributeUnsupported || result == .notImplemented else {
-                    setStatus("Accessibility could not confirm insertion (\(result.rawValue)); no duplicate paste was attempted", outcome: .failure(.insertionNotAcknowledged)); return
+                    setStatus("Accessibility could not confirm insertion (\(result.rawValue)); no duplicate paste was attempted",
+                              outcome: .failure(.insertionNotAcknowledged), detail: "write:ax=\(result.rawValue)"); return
                 }
             }
         }
         guard !background else { readyToPaste(); return }
-        guard let code = KeyboardLayout.pasteKeyCode() else { setStatus("Could not resolve Paste for this keyboard layout", outcome: .failure(.insertionFailed)); return }
+        guard let code = KeyboardLayout.pasteKeyCode() else { setStatus("Could not resolve Paste for this keyboard layout", outcome: .failure(.insertionFailed), detail: "paste:layout"); return }
         let preservationCount = pasteboard.changeCount
-        guard let snapshot = clipboardToPreserve() else { setStatus("The current clipboard could not be preserved; nothing was pasted", outcome: .failure(.insertionClipboardBusy)); return }
+        guard let snapshot = clipboardToPreserve() else { setStatus("The current clipboard could not be preserved; nothing was pasted", outcome: .failure(.insertionClipboardBusy),
+                                                                    detail: "clipboard:snapshot"); return }
         guard pasteTargetIsUnchanged(target), !Task.isCancelled, !SecureInput.guards(target.pid) else {
-            setStatus("Focus or Secure Input changed before paste", outcome: .failure(.insertionTargetChanged)); return
+            setStatus("Focus or Secure Input changed before paste", outcome: .failure(.insertionTargetChanged), detail: "paste:before"); return
         }
         let provider = TranscriptDataProvider(text: text)
         let item = NSPasteboardItem()
         item.setDataProvider(provider, forTypes: [.string])
         item.setData(Data(), forType: .init("org.nspasteboard.TransientType"))
         item.setData(Data(), forType: .init("org.nspasteboard.ConcealedType"))
-        guard pasteboard.changeCount == preservationCount else { setStatus("Clipboard changed before paste; nothing was overwritten", outcome: .failure(.insertionClipboardBusy)); return }
+        guard pasteboard.changeCount == preservationCount else { setStatus("Clipboard changed before paste; nothing was overwritten", outcome: .failure(.insertionClipboardBusy),
+                                                                              detail: "clipboard:changed"); return }
         pasteboard.clearContents()
         guard pasteboard.writeObjects([item]) else {
             recovery = snapshot
             hasRecoveryClipboard = true
             // Keep recovery while gob.lin's own cleared/partial clipboard retains this count.
             unverifiedChangeCount = pasteboard.changeCount
-            setStatus("Could not prepare the transcript clipboard; previous contents remain recoverable", outcome: .failure(.insertionClipboardBusy)); return
+            setStatus("Could not prepare the transcript clipboard; previous contents remain recoverable", outcome: .failure(.insertionClipboardBusy),
+                      detail: "clipboard:write"); return
         }
         let ownedCount = pasteboard.changeCount
         // Keep promised data alive after an unverified paste or while another app is still reading.
@@ -278,7 +303,8 @@ final class TextInsertionService: ObservableObject {
         hasRecoveryClipboard = true
         unverifiedChangeCount = ownedCount
         guard await sendPaste(code: code, target: target, quirks: quirks) else {
-            setStatus("Paste cancelled after focus changed; transcript remains on clipboard and the previous clipboard is recoverable", outcome: .failure(.insertionTargetChanged))
+            setStatus("Paste cancelled after focus changed; transcript remains on clipboard and the previous clipboard is recoverable",
+                      outcome: .failure(.insertionTargetChanged), detail: "paste:cancelled")
             return
         }
         setStatus("Waiting for the focused app to consume the transcript", outcome: .pending)
@@ -288,7 +314,7 @@ final class TextInsertionService: ObservableObject {
                await confirmForwardedPaste(text, lead: lead, from: target, provider: provider, ownedCount: ownedCount, snapshot: snapshot, quirks: quirks) {
                 return
             }
-            setStatus("Paste sent; this app does not expose edit verification. Transcript remains on clipboard; your previous clipboard is recoverable", outcome: .unverified, unverifiable: true)
+            setStatus("Paste sent; this app does not expose edit verification. Transcript remains on clipboard; your previous clipboard is recoverable", outcome: .unverified, unverifiable: true, detail: "verify:unexposed")
             return
         }
         let deadline = ProcessInfo.processInfo.systemUptime + 3
@@ -301,22 +327,26 @@ final class TextInsertionService: ObservableObject {
                     && NSRunningApplication(processIdentifier: target.pid)?.isTerminated == false
             }) {
         case .read, .timedOut: break
-        case .clipboardChanged: setStatus(clipboardBusy, outcome: .failure(.insertionClipboardBusy)); return
-        case .targetGone: setStatus(focusChanged, outcome: .failure(.insertionTargetChanged)); return
+        case .clipboardChanged: setStatus(clipboardBusy, outcome: .failure(.insertionClipboardBusy), detail: "handoff:clipboard"); return
+        case .targetGone: setStatus(focusChanged, outcome: .failure(.insertionTargetChanged), detail: "handoff:gone"); return
         }
+        // Most apps show the paste within a few frames of reading it, so look often at first.
+        let quickUntil = ProcessInfo.processInfo.systemUptime + 0.3
+        func pause() async { try? await Task.sleep(for: .milliseconds(ProcessInfo.processInfo.systemUptime < quickUntil ? 15 : 50)) }
         while ProcessInfo.processInfo.systemUptime < deadline, !Task.isCancelled {
             guard pasteboard.changeCount == ownedCount else {
-                setStatus(clipboardBusy, outcome: .failure(.insertionClipboardBusy))
+                setStatus(clipboardBusy, outcome: .failure(.insertionClipboardBusy), detail: "verify:clipboard")
                 return
             }
             switch safety(target, background: false, quirks: quirks) {
             case .safe: break
-            case .unsafe:
-                setStatus(focusChanged, outcome: .failure(.insertionTargetChanged))
+            case .unsafe(let reason):
+                await settleChange(reason, text: text, lead: lead, target: target, provider: provider, ownedCount: ownedCount,
+                                   snapshot: snapshot, quirks: quirks, focusChanged: focusChanged)
                 return
             case .focusUnreadable:
                 // A busy app can miss the timeout; that says nothing about where focus went, so ask again.
-                try? await Task.sleep(for: .milliseconds(50))
+                await pause()
                 continue
             }
             let observed = FocusedText.read(pid: target.pid, element: target.element)
@@ -327,20 +357,68 @@ final class TextInsertionService: ObservableObject {
                 if let expected, let selection = target.selection, observed.value == expected {
                     lastAnchor = anchor(target: target, expected: expected, selection: selection, text: text, lead: lead, quirks: quirks)
                 } else if let before = target.value, let value = observed.value,
-                          let landed = InsertionPolicy.landedPaste(before: before, observed: value, inserted: text),
-                          // An app that dropped spaces may have dropped part of a restored full stop's.
-                          landed.text.hasPrefix((text as NSString).substring(to: lead)) {
+                          let landed = InsertionPolicy.landedPaste(before: before, observed: value, inserted: text) {
                     // The text that landed, which can be the transcript without its trailing spaces, is what's watched.
-                    lastAnchor = anchor(target: target, expected: value, selection: NSRange(location: landed.range.location, length: 0),
-                                        text: landed.text, lead: lead, quirks: quirks)
+                    anchorLanded(landed, in: value, field: target, text: text, lead: lead, quirks: quirks)
                 }
                 finishVerifiedPaste(restoring: snapshot, ownedCount: ownedCount)
                 return
             }
-            try? await Task.sleep(for: .milliseconds(50))
+            await pause()
         }
         // This deadline only abandons verification. It must never trigger a clipboard restore.
-        setStatus("Paste sent; the edit could not be verified. Check the target before retrying. Transcript remains on clipboard; your previous clipboard is recoverable", outcome: .unverified)
+        setStatus("Paste sent; the edit could not be verified. Check the target before retrying. Transcript remains on clipboard; your previous clipboard is recoverable",
+                  outcome: .unverified, detail: "verify:timeout")
+    }
+
+    /// The field or focus changed after Command-V. Once the app has taken the paste, a change within it is no sign the
+    /// paste failed: an app can move it into another field, or the user can send a message before it's confirmed. Only
+    /// another app in front, a secure field, Secure Input or the app quitting still count as the target changing.
+    private func settleChange(_ reason: String, text: String, lead: Int, target: FocusedText, provider: TranscriptDataProvider,
+                              ownedCount: Int, snapshot: ClipboardSnapshot, quirks: AppInsertionQuirks, focusChanged: String) async {
+        let withinApp = reason == "context" || reason == "window" || reason == "focus=elsewhere"
+        let sameApp = NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid
+        var secure = !withinApp, forwarded: (field: FocusedText, value: String, landed: (text: String, range: NSRange))?
+        // The app has the transcript, so asking it about its focus can't keep it waiting.
+        if withinApp, provider.hasBeenRead, sameApp, let field = FocusedText.capture(timeout: 0.05), field.pid == target.pid {
+            secure = field.secure
+            if !field.secure, let value = field.value {
+                // In the same field the text before is known; elsewhere the paste must be the field's only copy.
+                let landed = CFEqual(field.element, target.element)
+                    ? target.value.flatMap { InsertionPolicy.landedPaste(before: $0, observed: value, inserted: text) }
+                    : InsertionPolicy.forwardedPaste(of: text, in: value)
+                forwarded = landed.map { (field, value, $0) }
+            }
+            seenField = field.shape(readingClass: true)
+        }
+        switch InsertionPolicy.focusChange(providerRead: provider.hasBeenRead, sameAppFrontmost: sameApp, secure: secure,
+                                           forwardedMatch: forwarded != nil) {
+        case .forwarded:
+            if let forwarded {
+                anchorLanded(forwarded.landed, in: forwarded.value, field: forwarded.field,
+                             forwarded: !CFEqual(forwarded.field.element, target.element), text: text, lead: lead, quirks: quirks)
+            }
+            finishVerifiedPaste(restoring: snapshot, ownedCount: ownedCount)
+        case .unconfirmed:
+            // The same outcome as a check that runs out: the clipboard keeps the transcript and recovery stays.
+            setStatus("Paste sent and read; the field changed before it could be confirmed. Check the target before retrying. Transcript remains on clipboard; your previous clipboard is recoverable",
+                      outcome: .unverified, detail: "verify:\(reason):read")
+        case .targetChanged:
+            setStatus(focusChanged, outcome: .failure(.insertionTargetChanged),
+                      detail: "verify:\(reason)" + (provider.hasBeenRead ? ":read" : "") + (sameApp ? "" : ":app"))
+        }
+    }
+
+    /// Anchors the edit watch on `landed`, the text a paste left in `field`, whose value is now `value`; `forwarded`
+    /// when the app moved it there from the field it was pasted in. An app that dropped spaces may have dropped part of
+    /// a restored full stop's, and then nothing is watched.
+    private func anchorLanded(_ landed: (text: String, range: NSRange), in value: String, field: FocusedText, forwarded: Bool = false,
+                              text: String, lead: Int, quirks: AppInsertionQuirks) {
+        guard landed.text.hasPrefix((text as NSString).substring(to: lead)) else { return }
+        lastAnchor = anchor(target: field, expected: value, selection: NSRange(location: landed.range.location, length: 0),
+                            text: landed.text, lead: lead, quirks: quirks)
+        // A forwarded paste that is all the field holds went into an empty field; emptied again, it reads as a line break.
+        if forwarded, landed.range.length == (value as NSString).length { lastAnchor?.normalizesEmptyLineBreak = quirks.emptyEditorLineBreak }
     }
 
     /// A page with focus, as after selecting text in a T3 Code reply, can move a paste into one of its fields. Confirms
@@ -352,11 +430,8 @@ final class TextInsertionService: ObservableObject {
               AXIsProcessTrusted(), !SecureInput.guards(page.pid) {
             if provider.hasBeenRead, let field = FocusedText.capture(timeout: 0.05), field.pid == page.pid, !field.secure,
                !CFEqual(field.element, page.element), let value = field.value,
-               let range = InsertionPolicy.forwardedRange(of: text, in: value) {
-                lastAnchor = anchor(target: field, expected: value, selection: NSRange(location: range.location, length: 0),
-                                    text: text, lead: lead, quirks: quirks)
-                // The field held nothing else, so it was empty; emptied again, it reads as a line break.
-                if range.length == (value as NSString).length { lastAnchor?.normalizesEmptyLineBreak = quirks.emptyEditorLineBreak }
+               let landed = InsertionPolicy.forwardedPaste(of: text, in: value) {
+                anchorLanded(landed, in: value, field: field, forwarded: true, text: text, lead: lead, quirks: quirks)
                 finishVerifiedPaste(restoring: snapshot, ownedCount: ownedCount)
                 return true
             }
@@ -379,7 +454,8 @@ final class TextInsertionService: ObservableObject {
             setStatus("Paste verified in the focused app · clipboard restored", outcome: .success)
         } else {
             unverifiedChangeCount = pasteboard.changeCount
-            setStatus("Paste verified, but clipboard restore failed; recovery remains available", outcome: .failure(.insertionClipboardBusy))
+            setStatus("Paste verified, but clipboard restore failed; recovery remains available", outcome: .failure(.insertionClipboardBusy),
+                      detail: "restore:failed")
         }
     }
 
@@ -391,24 +467,37 @@ final class TextInsertionService: ObservableObject {
         safety(target, background: background, quirks: quirks, valueInsertion: valueInsertion) == .safe
     }
 
-    private enum Safety { case safe, unsafe, focusUnreadable }
+    /// `unsafe` says why, in a word the development log can carry; `focusUnreadable`: everything else held, but the
+    /// app didn't say in time where its focus is.
+    private enum Safety: Equatable { case safe, unsafe(String), focusUnreadable }
 
-    /// `focusUnreadable`: everything else held, but the app didn't say in time where its focus is.
     private func safety(_ target: FocusedText, background: Bool, quirks: AppInsertionQuirks, valueInsertion: Bool = false) -> Safety {
-        guard !Task.isCancelled, AXIsProcessTrusted(), !SecureInput.guards(target.pid),
-              let app = NSRunningApplication(processIdentifier: target.pid), !app.isTerminated else { return .unsafe }
-        if target.applicationFallback { return !background && target.isStillFocused() ? .safe : .unsafe }
+        let result = check(target, background: background, quirks: quirks, valueInsertion: valueInsertion)
+        if case .unsafe(let reason) = result { unsafeReason = reason } else { unsafeReason = nil }
+        return result
+    }
+
+    private func check(_ target: FocusedText, background: Bool, quirks: AppInsertionQuirks, valueInsertion: Bool) -> Safety {
+        if Task.isCancelled { return .unsafe("cancelled") }
+        if !AXIsProcessTrusted() { return .unsafe("untrusted") }
+        if SecureInput.guards(target.pid) { return .unsafe("secureInput") }
+        guard let app = NSRunningApplication(processIdentifier: target.pid), !app.isTerminated else { return .unsafe("quit") }
+        if target.applicationFallback { return !background && target.isStillFocused() ? .safe : .unsafe("focus=elsewhere") }
         let fresh = FocusedText.read(pid: target.pid, element: target.element)
-        guard target.hasSameContext(as: fresh), target.window == nil || target.hasLiveWindow else { return .unsafe }
+        seenField = fresh.shape(domClass: seenClasses)
+        if fresh.secure { return .unsafe("secure") }
+        guard target.hasSameContext(as: fresh) else { return .unsafe("context") }
+        guard target.window == nil || target.hasLiveWindow else { return .unsafe("window") }
         if !background {
             switch target.focus() {
             case .here: return .safe
-            case .elsewhere: return .unsafe
+            case .elsewhere: return .unsafe("focus=elsewhere")
             case .unreadable: return .focusUnreadable
             }
         }
-        return target.hasLiveWindow && fresh.value != nil && fresh.selection != nil
-            && (valueInsertion || !quirks.preferPaste || target.isApplicationFocused()) ? .safe : .unsafe
+        guard target.hasLiveWindow else { return .unsafe("window") }
+        guard fresh.value != nil, fresh.selection != nil else { return .unsafe("unreadable") }
+        return valueInsertion || !quirks.preferPaste || target.isApplicationFocused() ? .safe : .unsafe("focus=app")
     }
 
     private func pasteTargetIsUnchanged(_ target: FocusedText) -> Bool {
@@ -546,10 +635,24 @@ final class TextInsertionService: ObservableObject {
         if result != noErr { setStatus("Paste-last shortcut is already in use; use the menu item", outcome: .failure(.hotkeyUnavailable)) }
     }
 
-    private func setStatus(_ message: String, outcome: InsertionOutcome, unverifiable: Bool = false) {
+    /// `detail`: which step ended a failed or unconfirmed insertion and why, for the development log; fixed words and
+    /// numbers only, never text.
+    private func setStatus(_ message: String, outcome: InsertionOutcome, unverifiable: Bool = false, detail: String? = nil) {
         status = message
         self.outcome = outcome
         self.unverifiable = unverifiable
+        switch outcome {
+        case .failure, .unverified: failureDetail = detail; failureField = seenField
+        default: failureDetail = nil; failureField = nil
+        }
+    }
+}
+
+extension DevelopmentDetails {
+    /// Why an insertion that didn't succeed ended, and the field it ended at.
+    @MainActor mutating func insertion(_ service: TextInsertionService) {
+        insertionDetail = service.failureDetail
+        if service.failureField != nil { field(service.failureField) }
     }
 }
 
