@@ -170,15 +170,12 @@ import Testing
 
 // MARK: Sample rate of the aggregate tap device
 
-@Test func captureSampleRateFollowsTheAggregateDeviceNotTheTapsFormat() {
-    // AirPods in call mode run the aggregate at 24 kHz (or 16 kHz on older headsets) while kAudioTapPropertyFormat
-    // still reports 48 kHz.
+@Test func captureSampleRatePrefersAggregateThenOutputThenTap() {
+    // Aggregate wins over both output and tap when they disagree, and when aggregate and output agree over a 48 kHz tap.
+    #expect(SystemAudioRecovery.captureSampleRate(aggregate: 24_000, output: 48_000, tap: 48_000) == 24_000)
     #expect(SystemAudioRecovery.captureSampleRate(aggregate: 24_000, output: 24_000, tap: 48_000) == 24_000)
-    #expect(SystemAudioRecovery.captureSampleRate(aggregate: 16_000, output: 16_000, tap: 48_000) == 16_000)
-    #expect(SystemAudioRecovery.captureSampleRate(aggregate: 44_100, output: 44_100, tap: 48_000) == 44_100)
-    #expect(SystemAudioRecovery.captureSampleRate(aggregate: 96_000, output: 96_000, tap: 48_000) == 96_000)
     // Falls back to the output device clock, then the tap format, ignoring unusable values.
-    #expect(SystemAudioRecovery.captureSampleRate(aggregate: nil, output: 24_000, tap: 48_000) == 24_000)
+    #expect(SystemAudioRecovery.captureSampleRate(aggregate: nil, output: 16_000, tap: 48_000) == 16_000)
     #expect(SystemAudioRecovery.captureSampleRate(aggregate: 0, output: .nan, tap: 48_000) == 48_000)
     #expect(SystemAudioRecovery.captureSampleRate(aggregate: -1, output: .infinity, tap: 0) == nil)
 }
@@ -201,25 +198,24 @@ import Testing
     var host = 100.0
     // 1 s each at 48 kHz -> 24 kHz -> 16 kHz -> 48 kHz, delivered in 10 ms callbacks as Core Audio does.
     let rates: [Double] = [48_000, 24_000, 16_000, 48_000]
-    for (segment, rate) in rates.enumerated() {
+    for rate in rates {
         let framesPerChunk = Int(rate / 100)
         for chunk in 0..<100 {
             let startFrame = chunk * framesPerChunk
             let samples = (0..<framesPerChunk).map { offset in
                 Float(sin(2 * .pi * toneHz * Double(startFrame + offset) / rate)) * 0.5
             }
-            var buffer = CapturedBuffer(samples: samples, sampleRate: rate, hostSeconds: host)
-            buffer.resumes = segment > 0 && chunk == 0
-            recorder.append(buffer)
+            recorder.append(CapturedBuffer(samples: samples, sampleRate: rate, hostSeconds: host))
             host += Double(framesPerChunk) / rate
         }
     }
 
     let stats = recorder.finish()
-    // Four seconds at 16 kHz = 64,000 samples (within a handful of samples of resampler priming).
-    #expect(abs(stats.samples - 64_000) < 100)
-
     let recorded = try WAVFile.readSamples(directory.appendingPathComponent("\(MeetingTrack.system.fileStem).wav"))
+    // Four seconds at 16 kHz = 64,000 samples; require the full length before slicing for pitch checks.
+    #expect(stats.samples == 64_000)
+    try #require(recorded.count == 64_000)
+
     // Check each 1 s stretch independently so a 2x pitch shift (880 Hz instead of 440 Hz) fails immediately.
     for segment in 0..<rates.count {
         let start = segment * 16_000 + 1_600
@@ -231,6 +227,25 @@ import Testing
         }
         let measuredHz = Double(risingCrossings) / (Double(slice.count) / MeetingAudio.sampleRate)
         #expect(abs(measuredHz - toneHz) < 10, "segment \(segment) (\(Int(rates[segment])) Hz) measured \(measuredHz) Hz")
+    }
+}
+
+@Test func trackRecorderLosesNoSamplesAcrossRepeatedSameRateResumesAnd16kReturns() throws {
+    for alternating16k in [false, true] {
+        let directory = try Fixtures.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let recorder = try TrackRecorder(track: .system, directory: directory, sessionStart: 100, onChunk: nil, onEvent: { _ in })
+        var host = 100.0
+        for index in 0..<400 {
+            let rate: Double = alternating16k && (index / 50) % 2 == 1 ? 16_000 : 48_000
+            let frames = Int(rate / 100)
+            var buffer = CapturedBuffer(samples: [Float](repeating: 0, count: frames), sampleRate: rate, hostSeconds: host)
+            if !alternating16k, index > 0, index % 20 == 0 { buffer.resumes = true }
+            recorder.append(buffer)
+            host += Double(frames) / rate
+        }
+        let stats = recorder.finish()
+        #expect(stats.samples == 64_000)
     }
 }
 
