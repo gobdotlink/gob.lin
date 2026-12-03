@@ -40,6 +40,22 @@ enum SystemAudioRecovery {
             .sorted { $0.objectID < $1.objectID }
     }
 
+    /// The sample rate at which the aggregate device's IO callback delivers tap frames. The aggregate runs at its own
+    /// nominal rate (matching the output device that clocks it) and resamples the sub-tap into it; when a Bluetooth
+    /// headset switches to a 24 kHz or 16 kHz call profile, `kAudioTapPropertyFormat` still reports 48 kHz.
+    static func captureSampleRate(aggregate: Double?, output: Double?, tap: Double?) -> Double? {
+        [aggregate, output, tap].compactMap { $0 }.first { $0.isFinite && $0 > 0 }
+    }
+
+    static func formatDescription(sampleRate: Double, tap: AudioStreamBasicDescription?) -> String {
+        let channels = tap?.mChannelsPerFrame ?? 1
+        let bits = tap?.mBitsPerChannel ?? 32
+        if let tapRate = tap?.mSampleRate, tapRate.isFinite, tapRate > 0, Int(tapRate) != Int(sampleRate) {
+            return "\(Int(sampleRate)) Hz (tap \(Int(tapRate)) Hz), \(channels) ch, \(bits) bit"
+        }
+        return "\(Int(sampleRate)) Hz, \(channels) ch, \(bits) bit"
+    }
+
     /// What one look at a tap that's built finds.
     enum Verdict: Equatable {
         /// Audio arrives, or hasn't been missing long enough to matter.

@@ -134,6 +134,7 @@ final class TrackRecorder: @unchecked Sendable {
             let line = "{\"sample\":\(stats.samples),\"host\":\(String(format: "%.6f", offset))}\n"
             guard append(Data(line.utf8), to: timing) else { return }
         }
+        if buffer.resumes { converter?.reset() }
         let samples = resample(buffer.samples, rate: buffer.sampleRate)
         write(samples)
         guard !writeFailed else { return }
@@ -178,7 +179,11 @@ final class TrackRecorder: @unchecked Sendable {
     }
 
     private func resample(_ samples: [Float], rate: Double) -> [Float] {
-        if rate == MeetingAudio.sampleRate { return samples }
+        if rate == MeetingAudio.sampleRate {
+            converter = nil
+            converterRate = 0
+            return samples
+        }
         let inputFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 1, interleaved: false)!
         if converter == nil || converterRate != rate {
             converter = AVAudioConverter(from: inputFormat, to: outputFormat)

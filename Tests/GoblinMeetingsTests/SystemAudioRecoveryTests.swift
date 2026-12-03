@@ -168,6 +168,72 @@ import Testing
     #expect(timing == "{\"sample\":4800000,\"host\":300.000000}\n")
 }
 
+// MARK: Sample rate of the aggregate tap device
+
+@Test func captureSampleRateFollowsTheAggregateDeviceNotTheTapsFormat() {
+    // AirPods in call mode run the aggregate at 24 kHz (or 16 kHz on older headsets) while kAudioTapPropertyFormat
+    // still reports 48 kHz.
+    #expect(SystemAudioRecovery.captureSampleRate(aggregate: 24_000, output: 24_000, tap: 48_000) == 24_000)
+    #expect(SystemAudioRecovery.captureSampleRate(aggregate: 16_000, output: 16_000, tap: 48_000) == 16_000)
+    #expect(SystemAudioRecovery.captureSampleRate(aggregate: 44_100, output: 44_100, tap: 48_000) == 44_100)
+    #expect(SystemAudioRecovery.captureSampleRate(aggregate: 96_000, output: 96_000, tap: 48_000) == 96_000)
+    // Falls back to the output device clock, then the tap format, ignoring unusable values.
+    #expect(SystemAudioRecovery.captureSampleRate(aggregate: nil, output: 24_000, tap: 48_000) == 24_000)
+    #expect(SystemAudioRecovery.captureSampleRate(aggregate: 0, output: .nan, tap: 48_000) == 48_000)
+    #expect(SystemAudioRecovery.captureSampleRate(aggregate: -1, output: .infinity, tap: 0) == nil)
+}
+
+@Test func formatDescriptionShowsTheActualCaptureRateAndNotesADifferentTapRate() {
+    let tap = AudioStreamBasicDescription(mSampleRate: 48_000, mFormatID: kAudioFormatLinearPCM, mFormatFlags: 0,
+                                          mBytesPerPacket: 4, mFramesPerPacket: 1, mBytesPerFrame: 4,
+                                          mChannelsPerFrame: 1, mBitsPerChannel: 32, mReserved: 0)
+    #expect(SystemAudioRecovery.formatDescription(sampleRate: 48_000, tap: tap) == "48000 Hz, 1 ch, 32 bit")
+    #expect(SystemAudioRecovery.formatDescription(sampleRate: 24_000, tap: tap) == "24000 Hz (tap 48000 Hz), 1 ch, 32 bit")
+    #expect(SystemAudioRecovery.formatDescription(sampleRate: 24_000, tap: nil) == "24000 Hz, 1 ch, 32 bit")
+}
+
+@Test func trackRecorderPreservesDurationAndPitchAcrossHeadsetSampleRateSwitches() throws {
+    let directory = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let recorder = try TrackRecorder(track: .system, directory: directory, sessionStart: 100, onChunk: nil, onEvent: { _ in })
+
+    let toneHz = 440.0
+    var host = 100.0
+    // 1 s each at 48 kHz -> 24 kHz -> 16 kHz -> 48 kHz, delivered in 10 ms callbacks as Core Audio does.
+    let rates: [Double] = [48_000, 24_000, 16_000, 48_000]
+    for (segment, rate) in rates.enumerated() {
+        let framesPerChunk = Int(rate / 100)
+        for chunk in 0..<100 {
+            let startFrame = chunk * framesPerChunk
+            let samples = (0..<framesPerChunk).map { offset in
+                Float(sin(2 * .pi * toneHz * Double(startFrame + offset) / rate)) * 0.5
+            }
+            var buffer = CapturedBuffer(samples: samples, sampleRate: rate, hostSeconds: host)
+            buffer.resumes = segment > 0 && chunk == 0
+            recorder.append(buffer)
+            host += Double(framesPerChunk) / rate
+        }
+    }
+
+    let stats = recorder.finish()
+    // Four seconds at 16 kHz = 64,000 samples (within a handful of samples of resampler priming).
+    #expect(abs(stats.samples - 64_000) < 100)
+
+    let recorded = try WAVFile.readSamples(directory.appendingPathComponent("\(MeetingTrack.system.fileStem).wav"))
+    // Check each 1 s stretch independently so a 2x pitch shift (880 Hz instead of 440 Hz) fails immediately.
+    for segment in 0..<rates.count {
+        let start = segment * 16_000 + 1_600
+        let end = segment * 16_000 + 14_400
+        let slice = recorded[start..<end]
+        var risingCrossings = 0
+        for index in slice.indices.dropFirst() where slice[index - 1] <= 0 && slice[index] > 0 {
+            risingCrossings += 1
+        }
+        let measuredHz = Double(risingCrossings) / (Double(slice.count) / MeetingAudio.sampleRate)
+        #expect(abs(measuredHz - toneHz) < 10, "segment \(segment) (\(Int(rates[segment])) Hz) measured \(measuredHz) Hz")
+    }
+}
+
 private func process(_ id: AudioObjectID, pid: pid_t, bundleID: String, playing: Bool = false) -> AudioProcess {
     AudioProcess(objectID: id, pid: pid, bundleID: bundleID, isRunningInput: false, isRunningOutput: playing)
 }
