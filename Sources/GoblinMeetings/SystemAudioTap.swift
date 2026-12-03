@@ -91,11 +91,13 @@ public final class SystemAudioTap: @unchecked Sendable {
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
     private var procID: AudioDeviceIOProcID?
     private var outputListener: AudioObjectPropertyListenerBlock?
-    /// On the output device the aggregate wraps, for as long as this build lasts.
+    /// On the output device and aggregate device, for as long as this build lasts.
     private var formatListeners: [(device: AudioObjectID, address: AudioObjectPropertyAddress, block: AudioObjectPropertyListenerBlock)] = []
     /// The output device's sample rate when the tap was built. A Bluetooth headset that starts a call changes it, and
     /// the tap built on the old one stops without an error.
     private var builtRate: Float64?
+    /// The aggregate device's nominal sample rate when the tap was built, which is the rate the IO callback delivers.
+    private var builtAggregateRate: Float64?
     /// How many input streams the output device had then: the IO callback skips that many to reach the tap's.
     private var builtInputStreams = 0
     private var builtAt: Double = 0
@@ -269,12 +271,18 @@ public final class SystemAudioTap: @unchecked Sendable {
         guard status == noErr else { teardown(); throw MeetingCaptureError.coreAudio("create the aggregate device", status) }
         aggregateID = device
 
-        guard let format = CoreAudioProperty.scalar(tapID, kAudioTapPropertyFormat, as: AudioStreamBasicDescription.self) else {
+        let aggregateRate = CoreAudioProperty.scalar(aggregateID, kAudioDevicePropertyNominalSampleRate, as: Float64.self)
+        let tapFormat = CoreAudioProperty.scalar(tapID, kAudioTapPropertyFormat, as: AudioStreamBasicDescription.self)
+        // The IO callback runs at the aggregate device's nominal sample rate, with the sub-tap drift-compensated into
+        // it: when a Bluetooth headset drops to its 24 kHz or 16 kHz call profile, `kAudioTapPropertyFormat` still
+        // reports 48 kHz while the aggregate delivers 24 kHz or 16 kHz frames.
+        guard let sampleRate = SystemAudioRecovery.captureSampleRate(aggregate: aggregateRate, output: builtRate,
+                                                                     tap: tapFormat?.mSampleRate) else {
             teardown()
             throw MeetingCaptureError.coreAudio("read the tap format", -1)
         }
-        formatDescription = "\(Int(format.mSampleRate)) Hz, \(format.mChannelsPerFrame) ch, \(format.mBitsPerChannel) bit"
-        let sampleRate = format.mSampleRate
+        watchAggregateRate(of: aggregateID, rate: aggregateRate ?? sampleRate)
+        formatDescription = SystemAudioRecovery.formatDescription(sampleRate: sampleRate, tap: tapFormat)
         let deliver = handler
         let heartbeat = heartbeat
         // This build's first buffer follows time that passed unrecorded, however short; see `CapturedBuffer.resumes`.
@@ -330,8 +338,31 @@ public final class SystemAudioTap: @unchecked Sendable {
               let rate = CoreAudioProperty.scalar(device, kAudioDevicePropertyNominalSampleRate, as: Float64.self) else { return }
         let inputs = Self.inputStreams(of: device)
         guard rate != builtRate || inputs != builtInputStreams else { return }
+        scheduleRebuild(reason: "output device changed to \(Int(rate)) Hz, \(inputs) input streams; rebuilding the tap")
+    }
+
+    private func watchAggregateRate(of device: AudioObjectID, rate: Float64) {
+        builtAggregateRate = rate
+        var address = CoreAudioProperty.address(kAudioDevicePropertyNominalSampleRate, scope: kAudioObjectPropertyScopeGlobal)
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self else { return }
+            queue.async { self.aggregateRateMayHaveChanged(device) }
+        }
+        if AudioObjectAddPropertyListenerBlock(device, &address, listenerQueue, block) == noErr {
+            formatListeners.append((device, address, block))
+        }
+    }
+
+    private func aggregateRateMayHaveChanged(_ device: AudioObjectID) {
+        guard !stopped, device == aggregateID,
+              let rate = CoreAudioProperty.scalar(device, kAudioDevicePropertyNominalSampleRate, as: Float64.self),
+              rate.isFinite, rate > 0, rate != builtAggregateRate else { return }
+        scheduleRebuild(reason: "system tap device changed to \(Int(rate)) Hz; rebuilding the tap")
+    }
+
+    private func scheduleRebuild(reason: String) {
         generation += 1
-        onEvent?("output device changed to \(Int(rate)) Hz, \(inputs) input streams; rebuilding the tap")
+        onEvent?(reason)
         // A headset settles over a few notifications; the last one's rebuild wins.
         let attempt = generation
         queue.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.rebuild(generation: attempt, failures: 0) }
@@ -427,6 +458,7 @@ public final class SystemAudioTap: @unchecked Sendable {
         }
         formatListeners = []
         builtRate = nil
+        builtAggregateRate = nil
         if aggregateID != kAudioObjectUnknown, let procID {
             AudioDeviceStop(aggregateID, procID)
             AudioDeviceDestroyIOProcID(aggregateID, procID)
