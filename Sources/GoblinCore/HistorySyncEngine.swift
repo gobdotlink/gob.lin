@@ -224,8 +224,9 @@ public actor HistorySyncEngine {
     }
 
     /// Whether iCloud has said who's signed in on this connection, and it's the person History syncs with. `status`
-    /// reads as syncing before iCloud has answered, so anything else bound for that person's iCloud asks this.
-    public var hasIdentifiedAccount: Bool { transport != nil && identified }
+    /// reads as syncing before iCloud has answered, so anything else bound for that person's iCloud asks this. False
+    /// while only the library syncs: the account it identified is the library's, and History syncs with no one.
+    public var hasIdentifiedAccount: Bool { transport != nil && identified && historyOn }
 
     var status: HistorySyncStatus {
         if saved.purged { return .purged }

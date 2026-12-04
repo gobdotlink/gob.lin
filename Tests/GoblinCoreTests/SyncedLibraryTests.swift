@@ -189,6 +189,8 @@ final class SyncedLibraryTests {
         #expect(await otherCloud.shelved == ["here": "mine", "there": "theirs"])
         #expect(await alone.status == .off)
         #expect(shelf.status == .syncing)
+        // What rides on History sync, such as the Hoard's copy, isn't told an account was identified.
+        #expect(await !alone.hasIdentifiedAccount)
         #expect(await HistorySyncEngine.status(of: other) == .off)
         // A dictation's change still queued from when History's switch was on isn't sent now that it's off.
         await alone.syncNow()
@@ -206,6 +208,7 @@ final class SyncedLibraryTests {
         #expect(try await ids(other) == [unsent, unfetched])
         #expect(await otherCloud.dictations == [unsent, unfetched])
         #expect(await otherCloud.shelved == ["here": "mine", "there": "theirs"])
+        #expect(await both.hasIdentifiedAccount)
         await both.stop()
 
         // Turning the library's switch off deletes nothing, here or in iCloud, and History goes on.
@@ -290,6 +293,7 @@ final class SyncedLibraryTests {
         #expect(try await !other.isSyncEnabled())
         #expect(await otherCloud.stops == 0)
         #expect(otherShelf.status == .syncing)
+        #expect(await !otherEngine.hasIdentifiedAccount)
         let unsent = try await add(other, "not sent")
         await otherShelf.write("here", "still syncing")
         await otherEngine.libraryChanged()
