@@ -349,10 +349,14 @@ public actor MeetingStore {
             label = Self.newVoiceLabel(base, names: names)
         }
         let previous = Dictionary(uniqueKeysWithValues: moving.map { (base[$0].id, base[$0].label ?? base[$0].speaker) })
+        func voiceprint() -> [Float]? { MeetingVoices.read(directory)?.voices.first { $0.label == label }?.embedding }
+        let before = voiceprint()
         let rebuilt = try await relabel(id, previous.mapValues { _ in label }).rebuilt
-        // The voiceprint the lines' new voice kept, when it couldn't be made again with them: it stays good when Undo
-        // takes them away again. One made again with them holds their sound, so Undo treats it like any other.
-        let kept = rebuilt ? nil : MeetingVoices.read(directory)?.voices.first { $0.label == label }?.embedding
+        // The voiceprint the lines' new voice kept, when it wasn't made again with them (no audio, or its own speech
+        // already filled the voiceprint): it stays good when Undo takes them away again. One that changed holds their
+        // sound, so Undo treats it like any other.
+        let after = voiceprint()
+        let kept = !rebuilt || after == before ? after : nil
         return MovedLines(previous: previous, speaker: names[label] ?? label, kept: kept.map { [label: $0] } ?? [:])
     }
 

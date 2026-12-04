@@ -227,3 +227,23 @@ private enum Voices {
     _ = try await store.setLineLabels(id, again.previous)
     #expect(try #require(MeetingVoices.read(directory)).voices.isEmpty)
 }
+
+@Test(.timeLimit(.minutes(1))) func aVoiceprintTheMovedLinesDidntChangeIsKeptForUndo() async throws {
+    let root = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let meetings = root.appendingPathComponent("Meetings", isDirectory: true)
+    // Every line sounds the same, so Speaker 2's voiceprint made again with the moved lines is the one it had.
+    let directory = try Fixtures.meeting(in: meetings, name: "2026-12-03 170000 Sync", seconds: 24, segments: [
+        Fixtures.segment(.system, "morning everyone I have been mostly working on the two new clients this week", at: 0.5),
+        Fixtures.segment(.system, "and on my side we have been grinding through the review queue since monday", at: 8.5),
+        Fixtures.segment(.system, "which means the queue is nearly empty and we can start the next batch", at: 16.5),
+    ])
+    try Fixtures.writeWAV(Voices.level(0.5, seconds: 24), to: directory.appendingPathComponent(MeetingStorage.audioFile(.system)))
+    var options = Fixtures.options(spans: [DiarizedSpan(speaker: 0, start: 0, end: 16), DiarizedSpan(speaker: 1, start: 16, end: 24)])
+    options.voices = MeetingVoiceOptions(enabled: { true }, embed: Voices.embed, people: PeopleStore(meetingsRoot: meetings))
+    let store = MeetingStore(root: meetings, options: options)
+    let id = directory.lastPathComponent
+    let processed = try await store.process(id)
+    let moved = try await store.moveTurn(id, processed[0], to: "Speaker 2")
+    #expect(moved.kept == ["Speaker 2": Voices.print(5)])
+}
