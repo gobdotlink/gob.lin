@@ -43,6 +43,16 @@ public struct PostProcessReport: Codable, Sendable {
     /// dropped from either.
     public var liveMicrophoneWords: Int? = nil
     public var echoCancelledMicrophoneWords: Int? = nil
+    /// What the run cost, for reading on the device that ran it. The length of the audio voices were told apart in.
+    public var audioSeconds: Double? = nil
+    /// Chunks the live transcript left for after Stop, and how long transcribing them took. Kept from the run that
+    /// transcribed them when a later run finds none left.
+    public var deferredChunks: Int? = nil
+    public var deferredTranscribeSeconds: Double? = nil
+    /// How long making voiceprints and matching them against People took; nil with Remember voices off.
+    public var voiceSeconds: Double? = nil
+    /// The most memory the app held during the run.
+    public var peakMemoryMegabytes: Double? = nil
 }
 
 /// What split the system track into voices: spans plus how long loading and running took.
@@ -222,7 +232,10 @@ public enum MeetingPostProcessor {
                            log: @Sendable (String) -> Void = { _ in }) async throws -> [TranscriptTurn] {
         let session = try? JSONDecoder.meeting.decode(MeetingSessionInfo.self,
                                                       from: Data(contentsOf: directory.appendingPathComponent(MeetingStorage.sessionFile)))
+        let memory = PeakMemory()
+        let deferredCount = deferredChunks(directory).count, deferredStart = Date()
         try await transcribeDeferred(directory: directory, session: session, options: options, log: log)
+        let deferredSeconds = Date().timeIntervalSince(deferredStart)
         var segments = try loadSegments(directory.appendingPathComponent(MeetingStorage.segmentsFile))
 
         // Speakers on the system track; for a conversation in the room, on the microphone track.
@@ -382,7 +395,10 @@ public enum MeetingPostProcessor {
             try JSONEncoder.pretty.encode(turns).write(to: attributedURL, options: .atomic)
         }
         try JSONEncoder.pretty.encode(participants).write(to: directory.appendingPathComponent(MeetingStorage.participantsFile), options: .atomic)
+        var voiceSeconds: Double?
         if let voices = options.voices, voices.enabled() {
+            let voicesStart = Date()
+            defer { voiceSeconds = Date().timeIntervalSince(voicesStart) }
             // A voice that couldn't be recognised is only a name not filled in: the transcript is still finished.
             do {
                 var audio: [MeetingTrack: [Float]] = [:]
@@ -404,6 +420,13 @@ public enum MeetingPostProcessor {
                                        speakers: [:], echoSegmentsDropped: echoDropped, dictationSegmentsDropped: dictationDropped,
                                        mutedSegmentsDropped: mutedDropped, turns: 0,
                                        afterCallSegmentsDropped: afterCallDropped, namesCleared: namesCleared.isEmpty ? nil : namesCleared)
+        let earlier = try? JSONDecoder.meeting.decode(PostProcessReport.self,
+                                                      from: Data(contentsOf: directory.appendingPathComponent(MeetingStorage.reportFile)))
+        report.audioSeconds = Double(diarizedSamples.count) / MeetingAudio.sampleRate
+        report.deferredChunks = deferredCount > 0 ? deferredCount : earlier?.deferredChunks
+        report.deferredTranscribeSeconds = deferredCount > 0 ? deferredSeconds : earlier?.deferredTranscribeSeconds
+        report.voiceSeconds = voiceSeconds
+        report.peakMemoryMegabytes = memory.megabytes
         switch echo {
         case .notRun: break
         case .failed: report.echoCancelled = false
