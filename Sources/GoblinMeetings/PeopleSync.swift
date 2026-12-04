@@ -105,7 +105,8 @@ extension MeetingStore {
         let stamp = "\(values?[.size] as? Int ?? -1)@\((values?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)"
         guard stamp != ledger.peopleStamp else { return }
         // A file that won't read throws here, so it's never taken for an empty People.
-        try people.updateDocument { document in note(document, &ledger) }
+        let edited = (values?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? Date().timeIntervalSince1970
+        try people.updateDocument { document in note(document, edited: edited, &ledger) }
         ledger.peopleStamp = stamp
     }
 
@@ -122,10 +123,18 @@ extension MeetingStore {
         return people
     }
 
-    /// Notes each sample that went, each name that changed and each person who went, with the time, and bumps the
-    /// revision of whatever now differs from what iCloud has.
-    private func note(_ document: PeopleStore.Document, _ ledger: inout MeetingSyncLedger) {
+    /// When People was last changed here: its file's date. Sync may notice a change long after it was made.
+    private static func edited(_ people: PeopleStore) -> Double {
+        ((try? FileManager.default.attributesOfItem(atPath: people.url.path))?[.modificationDate] as? Date)?.timeIntervalSince1970
+            ?? Date().timeIntervalSince1970
+    }
+
+    /// Notes each sample that went, each name that changed and each person who went, dated `edited`, and bumps the
+    /// revision of whatever now differs from what iCloud has. As with meetings, a change dated no later than the one
+    /// before it is dated now.
+    private func note(_ document: PeopleStore.Document, edited: Double, _ ledger: inout MeetingSyncLedger) {
         let now = Date().timeIntervalSince1970
+        func at(after previous: Double) -> Double { edited > previous ? edited : now }
         var present: Set<String> = []
         for person in document.people {
             let id = person.id.uuidString
@@ -133,9 +142,9 @@ extension MeetingStore {
             var row = ledger.people[id] ?? .init(name: person.name, nameAt: 0)
             row.deleted = false
             let samples = person.samples.map(\.id.uuidString)
-            for gone in row.samples where !samples.contains(gone) { row.removed[gone] = now }
+            for gone in row.samples where !samples.contains(gone) { row.removed[gone] = edited }
             row.samples = samples
-            if row.name != person.name { (row.name, row.nameAt) = (person.name, now) }
+            if row.name != person.name { (row.name, row.nameAt) = (person.name, at(after: row.nameAt)) }
             let hash = PeopleSync.hash(PeopleSync.synced(person, nameAt: row.nameAt, removed: row.removed))
             if hash != row.hash { (row.hash, row.revision) = (hash, row.revision + 1) }
             ledger.people[id] = row
@@ -143,8 +152,8 @@ extension MeetingStore {
         // Removed here, by hand or by a merge. A record iCloud never had counts as deleted when it's asked to.
         for id in ledger.people.keys where !present.contains(id) { ledger.people[id]!.deleted = true }
         let declined = Set(document.declined ?? []), known = ledger.declined.keys
-        for key in declined.subtracting(known) { ledger.declined.added[key] = now }
-        for key in known.subtracting(declined) { ledger.declined.removed[key] = now }
+        for key in declined.subtracting(known) { ledger.declined.added[key] = at(after: ledger.declined.removed[key] ?? 0) }
+        for key in known.subtracting(declined) { ledger.declined.removed[key] = at(after: ledger.declined.added[key] ?? 0) }
         noteDeclined(&ledger.declined)
     }
 
@@ -174,10 +183,11 @@ extension MeetingStore {
         // With Remember voices off no voiceprint is kept here; turning it on fetches everything again.
         guard let people = peopleToSync(&ledger) else { peopleSkipped = true; return false }
         ledger.peopleStamp = nil
+        let edited = Self.edited(people)
         return try people.updateDocument { document in
             let before = document
             // What changed here since the last look gets its marks first, so nothing removed here comes back.
-            note(document, &ledger)
+            note(document, edited: edited, &ledger)
             var all: [String: SyncedPerson] = [:]
             for person in document.people {
                 guard let row = ledger.people[person.id.uuidString] else { continue }
