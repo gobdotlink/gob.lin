@@ -5,7 +5,8 @@ import SwiftUI
 /// The transcript beside a meeting's notes, as a script: the time in a gutter, the name in the voice's colour when the
 /// speaker changes, then the words. Marks sit between the lines as candle flags. Words I respelled have a dotted
 /// underline; a line's context menu corrects a word by hand or puts a respelled one back. Shared screens sit between
-/// the lines at the time they were kept, and the one on show while playing gets the moss ring. Clicking a line plays it,
+/// the lines at the time they were kept, and the one on show while playing gets the moss ring. Its context menu also
+/// gives a line to another speaker, for when the speaker model heard two people as one. Clicking a line plays it,
 /// and the line playing takes the moss selection tint. Opened from the toolbar, or at a moment from a time in the
 /// notes.
 struct MeetingTranscriptPanel: View {
@@ -31,6 +32,8 @@ struct MeetingTranscriptPanel: View {
     /// Correct a word everywhere it was heard; true when it was saved.
     let onCorrect: (_ heard: String, _ meant: String, _ addToDictionary: Bool) async -> Bool
     let onPutBack: (TranscriptTurn.Respelling) -> Void
+    /// Gives a line to another voice heard on its side of the call, or to a new one (nil).
+    let onMove: (_ turn: TranscriptTurn, _ speaker: String?) -> Void
     let onCopy: () async -> String?
     let onClose: () -> Void
 
@@ -96,8 +99,17 @@ struct MeetingTranscriptPanel: View {
         return rows
     }
 
+    /// Each track's speakers in the order they first spoke: where a line can move to. None until processing is done.
+    private var speakers: [MeetingTrack: [String]] {
+        guard finished else { return [:] }
+        var result: [MeetingTrack: [String]] = [:]
+        for turn in turns where !(result[turn.track]?.contains(turn.speaker) ?? false) { result[turn.track, default: []].append(turn.speaker) }
+        return result
+    }
+
     var body: some View {
         let rows = self.rows
+        let speakers = self.speakers
         return VStack(spacing: 0) {
             header
             // Isolates the lazy scroll view from stack/overlay size queries that can otherwise loop on variable-height rows.
@@ -115,11 +127,11 @@ struct MeetingTranscriptPanel: View {
                             ForEach(rows) { row in
                                 TranscriptRow(row: row, screens: screens, colors: colors, unnamed: unnamed, you: you, player: player,
                                               correcting: correcting == row.turnID,
-                                              turns: turns,
+                                              turns: turns, speakers: speakers,
                                               onName: onName, onStartCorrecting: { correcting = $0 },
                                               onCorrect: onCorrect,
                                               onDoneCorrecting: { if correcting == row.turnID { correcting = nil } },
-                                              onPutBack: onPutBack)
+                                              onPutBack: onPutBack, onMove: onMove)
                             }
                         }
                         .padding(.horizontal, 8).padding(.vertical, 8)
@@ -196,11 +208,13 @@ private struct TranscriptRow: View {
     let player: MeetingPlayer
     let correcting: Bool
     let turns: [TranscriptTurn]
+    let speakers: [MeetingTrack: [String]]
     let onName: (String) -> Void
     let onStartCorrecting: (UUID) -> Void
     let onCorrect: (_ heard: String, _ meant: String, _ addToDictionary: Bool) async -> Bool
     let onDoneCorrecting: () -> Void
     let onPutBack: (TranscriptTurn.Respelling) -> Void
+    let onMove: (_ turn: TranscriptTurn, _ speaker: String?) -> Void
 
     var body: some View {
         switch row {
@@ -209,8 +223,9 @@ private struct TranscriptRow: View {
                               speakerColor: you.contains(turn.speaker) ? GoblinBrand.mossText : colors(turn.speaker) ?? .secondary,
                               unnamed: unnamed.contains(turn.speaker),
                               player: player, correcting: correcting, turns: turns,
+                              speakers: speakers[turn.track].map { $0.filter { $0 != turn.speaker } },
                               onName: onName, onStartCorrecting: onStartCorrecting,
-                              onCorrect: onCorrect, onDoneCorrecting: onDoneCorrecting, onPutBack: onPutBack)
+                              onCorrect: onCorrect, onDoneCorrecting: onDoneCorrecting, onPutBack: onPutBack, onMove: onMove)
         case .mark(let mark, _):
             TranscriptMarkRow(mark: mark, player: player)
         case .screen(let screen):
@@ -228,11 +243,14 @@ private struct TranscriptTurnRow: View {
     let player: MeetingPlayer
     let correcting: Bool
     let turns: [TranscriptTurn]
+    /// The other voices heard on this line's side, for Change Speaker; nil while the meeting is still processing.
+    let speakers: [String]?
     let onName: (String) -> Void
     let onStartCorrecting: (UUID) -> Void
     let onCorrect: (_ heard: String, _ meant: String, _ addToDictionary: Bool) async -> Bool
     let onDoneCorrecting: () -> Void
     let onPutBack: (TranscriptTurn.Respelling) -> Void
+    let onMove: (_ turn: TranscriptTurn, _ speaker: String?) -> Void
 
     private var respelled: [TranscriptTurn.Respelling] { turn.respelled ?? [] }
     private var words: Text {
@@ -278,6 +296,14 @@ private struct TranscriptTurnRow: View {
             if player.hasAudio { Button("Play From Here") { player.play(turn.start...(turn.start + 3_600), track: turn.track) } }
             if unnamed { Button("Who's This?…") { onName(turn.speaker) } }
             Button("Correct Spelling…") { onStartCorrecting(turn.id) }
+            if let speakers {
+                // The speaker model sometimes hears two people as one voice: a line can go to whoever really said it.
+                Menu("Change Speaker") {
+                    ForEach(speakers, id: \.self) { name in Button(name) { onMove(turn, name) } }
+                    if !speakers.isEmpty { Divider() }
+                    Button("New Speaker") { onMove(turn, nil) }
+                }
+            }
             if !respelled.isEmpty {
                 Section("Respelled") {
                     ForEach(respelled, id: \.self) { fix in Button("Put Back “\(fix.heard)”") { onPutBack(fix) } }
