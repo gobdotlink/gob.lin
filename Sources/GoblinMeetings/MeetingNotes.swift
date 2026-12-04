@@ -153,7 +153,10 @@ public struct MeetingNotes: Codable, Sendable, Equatable {
     }
 
     public struct Provenance: Codable, Sendable, Equatable {
-        public var tool: NotesTool
+        /// The command-line tool that wrote them; nil for notes written over a provider's API, which `api` names.
+        public var tool: NotesTool?
+        /// The Cleanup provider whose API wrote them with the person's own key, as its `RewriteProvider` raw value.
+        public var api: String? = nil
         public var model: String?
         public var effort: String?
         public var template: NotesTemplate
@@ -169,7 +172,7 @@ public struct MeetingNotes: Codable, Sendable, Equatable {
         /// What the person asked for when these were written ("Make it shorter"), on top of the template.
         public var ask: String? = nil
 
-        public init(tool: NotesTool, model: String?, effort: String?, template: NotesTemplate, style: NotesStyle, createdAt: Date,
+        public init(tool: NotesTool?, model: String?, effort: String?, template: NotesTemplate, style: NotesStyle, createdAt: Date,
                     seconds: Double, transcriptHash: String, promptVersion: Int, names: [String: String]? = nil) {
             self.tool = tool
             self.model = model

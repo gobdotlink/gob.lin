@@ -455,7 +455,7 @@ public enum MeetingNotesFile {
         if let typed = typedNotes?.trimmingCharacters(in: .whitespacesAndNewlines), !typed.isEmpty {
             lines += ["## Your notes", typed, ""]
         }
-        let model = [notes.written.tool.title, notes.written.model, notes.written.effort].compactMap { $0 }.joined(separator: " · ")
+        let model = [notes.written.source, notes.written.model, notes.written.effort].compactMap { $0 }.joined(separator: " · ")
         lines.append("_Notes by \(model), \(notes.written.template.name) template._")
         return lines.joined(separator: "\n") + "\n"
     }
