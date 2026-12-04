@@ -65,6 +65,7 @@ private actor Shelf: SyncedLibrary {
         wantsEverything = false
     }
 
+    func hasConfirmedRecords() -> Bool { books.values.contains { $0.server != nil } }
     func signedOut() { signOuts += 1 }
 
     func forgetServerState(keepingOthers: Bool) {
@@ -162,6 +163,17 @@ final class SyncedLibraryTests {
         #expect(await cloud.dictations == [mine, theirs])
     }
 
+    @Test func aQueuedDeletionTheLibraryLetGoOfIsNeverSent() async throws {
+        let (_, shelf, cloud, engine, _, _) = try await synced()
+        await shelf.remove("there")
+        await engine.libraryChanged()
+        // Before it goes, the library lets go of it, as People's does when Remember voices is turned off.
+        await shelf.markDeleted(named: ["there"])
+        #expect(await cloud.run(engine))
+        #expect(await cloud.shelved["there"] == "theirs")
+        #expect(await cloud.pending.isEmpty)
+    }
+
     @Test func eachSwitchWorksWithoutTheOtherAndTurningOneOffLeavesTheOtherAlone() async throws {
         // History's switch alone: the library's zone isn't made, and none of its records move.
         let store = try await makeStore(), shelf = Shelf(), cloud = FakeCloud()
@@ -243,6 +255,8 @@ final class SyncedLibraryTests {
 
         // iCloud confirmed this book once, and it's no longer there: another device deleted it while this one was off.
         await shelf.confirmed("gone", "deleted elsewhere")
+        await cloud.putOnShelf("gone", "deleted elsewhere")
+        await cloud.removeFromShelf("gone")
         await shelf.write("new", "never sent")
         engine = try await makeEngine(store, cloud, shelf)
         #expect(cloud.connections.last! == nil)
@@ -314,6 +328,48 @@ final class SyncedLibraryTests {
         #expect(await resetShelf.forgotten == [true])
         #expect(await resetShelf.turnedOff == nil)
         #expect(await resetCloud.shelved == ["here": "mine", "there": "theirs"])
+    }
+
+    @Test func theLibrarysZoneDeletedWhileItsSwitchWasOffKeepsItsRecordsHereAndTurnsItOff() async throws {
+        // Off while History syncs, its zone deleted from iCloud meanwhile, then turned on again.
+        let (store, shelf, cloud, engine, mine, theirs) = try await synced()
+        await engine.stop()
+        let alone = try await makeEngine(store, cloud, nil)
+        #expect(await cloud.run(alone))
+        await cloud.wipeShelf()
+        await alone.stop()
+        let zones = await cloud.libraryZonesQueued
+        let back = try await makeEngine(store, cloud, shelf)
+        #expect(await cloud.run(back))
+        #expect(await shelf.texts == ["here": "mine", "there": "theirs"])
+        #expect(await shelf.turnedOff == .purged)
+        #expect(await cloud.shelved.isEmpty)
+        #expect(await cloud.libraryZonesQueued == zones)
+        #expect(await back.status == .syncing)
+        #expect(try await ids(store) == [mine, theirs])
+        await back.stop()
+    }
+
+    @Test func historysZoneDeletedWhileItsSwitchWasOffKeepsItsDictationsHereAndTurnsItOff() async throws {
+        // Off while the library syncs, its zone deleted from iCloud meanwhile, then turned on again.
+        let (other, otherShelf, otherCloud, otherEngine, otherMine, otherTheirs) = try await synced()
+        await otherEngine.stop()
+        try await other.setSyncEnabled(false)
+        let alone = try await makeEngine(other, otherCloud, otherShelf)
+        #expect(await otherCloud.run(alone))
+        await otherCloud.wipe()
+        await alone.stop()
+        try await other.setSyncEnabled(true)
+        let historyBack = try await makeEngine(other, otherCloud, otherShelf)
+        #expect(await otherCloud.run(historyBack))
+        #expect(try await ids(other) == [otherMine, otherTheirs])
+        #expect(try await !other.isSyncEnabled())
+        #expect(await historyBack.status == .purged)
+        #expect(await otherCloud.dictations.isEmpty)
+        #expect(await otherCloud.zonesQueued == 1)
+        #expect(otherShelf.status == .syncing)
+        #expect(await otherShelf.texts == ["here": "mine", "there": "theirs"])
+        await historyBack.stop()
     }
 
     @Test func accountChangesReachBothAndEachRemembersWhoItSyncedWith() async throws {

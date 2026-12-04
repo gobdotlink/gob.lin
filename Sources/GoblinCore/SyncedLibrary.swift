@@ -31,6 +31,8 @@ public protocol SyncedLibrary: Sendable {
     func applyRemote(saves: [SyncedRemoteRecord], deletions: [String]) async throws
     /// After a fetch of everything: a record iCloud had confirmed that wasn't among `fetched` was deleted elsewhere.
     func deleteMissing(fetched: Set<String>) async throws
+    /// Whether iCloud has confirmed any of the library's records, so its zone existed.
+    func hasConfirmedRecords() async throws -> Bool
     /// iCloud signed out. What came from other devices belongs to the account that left.
     func signedOut() async throws
     /// Forget what iCloud knew, after a different account signed in or iCloud's copy was deleted. What this device made

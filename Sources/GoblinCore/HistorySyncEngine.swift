@@ -62,6 +62,8 @@ public actor HistorySyncEngine {
     private var lastLibraryStatus: HistorySyncStatus?
     private var libraryFetched: Set<String> = []
     private var libraryZoneMissing = false
+    /// Which zones this connection's fetches have reported. A fetch from no state reports every zone iCloud has.
+    private var zoneFound = false, libraryZoneFound = false
     private var libraryRevisions: [String: Int] = [:]
     private var connect: (@Sendable (Data?) -> any HistorySyncTransport)?
     private(set) var transport: (any HistorySyncTransport)?
@@ -157,12 +159,15 @@ public actor HistorySyncEngine {
         fullFetch = serialization == nil
         fetched = []
         libraryFetched = []
+        (zoneFound, libraryZoneFound) = (false, false)
         let transport = connect(serialization)
         self.transport = transport
         identified = false
         Self.log.info("Connected, \(self.fullFetch ? "fetching everything" : "resuming", privacy: .public)")
-        if fullFetch, historyOn { await transport.queueZone() }
-        if fullFetch, library != nil { await transport.queueLibraryZone() }
+        // Only a family iCloud has confirmed nothing for makes its zone. One that had records finds its zone in the
+        // fetch, or learns it was deleted; a zone made before the fetch looks would hide that.
+        if fullFetch, historyOn, try await !store.hasConfirmedRecords() { await transport.queueZone() }
+        if fullFetch, let library, try await !library.hasConfirmedRecords() { await transport.queueLibraryZone() }
         _ = try await identify()
         // A different person is signed in, and sync has turned itself off.
         guard self.transport != nil else { return }
@@ -278,6 +283,8 @@ public actor HistorySyncEngine {
             case .account(let change): try await accountChanged(change)
             case .zoneDeleted(let reason): if historyOn { try await zoneDeleted(reason) }
             case .libraryZoneDeleted(let reason): try await libraryZoneDeleted(reason)
+            case .zoneFound: zoneFound = true
+            case .libraryZoneFound: libraryZoneFound = true
             case .fetched(let changes, let deletions):
                 guard historyOn else { break }
                 do { try await apply(changes, deletions: deletions) } catch { try await pageLost() }
@@ -353,6 +360,12 @@ public actor HistorySyncEngine {
         guard try await identify() else { Self.log.info("Fetched, waiting for iCloud to say who's signed in"); return }
         if saved.refetch && !fullFetch { try await reconnect(from: nil); return }
         if fullFetch {
+            // A zone the fetch didn't find, where iCloud had confirmed records, was deleted while its switch was off
+            // or the engine was away; the deletion itself isn't reported to a fetch from no state. Taken as
+            // anything else, every confirmed record would read as deleted elsewhere.
+            if historyOn, !zoneFound, try await store.hasConfirmedRecords() { try await zoneDeleted(.purged) }
+            if let library, !libraryZoneFound, try await library.hasConfirmedRecords() { try await libraryZoneDeleted(.purged) }
+            guard transport != nil else { return }
             if historyOn {
                 let missing = try await store.deleteMissing(fetched: fetched)
                 Self.log.info("Full fetch done; \(missing) deleted elsewhere")
@@ -655,6 +668,7 @@ public actor HistorySyncEngine {
             return nil
         }
         var batch = HistorySyncBatch(), bytes = 0
+        var libraryDeletions: Set<String>?
         scan: for change in pending where !attempted.contains(change) {
             if batch.count == Self.maximumItems { break }
             // One family to a request, so its answer is one family's too. The other's go in the next.
@@ -674,6 +688,10 @@ public actor HistorySyncEngine {
                 batch.librarySaves.append((name, record))
                 libraryRevisions[name] = record.revision
             case .libraryDelete(let name):
+                // Only while the library still means it: one it let go of since, such as People's after Remember
+                // voices went off, would delete a record whose other half isn't on its way.
+                if libraryDeletions == nil { libraryDeletions = Set((try? await library?.pendingChanges().deletions) ?? []) }
+                guard libraryDeletions?.contains(name) == true else { await transport.unqueue([change]); continue }
                 batch.libraryDeletions.append(name)
             case .save(let name):
                 guard let record = try? await outgoing(name) else { await transport.unqueue([change]); continue }
@@ -790,6 +808,8 @@ enum HistorySyncEvent: Sendable {
     case account(HistorySyncAccount)
     case zoneDeleted(HistorySyncZoneDeletion)
     case libraryZoneDeleted(HistorySyncZoneDeletion)
+    /// A fetch reported the zone, as one from no state does for every zone that exists.
+    case zoneFound, libraryZoneFound
     case fetched([HistoryRemote], deletions: [String])
     case libraryFetched([SyncedRemoteRecord], deletions: [String])
     case fetchFailed

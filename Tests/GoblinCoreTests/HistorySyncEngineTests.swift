@@ -10,7 +10,9 @@ private let start = Date(timeIntervalSince1970: 1_800_000_000)
 
 /// `CKSyncEngine` and iCloud in miniature. Fetches and sends queue up in order and `run` plays them one at a time, as
 /// the engine does. A failed save leaves the pending list unless it's one the engine retries itself (`.other` here).
-/// The library's zone is `shelf`; like the real engine, a fetch leaves out the zone of whichever isn't syncing.
+/// The library's zone is `shelf`; like the real engine, a fetch leaves out the zone of whichever isn't syncing. A zone
+/// exists once it's asked for or another device has saved in it, and a fetch from no state reports each that exists. A
+/// zone save goes up at once, ahead of any fetch, which the real engine may do too.
 actor FakeCloud: HistorySyncTransport {
     struct Record { var body: Data, format = HistorySync.formatVersion, fields = Data(UUID().uuidString.utf8), created: Date, type = "" }
     enum Operation { case fetch, send }
@@ -23,6 +25,7 @@ actor FakeCloud: HistorySyncTransport {
     var shelfLog: [String] = []
     var shelfToken = 0
     private(set) var libraryZonesQueued = 0
+    var zone = false, shelfZone = false
     var pending: [HistorySyncChange] = []
     var operations: [Operation] = []
     var now = start
@@ -66,8 +69,8 @@ actor FakeCloud: HistorySyncTransport {
     }
 
     func unqueue(_ changes: [HistorySyncChange]) { adopt(); pending.removeAll(where: changes.contains) }
-    func queueZone() { adopt(); zonesQueued += 1 }
-    func queueLibraryZone() { adopt(); libraryZonesQueued += 1 }
+    func queueZone() { adopt(); zonesQueued += 1; zone = true }
+    func queueLibraryZone() { adopt(); libraryZonesQueued += 1; shelfZone = true }
     func fetch() { adopt(); schedule(.fetch) }
     func send() { adopt(); schedule(.send) }
     func account() -> HistorySyncAccount? { adopt(); return user }
@@ -105,6 +108,8 @@ actor FakeCloud: HistorySyncTransport {
         let attached = await engine.attached
         // From no state, iCloud returns what exists and no deletions.
         var changes: [HistoryRemote] = [], deletions: [String] = []
+        if attached.history, zone, token == 0 { await engine.handle(.zoneFound) }
+        if attached.library, shelfZone, shelfToken == 0 { await engine.handle(.libraryZoneFound) }
         if attached.history {
             for name in Set(log[min(token, log.count)...]) {
                 if let record = records[name] { changes.append(remote(name, record)) } else if token > 0 { deletions.append(name) }
@@ -159,6 +164,7 @@ actor FakeCloud: HistorySyncTransport {
     /// Another device's library record, saved or changed now.
     func putOnShelf(_ name: String, _ text: String, format: Int = 1) {
         shelf[name] = Record(body: Data(text.utf8), format: format, created: now, type: "Book")
+        shelfZone = true
         shelfLog.append(name)
     }
 
@@ -167,7 +173,8 @@ actor FakeCloud: HistorySyncTransport {
         shelfLog.append(name)
     }
 
-    func wipeShelf() { shelf = [:]; shelfLog = []; shelfToken = 0 }
+    /// The library's zone is deleted, as from iCloud's settings or after a reset.
+    func wipeShelf() { shelf = [:]; shelfLog = []; shelfToken = 0; shelfZone = false }
     func set(failing name: String, _ failure: HistorySyncFailure?) { failing[name] = failure }
     var shelved: [String: String] { shelf.mapValues { String(decoding: $0.body, as: UTF8.self) } }
 
@@ -222,12 +229,14 @@ actor FakeCloud: HistorySyncTransport {
         let body = try HistorySync.body(metadata: String(decoding: try JSONEncoder().encode(entry), as: UTF8.self), device: device)
         records[entry.id.uuidString] = Record(body: body, format: format, created: now)
         log.append(entry.id.uuidString)
+        zone = true
         return entry.id
     }
 
     func putDeleteAll(_ time: Date) throws {
         records[HistorySync.settingsName] = Record(body: try HistorySync.settingsBody(HistorySyncSettings(clearedThrough: time)), created: now)
         log.append(HistorySync.settingsName)
+        zone = true
     }
 
     func edit(_ id: UUID, finalText: String) throws {
@@ -243,8 +252,8 @@ actor FakeCloud: HistorySyncTransport {
         log.append(id.uuidString)
     }
 
-    /// iCloud's copy is gone, as after a reset.
-    func wipe() { records = [:]; log = []; token = 0 }
+    /// iCloud's copy is gone with its zone, as after a reset or a deletion in iCloud's settings.
+    func wipe() { records = [:]; log = []; token = 0; zone = false }
 
     func set(user: HistorySyncAccount?) { self.user = user }
     func set(fetchFails: Bool) { self.fetchFails = fetchFails }

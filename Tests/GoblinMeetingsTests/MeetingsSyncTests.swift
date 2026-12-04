@@ -331,6 +331,33 @@ private actor Cloud {
     #expect(await mac.folders == [first])
 }
 
+@Test func aCopiedFolderGetsItsOwnRecordAndDeletingFindsTheRecordByFolder() async throws {
+    let base = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: base) }
+    let mac = Device(base, "mac"), cloud = Cloud()
+    let (id, directory) = try await mac.record()
+    try await cloud.push(mac)
+    let original = try #require(MeetingMetadata.read(directory).syncID)
+
+    // A copy made in Finder carries the original's name in iCloud, and is looked at first.
+    let copy = mac.root.appendingPathComponent(id + " copy")
+    try FileManager.default.copyItem(at: directory, to: copy)
+    #expect(await mac.folders == [copy.lastPathComponent, id])
+    try await cloud.push(mac)
+    #expect(MeetingMetadata.read(directory).syncID == original)
+    let copied = try #require(MeetingMetadata.read(copy).syncID)
+    #expect(copied != original)
+    #expect(await cloud.records.count == 2)
+
+    // An older gob.lin dropped the name from meeting.json, and the meeting is deleted: iCloud hears all the same.
+    var metadata = MeetingMetadata.read(directory)
+    metadata.syncID = nil
+    try metadata.write(directory)
+    try await mac.store.delete(id)
+    try await cloud.push(mac)
+    #expect(await Set(cloud.records.keys) == [copied.uuidString])
+}
+
 @Test func losingICloudNeverTakesARecordingAndOnlySigningOutTakesWhatCameFromOtherDevices() async throws {
     let base = try Fixtures.temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: base) }
@@ -476,6 +503,17 @@ private extension Device {
     try await cloud.pull(phone)
     #expect(await !phone.sync.needsEverything())
     #expect(phone.people.people().map(\.name) == ["Ana Ruiz", "Mira Patel"])
+
+    // Voices turned on while a fetch of everything is on its way: the people that came before are fetched again.
+    let tablet = Device(base, "tablet")
+    try await tablet.sync.setEnabled(true)
+    try await tablet.sync.applyRemote(saves: Array(await cloud.records.values), deletions: [])
+    tablet.remembersVoices.set(true)
+    try await tablet.sync.deleteMissing(fetched: Set(await cloud.records.keys))
+    #expect(await tablet.sync.needsEverything())
+    try await cloud.pull(tablet)
+    #expect(await !tablet.sync.needsEverything())
+    #expect(tablet.people.people().map(\.name) == ["Ana Ruiz", "Mira Patel"])
 
     // The Mac forgets every voice. That's this Mac's choice: nobody is deleted from iCloud or from the phone.
     mac.remembersVoices.set(false)

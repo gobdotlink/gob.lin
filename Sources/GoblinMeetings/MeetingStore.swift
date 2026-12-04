@@ -153,6 +153,9 @@ public actor MeetingStore {
     private(set) var recording: Set<String> = []
     /// What Sync Meetings knows of iCloud's copy, read from the meetings folder when first needed. See `MeetingsSync`.
     var syncLedger: MeetingSyncLedger?
+    /// People's records came from iCloud while Remember voices was off, and were left out, since the last fetch of
+    /// everything ended.
+    var peopleSkipped = false
     private(set) var processing: Set<String> = []
     /// Whether each transcript.json decodes, keyed by path and remembered until the file changes.
     private var transcriptChecks: [String: (stamp: TranscriptStamp, readable: Bool)] = [:]
@@ -508,9 +511,8 @@ public actor MeetingStore {
         try ensureIdle(id, directory)
         // What the meeting taught about voices goes first: once the folder is gone nothing points back to it.
         try options.voices?.people.forget(meetingID: id)
-        let syncID = MeetingMetadata.read(directory).syncID
         try FileManager.default.removeItem(at: directory)
-        noteDeleted(syncID)
+        noteDeleted(folder: id)
     }
 
     /// Deletes one shared screen: its image and its entry in screens.json. Returns both, for `restoreScreen` to undo it.

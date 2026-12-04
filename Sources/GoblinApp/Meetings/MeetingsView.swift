@@ -20,6 +20,8 @@ struct MeetingsView: View {
     @State private var revision = 0
     @State private var copied = false
     @State private var deleting: Deletion?
+    /// iCloud has a copy of the meeting being deleted, read as its confirmation opens.
+    @State private var deletingInICloud = false
     /// Why the last delete didn't go through, until it's dismissed.
     @State private var editFailure: String?
     /// The transcript beside the selected meeting, remembered like an inspector.
@@ -86,7 +88,7 @@ struct MeetingsView: View {
                             // A rewrite still running would write the notes again once it lands.
                             Button("Delete Notes…") { deleting = .notes(meeting) }.disabled(meetings.notes.writing.contains(meeting.id))
                             Button("Delete Audio Only…") { deleting = .audio(meeting) }.disabled(!meeting.hasAudio)
-                            Button("Delete Meeting…", role: .destructive) { deleting = .meeting(meeting) }
+                            Button("Delete Meeting…", role: .destructive) { confirmDelete(meeting) }
                         }
                         // A menu with its chevron gets a glass of its own; without it, it shares the copy button's, as History's buttons do.
                         .menuIndicator(.hidden)
@@ -132,10 +134,21 @@ struct MeetingsView: View {
                 case .audio: Text("I'll keep the transcript, names and marks, but you won't be able to play it.")
                 case .meeting:
                     Text(model.meetingsSync.isOn ? "This removes its transcript, names, marks and audio from this Mac, and the meeting from your other devices."
-                                                 : "This removes its transcript, names, marks and audio from this Mac.")
-                case .notes: Text("I'll keep the transcript, names and marks. You can write new notes any time.")
+                         : deletingInICloud ? "This removes its transcript, names, marks and audio from this Mac, and the meeting from your other devices once Sync Meetings is back on."
+                         : "This removes its transcript, names, marks and audio from this Mac.")
+                case .notes:
+                    Text(model.meetingsSync.isOn ? "I'll keep the transcript, names and marks. The notes and their earlier versions go from your other devices too."
+                                                 : "I'll keep the transcript, names and marks. You can write new notes any time.")
                 }
             }
+    }
+
+    /// Asks before deleting, once it's known whether the deletion reaches other devices later.
+    private func confirmDelete(_ meeting: StoredMeeting) {
+        Task {
+            deletingInICloud = await model.meetingsSync.hasICloudCopy(of: meeting.id)
+            deleting = .meeting(meeting)
+        }
     }
 
     private struct ListKey: Equatable {
@@ -281,7 +294,7 @@ struct MeetingsView: View {
                                     // As the toolbar's Delete: the store refuses either while the meeting is busy.
                                     let busy = meeting.state == .recording || meeting.state == .processing
                                     Button("Delete Audio Only…") { deleting = .audio(meeting) }.disabled(busy || !meeting.hasAudio)
-                                    Button("Delete Meeting…", role: .destructive) { deleting = .meeting(meeting) }.disabled(busy)
+                                    Button("Delete Meeting…", role: .destructive) { confirmDelete(meeting) }.disabled(busy)
                                 }
                         }
                     }
