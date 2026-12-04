@@ -31,6 +31,7 @@ public struct HoardStats: Sendable, Equatable {
         case .streak: dictations.longestStreak(calendar: calendar)
         case .bigDay: dictations.biggestDay
         case .apps: dictations.applications.count
+        case .phone: dictations.phoneWords
         case .dictionary: dictionaryWords
         case .people: people
         case .marks: meetings.marks
@@ -64,13 +65,20 @@ public struct HoardTally: Codable, Sendable, Equatable {
     public var days: [Int: Int] = [:]
     public var firstDate: Date?
     public var found: Set<HoardSecret> = []
-    // Apps and tones for the days most recently added to, and the most recently added start times, for secrets that
-    // look at one day or ten minutes. Kept by when they were added, not when they happened, so a batch of older
-    // dictations synced in late still finds its neighbours.
+    // Apps, tones and device kinds for the days most recently added to, and the most recently added start times, for
+    // secrets that look at one day or ten minutes. Kept by when they were added, not when they happened, so a batch of
+    // older dictations synced in late still finds its neighbours.
     var recentApps: [Int: Set<String>] = [:]
     var recentTones: [Int: Set<String>] = [:]
+    var recentKinds: [Int: Set<String>] = [:]
     var recentDays: [Int] = []
     var recentStarts: [Double] = []
+    /// Words dictated on an iPhone, and every device that has dictated any.
+    public var phoneWords = 0
+    public var devices: Set<String> = []
+    /// False only in a tally a build from before devices were counted saved. History then counts the devices of the
+    /// dictations it still holds, once (`addDevice`, `finishCountingDevices`).
+    public private(set) var countsDevices = true
 
     public init() {}
 
@@ -89,6 +97,10 @@ public struct HoardTally: Codable, Sendable, Equatable {
         recentTones = try values.decodeIfPresent([Int: Set<String>].self, forKey: .recentTones) ?? [:]
         recentDays = try values.decodeIfPresent([Int].self, forKey: .recentDays) ?? []
         recentStarts = try values.decodeIfPresent([Double].self, forKey: .recentStarts) ?? []
+        recentKinds = try values.decodeIfPresent([Int: Set<String>].self, forKey: .recentKinds) ?? [:]
+        phoneWords = try values.decodeIfPresent(Int.self, forKey: .phoneWords) ?? 0
+        devices = try values.decodeIfPresent(Set<String>.self, forKey: .devices) ?? []
+        countsDevices = try values.decodeIfPresent(Bool.self, forKey: .countsDevices) ?? false
     }
 
     public var typingSecondsSaved: Double {
@@ -97,10 +109,12 @@ public struct HoardTally: Codable, Sendable, Equatable {
 
     public var biggestDay: Int { days.values.max() ?? 0 }
 
-    /// A dictation with no words counts for nothing.
-    public mutating func add(date: Date, words: Int, duration: Double?, application: String?, deviceKind: String?,
-                             tone: String?, text: String?, calendar: Calendar = .current) {
+    /// A dictation with no words counts for nothing. `device` is the ID of the device that made it, and `offline`
+    /// whether that device had no connection.
+    public mutating func add(date: Date, words: Int, duration: Double?, application: String?, device: String? = nil,
+                             deviceKind: String?, offline: Bool = false, tone: String?, text: String?, calendar: Calendar = .current) {
         guard words > 0 else { return }
+        addDevice(date: date, words: words, device: device, deviceKind: deviceKind, offline: offline, calendar: calendar)
         self.words += words
         dictations += 1
         if let duration, duration.isFinite, duration > 0 {
@@ -139,6 +153,7 @@ public struct HoardTally: Codable, Sendable, Equatable {
             let kept = Set(recentDays)
             recentApps = recentApps.filter { kept.contains($0.key) }
             recentTones = recentTones.filter { kept.contains($0.key) }
+            recentKinds = recentKinds.filter { kept.contains($0.key) }
         }
         recentStarts.append(date.timeIntervalSince1970)
         if recentStarts.count > 40 { recentStarts.removeFirst(recentStarts.count - 40) }
@@ -146,6 +161,35 @@ public struct HoardTally: Codable, Sendable, Equatable {
         if starts.count >= 10, (0...(starts.count - 10)).contains(where: { starts[$0 + 9] - starts[$0] <= 600 }) {
             found.insert(.swarm)
         }
+    }
+
+    /// What a dictation's device counts for: iPhone words, the device itself, its kind on that day, and the secrets
+    /// those find. `add` calls it; History calls it alone for dictations a build from before devices had counted.
+    mutating func addDevice(date: Date, words: Int, device: String?, deviceKind: String?, offline: Bool, calendar: Calendar = .current) {
+        guard words > 0 else { return }
+        let calendar = Self.civil(calendar)
+        // A synced dictation that names no device isn't a third goblin.
+        if let device, !device.isEmpty, device != HistorySync.unknownDevice {
+            devices.insert(device)
+            if devices.count >= 3 { found.insert(.horde) }
+        }
+        guard let deviceKind else { return }
+        let day = Self.key(date, calendar: calendar)
+        recentKinds[day, default: []].insert(deviceKind)
+        if recentKinds[day]!.isSuperset(of: [HistoryDevice.mac, HistoryDevice.iPhone]) { found.insert(.tagTeam) }
+        guard deviceKind == HistoryDevice.iPhone else { return }
+        phoneWords += words
+        if words >= 200 { found.insert(.thumbsFree) }
+        if [23, 0].contains(calendar.component(.hour, from: date)) { found.insert(.pillowTalk) }
+        if offline { found.insert(.offGrid) }
+    }
+
+    /// Ends History's one count of the devices behind dictations an older build counted, keeping kinds for the same
+    /// days as apps and tones.
+    mutating func finishCountingDevices() {
+        let kept = Set(recentDays)
+        recentKinds = recentKinds.filter { kept.contains($0.key) }
+        countsDevices = true
     }
 
     /// The most days in a row with words.

@@ -189,7 +189,7 @@ struct SettingsCapture {
                     model.settingsSelection = .hoard
                     for dark in [false, true] {
                         try await shoot("hoard-full\(dark ? "-dark" : "")", SettingsView(model: model, speechModels: model.speechModels),
-                                        size: NSSize(width: 1100, height: 3200), dark: dark, settle: .seconds(1))
+                                        size: NSSize(width: 1100, height: 3600), dark: dark, settle: .seconds(1))
                         // A wide window, where the shelves should use the room.
                         try await shoot("hoard-wide\(dark ? "-dark" : "")", SettingsView(model: model, speechModels: model.speechModels),
                                         size: NSSize(width: 1600, height: 1400), dark: dark, settle: .seconds(1))
@@ -650,7 +650,7 @@ struct SettingsCapture {
         var ledger = HoardLedger()
         let before = ["words-100", "words-1000", "words-5000", "words-10000", "dictations-1", "dictations-10", "dictations-50",
                       "dictations-100", "dictations-250", "talk-10", "talk-30", "talk-60", "saved-1", "streak-3", "streak-7",
-                      "bigDay-1000", "apps-3", "apps-5", "dictionary-1", "dictionary-10", "people-1", "people-5", "marks-1",
+                      "bigDay-1000", "apps-3", "apps-5", "phone-100", "dictionary-1", "dictionary-10", "people-1", "people-5", "marks-1",
                       "meetings-1", "meetings-5", "meetingTime-1", "meetingTime-5", "secret-night", "secret-pocket"]
         ledger.record(Set(before), now: Date().addingTimeInterval(-40 * 86_400))
         var found = Set(before)
