@@ -7,8 +7,15 @@ import os
 final class HistorySyncModel: ObservableObject {
     /// Whether this build may sync History. Without it the switch doesn't show, and Diagnostics says why.
     private(set) var isAvailable: Bool
-    @Published private(set) var isOn = false
+    @Published private(set) var isOn = false { didSet { updateSyncing() } }
     @Published private(set) var status: HistorySyncStatus = .off
+    /// The switch is on and the running connection says it's syncing, which it says only once iCloud has named the
+    /// same account as before. Neither the switch nor the status alone will do: the status shown at launch is what
+    /// was saved, read before iCloud has said who is signed in, and the switch goes off before the connection has
+    /// closed. What rides on History sync, the Hoard's copy, waits for this.
+    @Published private(set) var isSyncing = false
+    /// `status` came from the running connection, not from what was saved.
+    private var statusIsLive = false
     var onStatus: ((DiagnosticHistorySync) -> Void)?
     private let history: HistoryModel
     private var engine: HistorySyncEngine?
@@ -71,6 +78,8 @@ final class HistorySyncModel: ObservableObject {
     func stop() async {
         let engine = engine
         self.engine = nil
+        statusIsLive = false
+        updateSyncing()
         await engine?.stop()
     }
 
@@ -90,7 +99,7 @@ final class HistorySyncModel: ObservableObject {
         Task { [weak self] in
             for await update in started.updates {
                 switch update {
-                case .status(let status): self?.show(status)
+                case .status(let status): self?.show(status, live: true)
                 case .historyChanged: await self?.history.remoteChanged()
                 }
             }
@@ -106,10 +115,17 @@ final class HistorySyncModel: ObservableObject {
         self.status = status
     }
 
-    private func show(_ status: HistorySyncStatus) {
+    private func show(_ status: HistorySyncStatus, live: Bool = false) {
         self.status = status
+        statusIsLive = live
         // Sync turned itself off; the status row says why.
         if status == .purged || status == .differentAccount { isOn = false }
+        updateSyncing()
         onStatus?(.status(status))
+    }
+
+    private func updateSyncing() {
+        let syncing = isOn && statusIsLive && [.syncing, .iCloudFull, .needsUpdate].contains(status)
+        if syncing != isSyncing { isSyncing = syncing }
     }
 }

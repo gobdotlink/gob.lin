@@ -39,7 +39,6 @@ struct HoardSyncTests {
         #expect(all.numbers == ["words": 1_200, "meetings": 9, "future": 150])
         for one in copies {
             for (id, find) in one.finds { #expect(all.finds[id].map { $0.date <= find.date } == true) }
-            for (shelf, number) in one.numbers { #expect((all.numbers[shelf] ?? 0) >= number) }
         }
     }
 

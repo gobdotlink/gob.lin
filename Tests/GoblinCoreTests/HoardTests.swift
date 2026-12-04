@@ -128,6 +128,13 @@ struct HoardTests {
         add(&tally, "2026-11-29T09:00:00Z", device: HistoryDevice.mac, id: "mac")
         add(&tally, "2026-11-28T20:00:00Z", device: HistoryDevice.mac, id: "studio")
         #expect(tally.found.isSuperset(of: [.tagTeam, .horde]))
+        // An iPhone's take that syncs in after more than a week of other days still finds the Mac's from its day,
+        // and the days aren't kept once it has.
+        var late = HoardTally()
+        for day in 1...10 { add(&late, "2026-11-\(day < 10 ? "0" : "")\(day)T09:00:00Z", device: HistoryDevice.mac, id: "mac") }
+        #expect(late.dayKinds.count == 10)
+        add(&late, "2026-11-01T20:00:00Z", device: HistoryDevice.iPhone, id: "phone")
+        #expect(late.found.contains(.tagTeam) && late.dayKinds.isEmpty)
     }
 
     @Test func laughterNeedsThreeHas() {

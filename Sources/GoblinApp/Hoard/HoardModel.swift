@@ -66,14 +66,18 @@ final class HoardModel: ObservableObject {
         }.store(in: &subscriptions)
         meetings.$meetings.map { Set($0.filter { $0.state == .ready }.map(\.id)) }.removeDuplicates().dropFirst()
             .sink { [weak self] _ in self?.recount(meetings: true) }.store(in: &subscriptions)
-        // Another device wrote the Hoard's copy, or History sync started. Both hop to the main queue first: iCloud
-        // posts from its own thread, and a status is published before it's set. A change of iCloud account is left to
-        // History sync, which turns itself off when the account isn't the same person's.
+        // Another device wrote the Hoard's copy, or History sync began syncing. Both hop to the main queue first:
+        // iCloud posts from its own thread, and a change is published before it's set. Word that iCloud's storage is
+        // full, or that its account changed, brings nothing from another device. The account is History sync's to
+        // judge: it turns itself off when the account isn't the same person's.
         if let cloud, let sync = history.sync {
             NotificationCenter.default.publisher(for: NSUbiquitousKeyValueStore.didChangeExternallyNotification, object: cloud)
                 .receive(on: DispatchQueue.main)
-                .filter { $0.userInfo?[NSUbiquitousKeyValueStoreChangeReasonKey] as? Int != NSUbiquitousKeyValueStoreAccountChange }
-                .map { _ in }.merge(with: sync.$status.removeDuplicates().receive(on: DispatchQueue.main).map { _ in })
+                .filter {
+                    let reason = $0.userInfo?[NSUbiquitousKeyValueStoreChangeReasonKey] as? Int
+                    return reason != NSUbiquitousKeyValueStoreQuotaViolationChange && reason != NSUbiquitousKeyValueStoreAccountChange
+                }
+                .map { _ in }.merge(with: sync.$isSyncing.removeDuplicates().filter { $0 }.receive(on: DispatchQueue.main).map { _ in })
                 .sink { [weak self] in self?.syncWithICloud() }.store(in: &subscriptions)
         }
     }
@@ -172,7 +176,7 @@ final class HoardModel: ObservableObject {
     // frequent writes itself. A count in the moment before History sync notices a new iCloud account can still write
     // this Mac's finds there.
     private func syncWithICloud() {
-        guard let cloud, [.syncing, .iCloudFull, .needsUpdate].contains(history.sync?.status ?? .off) else { return }
+        guard let cloud, history.sync?.isSyncing == true else { return }
         var synced = ledger
         let push = synced.syncRound(remote: cloud.data(forKey: SyncedHoard.cloudKey), stats: stats)
         if synced != ledger { ledger = synced; save() }
