@@ -14,6 +14,7 @@ struct PeopleSettingsView: View {
     @State private var renaming: Person?
     @State private var newName = ""
     @State private var forgetting: Person?
+    @State private var confirmingForget = false
 
     private var me: Person? { meetings.people.first(where: \.isMe) }
     private var others: [Person] { meetings.people.filter { !$0.isMe } }
@@ -86,18 +87,25 @@ struct PeopleSettingsView: View {
             StatusRow(.off, Text("Remember voices is off, so I don't keep anyone's voice.")) {
                 Button("Turn On") { meetings.setRememberVoices(true) }
             }
-        } else if meetings.learningVoices {
-            StatusRow(.waiting, Text("Learning voices from the meetings you've already named…"))
-        } else if meetings.people.isEmpty {
-            StatusRow(.ready, Text("I don't know anyone's voice yet. Name a voice in a meeting and I'll remember it."))
         } else {
-            StatusRow(.ready, Text(summary))
+            // The same switch as Meeting Recording's, which is hidden while only Sync Meetings shows this page.
+            StatusRow(meetings.learningVoices ? .waiting : .ready, Text(summary)) {
+                Button("Turn Off…") { confirmingForget = true }
+                    .confirmationDialog("Forget every voice?", isPresented: $confirmingForget) {
+                        Button("Turn Off and Forget", role: .destructive) { meetings.setRememberVoices(false) }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("I'll delete the voiceprints of everyone in People. Names already given in meetings stay.")
+                    }
+            }
         }
     }
 
     private var root: URL { meetings.library.store.root }
 
     private var summary: String {
+        if meetings.learningVoices { return "Learning voices from the meetings you've already named…" }
+        if meetings.people.isEmpty { return "I don't know anyone's voice yet. Name a voice in a meeting and I'll remember it." }
         let count = others.count
         return count == 0 ? "I only know your voice so far." : "I know \(count) \(count == 1 ? "person" : "people") by voice."
     }

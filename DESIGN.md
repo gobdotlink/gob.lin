@@ -269,7 +269,7 @@ Right-clicking or Control-clicking the menu-bar icon opens a native menu instead
   - The Export folder is present but disabled with "Coming later", so the page keeps its shape when it lands.
   - Storage: Keep audio, 1 week (starred meetings keep theirs), and a status row with the meetings' audio size, and the screens' beside it once there are any, and Show in Finder.
 - **People:** only while Meetings or Sync Meetings is on. Plates on the case like a settings page.
-  - Voices: one status row. Hollow with Turn On while Remember voices is off ("Remember voices is off, so I don't keep anyone's voice."), amber while learning, green with who I know. What a voiceprint is waits behind the ⓘ.
+  - Voices: one status row. Hollow with Turn On while Remember voices is off ("Remember voices is off, so I don't keep anyone's voice."), amber while learning, green with who I know. While it's on, Turn Off… asks first, as Meeting Recording's switch does. What a voiceprint is waits behind the ⓘ.
   - You, then People: one row per person with their initials, name and "3 meetings · 4 min heard · last heard 17 Nov", opening (`RowDisclosureStyle`) to one row per meeting their voice came from: a moss play circle (grey once that meeting's audio is gone), the meeting's title and when, which opens the meeting, and a trash button on hover. A ⋯ menu holds Rename…, Merge Into and Forget…, which asks first.
 - **About:** centred.
   - The goblin at 128 pt, whose eyes follow the pointer anywhere over the page, the 48 pt wordmark, the version, and the tagline with a blinking block cursor.

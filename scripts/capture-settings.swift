@@ -402,6 +402,12 @@ struct SettingsCapture {
                                             size: NSSize(width: 1180, height: 860), dark: dark, settle: .milliseconds(1_200))
                         }
                     }
+                    // People, where Remember voices turns off while Meeting Recording is hidden.
+                    model.settingsSelection = .people
+                    for dark in [false, true] {
+                        try await shoot("people-synced" + (dark ? "-dark" : ""), SettingsView(model: model, speechModels: model.speechModels),
+                                        size: NSSize(width: 1040, height: 1080), dark: dark)
+                    }
                 }
             } catch { captureFailed = true; print("Capture failed: \(error)") }
             await model.shutdown()
