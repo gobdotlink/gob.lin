@@ -629,11 +629,13 @@ public enum MeetingPostProcessor {
             guard FileManager.default.fileExists(atPath: url.path) else { continue }
             let chunks = SpeechChunker.chunks(of: try WAVFile.readSamples(url), track: track).map(DeferredChunk.init)
             let transcribed = chunks.lastIndex { chunk in segments.contains { chunk.covers($0) } } ?? -1
-            // The file's samples are rounded, so a chunk can be cut a frame away from where it was live: one whose
-            // middle is inside a chunk already left is that chunk.
+            // The file's samples are rounded, so a chunk can be cut a frame away from where it was live: one inside a
+            // chunk already left, give or take that, is that chunk. Any other is added, as a word heard twice beats one lost.
+            // ponytail: half a second each side; a live cut that moved further repeats its overlap in the transcript.
+            let slack = Int(MeetingAudio.sampleRate / 2)
             left += chunks[(transcribed + 1)...].filter { chunk in
-                let middle = chunk.startSample + chunk.sampleCount / 2
-                return !known.contains { $0.track == track && ($0.startSample..<$0.startSample + $0.sampleCount).contains(middle) }
+                !known.contains { $0.track == track && $0.startSample - slack <= chunk.startSample
+                    && chunk.startSample + chunk.sampleCount <= $0.startSample + $0.sampleCount + slack }
             }
         }
         if !left.isEmpty {
