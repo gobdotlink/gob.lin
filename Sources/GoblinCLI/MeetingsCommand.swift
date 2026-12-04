@@ -41,6 +41,9 @@ enum MeetingsCommand {
                 let folder = URL(fileURLWithPath: argument, isDirectory: true)
                 return FileManager.default.fileExists(atPath: folder.appendingPathComponent(MeetingStorage.deferredFile).path)
                     || (cancelsEcho && MeetingPostProcessor.cancelsEcho(in: folder))
+                    // A recording cut short with speech still unwritten: processing cuts that speech from the audio.
+                    || (try? JSONDecoder.meetingDates.decode(MeetingSessionInfo.self, from: Data(contentsOf:
+                        folder.appendingPathComponent(MeetingStorage.sessionFile))))?.transcriptOpen == true
             }
         default: return false
         }
