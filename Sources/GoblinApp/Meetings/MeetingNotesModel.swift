@@ -39,6 +39,8 @@ final class MeetingNotesModel: ObservableObject {
     @Published private(set) var active: [String: NotesSettings] = [:]
     /// Whether Meetings is on; set by the meetings controller.
     var meetingsEnabled: @MainActor () -> Bool = { true }
+    /// Whether recording is on, which shows Settings › Meeting Recording, where the notes model is chosen.
+    var recordingEnabled: @MainActor () -> Bool = { true }
     /// Why the last run for a meeting failed, until the next one starts.
     @Published private(set) var failures: [String: String] = [:]
     /// What a failed write was asked for (its template and ask), so Try Again asks for the same, from any page.
@@ -265,7 +267,8 @@ final class MeetingNotesModel: ObservableObject {
         // Another request for this meeting may have started while the tools were being found.
         guard !writing.contains(meetingID) else { return false }
         guard let settings = override ?? settings else {
-            failures[meetingID] = "There's no notes model to write with. Choose one in Settings › Meeting Recording."
+            failures[meetingID] = recordingEnabled() ? "There's no notes model to write with. Choose one in Settings › Meeting Recording."
+                : "There's no notes model to write with. Turn on Meetings in General to choose one."
             failedRequests[meetingID] = nil
             return false
         }

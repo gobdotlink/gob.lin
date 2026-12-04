@@ -375,6 +375,7 @@ final class MeetingsController: ObservableObject {
         neverAsk = policies.filter { $0.value == .never }.map(\.key).sorted()
         notes = MeetingNotesModel(defaults: defaults, store: library.store, discovers: servicesEnabled, vocabulary: { [weak self] in self?.vocabulary() ?? [] })
         notes.meetingsEnabled = { [weak self] in self?.enabled ?? false }
+        notes.recordingEnabled = { [weak self] in self?.enabled ?? false }
         unopenedMeetingID = defaults.string(forKey: Self.unopenedKey)
         // Remember voices was turned off but deleting didn't finish (a quit, a failure): finish it now, whether or not
         // Meetings is on, and say so if it still can't.

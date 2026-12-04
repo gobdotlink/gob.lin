@@ -113,9 +113,11 @@ struct MeetingNotesSection: View {
         } else if model.scanning || model.tools.isEmpty {
             placeholder("Looking for Codex and Claude Code on this Mac…")
         } else if model.choice == .none {
-            placeholder("Notes are off. Choose a notes model in Settings › Meeting Recording to get them.")
+            placeholder(model.recordingEnabled() ? "Notes are off. Choose a notes model in Settings › Meeting Recording to get them."
+                        : "Notes are off. Turn on Meetings in General to choose a notes model.")
         } else if let tool = model.unlistedTool {
-            placeholder("\(tool.title) is signed in, but I couldn't get its models. Check Again in Settings › Meeting Recording.")
+            placeholder("\(tool.title) is signed in, but I couldn't get its models. "
+                        + (model.recordingEnabled() ? "Check Again in Settings › Meeting Recording." : "Turn on Meetings in General to check again."))
         } else {
             placeholder("Install Codex or Claude Code and sign in, and I'll write notes here: a summary, decisions and action items.")
         }
