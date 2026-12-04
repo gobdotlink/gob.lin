@@ -87,6 +87,10 @@ struct PeopleSettingsView: View {
             StatusRow(.problem, Text("That change didn't save. \(failure)")) {
                 Button("OK") { meetings.peopleEditFailure = nil }
             }
+        } else if !meetings.rememberVoices, let failure = meetings.voiceCleanupFailure {
+            StatusRow(.problem, Text("I couldn't delete every voiceprint. \(failure)")) {
+                Button("Try Again") { Task { await meetings.forgetVoices() } }
+            }
         } else if !meetings.rememberVoices {
             StatusRow(.off, Text("Remember voices is off, so I don't keep anyone's voice.")) {
                 Button("Turn On") { meetings.setRememberVoices(true) }
