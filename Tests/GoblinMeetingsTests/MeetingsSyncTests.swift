@@ -331,6 +331,33 @@ private actor Cloud {
     #expect(await mac.folders == [first])
 }
 
+@Test func aCopiedFolderGetsItsOwnRecordAndDeletingFindsTheRecordByFolder() async throws {
+    let base = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: base) }
+    let mac = Device(base, "mac"), cloud = Cloud()
+    let (id, directory) = try await mac.record()
+    try await cloud.push(mac)
+    let original = try #require(MeetingMetadata.read(directory).syncID)
+
+    // A copy made in Finder carries the original's name in iCloud, and is looked at first.
+    let copy = mac.root.appendingPathComponent(id + " copy")
+    try FileManager.default.copyItem(at: directory, to: copy)
+    #expect(await mac.folders == [copy.lastPathComponent, id])
+    try await cloud.push(mac)
+    #expect(MeetingMetadata.read(directory).syncID == original)
+    let copied = try #require(MeetingMetadata.read(copy).syncID)
+    #expect(copied != original)
+    #expect(await cloud.records.count == 2)
+
+    // An older gob.lin dropped the name from meeting.json, and the meeting is deleted: iCloud hears all the same.
+    var metadata = MeetingMetadata.read(directory)
+    metadata.syncID = nil
+    try metadata.write(directory)
+    try await mac.store.delete(id)
+    try await cloud.push(mac)
+    #expect(await Set(cloud.records.keys) == [copied.uuidString])
+}
+
 @Test func losingICloudNeverTakesARecordingAndOnlySigningOutTakesWhatCameFromOtherDevices() async throws {
     let base = try Fixtures.temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: base) }

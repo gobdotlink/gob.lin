@@ -235,18 +235,21 @@ extension MeetingStore {
         }
     }
 
-    /// The meeting's name in iCloud, made the first time it's asked for. An older gob.lin that rewrites meeting.json
-    /// drops it, so the ledger gives a folder it knows the same one back. A copied folder gets its own.
+    /// The meeting's name in iCloud, made the first time it's asked for. The ledger's name for the folder comes first,
+    /// so one that an older gob.lin dropped from meeting.json comes back. meeting.json's is taken only while the ledger
+    /// gives it to no other folder: a copied folder gets its own, and never claims its original's record.
     private func syncID(of directory: URL, seen: inout Set<String>, _ ledger: MeetingSyncLedger) -> String? {
         var metadata = MeetingMetadata.read(directory)
-        if let id = metadata.syncID?.uuidString, seen.insert(id).inserted { return id }
         let folder = directory.lastPathComponent
-        let known = ledger.meetings.first { $0.value.folder == folder && !$0.value.deleted }.flatMap { UUID(uuidString: $0.key) }
-        let id = known.flatMap { seen.contains($0.uuidString) ? nil : $0 } ?? UUID()
-        metadata.syncID = id
-        guard (try? metadata.write(directory)) != nil else { return nil }
-        seen.insert(id.uuidString)
-        return id.uuidString
+        let known = ledger.meetings.first { $0.value.folder == folder && !$0.value.deleted }?.key
+        let own = metadata.syncID.map(\.uuidString).flatMap { id in (ledger.meetings[id]?.folder ?? folder) == folder ? id : nil }
+        let id = [known, own].compactMap { $0 }.first { !seen.contains($0) } ?? UUID().uuidString
+        if metadata.syncID?.uuidString != id {
+            metadata.syncID = UUID(uuidString: id)
+            guard (try? metadata.write(directory)) != nil else { return nil }
+        }
+        seen.insert(id)
+        return id
     }
 
     /// Reads the folder's parts when its files changed, and notes each part that differs with the time it was edited.
@@ -361,10 +364,12 @@ extension MeetingStore {
         return true
     }
 
-    /// The person deleted the meeting with this name in iCloud. If Sync Meetings knows it, the deletion is kept until
-    /// iCloud has heard; a folder that goes missing any other way is never taken for one.
-    func noteDeleted(_ id: UUID?) {
-        guard let id = id?.uuidString else { return }
-        try? updateLedger { ledger in ledger.meetings[id]?.deleted = true }
+    /// The person deleted the meeting in this folder. If Sync Meetings knows it, the deletion is kept until iCloud has
+    /// heard; a folder that goes missing any other way is never taken for one. Found by folder, so a meeting.json that
+    /// lost its name in iCloud still sends the deletion.
+    func noteDeleted(folder: String) {
+        try? updateLedger { ledger in
+            for (id, row) in ledger.meetings where row.folder == folder { ledger.meetings[id]!.deleted = true }
+        }
     }
 }
