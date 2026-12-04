@@ -668,6 +668,7 @@ public actor HistorySyncEngine {
             return nil
         }
         var batch = HistorySyncBatch(), bytes = 0
+        var libraryDeletions: Set<String>?
         scan: for change in pending where !attempted.contains(change) {
             if batch.count == Self.maximumItems { break }
             // One family to a request, so its answer is one family's too. The other's go in the next.
@@ -687,6 +688,10 @@ public actor HistorySyncEngine {
                 batch.librarySaves.append((name, record))
                 libraryRevisions[name] = record.revision
             case .libraryDelete(let name):
+                // Only while the library still means it: one it let go of since, such as People's after Remember
+                // voices went off, would delete a record whose other half isn't on its way.
+                if libraryDeletions == nil { libraryDeletions = Set((try? await library?.pendingChanges().deletions) ?? []) }
+                guard libraryDeletions?.contains(name) == true else { await transport.unqueue([change]); continue }
                 batch.libraryDeletions.append(name)
             case .save(let name):
                 guard let record = try? await outgoing(name) else { await transport.unqueue([change]); continue }

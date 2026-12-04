@@ -163,6 +163,17 @@ final class SyncedLibraryTests {
         #expect(await cloud.dictations == [mine, theirs])
     }
 
+    @Test func aQueuedDeletionTheLibraryLetGoOfIsNeverSent() async throws {
+        let (_, shelf, cloud, engine, _, _) = try await synced()
+        await shelf.remove("there")
+        await engine.libraryChanged()
+        // Before it goes, the library lets go of it, as People's does when Remember voices is turned off.
+        await shelf.markDeleted(named: ["there"])
+        #expect(await cloud.run(engine))
+        #expect(await cloud.shelved["there"] == "theirs")
+        #expect(await cloud.pending.isEmpty)
+    }
+
     @Test func eachSwitchWorksWithoutTheOtherAndTurningOneOffLeavesTheOtherAlone() async throws {
         // History's switch alone: the library's zone isn't made, and none of its records move.
         let store = try await makeStore(), shelf = Shelf(), cloud = FakeCloud()
