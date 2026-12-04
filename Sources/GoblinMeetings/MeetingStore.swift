@@ -42,6 +42,9 @@ public struct MeetingSummary: Codable, Sendable, Identifiable, Hashable {
     public var kind: MeetingKind = .call
     /// How many shared screens were kept (`MeetingScreens`); nil or 0 when nobody shared.
     public var screens: Int? = nil
+    /// The meeting came from another device and was never recorded on this one. Its recording stayed there, so there
+    /// is nothing here to play or to process again; `hasAudio` is false for another reason than deleted audio.
+    public var recordedElsewhere = false
 }
 
 public struct MeetingDetail: Codable, Sendable {
@@ -571,10 +574,7 @@ public actor MeetingStore {
         if Self.session(directory)?.endedAt == nil, Self.recentlyWritten(directory) { throw MeetingStoreError.busy(id) }
         // A meeting that arrived from another device has no lines or audio of its own: a run would write an empty
         // transcript over the one it came with, and that would then sync back to every device.
-        let recorded = [MeetingStorage.segmentsFile] + MeetingTrack.allCases.map(MeetingStorage.audioFile)
-        guard recorded.contains(where: { FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path) }) else {
-            throw MeetingStoreError.notRecordedHere(id)
-        }
+        guard Self.wasRecordedHere(directory) else { throw MeetingStoreError.notRecordedHere(id) }
         guard processing.insert(id).inserted else { throw MeetingStoreError.busy(id) }
         defer { processing.remove(id) }
         var started = MeetingMetadata.read(directory)
@@ -801,7 +801,14 @@ public actor MeetingStore {
                               },
                               starred: metadata.starred, failure: failure, directory: directory,
                               stopReason: session?.stopReason, kind: session?.kind ?? .call,
-                              screens: screenCount > 0 ? screenCount : nil)
+                              screens: screenCount > 0 ? screenCount : nil, recordedElsewhere: !Self.wasRecordedHere(directory))
+    }
+
+    /// Whether the folder holds anything a recording wrote: its live lines, or a track's audio. A meeting that arrived
+    /// from another device has neither, and one whose audio was deleted here keeps its lines.
+    public static func wasRecordedHere(_ directory: URL) -> Bool {
+        ([MeetingStorage.segmentsFile] + MeetingTrack.allCases.map(MeetingStorage.audioFile))
+            .contains { FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path) }
     }
 
     /// Decodes transcript.json once per version of the file; a list refresh only checks its date and size.

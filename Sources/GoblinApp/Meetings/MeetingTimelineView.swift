@@ -15,6 +15,8 @@ struct MeetingPlayerStrip: View {
     let player: MeetingPlayer
     var screens: MeetingScreensContext? = nil
     let audioDeleted: Bool
+    /// The meeting came from another device, which kept the recording.
+    var recordedElsewhere = false
 
     /// The screen under the pointer in the screens lane, and when that showing of it began.
     @State private var hoveredScreen: (screen: MeetingScreen, at: Double)?
@@ -36,7 +38,8 @@ struct MeetingPlayerStrip: View {
     var body: some View {
         HStack(spacing: 10) {
             if audioDeleted || !player.hasAudio {
-                Label(audioDeleted ? "Audio deleted. The transcript, names and marks stay." : "No audio for this meeting.",
+                Label(recordedElsewhere ? "The recording stayed on the device that made it. The transcript, names and marks are here."
+                      : audioDeleted ? "Audio deleted. The transcript, names and marks stay." : "No audio for this meeting.",
                       systemImage: "speaker.slash")
                     .font(.status).foregroundStyle(.secondary)
                 Spacer(minLength: 0)
