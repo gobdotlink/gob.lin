@@ -358,6 +358,48 @@ private actor Cloud {
     #expect(await Set(cloud.records.keys) == [copied.uuidString])
 }
 
+@Test func aRenamedFolderKeepsItsRecordAndACopyOfItGetsItsOwn() async throws {
+    let base = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: base) }
+    let mac = Device(base, "mac"), cloud = Cloud()
+    let (_, directory) = try await mac.record()
+    try await cloud.push(mac)
+    let original = try #require(MeetingMetadata.read(directory).syncID)
+
+    // Renamed in Finder: still the same meeting in iCloud.
+    var name = "Planning renamed"
+    try FileManager.default.moveItem(at: directory, to: mac.root.appendingPathComponent(name))
+    try await cloud.push(mac)
+    #expect(MeetingMetadata.read(mac.root.appendingPathComponent(name)).syncID == original)
+    #expect(await Set(cloud.records.keys) == [original.uuidString])
+
+    // A rename that only changes case, on a volume that takes both spellings as one folder.
+    let insensitive = FileManager.default.fileExists(atPath: mac.root.appendingPathComponent(name.uppercased()).path)
+    if insensitive {
+        try FileManager.default.moveItem(at: mac.root.appendingPathComponent(name), to: mac.root.appendingPathComponent(name.uppercased()))
+        name = name.uppercased()
+        #expect(await mac.folders == [name])
+        try await cloud.push(mac)
+        #expect(MeetingMetadata.read(mac.root.appendingPathComponent(name)).syncID == original)
+        #expect(await Set(cloud.records.keys) == [original.uuidString])
+    }
+
+    // A copy of the renamed folder still gets its own; deleting it leaves the original's record alone.
+    let copy = name + " copy"
+    try FileManager.default.copyItem(at: mac.root.appendingPathComponent(name), to: mac.root.appendingPathComponent(copy))
+    try await cloud.push(mac)
+    #expect(MeetingMetadata.read(mac.root.appendingPathComponent(name)).syncID == original)
+    #expect(await cloud.records.count == 2)
+    try await mac.store.delete(copy)
+    try await cloud.push(mac)
+    #expect(await Set(cloud.records.keys) == [original.uuidString])
+
+    // Deleting the renamed meeting deletes its record.
+    try await mac.store.delete(name)
+    try await cloud.push(mac)
+    #expect(await cloud.records.isEmpty)
+}
+
 @Test func losingICloudNeverTakesARecordingAndOnlySigningOutTakesWhatCameFromOtherDevices() async throws {
     let base = try Fixtures.temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: base) }

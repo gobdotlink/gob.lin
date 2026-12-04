@@ -224,26 +224,32 @@ extension MeetingStore {
         for meeting in list() where meeting.state == .ready {
             guard let id = syncID(of: meeting.directory, seen: &seen, ledger), ledger.meetings[id]?.deleted != true else { continue }
             var row = ledger.meetings[id] ?? MeetingSyncLedger.Meeting(folder: meeting.id)
+            // Renamed in Finder: the ledger follows it.
+            row.folder = meeting.id
             if row.gone {
                 // Another device deleted it while it was busy here.
+                ledger.meetings[id] = row
                 _ = try? removeMeeting(id, &ledger)
                 continue
             }
-            row.folder = meeting.id
             look(at: meeting.directory, &row)
             ledger.meetings[id] = row
         }
     }
 
-    /// The meeting's name in iCloud, made the first time it's asked for. The ledger's name for the folder comes first,
-    /// so one that an older gob.lin dropped from meeting.json comes back. meeting.json's is taken only while the ledger
-    /// gives it to no other folder: a copied folder gets its own, and never claims its original's record.
+    /// The meeting's name in iCloud, made the first time it's asked for. meeting.json's is kept, so a folder renamed in
+    /// Finder stays the same meeting, unless the ledger's folder for it is another one that still holds it: then this
+    /// is a copy, and gets its own. A meeting.json an older gob.lin left without one takes the ledger's for the folder.
     private func syncID(of directory: URL, seen: inout Set<String>, _ ledger: MeetingSyncLedger) -> String? {
         var metadata = MeetingMetadata.read(directory)
         let folder = directory.lastPathComponent
-        let known = ledger.meetings.first { $0.value.folder == folder && !$0.value.deleted }?.key
-        let own = metadata.syncID.map(\.uuidString).flatMap { id in (ledger.meetings[id]?.folder ?? folder) == folder ? id : nil }
-        let id = [known, own].compactMap { $0 }.first { !seen.contains($0) } ?? UUID().uuidString
+        let candidate: String?
+        if let own = metadata.syncID?.uuidString {
+            candidate = holdsElsewhere(own, ledger, than: directory) ? nil : own
+        } else {
+            candidate = ledger.meetings.first { $0.value.folder == folder && !$0.value.deleted }?.key
+        }
+        let id = candidate.flatMap { seen.contains($0) ? nil : $0 } ?? UUID().uuidString
         if metadata.syncID?.uuidString != id {
             metadata.syncID = UUID(uuidString: id)
             guard (try? metadata.write(directory)) != nil else { return nil }
@@ -364,12 +370,28 @@ extension MeetingStore {
         return true
     }
 
-    /// The person deleted the meeting in this folder. If Sync Meetings knows it, the deletion is kept until iCloud has
-    /// heard; a folder that goes missing any other way is never taken for one. Found by folder, so a meeting.json that
-    /// lost its name in iCloud still sends the deletion.
-    func noteDeleted(folder: String) {
+    /// The person deleted the meeting in this folder, which meeting.json named `syncID`. If Sync Meetings knows it,
+    /// the deletion is kept until iCloud has heard; a folder that goes missing any other way is never taken for one.
+    /// A copy's deletion leaves its original's record alone. A meeting.json that lost its name is found by folder.
+    func noteDeleted(folder: String, syncID: UUID?) {
         try? updateLedger { ledger in
-            for (id, row) in ledger.meetings where row.folder == folder { ledger.meetings[id]!.deleted = true }
+            if let id = syncID?.uuidString {
+                guard ledger.meetings[id] != nil, !holdsElsewhere(id, ledger, than: root.appendingPathComponent(folder)) else { return }
+                ledger.meetings[id]!.deleted = true
+            } else {
+                for (id, row) in ledger.meetings where row.folder == folder { ledger.meetings[id]!.deleted = true }
+            }
         }
+    }
+
+    /// Whether the ledger's folder for `id` is another directory than `directory` that still holds it, the original
+    /// of a copy. Told apart by the file system, so a rename that only changes case is still the same folder.
+    private func holdsElsewhere(_ id: String, _ ledger: MeetingSyncLedger, than directory: URL) -> Bool {
+        guard let folder = ledger.meetings[id]?.folder, folder != directory.lastPathComponent else { return false }
+        let other = root.appendingPathComponent(folder, isDirectory: true)
+        guard MeetingMetadata.read(other).syncID?.uuidString == id else { return false }
+        func identity(_ url: URL) -> (any NSObjectProtocol)? { try? url.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier }
+        guard let a = identity(other), let b = identity(directory) else { return true }
+        return !a.isEqual(b)
     }
 }

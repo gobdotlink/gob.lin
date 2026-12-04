@@ -511,8 +511,9 @@ public actor MeetingStore {
         try ensureIdle(id, directory)
         // What the meeting taught about voices goes first: once the folder is gone nothing points back to it.
         try options.voices?.people.forget(meetingID: id)
+        let syncID = MeetingMetadata.read(directory).syncID
         try FileManager.default.removeItem(at: directory)
-        noteDeleted(folder: id)
+        noteDeleted(folder: id, syncID: syncID)
     }
 
     /// Deletes one shared screen: its image and its entry in screens.json. Returns both, for `restoreScreen` to undo it.
