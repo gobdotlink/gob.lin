@@ -116,7 +116,11 @@ private final class BehindEngine: PCMSpeechEngine, @unchecked Sendable {
     func transcribe(_ request: TranscriptionRequest) async throws -> TranscriptionResult { TranscriptionResult(text: "") }
 
     func transcribe(samples: [Float], options: RecognitionOptions) async throws -> TranscriptionResult {
-        if lock.withLock({ calls += 1; return calls }) == 1 { return TranscriptionResult(text: "heard live") }
+        // Timed to the chunk's end, as the meeting's speech model times every word.
+        if lock.withLock({ calls += 1; return calls }) == 1 {
+            return TranscriptionResult(text: "heard live", tokens: [TranscriptionToken(text: "▁heard live", startSeconds: 0, endSeconds:
+                Double(samples.count) / MeetingAudio.sampleRate, confidence: 1)])
+        }
         while !lock.withLock({ released }) { try await Task.sleep(for: .milliseconds(5)) }
         return TranscriptionResult(text: "")
     }
@@ -166,6 +170,47 @@ private final class BehindEngine: PCMSpeechEngine, @unchecked Sendable {
 
     engine.release()
     _ = await session.stop()
+}
+
+/// Cut again after the kill, the audio can fall into other chunks than it did live: a call's microphone is heard live
+/// with the echo taken out, and the file keeps it raw. A chunk that runs on past the last line heard live, or past a
+/// chunk already left for after the call, has that rest transcribed; the line heard live stays as it was.
+@Test func speechPastTheLastLineOrAChunkAlreadyLeftIsRecoveredWhereTheCutsMoved() async throws {
+    let root = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let directory = root.appendingPathComponent("call", isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    // Speech from 0.5 to 2.5 s and, after a pause too short to cut at, on to 4.5 s; then 6 to 8 s.
+    var samples: [Float] = []
+    for (level, seconds) in [(0, 0.5), (0.3, 2), (0, 0.3), (0.3, 1.7), (0, 1.5), (0.3, 2), (0, 2)] as [(Float, Double)] {
+        samples += [Float](repeating: level, count: Int(seconds * MeetingAudio.sampleRate))
+    }
+    try Fixtures.writeWAV(samples, to: directory.appendingPathComponent(MeetingStorage.audioFile(.microphone)))
+    let cuts = SpeechChunker.chunks(of: samples, track: .microphone)
+    try #require(cuts.count == 2)
+    // Live, the first stretch was cut at 2.5 s and heard; the second was left, cut 0.3 s shorter than it is now.
+    try Fixtures.writeSegments([TranscriptSegment(track: .microphone, start: 0.5, end: 2.5, text: "heard live", words: [],
+                                                  decodeMilliseconds: 0)], to: directory)
+    let left = DeferredChunk(track: .microphone, startSample: cuts[1].startSample, sampleCount: cuts[1].samples.count - 4_800)
+    try (JSONEncoder().encode(left) + Data([0x0A])).write(to: directory.appendingPathComponent(MeetingStorage.deferredFile))
+    var info = MeetingSessionInfo(title: "Call", source: "Call", target: "microphone", startedAt: Date(timeIntervalSince1970: 1_800_000_000))
+    info.transcriptOpen = true
+
+    try MeetingPostProcessor.deferUntranscribed(directory: directory, session: info, log: { _ in })
+    let heard = 40_001, end = cuts[0].startSample + cuts[0].samples.count
+    #expect(MeetingPostProcessor.deferredChunks(directory) == [
+        DeferredChunk(track: .microphone, startSample: heard, sampleCount: end - heard),
+        left,
+        DeferredChunk(track: .microphone, startSample: left.startSample + left.sampleCount, sampleCount: 4_800),
+    ])
+
+    var options = Fixtures.options(spans: [])
+    options.transcribeLater = { chunks, recognition in
+        try await MeetingTranscriber.transcribeAll(chunks, engine: ScriptedEngine(), options: recognition)
+    }
+    try await MeetingPostProcessor.transcribeDeferred(directory: directory, session: info, options: options, log: { _ in })
+    let lines = try MeetingPostProcessor.loadSegments(directory.appendingPathComponent(MeetingStorage.segmentsFile))
+    #expect(lines.map(\.text) == ["heard live", "alpha1 beta1", "alpha2 beta2", "alpha3 beta3"])
 }
 
 /// A Stop that can't save what the live transcript left (a full disk) keeps the recording open to the repair, which

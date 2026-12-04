@@ -617,9 +617,11 @@ public enum MeetingPostProcessor {
     }
 
     /// For a recording whose app was killed while speech still waited for the speech model in memory: leaves that speech
-    /// for `transcribeDeferred`, then marks the session as seen to. Each track's audio is cut as it was live. The
-    /// transcript took chunks in order, so the ones after a track's last line are the ones it never got to; a chunk
-    /// already in deferred.jsonl isn't added twice.
+    /// for `transcribeDeferred`, then marks the session as seen to. The transcript took each track's chunks in order, so
+    /// what it never got to is everything after the track's last line. Each track's audio is cut again, and each chunk is
+    /// clipped to start after that line and past any chunk already in deferred.jsonl that holds its start; what's left is
+    /// added. Every sample after the last line is then left once or more: a cut that moved can repeat a word where it
+    /// runs into a chunk already left, and never drops one.
     static func deferUntranscribed(directory: URL, session: MeetingSessionInfo, log: @Sendable (String) -> Void) throws {
         let segments = try loadSegments(directory.appendingPathComponent(MeetingStorage.segmentsFile))
         let known = deferredChunks(directory)
@@ -627,15 +629,16 @@ public enum MeetingPostProcessor {
         for track in MeetingTrack.allCases {
             let url = directory.appendingPathComponent(MeetingStorage.audioFile(track))
             guard FileManager.default.fileExists(atPath: url.path) else { continue }
-            let chunks = SpeechChunker.chunks(of: try WAVFile.readSamples(url), track: track).map(DeferredChunk.init)
-            let transcribed = chunks.lastIndex { chunk in segments.contains { chunk.covers($0) } } ?? -1
-            // The file's samples are rounded, so a chunk can be cut a frame away from where it was live: one inside a
-            // chunk already left, give or take that, is that chunk. Any other is added, as a word heard twice beats one lost.
-            // ponytail: half a second each side; a live cut that moved further repeats its overlap in the transcript.
-            let slack = Int(MeetingAudio.sampleRate / 2)
-            left += chunks[(transcribed + 1)...].filter { chunk in
-                !known.contains { $0.track == track && $0.startSample - slack <= chunk.startSample
-                    && chunk.startSample + chunk.sampleCount <= $0.startSample + $0.sampleCount + slack }
+            // The first sample after the last line, so no line heard live is ever taken for one transcribed again.
+            let heard = segments.filter { $0.track == track }.map { Int(($0.end * MeetingAudio.sampleRate).rounded(.down)) + 1 }.max() ?? 0
+            let saved = known.filter { $0.track == track }
+            for chunk in SpeechChunker.chunks(of: try WAVFile.readSamples(url), track: track) {
+                let end = chunk.startSample + chunk.samples.count
+                var start = max(chunk.startSample, heard)
+                while let range = saved.first(where: { $0.startSample <= start && start < $0.startSample + $0.sampleCount }) {
+                    start = range.startSample + range.sampleCount
+                }
+                if start < end { left.append(DeferredChunk(track: track, startSample: start, sampleCount: end - start)) }
             }
         }
         if !left.isEmpty {
