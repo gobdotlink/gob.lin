@@ -399,6 +399,7 @@ public enum MeetingPostProcessor {
         if let voices = options.voices, voices.enabled() {
             let voicesStart = Date()
             defer { voiceSeconds = Date().timeIntervalSince(voicesStart) }
+            log("voices: matching them against People")
             // A voice that couldn't be recognised is only a name not filled in: the transcript is still finished.
             do {
                 var audio: [MeetingTrack: [Float]] = [:]
