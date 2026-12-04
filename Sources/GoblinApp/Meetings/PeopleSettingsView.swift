@@ -89,7 +89,11 @@ struct PeopleSettingsView: View {
             }
         } else if !meetings.rememberVoices, let failure = meetings.voiceCleanupFailure {
             StatusRow(.problem, Text("I couldn't delete every voiceprint. \(failure)")) {
-                Button("Try Again") { Task { await meetings.forgetVoices() } }
+                Button("Try Again") {
+                    player.stop()
+                    playing = nil
+                    Task { await meetings.forgetVoices() }
+                }
             }
         } else if !meetings.rememberVoices {
             StatusRow(.off, Text("Remember voices is off, so I don't keep anyone's voice.")) {
