@@ -471,7 +471,8 @@ struct EmptyMeetingsView: View {
                     .prominent().controlSize(.large).buttonBorderShape(.capsule).disabled(!canRecord)
                     .help("Record the people talking around this Mac from your mic. \(MeetingsController.consentLine)")
                     .padding(.top, 18)
-                Text("For people in the room with you. Meetings stay on this Mac.")
+                Text(syncs ? "For people in the room with you. Recordings stay on this Mac; transcripts and notes sync."
+                     : "For people in the room with you. Meetings stay on this Mac.")
                     .font(.meta).foregroundStyle(.secondary).frame(maxWidth: 380).padding(.top, 8)
             }
         }

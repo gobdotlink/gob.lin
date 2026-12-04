@@ -387,6 +387,13 @@ struct SettingsCapture {
                 if wanted("synced") {
                     // A Mac that records nothing and reads what another device recorded: Meetings off, Sync Meetings on,
                     // and the conversation as it arrives, without its recording. Last, as it changes the samples.
+                    // First the empty page while this Mac records too: what stays here and what syncs.
+                    empty.meetingsSync.preview(.syncing)
+                    empty.settingsSelection = .meetings
+                    for dark in [false, true] {
+                        try await shoot("meetings-empty-syncing" + (dark ? "-dark" : ""), SettingsView(model: empty), size: NSSize(width: 1100, height: 720),
+                                        dark: dark, settle: .milliseconds(1_000))
+                    }
                     defaults.set(false, forKey: MeetingsController.enabledKey)
                     let folder = model.meetings.library.store.root.appendingPathComponent(sampleMeetings.inPerson)
                     for file in [MeetingStorage.segmentsFile] + MeetingTrack.allCases.map(MeetingStorage.audioFile) {
