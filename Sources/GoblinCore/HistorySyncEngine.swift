@@ -53,8 +53,9 @@ public actor HistorySyncEngine {
     private var saved = Saved()
     private var lastStatus: HistorySyncStatus?
     private var account: Bool? = true
-    /// iCloud has said who's signed in on this connection, and it's the person History syncs with.
-    private var identified = false
+    /// iCloud has said who's signed in on this connection, and it's the person History syncs with. The status is
+    /// published again when it does, even if it reads the same: what waits on this hears only statuses.
+    private var identified = false { didSet { if identified, !oldValue { lastStatus = nil } } }
     private var full = false
     /// The transport started from no saved state and its first fetch hasn't finished: when it does, whatever iCloud
     /// didn't return was deleted elsewhere.
@@ -174,6 +175,10 @@ public actor HistorySyncEngine {
         connect = nil
         publish()
     }
+
+    /// Whether iCloud has said who's signed in on this connection, and it's the person History syncs with. `status`
+    /// reads as syncing before iCloud has answered, so anything else bound for that person's iCloud asks this.
+    public var hasIdentifiedAccount: Bool { transport != nil && identified }
 
     var status: HistorySyncStatus {
         if saved.purged { return .purged }
