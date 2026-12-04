@@ -32,6 +32,10 @@ public struct MeetingSessionInfo: Codable, Sendable {
     /// Seconds of speech the live transcript left for after the call (deferred.jsonl): it fell behind, or the speech
     /// model couldn't run.
     public var deferredSeconds: Double?
+    /// True from the start of recording until Stop has seen the live transcript's queue through: speech may be waiting
+    /// for the speech model in memory alone. A session left with it set (the app was killed) has that speech found in
+    /// its audio when the meeting is processed.
+    public var transcriptOpen: Bool?
     /// The recognition language the transcript asks for; nil lets the model detect it.
     public var language: String?
 
@@ -293,6 +297,7 @@ public final class MeetingSession: @unchecked Sendable {
         let tap: (any MeetingAudioSource)? = inPerson ? nil : running.system ?? systemSource?()
         lock.withLock {
             info.startedAt = started
+            info.transcriptOpen = true
             self.transcriber = transcriber
             self.microphone = microphone
             self.system = system
@@ -365,6 +370,8 @@ public final class MeetingSession: @unchecked Sendable {
         // The last lines have their captions; the after-call pass decides who said them, with its own model.
         liveSpeakers?.stop()
         microphoneSpeakers?.stop()
+        // Every chunk is in segments.jsonl or deferred.jsonl now.
+        lock.withLock { info.transcriptOpen = nil }
         saveInfo()
         lock.withLock {
             closed = true

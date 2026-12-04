@@ -100,3 +100,70 @@ private final class BroughtMicrophone: MeetingAudioSource, @unchecked Sendable {
     let turns = try await store.process(session.directory.lastPathComponent)
     #expect(!turns.isEmpty && turns.allSatisfy { $0.track == .microphone && $0.speaker == "Speaker 1" })
 }
+
+/// A speech model that hears the first chunk and never gets through the next, as one slower than the conversation
+/// (or still downloading) is at the moment the app is killed.
+private final class BehindEngine: PCMSpeechEngine, @unchecked Sendable {
+    let identifier = "behind"
+    let maximumWindowSamples = 16_000 * 30
+    private let lock = NSLock()
+    private var calls = 0
+    private var released = false
+
+    func release() { lock.withLock { released = true } }
+    func prepare() async throws {}
+    func unload() async {}
+    func transcribe(_ request: TranscriptionRequest) async throws -> TranscriptionResult { TranscriptionResult(text: "") }
+
+    func transcribe(samples: [Float], options: RecognitionOptions) async throws -> TranscriptionResult {
+        if lock.withLock({ calls += 1; return calls }) == 1 { return TranscriptionResult(text: "heard live") }
+        while !lock.withLock({ released }) { try await Task.sleep(for: .milliseconds(5)) }
+        return TranscriptionResult(text: "")
+    }
+}
+
+/// The app is killed mid-recording with speech still waiting for the speech model. The audio was kept, so the repair
+/// at the next launch transcribes what the live transcript never got to, once, and leaves its lines alone.
+@Test func aRecordingKilledWithSpeechStillQueuedEndsWithThatSpeechInItsTranscript() async throws {
+    let root = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let microphone = BroughtMicrophone(), engine = BehindEngine(), heardLive = Counter()
+    let session = try MeetingSession(title: "Conversation", source: "In person", microphone: microphone, engine: engine,
+                                     root: root, onSegment: { _ in heardLive.increment() })
+    try await session.start()
+    // Three stretches of speech with a pause between them; the kill comes in the middle of the third.
+    let base = HostClock.now
+    var sent = 0
+    for (level, seconds) in [(0, 0.5), (0.3, 2), (0, 1), (0.3, 2), (0, 1), (0.3, 2)] as [(Float, Double)] {
+        let samples = [Float](repeating: level, count: Int(seconds * MeetingAudio.sampleRate))
+        microphone.deliver(CapturedBuffer(samples: samples, sampleRate: MeetingAudio.sampleRate,
+                                          hostSeconds: base + Double(sent) / MeetingAudio.sampleRate))
+        sent += samples.count
+    }
+    let audio = session.directory.appendingPathComponent(MeetingStorage.audioFile(.microphone))
+    for _ in 0..<400 where MeetingStore.audioBytes(audio) < 44 + sent * 2 || heardLive.value == 0 {
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    #expect(MeetingStore.audioBytes(audio) >= 44 + sent * 2 && heardLive.value == 1)
+    // Killed: nothing is stopped or closed, and the next launch comes later.
+    try Fixtures.age(session.directory)
+
+    var options = Fixtures.options(spans: [DiarizedSpan(speaker: 0, start: 0, end: 9)])
+    options.transcribeLater = { chunks, recognition in
+        try await MeetingTranscriber.transcribeAll(chunks, engine: ScriptedEngine(), options: recognition)
+    }
+    let store = MeetingStore(root: root, options: options)
+    let id = session.directory.lastPathComponent
+    #expect(await store.repairUnfinished() == [id])
+    let summary = try await store.summary(id)
+    #expect(summary.state == .ready && summary.wasInterrupted)
+    let lines = try MeetingPostProcessor.loadSegments(session.directory.appendingPathComponent(MeetingStorage.segmentsFile))
+    #expect(lines.map(\.text) == ["heard live", "alpha1 beta1", "alpha2 beta2"])
+    #expect(try await store.detail(id).turns.map(\.text).joined(separator: " ") == "heard live alpha1 beta1 alpha2 beta2")
+    // Processing it again finds nothing more to transcribe.
+    _ = try await store.process(id)
+    #expect(try MeetingPostProcessor.loadSegments(session.directory.appendingPathComponent(MeetingStorage.segmentsFile)).count == 3)
+
+    engine.release()
+    _ = await session.stop()
+}

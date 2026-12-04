@@ -215,8 +215,8 @@ public struct MeetingPostProcessOptions: Sendable {
 /// Files: microphone-echo-cancelled.jsonl (a call's microphone lines after echo cancellation), diarization.json (spans),
 /// attributed.json (turns under their diarized label), then `render` applies speakers.json names and writes
 /// transcript.json, transcript.md and postprocess.json. The recording's own files are never changed here, except that
-/// speech the live transcript deferred is added to segments.jsonl. Renaming a speaker only re-renders; it never re-runs
-/// diarization.
+/// speech the live transcript deferred is added to segments.jsonl, and speech a killed app still held in memory is
+/// deferred first. Renaming a speaker only re-renders; it never re-runs diarization.
 public enum MeetingPostProcessor {
     /// The microphone's label; speakers.json can rename it like any other.
     public static let microphoneLabel = "You"
@@ -233,6 +233,7 @@ public enum MeetingPostProcessor {
         let session = try? JSONDecoder.meeting.decode(MeetingSessionInfo.self,
                                                       from: Data(contentsOf: directory.appendingPathComponent(MeetingStorage.sessionFile)))
         let memory = PeakMemory()
+        if let session, session.transcriptOpen == true { try deferUntranscribed(directory: directory, session: session, log: log) }
         let deferredCount = deferredChunks(directory).count, deferredStart = Date()
         try await transcribeDeferred(directory: directory, session: session, options: options, log: log)
         let deferredSeconds = Date().timeIntervalSince(deferredStart)
@@ -613,6 +614,39 @@ public enum MeetingPostProcessor {
         let decoder = JSONDecoder()
         let chunks = Set(text.split(separator: "\n").compactMap { try? decoder.decode(DeferredChunk.self, from: Data($0.utf8)) })
         return chunks.sorted { ($0.track.rawValue, $0.startSample) < ($1.track.rawValue, $1.startSample) }
+    }
+
+    /// For a recording whose app was killed while speech still waited for the speech model in memory: leaves that speech
+    /// for `transcribeDeferred`, then marks the session as seen to. Each track's audio is cut as it was live. The
+    /// transcript took chunks in order, so the ones after a track's last line are the ones it never got to; a chunk
+    /// already in deferred.jsonl isn't added twice.
+    static func deferUntranscribed(directory: URL, session: MeetingSessionInfo, log: @Sendable (String) -> Void) throws {
+        let segments = try loadSegments(directory.appendingPathComponent(MeetingStorage.segmentsFile))
+        let known = deferredChunks(directory)
+        var left: [DeferredChunk] = []
+        for track in MeetingTrack.allCases {
+            let url = directory.appendingPathComponent(MeetingStorage.audioFile(track))
+            guard FileManager.default.fileExists(atPath: url.path) else { continue }
+            let chunks = SpeechChunker.chunks(of: try WAVFile.readSamples(url), track: track).map(DeferredChunk.init)
+            let transcribed = chunks.lastIndex { chunk in segments.contains { chunk.covers($0) } } ?? -1
+            // The file's samples are rounded, so a chunk can be cut a frame away from where it was live: one whose
+            // middle is inside a chunk already left is that chunk.
+            left += chunks[(transcribed + 1)...].filter { chunk in
+                let middle = chunk.startSample + chunk.sampleCount / 2
+                return !known.contains { $0.track == track && ($0.startSample..<$0.startSample + $0.sampleCount).contains(middle) }
+            }
+        }
+        if !left.isEmpty {
+            let url = directory.appendingPathComponent(MeetingStorage.deferredFile)
+            // After a line break of its own, in case the kill tore the last line.
+            var lines = ((try? Data(contentsOf: url)) ?? Data()) + Data([0x0A])
+            for chunk in left { lines += try JSONEncoder().encode(chunk) + Data([0x0A]) }
+            try lines.write(to: url, options: .atomic)
+            log("\(left.count) chunks were still waiting for the speech model when the recording was cut short")
+        }
+        var session = session
+        session.transcriptOpen = nil
+        try JSONEncoder.pretty.encode(session).write(to: directory.appendingPathComponent(MeetingStorage.sessionFile), options: .atomic)
     }
 
     /// Transcribes what the live transcript left for after the call from the tracks' audio, adds it to segments.jsonl

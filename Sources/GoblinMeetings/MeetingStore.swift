@@ -613,8 +613,8 @@ public actor MeetingStore {
     /// At launch: finishes every recording that stopped without Stop (patches WAV header sizes from the
     /// file length, sets the end time from the last timing entry, marks it interrupted) and processes
     /// meetings left without a transcript. Returns the IDs it touched. Recovers what was transcribed
-    /// live, plus what a quit left in deferred.jsonl; speech still queued when the app crashed is not
-    /// re-transcribed.
+    /// live, plus what a quit left in deferred.jsonl; speech still queued when the app was killed is
+    /// transcribed from the audio by the same pass.
     @discardableResult
     public func repairUnfinished(log: @escaping @Sendable (String) -> Void = { _ in }) async -> [String] {
         var touched: [String] = []
