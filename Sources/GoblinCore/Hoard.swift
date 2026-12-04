@@ -2,7 +2,7 @@ import Foundation
 
 /// What a treasure counts. Every shelf but Secrets is a ladder of thresholds on one number.
 public enum HoardShelf: String, CaseIterable, Sendable, Codable {
-    case words, dictations, talk, saved, meetings, meetingTime, streak, bigDay, apps, dictionary, people, marks, secrets
+    case words, dictations, talk, saved, meetings, meetingTime, streak, bigDay, apps, phone, dictionary, people, marks, secrets
 
     public var title: String {
         switch self {
@@ -15,6 +15,7 @@ public enum HoardShelf: String, CaseIterable, Sendable, Codable {
         case .streak: "Longest Streak"
         case .bigDay: "Biggest Day"
         case .apps: "Apps Typed Into"
+        case .phone: "Words From iPhone"
         case .dictionary: "Dictionary Words"
         case .people: "People Named"
         case .marks: "Meeting Marks"
@@ -23,7 +24,7 @@ public enum HoardShelf: String, CaseIterable, Sendable, Codable {
     }
 
     /// Shelves History's dictations fill.
-    public var countsDictations: Bool { [.words, .dictations, .talk, .saved, .streak, .bigDay, .apps].contains(self) }
+    public var countsDictations: Bool { [.words, .dictations, .talk, .saved, .streak, .bigDay, .apps, .phone].contains(self) }
 
     /// Shelves that only fill while Meetings is on.
     public var needsMeetings: Bool { [.meetings, .meetingTime, .people, .marks].contains(self) }
@@ -45,6 +46,7 @@ public enum HoardShelf: String, CaseIterable, Sendable, Codable {
         case .streak: return amount == 1 ? "1 day" : "\(number) days in a row"
         case .bigDay: return "\(plural("word", "words")) in a day"
         case .apps: return plural("app", "apps")
+        case .phone: return plural("iPhone word", "iPhone words")
         case .dictionary: return plural("dictionary word", "dictionary words")
         case .people: return plural("person", "people")
         case .marks: return plural("mark", "marks")
@@ -68,6 +70,7 @@ public enum HoardMaterial: String, CaseIterable, Sendable {
 public enum HoardSecret: String, CaseIterable, Sendable, Codable {
     case night, early, monologue, marathon, feast, pocket, weekend, fullWeek = "fullweek", juggler, newYear = "newyear"
     case anniversary, halloween, split, cackle, lurker, swarm
+    case tagTeam = "tagteam", thumbsFree = "thumbsfree", pillowTalk = "pillowtalk", horde, offGrid = "offgrid"
 
     public var requirement: String {
         switch self {
@@ -87,6 +90,11 @@ public enum HoardSecret: String, CaseIterable, Sendable, Codable {
         case .cackle: "Say “ha ha ha” in a dictation"
         case .lurker: "Dictate while a meeting is recording"
         case .swarm: "Ten dictations in ten minutes"
+        case .tagTeam: "Dictate on a Mac and an iPhone on one day"
+        case .thumbsFree: "200 words in one take on an iPhone"
+        case .pillowTalk: "An iPhone dictation between 11 pm and 1 am"
+        case .horde: "Dictate from three devices"
+        case .offGrid: "Dictate from an iPhone with no connection"
         }
     }
 }
@@ -240,6 +248,12 @@ public enum Hoard {
         Treasure(.apps, 5, "Key Ring", "Five apps. Jangly."),
         Treasure(.apps, 10, "Skeleton Key", "Ten apps. Opens most things."),
         Treasure(.apps, 25, "Keymaster", "Twenty-five apps. Every door is open to me."),
+        // Words From iPhone
+        Treasure(.phone, 100, "Pocket Lint", "A hundred words from your pocket. Also some lint."),
+        Treasure(.phone, 1000, "Lucky Pebble", "A thousand. I keep it for luck."),
+        Treasure(.phone, 5000, "Marbles", "Five thousand. I haven’t lost them yet."),
+        Treasure(.phone, 25000, "Pocket Watch", "Twenty-five thousand. Time flies in here."),
+        Treasure(.phone, 100000, "Bottomless Pocket", "A hundred thousand words. I can’t find the bottom."),
         // Dictionary Words
         Treasure(.dictionary, 1, "Rough Find", "Your first dictionary word. Something shiny in there."),
         Treasure(.dictionary, 10, "Cut Gem", "Ten words I’ll never mishear."),
@@ -275,5 +289,10 @@ public enum Hoard {
         Treasure(secret: .cackle, "Cackle", "Ha ha ha. That’s my line."),
         Treasure(secret: .lurker, "Lurker", "Dictating mid-meeting. Sneaky. I like it."),
         Treasure(secret: .swarm, "Bat Swarm", "Ten in ten minutes. They all came out at once."),
+        Treasure(secret: .tagTeam, "Tag Team", "Two of me now. We compare notes."),
+        Treasure(secret: .thumbsFree, "Thumbs Free", "Two hundred words and your thumbs never moved."),
+        Treasure(secret: .pillowTalk, "Pillow Talk", "Under the blanket. I can still hear you."),
+        Treasure(secret: .horde, "Goblin Horde", "Three of us. We’re a horde now."),
+        Treasure(secret: .offGrid, "Off the Grid", "Airplane Mode? No signal? Didn’t need one."),
     ]
 }

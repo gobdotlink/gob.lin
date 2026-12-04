@@ -292,8 +292,8 @@ private struct GeneralSettingsView: View {
                 if historySync.isAvailable {
                     Toggle(isOn: Binding(get: { historySync.isOn }, set: { on in Task { await historySync.setOn(on) } })) {
                         Text("Sync History")
-                        Text("Your dictations' text and stars, in your own iCloud. Recordings stay here.").rowDetail()
-                        Text("Keep trims only this Mac. Deleting a dictation deletes it on every device. Each dictation names the device that made it. Turning this off leaves the copy in iCloud.")
+                        Text("Your dictations' text and stars, and the Hoard, in your own iCloud. Recordings stay here.").rowDetail()
+                        Text("Keep trims only this Mac. Deleting a dictation deletes it on every device. Each dictation names the device that made it. The Hoard shares the treasures you've found, when you found them and each shelf's count. Turning this off leaves the copies in iCloud.")
                     }
                     historySyncStatus
                 }
