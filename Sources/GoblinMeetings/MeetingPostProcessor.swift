@@ -143,7 +143,7 @@ public struct MeetingVoiceOptions: Sendable {
 public struct MeetingPostProcessOptions: Sendable {
     public static let presets = ["offline", "fast32", "fast128", "c128-split-w8a8"]
     /// What tells voices apart after Stop. A Mac uses `offline`, which gets no Neural Engine; an iPhone the half-size
-    /// preset that runs wholly on it.
+    /// preset, whose model runs on it while its feature preparation and input projection run on the CPU.
     #if os(iOS)
     public static let defaultPreset = "c128-split-w8a8"
     #else
