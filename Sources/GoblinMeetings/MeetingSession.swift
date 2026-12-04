@@ -370,8 +370,9 @@ public final class MeetingSession: @unchecked Sendable {
         // The last lines have their captions; the after-call pass decides who said them, with its own model.
         liveSpeakers?.stop()
         microphoneSpeakers?.stop()
-        // Every chunk is in segments.jsonl or deferred.jsonl now.
-        lock.withLock { info.transcriptOpen = nil }
+        // Every chunk is in segments.jsonl or deferred.jsonl now, unless a write failed: then processing cuts what the
+        // transcript never saved from the audio again.
+        lock.withLock { if writeFailure == nil { info.transcriptOpen = nil } }
         saveInfo()
         lock.withLock {
             closed = true
@@ -419,7 +420,7 @@ public final class MeetingSession: @unchecked Sendable {
         if deferredFile == nil {
             let url = directory.appendingPathComponent(MeetingStorage.deferredFile)
             FileManager.default.createFile(atPath: url.path, contents: nil)
-            deferredFile = try? FileHandle(forWritingTo: url)
+            do { deferredFile = try FileHandle(forWritingTo: url) } catch { failWrite(error) }
         }
         append(data + Data([0x0A]), to: deferredFile)
         info.deferredSeconds = (info.deferredSeconds ?? 0) + chunk.seconds

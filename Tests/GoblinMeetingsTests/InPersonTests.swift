@@ -167,3 +167,28 @@ private final class BehindEngine: PCMSpeechEngine, @unchecked Sendable {
     engine.release()
     _ = await session.stop()
 }
+
+/// A Stop that can't save what the live transcript left (a full disk) keeps the recording open to the repair, which
+/// cuts that speech from the audio again.
+@Test func aStopWhoseWritesFailedLeavesTheSpeechToBeRecovered() async throws {
+    let root = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let microphone = BroughtMicrophone(), engine = BehindEngine()
+    let session = try MeetingSession(title: "Conversation", source: "In person", microphone: microphone, engine: engine,
+                                     root: root, onSegment: { _ in })
+    try await session.start()
+    // deferred.jsonl won't open.
+    try FileManager.default.createDirectory(at: session.directory.appendingPathComponent(MeetingStorage.deferredFile),
+                                            withIntermediateDirectories: true)
+    let base = HostClock.now
+    var sent = 0
+    for level in [0.3, 0, 0.3, 0, 0.3] as [Float] {
+        let samples = [Float](repeating: level, count: 32_000)
+        microphone.deliver(CapturedBuffer(samples: samples, sampleRate: MeetingAudio.sampleRate,
+                                          hostSeconds: base + Double(sent) / MeetingAudio.sampleRate))
+        sent += samples.count
+    }
+    let info = await session.stop(transcriptDeadline: .milliseconds(200))
+    #expect(info.transcriptOpen == true)
+    engine.release()
+}
