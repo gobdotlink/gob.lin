@@ -32,6 +32,10 @@ public enum HistorySyncUpdate: Sendable, Equatable {
 /// Create it with `start(store:retention:)`, which touches CloudKit only when this app is entitled to and the switch is
 /// on. Tell it about every local write with `historyChanged()`. The engine sends nothing until a fetch has finished
 /// since its last send, so a Delete All made elsewhere is applied here before any of this device's dictations go up.
+///
+/// iCloud allows one engine for a database, so a `SyncedLibrary` with a switch of its own syncs through this one, in
+/// its own zone. The engine runs while either switch is on, and each works without the other: with History's off no
+/// dictation is fetched or sent, and `updates` reports `.off`.
 public actor HistorySyncEngine {
     public static let containerIdentifier = "iCloud.app.goblin.dictation"
     /// iCloud refuses a record over 1 MB; this leaves room for the record's own fields.
@@ -42,12 +46,23 @@ public actor HistorySyncEngine {
     static let log = Logger(subsystem: GoblinMetadata.bundleIdentifier + ".history-sync", category: "engine")
 
     /// Status changes and remote History changes. An `AsyncStream` has one consumer: an app that needs several fans
-    /// it out. It ends after `stop()`, or by itself when sync turns itself off (`purged`, `differentAccount`), after
-    /// the History changes that makes, so keep listening until it ends.
+    /// it out. It ends after `stop()`, or by itself when History sync turns itself off (`purged`, `differentAccount`),
+    /// after the History changes that makes, so keep listening until it ends. A library still syncing goes on after
+    /// that, so call `stop()` all the same.
     public nonisolated let updates: AsyncStream<HistorySyncUpdate>
     private let continuation: AsyncStream<HistorySyncUpdate>.Continuation
     private let store: HistoryStore
     private let retention: @Sendable () async -> HistoryRetention
+    /// What else syncs through this engine, until its sync turns itself off.
+    private var library: (any SyncedLibrary)?
+    /// History's switch was on when this engine began, and History sync hasn't turned itself off since.
+    private var historyOn = true
+    /// History sync turned itself off on this engine; `updates` ends once the cleanup that follows has been reported.
+    private var historyLeft = false
+    private var lastLibraryStatus: HistorySyncStatus?
+    private var libraryFetched: Set<String> = []
+    private var libraryZoneMissing = false
+    private var libraryRevisions: [String: Int] = [:]
     private var connect: (@Sendable (Data?) -> any HistorySyncTransport)?
     private(set) var transport: (any HistorySyncTransport)?
     private var saved = Saved()
@@ -82,11 +97,21 @@ public actor HistorySyncEngine {
         var differentAccount = false
         /// Fetched changes were lost (a full fetch quit early, or a page couldn't be applied): start over from no state.
         var refetch = false
+        // What the library added is optional, so state saved before it still reads.
+        /// Whether History and the library were syncing at the last connection. One that joins later missed what was
+        /// fetched meanwhile, so everything is fetched again. Nil for History means it was.
+        var historyAttached: Bool?
+        var libraryAttached: Bool?
+        /// The iCloud user the library last synced with. Each remembers its own, so one that was off through an
+        /// account change still notices when it's turned on.
+        var libraryAccount: String?
+        var libraryNewerFormat: Int?
     }
 
-    init(store: HistoryStore, retention: @escaping @Sendable () async -> HistoryRetention) {
+    init(store: HistoryStore, retention: @escaping @Sendable () async -> HistoryRetention, library: (any SyncedLibrary)? = nil) {
         self.store = store
         self.retention = retention
+        self.library = library
         (updates, continuation) = AsyncStream.makeStream()
     }
 
@@ -104,12 +129,19 @@ public actor HistorySyncEngine {
     /// engine can deliver anything.
     func begin(connect: @escaping @Sendable (Data?) -> any HistorySyncTransport) async throws {
         self.connect = connect
+        historyOn = try await store.isSyncEnabled()
         if let data = try await store.engineState() { saved = (try? JSONDecoder().decode(Saved.self, from: data)) ?? Saved() }
-        // The switch is on, so the person turned sync back on after it turned itself off.
-        saved.purged = false
-        saved.differentAccount = false
-        // This build reads the format it once left out: fetch everything again to pick those records up.
-        if let newer = saved.newerFormat, newer <= HistorySync.formatVersion { saved.newerFormat = nil; saved.refetch = true }
+        if historyOn {
+            // The switch is on, so the person turned sync back on after it turned itself off.
+            saved.purged = false
+            saved.differentAccount = false
+            // This build reads the format it once left out: fetch everything again to pick those records up.
+            if let newer = saved.newerFormat, newer <= HistorySync.formatVersion { saved.newerFormat = nil; saved.refetch = true }
+        }
+        if let library, let newer = saved.libraryNewerFormat, newer <= library.formatVersion { saved.libraryNewerFormat = nil; saved.refetch = true }
+        if (historyOn && saved.historyAttached == false) || (library != nil && saved.libraryAttached != true) { saved.refetch = true }
+        saved.historyAttached = historyOn
+        saved.libraryAttached = library != nil
         if saved.refetch || saved.serialization == nil { saved.serialization = nil; saved.refetch = true }
         try await persist()
         try await reconnect(from: saved.serialization)
@@ -123,11 +155,13 @@ public actor HistorySyncEngine {
         attempted = []
         fullFetch = serialization == nil
         fetched = []
+        libraryFetched = []
         let transport = connect(serialization)
         self.transport = transport
         identified = false
         Self.log.info("Connected, \(self.fullFetch ? "fetching everything" : "resuming", privacy: .public)")
-        if fullFetch { await transport.queueZone() }
+        if fullFetch, historyOn { await transport.queueZone() }
+        if fullFetch, library != nil { await transport.queueLibraryZone() }
         _ = try await identify()
         // A different person is signed in, and sync has turned itself off.
         guard self.transport != nil else { return }
@@ -141,13 +175,26 @@ public actor HistorySyncEngine {
         await queuePending()
     }
 
+    /// Call after a local change to what the library holds.
+    public func libraryChanged() async {
+        if await libraryNeedsEverything() { return await fetchAll() }
+        await queuePending()
+    }
+
     /// Fetches, then sends. For launch, coming to the foreground, or the person asking; it also retries after iCloud
     /// was full.
     public func syncNow() async {
         full = false
         publish()
+        if await libraryNeedsEverything() { return await fetchAll() }
         await queuePending()
         await transport?.fetch()
+    }
+
+    /// Not while a fetch of everything is already on its way.
+    private func libraryNeedsEverything() async -> Bool {
+        guard transport != nil, !fullFetch, let library else { return false }
+        return await library.needsEverything()
     }
 
     /// Fetches everything in iCloud again, from no saved state. Call when this device's Keep was raised: what the
@@ -164,7 +211,7 @@ public actor HistorySyncEngine {
     /// off, `updates` ends only after the cleanup that follows has been reported.
     public func stop() async {
         await shutDown()
-        if saved.purged || saved.differentAccount { return }
+        if historyLeft { return }
         continuation.finish()
     }
 
@@ -178,14 +225,34 @@ public actor HistorySyncEngine {
     var status: HistorySyncStatus {
         if saved.purged { return .purged }
         if saved.differentAccount { return .differentAccount }
-        if transport == nil { return .off }
+        if transport == nil || !historyOn { return .off }
         if account != true { return .waitingForAccount }
         if full { return .iCloudFull }
         if (saved.newerFormat ?? 0) > HistorySync.formatVersion { return .needsUpdate }
         return .syncing
     }
 
+    /// Which of the two is syncing now.
+    var attached: (history: Bool, library: Bool) { (historyOn, library != nil) }
+
+    /// What sync is doing for the library while it's attached; it hears `.purged` and `.differentAccount` as it leaves.
+    private func libraryStatus(_ library: any SyncedLibrary) -> HistorySyncStatus {
+        if transport == nil { return .off }
+        if account != true { return .waitingForAccount }
+        if full { return .iCloudFull }
+        if (saved.libraryNewerFormat ?? 0) > library.formatVersion { return .needsUpdate }
+        return .syncing
+    }
+
     private func publish() {
+        if let library {
+            let status = libraryStatus(library)
+            if status != lastLibraryStatus {
+                lastLibraryStatus = status
+                Self.log.info("Library status: \(String(describing: status), privacy: .public)")
+                library.statusChanged(status)
+            }
+        }
         let status = status
         guard status != lastStatus else { return }
         lastStatus = status
@@ -203,18 +270,17 @@ public actor HistorySyncEngine {
                 saved.serialization = serialization
                 try await persist()
             case .account(let change): try await accountChanged(change)
-            case .zoneDeleted(let reason): try await zoneDeleted(reason)
+            case .zoneDeleted(let reason): if historyOn { try await zoneDeleted(reason) }
+            case .libraryZoneDeleted(let reason): try await libraryZoneDeleted(reason)
             case .fetched(let changes, let deletions):
-                do { try await apply(changes, deletions: deletions) } catch {
-                    // The engine counts the page as delivered. Send nothing on this fetch, and start over from no state.
-                    fetchFailed = true
-                    fullFetch = false
-                    saved.refetch = true
-                    try await persist()
-                }
+                guard historyOn else { break }
+                do { try await apply(changes, deletions: deletions) } catch { try await pageLost() }
+            case .libraryFetched(let records, let deletions):
+                do { try await applyLibrary(records, deletions: deletions) } catch { try await pageLost() }
             case .fetchFailed: fetchFailed = true
             case .fetchFinished(let succeeded): try await fetchFinished(succeeded)
-            case .sent(let sent, let deleted, let failed): try await self.sent(sent, deleted: deleted, failed: failed)
+            case .sent(let sent, let deleted, let failed): if historyOn { try await self.sent(sent, deleted: deleted, failed: failed) }
+            case .librarySent(let sent, let deleted, let failed): try await librarySent(sent, deleted: deleted, failed: failed)
             case .sendFinished:
                 if sending { fetchedSinceSend = false }
                 sending = false
@@ -225,6 +291,28 @@ public actor HistorySyncEngine {
             Self.log.error("History couldn't take a sync event: \(error.localizedDescription)")
         }
         publish()
+    }
+
+    /// A page couldn't be applied, and the engine counts it as delivered. Send nothing on this fetch, and start over
+    /// from no state.
+    private func pageLost() async throws {
+        fetchFailed = true
+        fullFetch = false
+        saved.refetch = true
+        try await persist()
+    }
+
+    private func applyLibrary(_ records: [SyncedRemoteRecord], deletions: [String]) async throws {
+        guard let library else { return }
+        libraryFetched.formUnion(records.map(\.name))
+        if let newest = records.map(\.formatVersion).max(), newest > library.formatVersion {
+            saved.libraryNewerFormat = max(saved.libraryNewerFormat ?? 0, newest)
+            try await persist()
+        }
+        try await library.applyRemote(saves: records.filter { $0.formatVersion <= library.formatVersion }, deletions: deletions)
+        Self.log.info("Fetched \(records.count) library records and \(deletions.count) deletions")
+        // A merge can leave this device's side to send.
+        await queuePending()
     }
 
     private func apply(_ changes: [HistoryRemote], deletions: [String]) async throws {
@@ -258,18 +346,25 @@ public actor HistorySyncEngine {
         guard try await identify() else { Self.log.info("Fetched, waiting for iCloud to say who's signed in"); return }
         if saved.refetch && !fullFetch { try await reconnect(from: nil); return }
         if fullFetch {
-            let missing = try await store.deleteMissing(fetched: fetched)
-            Self.log.info("Full fetch done; \(missing) deleted elsewhere")
-            if missing > 0 { continuation.yield(.historyChanged) }
+            if historyOn {
+                let missing = try await store.deleteMissing(fetched: fetched)
+                Self.log.info("Full fetch done; \(missing) deleted elsewhere")
+                if missing > 0 { continuation.yield(.historyChanged) }
+            }
+            try await library?.deleteMissing(fetched: libraryFetched)
             fullFetch = false
             saved.refetch = false
             try await persist()
         }
         fetched = []
-        try await store.markJoined()
-        try? await purgeIfNeeded()
-        // A save found no zone. Had the zone been deleted, this fetch would have said so; it didn't, so make it.
-        if zoneMissing { zoneMissing = false; await transport?.queueZone() }
+        libraryFetched = []
+        if historyOn {
+            try await store.markJoined()
+            try? await purgeIfNeeded()
+            // A save found no zone. Had the zone been deleted, this fetch would have said so; it didn't, so make it.
+            if zoneMissing { zoneMissing = false; await transport?.queueZone() }
+        }
+        if libraryZoneMissing, library != nil { libraryZoneMissing = false; await transport?.queueLibraryZone() }
         fetchedSinceSend = true
         await queuePending()
         await transport?.send()
@@ -343,40 +438,138 @@ public actor HistorySyncEngine {
                     try await store.markLocalOnly(id: id)
                     await transport?.unqueue([.save(name)])
                 }
-            case .other: break
+            case .libraryConflict, .other: break
+            }
+        }
+        if resolved { await queuePending() }
+    }
+
+    /// `sent` for the library's records: the same rules, kept by the library.
+    private func librarySent(_ sent: [HistorySyncSent], deleted: [String], failed: [HistorySyncFailure]) async throws {
+        guard let library else { return }
+        Self.log.info("Sent \(sent.count) library saves and \(deleted.count) deletions; \(failed.count) failed")
+        for failure in failed { Self.log.error("Library save failed: \(failure.kind, privacy: .public)") }
+        for record in sent {
+            try await library.markSent(named: record.name, serverFields: record.serverFields,
+                                       revision: libraryRevisions.removeValue(forKey: record.name) ?? -1)
+        }
+        if !sent.isEmpty { full = false }
+        try await library.markDeleted(named: deleted)
+        let names = Set(sent.map(\.name))
+        if !names.isEmpty {
+            let again = try await library.pendingChanges().saves.filter(names.contains).map(HistorySyncChange.librarySave)
+            if !again.isEmpty { await transport?.queue(again) }
+        }
+        var resolved = false, halved = false
+        for failure in failed {
+            switch failure {
+            case .libraryConflict(let server):
+                try await applyLibrary([server], deletions: [])
+                resolved = true
+            case .missingZone:
+                libraryZoneMissing = true
+            case .gone(let name):
+                // Deleted on another device while this one changed it: the deletion wins.
+                try await library.applyRemote(saves: [], deletions: [name])
+            case .zoneDeletedByPerson:
+                try await libraryZoneDeleted(.purged)
+                return
+            case .full:
+                full = true
+            case .tooBig(let name):
+                if lastBatchCount > 1 {
+                    if !halved { byteBudget = max(byteBudget / 2, 1); halved = true; Self.log.info("Request too big; now \(self.byteBudget) bytes") }
+                    resolved = true
+                } else {
+                    try await library.markLocalOnly(named: name)
+                    await transport?.unqueue([.librarySave(name)])
+                }
+            case .conflict, .other: break
             }
         }
         if resolved { await queuePending() }
     }
 
     private func accountChanged(_ change: HistorySyncAccount) async throws {
+        let user: String, switched: Bool
         switch change {
         case .signedOut:
             Self.log.info("iCloud signed out")
             account = false
             identified = false
-            if try await store.removeOtherDevices() > 0 { continuation.yield(.historyChanged) }
-        case .signedIn(let user) where saved.account == nil || saved.account == user:
-            Self.log.info("iCloud signed in, the same account")
-            saved.account = user
-            try await persist()
-            // The engine dropped its pending changes when the account changed. Unless this transport is already on its
-            // first full fetch, start a fresh one, so deletions made while signed out are applied here too.
-            if fullFetch { await queuePending() } else { saved.refetch = true; try await persist(); try await reconnect(from: nil) }
-            // The engine has said who's signed in, so this connection needn't ask.
-            account = true
-            identified = true
-        case .signedIn(let user), .switched(let user):
-            // Stop first, so nothing more goes to the new account even if the cleanup below fails.
-            Self.log.info("A different iCloud account; turning sync off")
-            saved = Saved(account: user, differentAccount: true)
-            await shutDown()
+            if historyOn, try await store.removeOtherDevices() > 0 { continuation.yield(.historyChanged) }
+            try await library?.signedOut()
+            return
+        case .signedIn(let name): (user, switched) = (name, false)
+        case .switched(let name): (user, switched) = (name, true)
+        }
+        guard try await settleAccount(user, strangers: switched) else { return }
+        Self.log.info("iCloud signed in, the same account")
+        // The engine dropped its pending changes when the account changed. Unless this transport is already on its
+        // first full fetch, start a fresh one, so deletions made while signed out are applied here too.
+        if fullFetch { await queuePending() } else { saved.refetch = true; try await persist(); try await reconnect(from: nil) }
+        // The engine has said who's signed in, so this connection needn't ask.
+        account = true
+        identified = true
+    }
+
+    /// `user` is signed in. History, and the library, each turn themselves off if they last synced with someone else,
+    /// so this device's data never joins another account silently; the first person each syncs with is remembered.
+    /// With `strangers`, one that hasn't learned who it syncs with counts as someone else's too. Returns whether
+    /// anything still syncs.
+    private func settleAccount(_ user: String, strangers: Bool) async throws -> Bool {
+        func differs(_ known: String?) -> Bool { known.map { $0 != user } ?? strangers }
+        let historyLeaves = historyOn && differs(saved.account)
+        let libraryLeaves = library != nil && differs(saved.libraryAccount)
+        if historyLeaves || libraryLeaves { Self.log.info("A different iCloud account; turning sync off") }
+        // Stop first, so nothing more goes to the new account even if the cleanup below fails.
+        let leaving = libraryLeaves ? await libraryTurnsItselfOff(account: user) : nil
+        if historyLeaves {
+            await historyTurnsItselfOff(account: user, differentAccount: true)
             defer { continuation.finish() }
             try await store.setSyncEnabled(false)
             try await store.forgetServerState(keepingOthers: false)
             continuation.yield(.historyChanged)
-            try await persist()
         }
+        if let leaving {
+            try await leaving.forgetServerState(keepingOthers: false)
+            try await leaving.turnedOff(.differentAccount)
+        }
+        if historyOn { saved.account = user }
+        if library != nil { saved.libraryAccount = user }
+        try await persist()
+        return historyOn || library != nil
+    }
+
+    /// History sync turns itself off, for the reason given. With no library syncing the engine stops; with one, it goes
+    /// on for the library alone.
+    private func historyTurnsItselfOff(account: String?, purged: Bool = false, differentAccount: Bool = false) async {
+        let before = saved
+        saved = Saved(account: account, purged: purged, differentAccount: differentAccount, historyAttached: false,
+                      libraryAttached: before.libraryAttached, libraryAccount: before.libraryAccount,
+                      libraryNewerFormat: before.libraryNewerFormat)
+        historyOn = false
+        historyLeft = true
+        guard library != nil else { return await shutDown() }
+        saved.serialization = before.serialization
+        saved.refetch = before.refetch
+        publish()
+    }
+
+    /// The library's sync turns itself off. The engine goes on for History, or stops when History isn't syncing.
+    /// Returns the library, for the cleanup that follows.
+    private func libraryTurnsItselfOff(account: String?) async -> (any SyncedLibrary)? {
+        guard let leaving = library else { return nil }
+        library = nil
+        lastLibraryStatus = nil
+        saved.libraryAttached = false
+        saved.libraryAccount = account
+        saved.libraryNewerFormat = nil
+        if !historyOn {
+            await shutDown()
+            continuation.finish()
+        }
+        return leaving
     }
 
     /// Asks iCloud who's signed in, without waiting for the engine to say, until this connection knows. The first
@@ -387,11 +580,7 @@ public actor HistorySyncEngine {
         let current = await transport.account()
         account = current.map { $0 != .signedOut }
         guard case .signedIn(let user)? = current else { return false }
-        if let known = saved.account, known != user {
-            try await accountChanged(.switched(user))
-            return false
-        }
-        if saved.account == nil { saved.account = user; try await persist() }
+        guard try await settleAccount(user, strangers: false) else { return false }
         identified = true
         return true
     }
@@ -414,8 +603,7 @@ public actor HistorySyncEngine {
         switch Self.outcome(of: deletion) {
         case .keepAndTurnOff:
             // Stop first, so nothing more goes up even if the cleanup below fails.
-            saved = Saved(account: saved.account, purged: true)
-            await shutDown()
+            await historyTurnsItselfOff(account: saved.account, purged: true)
             defer { continuation.finish() }
             try await store.setSyncEnabled(false)
             try await store.forgetServerState(keepingOthers: true)
@@ -423,6 +611,25 @@ public actor HistorySyncEngine {
         case .uploadAgain:
             // Start over from no engine state, so only what History says is pending goes up, not what was queued.
             try await store.forgetServerState(keepingOthers: true)
+            saved.serialization = nil
+            saved.refetch = true
+            try await persist()
+            try await reconnect(from: nil)
+        }
+    }
+
+    /// The same for the library's zone: what it holds stays here either way.
+    private func libraryZoneDeleted(_ deletion: HistorySyncZoneDeletion) async throws {
+        guard library != nil else { return }
+        Self.log.info("iCloud's library zone was deleted: \(String(describing: deletion), privacy: .public)")
+        switch Self.outcome(of: deletion) {
+        case .keepAndTurnOff:
+            guard let leaving = await libraryTurnsItselfOff(account: saved.libraryAccount) else { return }
+            try await leaving.forgetServerState(keepingOthers: true)
+            try await leaving.turnedOff(.purged)
+            try await persist()
+        case .uploadAgain:
+            try await library?.forgetServerState(keepingOthers: true)
             saved.serialization = nil
             saved.refetch = true
             try await persist()
@@ -443,7 +650,24 @@ public actor HistorySyncEngine {
         var batch = HistorySyncBatch(), bytes = 0
         scan: for change in pending where !attempted.contains(change) {
             if batch.count == Self.maximumItems { break }
+            // One family to a request, so its answer is one family's too. The other's go in the next.
+            if batch.count > 0, change.isLibrary != batch.isLibrary { continue }
+            // A change queued before its switch was turned off isn't sent.
+            guard change.isLibrary ? library != nil : historyOn else { await transport.unqueue([change]); continue }
             switch change {
+            case .librarySave(let name):
+                guard let library, let record = try? await library.outgoingRecord(named: name) else { await transport.unqueue([change]); continue }
+                if record.body.count > Self.maximumBody {
+                    try? await library.markLocalOnly(named: name)
+                    await transport.unqueue([change])
+                    continue
+                }
+                if batch.count > 0, bytes + record.body.count > byteBudget { break scan }
+                bytes += record.body.count
+                batch.librarySaves.append((name, record))
+                libraryRevisions[name] = record.revision
+            case .libraryDelete(let name):
+                batch.libraryDeletions.append(name)
             case .save(let name):
                 guard let record = try? await outgoing(name) else { await transport.unqueue([change]); continue }
                 if record.body.count > Self.maximumBody, let id = UUID(uuidString: name) {
@@ -473,9 +697,16 @@ public actor HistorySyncEngine {
     }
 
     private func queuePending() async {
-        guard let transport, let pending = try? await store.pendingChanges() else { return }
-        var changes = pending.saves.map { HistorySyncChange.save($0.uuidString) } + pending.deletions.map { .delete($0.uuidString) }
-        if pending.settings { changes.append(.save(HistorySync.settingsName)) }
+        guard let transport else { return }
+        var changes: [HistorySyncChange] = []
+        if historyOn {
+            guard let pending = try? await store.pendingChanges() else { return }
+            changes = pending.saves.map { HistorySyncChange.save($0.uuidString) } + pending.deletions.map { .delete($0.uuidString) }
+            if pending.settings { changes.append(.save(HistorySync.settingsName)) }
+        }
+        if let library, let pending = try? await library.pendingChanges() {
+            changes += pending.saves.map(HistorySyncChange.librarySave) + pending.deletions.map(HistorySyncChange.libraryDelete)
+        }
         await transport.queue(changes)
     }
 
@@ -484,8 +715,18 @@ public actor HistorySyncEngine {
     }
 }
 
-/// One change waiting to go to iCloud, by record name: an entry's UUID, or `HistorySync.settingsName`.
-enum HistorySyncChange: Hashable, Sendable { case save(String), delete(String) }
+/// One change waiting to go to iCloud, by record name: an entry's UUID, or `HistorySync.settingsName`, in History's
+/// zone; whatever the library names its records, in the library's.
+enum HistorySyncChange: Hashable, Sendable {
+    case save(String), delete(String), librarySave(String), libraryDelete(String)
+
+    var isLibrary: Bool {
+        switch self {
+        case .save, .delete: false
+        case .librarySave, .libraryDelete: true
+        }
+    }
+}
 
 enum HistorySyncAccount: Sendable, Equatable { case signedIn(String), signedOut, switched(String) }
 
@@ -512,6 +753,7 @@ struct HistorySyncSent: Sendable, Equatable {
 enum HistorySyncFailure: Sendable, Equatable {
     /// iCloud has a newer copy than the one this save was based on.
     case conflict(HistoryRemote)
+    case libraryConflict(SyncedRemoteRecord)
     case missingZone(String)
     /// iCloud no longer has the record this save changes.
     case gone(String)
@@ -524,7 +766,7 @@ enum HistorySyncFailure: Sendable, Equatable {
     /// What went wrong, for a log line, without the record.
     var kind: String {
         switch self {
-        case .conflict: "conflict"
+        case .conflict, .libraryConflict: "conflict"
         case .missingZone: "no zone"
         case .gone: "record gone"
         case .zoneDeletedByPerson: "zone deleted by the person"
@@ -540,19 +782,26 @@ enum HistorySyncEvent: Sendable {
     case state(Data)
     case account(HistorySyncAccount)
     case zoneDeleted(HistorySyncZoneDeletion)
+    case libraryZoneDeleted(HistorySyncZoneDeletion)
     case fetched([HistoryRemote], deletions: [String])
+    case libraryFetched([SyncedRemoteRecord], deletions: [String])
     case fetchFailed
     /// A fetch this engine asked for returned. The engine's own end-of-fetch event carries no error, so only this says
     /// whether it succeeded.
     case fetchFinished(succeeded: Bool)
     case sent([HistorySyncSent], deleted: [String], failed: [HistorySyncFailure])
+    case librarySent([HistorySyncSent], deleted: [String], failed: [HistorySyncFailure])
     case sendFinished
 }
 
+/// One request's worth: History's records, or the library's, never both.
 struct HistorySyncBatch: Sendable {
     var saves: [(name: String, record: HistoryOutgoingRecord)] = []
     var deletions: [String] = []
-    var count: Int { saves.count + deletions.count }
+    var librarySaves: [(name: String, record: SyncedOutgoingRecord)] = []
+    var libraryDeletions: [String] = []
+    var count: Int { saves.count + deletions.count + librarySaves.count + libraryDeletions.count }
+    var isLibrary: Bool { !librarySaves.isEmpty || !libraryDeletions.isEmpty }
 }
 
 /// What the engine asks of CloudKit. `HistoryCloudKit` is the real one; the tests use a fake.
@@ -561,6 +810,8 @@ protocol HistorySyncTransport: Sendable {
     func queue(_ changes: [HistorySyncChange]) async
     func unqueue(_ changes: [HistorySyncChange]) async
     func queueZone() async
+    /// The same for the library's zone.
+    func queueLibraryZone() async
     /// Starts a fetch. Its changes arrive as events, then `.fetchFinished` once the fetch has returned.
     func fetch() async
     /// Starts a send; batches come from `nextBatch`, results arrive as events, ending with `.sendFinished`.
