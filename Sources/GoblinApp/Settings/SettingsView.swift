@@ -10,7 +10,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     case general = "General", audio = "Audio", model = "Model", dictionary = "Dictionary"
     case cleanup = "Cleanup", meetingRecording = "Meeting Recording", overlay = "Overlay", diagnostics = "Diagnostics", about = "About"
     var id: String { rawValue }
-    /// Pages that show only while Meetings is on.
+    /// Pages that show only while Meetings is on. Meetings and People show while Sync Meetings is on too.
     var needsMeetings: Bool { self == .meetings || self == .people || self == .meetingRecording }
     /// Pages that draw their own toolbar title (a list beside a detail).
     var ownsToolbar: Bool { self == .history || self == .meetings }
@@ -111,11 +111,13 @@ struct SettingsView: View {
     }
 }
 
-/// The page list. Meetings and Meeting Recording show only while Meetings is on; Meetings counts the meetings
-/// that still need names.
+/// The page list. Meetings, People and Meeting Recording show while Meetings is on. Meetings and People also show
+/// while Sync Meetings is on, so meetings recorded on another device can be read on a Mac that records none.
+/// Meetings counts the meetings that still need names.
 private struct SettingsSidebar: View {
     @ObservedObject var model: AppModel
     @ObservedObject private var meetings: MeetingsController
+    @ObservedObject private var meetingsSync: MeetingsSyncModel
     @ObservedObject private var hoard: HoardModel
     let section: SettingsSection
     @State private var needsNames = 0
@@ -124,10 +126,13 @@ private struct SettingsSidebar: View {
         self.model = model
         self.section = section
         _meetings = ObservedObject(wrappedValue: model.meetings)
+        _meetingsSync = ObservedObject(wrappedValue: model.meetingsSync)
         _hoard = ObservedObject(wrappedValue: model.hoard)
     }
 
-    private var pages: [SettingsSection] { SettingsSection.allCases.filter { !$0.needsMeetings || meetings.enabled } }
+    private var pages: [SettingsSection] {
+        SettingsSection.allCases.filter { !$0.needsMeetings || meetings.enabled || (meetingsSync.isOn && $0 != .meetingRecording) }
+    }
 
     var body: some View {
         ScrollView {
@@ -156,13 +161,14 @@ private struct SettingsSidebar: View {
         .arrowKeySelection(pages, selection: $model.settingsSelection)
         .task(id: meetings.meetings) { await countNeedsNames() }
         .onReceive(NotificationCenter.default.publisher(for: .meetingsEdited)) { _ in Task { await countNeedsNames() } }
-        .onChange(of: meetings.enabled) { _, enabled in
-            if !enabled, section.needsMeetings { model.settingsSelection = .general }
+        .onChange(of: pages) { _, pages in
+            if !pages.contains(section) { model.settingsSelection = .general }
+            Task { await countNeedsNames() }
         }
     }
 
     private func countNeedsNames() async {
-        guard meetings.enabled else { needsNames = 0; return }
+        guard pages.contains(.meetings) else { needsNames = 0; return }
         needsNames = await meetings.library.store.list().filter { MeetingBadge.badges($0).contains(.needsNames) }.count
     }
 }

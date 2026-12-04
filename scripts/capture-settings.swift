@@ -384,6 +384,25 @@ struct SettingsCapture {
                                         size: DictationOverlay.panelSize, dark: name.hasSuffix("dark"))
                     }
                 }
+                if wanted("synced") {
+                    // A Mac that records nothing and reads what another device recorded: Meetings off, Sync Meetings on,
+                    // and the conversation as it arrives, without its recording. Last, as it changes the samples.
+                    defaults.set(false, forKey: MeetingsController.enabledKey)
+                    let folder = model.meetings.library.store.root.appendingPathComponent(sampleMeetings.inPerson)
+                    for file in [MeetingStorage.segmentsFile] + MeetingTrack.allCases.map(MeetingStorage.audioFile) {
+                        try? FileManager.default.removeItem(at: folder.appendingPathComponent(file))
+                    }
+                    model.meetings.refreshList()
+                    for (name, shown) in [("meetings-synced", model), ("meetings-synced-empty", empty)] {
+                        shown.meetingsSync.preview(.syncing)
+                        shown.settingsSelection = .meetings
+                        shown.meetings.focusedMeetingID = sampleMeetings.inPerson
+                        for dark in [false, true] {
+                            try await shoot(name + (dark ? "-dark" : ""), SettingsView(model: shown, speechModels: shown.speechModels),
+                                            size: NSSize(width: 1180, height: 860), dark: dark, settle: .milliseconds(1_200))
+                        }
+                    }
+                }
             } catch { captureFailed = true; print("Capture failed: \(error)") }
             await model.shutdown()
             await empty.shutdown()

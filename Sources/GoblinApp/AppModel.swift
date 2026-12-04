@@ -93,6 +93,8 @@ final class AppModel: ObservableObject {
         historySync = HistorySyncModel(history: history, enabled: servicesEnabled)
         history.sync = historySync
         meetingsSync = MeetingsSyncModel(meetings: meetings, host: historySync)
+        // Notes can be written for a meeting whenever its page shows: with Meetings on, or with Sync Meetings on.
+        meetings.notes.meetingsEnabled = { [weak meetings, weak meetingsSync] in meetings?.enabled == true || meetingsSync?.isOn == true }
         let dictionaryRepository = dataDirectory.map { DictionaryRepository(url: $0.appendingPathComponent("dictionary.json")) } ?? .applicationDefault
         dictionary = DictionaryModel(repository: dictionaryRepository, defaults: defaults)
         hoard = HoardModel(defaults: defaults, history: history, meetings: meetings, dictionary: dictionary)
