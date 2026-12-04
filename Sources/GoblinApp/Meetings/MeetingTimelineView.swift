@@ -38,7 +38,7 @@ struct MeetingPlayerStrip: View {
     var body: some View {
         HStack(spacing: 10) {
             if audioDeleted || !player.hasAudio {
-                Label(recordedElsewhere ? "The recording stayed on the device that made it. The transcript, names and marks are here."
+                Label(recordedElsewhere ? "Recorded on another device, so its audio isn't on this Mac. The transcript, names and marks are here."
                       : audioDeleted ? "Audio deleted. The transcript, names and marks stay." : "No audio for this meeting.",
                       systemImage: "speaker.slash")
                     .font(.status).foregroundStyle(.secondary)

@@ -215,7 +215,7 @@ private struct SampleRow: View {
             .disabled(!hasAudio)
             .help(hasAudio ? "Play this voice"
                   : MeetingStore.wasRecordedHere(audio.deletingLastPathComponent()) ? "This meeting's audio is gone; the voiceprint stays."
-                  : "This voice was heard on another device, which kept the audio; the voiceprint is here.")
+                  : "This voice was heard on another device. Its audio isn't on this Mac; the voiceprint is here.")
             .accessibilityLabel(isPlaying ? "Stop" : "Play \(sample.meetingTitle)")
             Button(action: onOpen) {
                 VStack(alignment: .leading, spacing: 1) {
