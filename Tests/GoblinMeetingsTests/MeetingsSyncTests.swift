@@ -504,6 +504,17 @@ private extension Device {
     #expect(await !phone.sync.needsEverything())
     #expect(phone.people.people().map(\.name) == ["Ana Ruiz", "Mira Patel"])
 
+    // Voices turned on while a fetch of everything is on its way: the people that came before are fetched again.
+    let tablet = Device(base, "tablet")
+    try await tablet.sync.setEnabled(true)
+    try await tablet.sync.applyRemote(saves: Array(await cloud.records.values), deletions: [])
+    tablet.remembersVoices.set(true)
+    try await tablet.sync.deleteMissing(fetched: Set(await cloud.records.keys))
+    #expect(await tablet.sync.needsEverything())
+    try await cloud.pull(tablet)
+    #expect(await !tablet.sync.needsEverything())
+    #expect(tablet.people.people().map(\.name) == ["Ana Ruiz", "Mira Patel"])
+
     // The Mac forgets every voice. That's this Mac's choice: nobody is deleted from iCloud or from the phone.
     mac.remembersVoices.set(false)
     try await mac.store.forgetVoices()

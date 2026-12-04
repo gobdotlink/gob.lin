@@ -172,7 +172,7 @@ extension MeetingStore {
     /// left to send. Returns whether People changed.
     func applyPeople(saves: [SyncedRemoteRecord], deletions: [String], _ ledger: inout MeetingSyncLedger) throws -> Bool {
         // With Remember voices off no voiceprint is kept here; turning it on fetches everything again.
-        guard let people = peopleToSync(&ledger) else { return false }
+        guard let people = peopleToSync(&ledger) else { peopleSkipped = true; return false }
         ledger.peopleStamp = nil
         return try people.updateDocument { document in
             let before = document

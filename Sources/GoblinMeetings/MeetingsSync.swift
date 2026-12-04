@@ -290,7 +290,10 @@ extension MeetingStore {
 
     /// After a fetch of everything: what iCloud had confirmed and didn't return was deleted on another device.
     func syncDeleteMissing(fetched: Set<String>) throws -> MeetingSyncChanged {
-        try updateLedger { ledger in
+        // People left out on the way, because voices were turned on only during the fetch, are fetched again.
+        // ponytail: one skipped since the last fetch of everything counts too, which costs at most one more.
+        let skipped = peopleSkipped
+        let changed = try updateLedger { ledger in
             var changed = MeetingSyncChanged()
             for (id, row) in ledger.meetings where row.server != nil && !row.deleted && !fetched.contains(id) {
                 if try removeMeeting(id, &ledger) { changed.meetings = true }
@@ -298,9 +301,11 @@ extension MeetingStore {
             guard syncsPeople != nil else { return changed }
             let gone = ledger.people.filter { $0.value.server != nil && !$0.value.deleted && !fetched.contains($0.key) }.map(\.key)
             if !gone.isEmpty { changed.people = try applyPeople(saves: [], deletions: gone, &ledger) }
-            ledger.peopleJoined = true
+            ledger.peopleJoined = !skipped
             return changed
         }
+        peopleSkipped = false
+        return changed
     }
 
     /// iCloud signed out, a different account signed in, or iCloud's copy was deleted. With `others`, meetings that came
