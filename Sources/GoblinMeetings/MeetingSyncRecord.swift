@@ -305,7 +305,8 @@ extension MeetingStore {
             look(at: directory, &row)
         } else {
             try MeetingSyncRecord.create(directory, id: id, recorded: remote.recorded)
-            row.received = true
+            // Whatever was known of a folder that's gone says nothing about the new one.
+            (row.received, row.parts, row.stamp) = (true, [:], nil)
             changed = true
         }
         var ours = false

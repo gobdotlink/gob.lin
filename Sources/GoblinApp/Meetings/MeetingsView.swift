@@ -130,7 +130,9 @@ struct MeetingsView: View {
             } message: { deletion in
                 switch deletion {
                 case .audio: Text("I'll keep the transcript, names and marks, but you won't be able to play it.")
-                case .meeting: Text("This removes its transcript, names, marks and audio from this Mac.")
+                case .meeting:
+                    Text(model.meetingsSync.isOn ? "This removes its transcript, names, marks and audio from this Mac, and the meeting from your other devices."
+                                                 : "This removes its transcript, names, marks and audio from this Mac.")
                 case .notes: Text("I'll keep the transcript, names and marks. You can write new notes any time.")
                 }
             }

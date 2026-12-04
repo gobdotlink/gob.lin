@@ -310,6 +310,12 @@ private actor Cloud {
     #expect(try await mac.sync.pendingChanges() == SyncedLibraryPending())
     try FileManager.default.moveItem(at: base.appendingPathComponent("moved"), to: directory)
 
+    // Gone for good, it comes back whole with the next fetch of everything, without its recording.
+    try FileManager.default.removeItem(at: directory)
+    try await cloud.pull(mac)
+    let back = try await mac.store.detail(first)
+    #expect(back.turns.count == 4 && back.summary.starred && !back.summary.hasAudio)
+
     // Sync turned itself off: the switch says why until it's turned on again.
     try await mac.sync.turnedOff(.purged)
     #expect(await !mac.sync.isEnabled())

@@ -331,8 +331,9 @@ public actor HistorySyncEngine {
                                                  settings: settings, retention: await retention())
         Self.log.info("Fetched \(saves.count) dictations and \(deletions.count) deletions: \(result.saved) saved, \(result.deleted) deleted, \(result.skippedNewer) newer, \(result.unreadable) unreadable")
         if result.saved + result.deleted > 0 { continuation.yield(.historyChanged) }
-        // A page can drop records from before a Delete All, whose deletions go out.
-        await queuePending()
+        // A page can drop records from before a Delete All, whose deletions go out. The library isn't asked: a page of
+        // dictations changes nothing of its own.
+        await queuePending(library: false)
     }
 
     /// A fetch this engine asked for has returned. Unless it succeeded, with every zone and page applied, this device
@@ -696,7 +697,7 @@ public actor HistorySyncEngine {
         return try await store.outgoingRecord(id: id)
     }
 
-    private func queuePending() async {
+    private func queuePending(library asksLibrary: Bool = true) async {
         guard let transport else { return }
         var changes: [HistorySyncChange] = []
         if historyOn {
@@ -704,7 +705,7 @@ public actor HistorySyncEngine {
             changes = pending.saves.map { HistorySyncChange.save($0.uuidString) } + pending.deletions.map { .delete($0.uuidString) }
             if pending.settings { changes.append(.save(HistorySync.settingsName)) }
         }
-        if let library, let pending = try? await library.pendingChanges() {
+        if asksLibrary, let library, let pending = try? await library.pendingChanges() {
             changes += pending.saves.map(HistorySyncChange.librarySave) + pending.deletions.map(HistorySyncChange.libraryDelete)
         }
         await transport.queue(changes)
