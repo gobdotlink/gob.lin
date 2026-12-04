@@ -359,19 +359,11 @@ final class MeetingsController: ObservableObject {
         let relay = DownloadRelay()
         let speechDownload: @Sendable (Double?) -> Void = relay.sendSpeech
         let rememberVoices = DefaultsFlag(defaults, key: Self.rememberVoicesKey)
-        library = MeetingLibrary(root: root, modelDownload: relay.send, transcribeLater: { [gate, speechModels] chunks, options in
-            // Its own engine for the job: dictation's when that's Parakeet, else a Parakeet loaded and unloaded here.
-            let engine = MeetingSpeechEngine(gate: gate, dictationEngine: { try await speechModels.backgroundEngine() },
-                                             onDownload: speechDownload)
-            do {
-                let segments = try await MeetingTranscriber.transcribeAll(chunks, engine: engine, options: options)
-                await engine.unload()
-                return segments
-            } catch {
-                await engine.unload()
-                throw error
-            }
-        }, rememberVoices: { rememberVoices.value }, voiceModelDownload: relay.send)
+        let transcribeLater = MeetingSpeechEngine.lateTranscriber(gate: gate, dictationEngine: { [speechModels] in
+            try await speechModels.backgroundEngine()
+        }, onDownload: speechDownload)
+        library = MeetingLibrary(root: root, modelDownload: relay.send, transcribeLater: transcribeLater,
+                                 rememberVoices: { rememberVoices.value }, voiceModelDownload: relay.send)
         let people = library.people
         // Names in People read right in every transcript, even meetings they weren't matched in.
         MeetingVocabulary.peopleNames = { rememberVoices.value ? people.people().map(\.name) : [] }
@@ -1200,7 +1192,7 @@ final class MeetingsController: ObservableObject {
         besideYou?.start()
         let session: MeetingSession
         // Dictation's language, as the meeting's Parakeet takes it; one it doesn't know falls back to detection.
-        let recognition = SpeechModelCatalog.parakeet.capabilities.options(for: speechModels.preferredLanguage)
+        let recognition = MeetingSpeechEngine.recognition(language: speechModels.preferredLanguage)
         do {
             session = try MeetingSession(title: title, source: appName, target: target, cancelsEchoLive: true, engine: engine,
                 recognition: recognition, defaults: defaults, liveSpeakers: live, microphoneSpeakers: besideYou,
