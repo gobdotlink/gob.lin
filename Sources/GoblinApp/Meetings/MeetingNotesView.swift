@@ -261,10 +261,11 @@ struct MeetingNotesSection: View {
     }
 
     /// "Written with GPT-6.2-Sol through Codex · Auto template · 21:50", what was asked when there was an ask, and
-    /// "from the transcript and 12 screens" when the notes saw shared screens.
+    /// "from the transcript and 12 screens" when the notes saw shared screens. Notes an iPhone wrote say the provider
+    /// whose API wrote them, in Codex's place.
     static func byline(_ written: MeetingNotes.Provenance, model: MeetingNotesModel, screens: Int = 0) -> String {
-        let name = written.model.flatMap { id in model.option(written.tool, id)?.title } ?? written.model
-        let by = name.map { "Written with \($0) through \(written.tool.title)" } ?? "Written with \(written.tool.title)"
+        let name = written.model.flatMap { id in written.tool.flatMap { model.option($0, id) }?.title } ?? written.model
+        let by = name.map { "Written with \($0) through \(written.source)" } ?? "Written with \(written.source)"
         var parts = [by, "\(written.template.name) template", written.createdAt.formatted(date: .omitted, time: .shortened)]
         if let ask = written.ask { parts.insert("asked: “\(ask)”", at: 2) }
         if screens > 0 { parts.insert("from the transcript and \(screens == 1 ? "1 screen" : "\(screens) screens")", at: parts.count - 1) }

@@ -15,7 +15,7 @@ private let planningSpans = [DiarizedSpan(speaker: 0, start: 0, end: 7.5), Diari
                              DiarizedSpan(speaker: 0, start: 23.9, end: 40)]
 
 /// A processed meeting: Speaker 1, Speaker 2 and You. Recorded under a Meet code unless `title` says otherwise.
-private func planningMeeting(in root: URL, title: String = "Meet – abc-defg-hij") async throws -> (MeetingStore, String, URL) {
+func planningMeeting(in root: URL, title: String = "Meet – abc-defg-hij") async throws -> (MeetingStore, String, URL) {
     let directory = try Fixtures.meeting(in: root, name: "2027-02-01 090000 \(title)", title: title, source: "Google Chrome", seconds: 40,
                                          segments: planningLines.map { Fixtures.segment($0.0, $0.1, at: $0.2) })
     try JSONEncoder.pretty.encode(MeetingParticipants(all: ["Alex Rivera", "Priya Shah", "Sam Okafor"], me: "Alex Rivera"))
@@ -27,7 +27,7 @@ private func planningMeeting(in root: URL, title: String = "Meet – abc-defg-hi
 }
 
 /// What a model would answer for the planning call; line numbers follow the transcript's turns.
-private func planningAnswer(title: String = "Kestral Friday release plan", line: Int = 1) -> Data {
+func planningAnswer(title: String = "Kestral Friday release plan", line: Int = 1) -> Data {
     let answer: [String: Any] = [
         "title": title,
         "summary": "[S2] and [S3] agreed to ship on Friday; [S1] will check pricing with Priya.",

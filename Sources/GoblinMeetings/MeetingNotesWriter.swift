@@ -1,8 +1,13 @@
 import Foundation
+import GoblinCore
 
 /// What to write notes with: the tool, model, thinking level, template and style.
 public struct NotesSettings: Codable, Sendable, Equatable {
+    /// Not used when `api` is set.
     public var tool: NotesTool
+    /// Set when the notes go over this Cleanup provider's API with the person's own key, as on an iPhone, which has no
+    /// command-line tools; see `MeetingNotesAPI`.
+    public var api: RewriteProvider? = nil
     /// Nil: the tool's default model.
     public var model: String?
     /// Nil: the model's default thinking level.
@@ -112,14 +117,15 @@ public enum MeetingNotesWriter {
         var request = try prepare(directory: directory, settings: settings, vocabulary: vocabulary)
         request.model.proceed = proceed
         let started = Date()
-        log("writing notes with \(settings.tool.title) \(settings.model ?? "default") \(settings.effort ?? "") (\(request.input.characters) characters"
+        log("writing notes with \(settings.api?.notesSource ?? settings.tool.title) \(settings.model ?? "default") \(settings.effort ?? "") (\(request.input.characters) characters"
             + (request.input.screens.isEmpty ? ")" : ", \(request.input.screens.count) screens, \(request.model.images.count) images)"))
         let answer = try await runner(request.model)
         let seconds = Date().timeIntervalSince(started)
-        var provenance = MeetingNotes.Provenance(tool: settings.tool, model: settings.model, effort: settings.effort,
+        var provenance = MeetingNotes.Provenance(tool: settings.api == nil ? settings.tool : nil, model: settings.model, effort: settings.effort,
                                                  template: settings.template, style: settings.style, createdAt: Date(), seconds: seconds,
                                                  transcriptHash: request.sourceHash, promptVersion: MeetingNotesPrompt.version,
                                                  names: request.names)
+        provenance.api = settings.api?.rawValue
         provenance.ask = MeetingNotesPrompt.cleanAsk(settings.ask)
         let notes = try MeetingNotesPrompt.notes(from: answer, input: request.input, known: request.known, provenance: provenance)
         log("notes in \(Int(seconds)) s: \(notes.decisions.count) decisions, \(notes.actionItems.count) action items, "

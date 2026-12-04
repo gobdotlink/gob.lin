@@ -19,15 +19,7 @@ public actor RewriteModelCatalog {
     private let session: URLSession
 
     public init(session: URLSession? = nil) {
-        if let session { self.session = session }
-        else {
-            let configuration = URLSessionConfiguration.ephemeral
-            configuration.timeoutIntervalForRequest = 10
-            configuration.timeoutIntervalForResource = 10
-            configuration.httpCookieStorage = nil
-            configuration.urlCache = nil
-            self.session = URLSession(configuration: configuration, delegate: NoRewriteRedirects(), delegateQueue: nil)
-        }
+        self.session = session ?? RewriteClient.session(timeout: 10)
     }
 
     /// Throws `RewriteFailure`: `.configuration` for an unusable address,
