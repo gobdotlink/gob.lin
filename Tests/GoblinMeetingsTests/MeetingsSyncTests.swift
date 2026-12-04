@@ -189,6 +189,10 @@ private actor Cloud {
     let kept = try #require(try json(directory, MeetingNotesFile.notesFile) as? [String: Any])
     #expect((kept["written"] as? [String: Any])?["tool"] as? String == "aToolFromLater")
     #expect(kept["summary"] as? String == "Written on the phone." && kept["somethingNew"] != nil)
+    // The Mac still shows them, and anything that saves them again here keeps the tool's name.
+    let shown = try #require(try await mac.store.notes(id))
+    #expect(shown.summary == "Written on the phone." && shown.written.tool == nil && shown.written.source == "another tool")
+    #expect(String(decoding: try JSONEncoder().encode(shown.written), as: UTF8.self).contains("aToolFromLater"))
     // And they survive the Mac sending the meeting again for a change of its own.
     try await mac.store.setStarred(id, false)
     try await cloud.sync(mac, phone)

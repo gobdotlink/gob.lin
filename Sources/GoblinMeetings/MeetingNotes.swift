@@ -153,8 +153,15 @@ public struct MeetingNotes: Codable, Sendable, Equatable {
     }
 
     public struct Provenance: Codable, Sendable, Equatable {
-        /// The command-line tool that wrote them; nil for notes written over a provider's API, which `api` names.
-        public var tool: NotesTool?
+        /// The command-line tool that wrote them; nil for notes written over a provider's API, which `api` names, and
+        /// for a tool this build doesn't know.
+        public var tool: NotesTool? {
+            get { toolName.flatMap(NotesTool.init(rawValue:)) }
+            set { toolName = newValue?.rawValue }
+        }
+        /// The tool as the notes name it. Devices on different versions exchange notes, so one this build has never
+        /// heard of is kept as written: the notes still read, and go back out saying who wrote them.
+        private var toolName: String?
         /// The Cleanup provider whose API wrote them with the person's own key, as its `RewriteProvider` raw value.
         public var api: String? = nil
         public var model: String?
@@ -174,7 +181,7 @@ public struct MeetingNotes: Codable, Sendable, Equatable {
 
         public init(tool: NotesTool?, model: String?, effort: String?, template: NotesTemplate, style: NotesStyle, createdAt: Date,
                     seconds: Double, transcriptHash: String, promptVersion: Int, names: [String: String]? = nil) {
-            self.tool = tool
+            self.toolName = tool?.rawValue
             self.model = model
             self.effort = effort
             self.template = template
@@ -184,6 +191,10 @@ public struct MeetingNotes: Codable, Sendable, Equatable {
             self.transcriptHash = transcriptHash
             self.promptVersion = promptVersion
             self.names = names
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case toolName = "tool", api, model, effort, template, style, createdAt, seconds, transcriptHash, promptVersion, names, ask
         }
     }
 
