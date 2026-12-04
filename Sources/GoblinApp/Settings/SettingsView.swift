@@ -99,9 +99,10 @@ struct SettingsView: View {
                                            onFailure: { model.showFailure($0) })
         case .history, .insights, .hoard, .meetings: EmptyView()
         case .overlay: OverlaySettingsView(overlay: model.overlay)
-        case .meetingRecording: MeetingRecordingSettingsView(meetings: model.meetings, openPeople: { model.settingsSelection = .people })
+        case .meetingRecording: MeetingRecordingSettingsView(meetings: model.meetings, syncs: model.meetingsSync.isOn,
+                                                             openPeople: { model.settingsSelection = .people })
         case .people:
-            PeopleSettingsView(meetings: model.meetings, openMeeting: { id in
+            PeopleSettingsView(meetings: model.meetings, syncs: model.meetingsSync.isOn, openMeeting: { id in
                 model.meetings.focusedMeetingID = id
                 model.settingsSelection = .meetings
             })

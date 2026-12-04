@@ -6,6 +6,8 @@ import SwiftUI
 /// someone is named in a meeting (or a 1:1 names them), and names them in the next calls and conversations.
 struct PeopleSettingsView: View {
     @ObservedObject var meetings: MeetingsController
+    /// Sync Meetings is on, so the voiceprints are in iCloud too.
+    var syncs = false
     /// Opens a meeting on the Meetings page.
     let openMeeting: (String) -> Void
 
@@ -51,7 +53,9 @@ struct PeopleSettingsView: View {
                     .onAppear { meetings.refreshPeople() }
                     .onDisappear { player.stop() }
             } header: { CapsHeader("Voices") } footer: {
-                Text("A voiceprint is a short list of numbers made from a few seconds of someone's voice, enough to recognise it again. I make one for each voice you name in a meeting, in calls and in the room, and keep it on this Mac. Deleting a meeting forgets what it taught me; turning Remember voices off forgets everyone.")
+                Text("A voiceprint is a short list of numbers made from a few seconds of someone's voice, enough to recognise it again. I make one for each voice you name in a meeting, in calls and in the room, and "
+                     + (syncs ? "keep it on this Mac and, with Sync Meetings, in your iCloud. Deleting a meeting forgets what it taught me; turning Remember voices off forgets everyone on this Mac, while the copies in iCloud and on your other devices stay."
+                        : "keep it on this Mac. Deleting a meeting forgets what it taught me; turning Remember voices off forgets everyone."))
             }
 
             if let me {
