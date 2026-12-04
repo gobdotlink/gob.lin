@@ -190,6 +190,11 @@ final class SyncedLibraryTests {
         #expect(await alone.status == .off)
         #expect(shelf.status == .syncing)
         #expect(await HistorySyncEngine.status(of: other) == .off)
+        // A dictation's change still queued from when History's switch was on isn't sent now that it's off.
+        await alone.syncNow()
+        #expect(await otherCloud.run(alone))
+        #expect(await alone.nextBatch([.save(unsent.uuidString), .delete(UUID().uuidString)]) == nil)
+        #expect(await alone.nextBatch([.librarySave("here")])?.count == 1)
         await alone.stop()
         #expect(shelf.status == .off)
 
@@ -212,6 +217,10 @@ final class SyncedLibraryTests {
         #expect(await otherCloud.dictations == [unsent, unfetched, later])
         #expect(await otherCloud.shelved == ["here": "mine", "there": "theirs"])
         #expect(await shelf.texts == ["here": "changed while off", "there": "theirs"])
+        // Nor is a library change queued before its switch went off.
+        await engine.syncNow()
+        #expect(await otherCloud.run(engine))
+        #expect(await engine.nextBatch([.librarySave("here"), .libraryDelete("there")]) == nil)
 
         // And turning History's off leaves its dictations here and in iCloud, while the library goes on.
         await engine.stop()
