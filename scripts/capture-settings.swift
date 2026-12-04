@@ -396,8 +396,8 @@ struct SettingsCapture {
                     for (name, shown) in [("meetings-synced", model), ("meetings-synced-empty", empty)] {
                         shown.meetingsSync.preview(.syncing)
                         shown.settingsSelection = .meetings
-                        shown.meetings.focusedMeetingID = sampleMeetings.inPerson
                         for dark in [false, true] {
+                            shown.meetings.focusedMeetingID = sampleMeetings.inPerson
                             try await shoot(name + (dark ? "-dark" : ""), SettingsView(model: shown, speechModels: shown.speechModels),
                                             size: NSSize(width: 1180, height: 860), dark: dark, settle: .milliseconds(1_200))
                         }
