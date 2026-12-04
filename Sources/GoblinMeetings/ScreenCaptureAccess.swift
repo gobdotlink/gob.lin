@@ -1,3 +1,4 @@
+#if os(macOS)
 import CoreGraphics
 import Foundation
 
@@ -15,3 +16,4 @@ public enum ScreenCaptureAccess {
     /// The System Settings pane that holds the switch.
     public static let settingsURL = SystemAudioPermission.settingsURL
 }
+#endif

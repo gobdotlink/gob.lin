@@ -20,22 +20,25 @@ public struct MeetingParticipants: Codable, Sendable, Hashable {
     }
 
     public static func read(_ directory: URL) -> MeetingParticipants {
-        guard let text = try? String(contentsOf: directory.appendingPathComponent(MeetingStorage.accessibilityFile), encoding: .utf8) else {
-            guard let data = try? Data(contentsOf: directory.appendingPathComponent(MeetingStorage.participantsFile)),
-                  let saved = try? JSONDecoder().decode(MeetingParticipants.self, from: data) else { return MeetingParticipants() }
-            return saved
+        let saved = (try? Data(contentsOf: directory.appendingPathComponent(MeetingStorage.participantsFile)))
+            .flatMap { try? JSONDecoder().decode(MeetingParticipants.self, from: $0) }
+        // Only a Mac reads a call window, so only a Mac has the raw log to read again.
+        #if os(macOS)
+        if let text = try? String(contentsOf: directory.appendingPathComponent(MeetingStorage.accessibilityFile), encoding: .utf8) {
+            var parsed = parse(text)
+            // The raw log starts when the recording does, after a guest's lobby greeting may already have named them.
+            if parsed.me == nil, let me = saved?.me {
+                var all = parsed.all
+                if !all.contains(where: { $0.caseInsensitiveCompare(me) == .orderedSame }) { all.insert(me, at: 0) }
+                parsed = MeetingParticipants(all: all, me: me)
+            }
+            return parsed
         }
-        var parsed = parse(text)
-        // The raw log starts when the recording does, after a guest's lobby greeting may already have named them.
-        if parsed.me == nil, let data = try? Data(contentsOf: directory.appendingPathComponent(MeetingStorage.participantsFile)),
-           let saved = try? JSONDecoder().decode(MeetingParticipants.self, from: data), let me = saved.me {
-            var all = parsed.all
-            if !all.contains(where: { $0.caseInsensitiveCompare(me) == .orderedSame }) { all.insert(me, at: 0) }
-            parsed = MeetingParticipants(all: all, me: me)
-        }
-        return parsed
+        #endif
+        return saved ?? MeetingParticipants()
     }
 
+    #if os(macOS)
     /// Parses accessibility.jsonl rows (`lines` of full snapshots, `added` and `removed` of diffs), keeping the window
     /// as it stood so Teams tiles pair as they did live. The site is the row's page `hosts`, or for an older log, the
     /// page's title in it.
@@ -189,4 +192,5 @@ public struct MeetingParticipants: Codable, Sendable, Hashable {
             return MeetingParticipants(all: names, me: me)
         }
     }
+    #endif
 }

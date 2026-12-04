@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 
 /// What other apps are capturing through ScreenCaptureKit, read from the system log: the window or display you chose
@@ -373,3 +374,4 @@ public final class ShareLog: @unchecked Sendable {
         var responsibleBundleID: String?
     }
 }
+#endif

@@ -1,3 +1,4 @@
+#if os(macOS)
 import CoreServices
 import Foundation
 
@@ -231,3 +232,4 @@ public enum AIAppConnections {
         throw AIAppConnectionError.commandFailed(command, message)
     }
 }
+#endif

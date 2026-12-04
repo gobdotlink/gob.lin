@@ -1,3 +1,4 @@
+#if os(macOS)
 import AppKit
 import ApplicationServices
 import Foundation
@@ -217,3 +218,4 @@ public struct MeetingCandidate: Sendable, Hashable, Identifiable {
         try? handle.close()
     }
 }
+#endif

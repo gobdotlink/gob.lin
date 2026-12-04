@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 
 /// Whether a call window says someone is sharing their screen, by the call app's own words, from one pass's lines
@@ -269,3 +270,4 @@ enum ShareSignals {
         }
     }
 }
+#endif

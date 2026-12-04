@@ -69,11 +69,13 @@ public final class MeetingSession: @unchecked Sendable {
     /// speech at the chunker's longest cut.
     public static let maximumBacklog = 60
 
-    private let target: SystemAudioTarget
+    /// A conversation in the room: the microphone alone, with no call audio.
+    private let inPerson: Bool
+    /// The track's capture, made when recording starts.
+    private let microphoneSource: () -> any MeetingAudioSource
+    private let systemSource: (() -> any MeetingAudioSource)?
     private let recordMicrophone: Bool
     private let cancelsEchoLive: Bool
-    /// Where the meeting mic preference and dictation's ranking are read.
-    private let defaults: UserDefaults
     private let engine: any PCMSpeechEngine
     private let recognition: RecognitionOptions
     private let lock = NSLock()
@@ -99,34 +101,71 @@ public final class MeetingSession: @unchecked Sendable {
     private let onEvent: @Sendable (String) -> Void
     private let onProblem: @Sendable (MeetingSessionProblem) -> Void
 
+    #if os(macOS)
     /// `recognition` is passed to the speech engine for every chunk: dictation's language, as Parakeet takes it.
     /// `onProblem` hears capture dropping out or coming back, and the live transcript falling behind. `liveSpeakers`
     /// hears the call's track, to tell its voices apart as it records, and `microphoneSpeakers` a call's microphone, as
     /// the live transcript gets it. With `cancelsEchoLive`, a call's microphone has the call's sound taken out before
     /// the live transcript hears it, once the echo canceller is downloaded.
-    public init(title: String, source: String, target: SystemAudioTarget, recordMicrophone: Bool = true,
-                cancelsEchoLive: Bool = false,
-                engine: any PCMSpeechEngine, recognition: RecognitionOptions = .init(language: "en"),
-                root: URL = MeetingStorage.root, defaults: UserDefaults = .standard, liveSpeakers: LiveSpeakers? = nil,
-                microphoneSpeakers: LiveSpeakers? = nil,
-                onSegment: @escaping @Sendable (TranscriptSegment) -> Void,
-                onEvent: @escaping @Sendable (String) -> Void,
-                onProblem: @escaping @Sendable (MeetingSessionProblem) -> Void = { _ in }) throws {
+    public convenience init(title: String, source: String, target: SystemAudioTarget, recordMicrophone: Bool = true,
+                            cancelsEchoLive: Bool = false,
+                            engine: any PCMSpeechEngine, recognition: RecognitionOptions = .init(language: "en"),
+                            root: URL = MeetingStorage.root, defaults: UserDefaults = .standard, liveSpeakers: LiveSpeakers? = nil,
+                            microphoneSpeakers: LiveSpeakers? = nil,
+                            onSegment: @escaping @Sendable (TranscriptSegment) -> Void,
+                            onEvent: @escaping @Sendable (String) -> Void,
+                            onProblem: @escaping @Sendable (MeetingSessionProblem) -> Void = { _ in }) throws {
+        // `defaults` is where the meeting mic preference and dictation's ranking are read.
+        let microphone: () -> any MeetingAudioSource = { MicrophoneCapture(call: target, defaults: defaults) }
+        let system: (() -> any MeetingAudioSource)? = target == .none ? nil : { SystemAudioTap(target: target) }
+        try self.init(title: title, source: source, target: target.description, microphone: microphone, system: system,
+                      recordMicrophone: recordMicrophone, cancelsEchoLive: cancelsEchoLive, engine: engine,
+                      recognition: recognition, root: root, liveSpeakers: liveSpeakers, microphoneSpeakers: microphoneSpeakers,
+                      onSegment: onSegment, onEvent: onEvent, onProblem: onProblem)
+    }
+    #endif
+
+    /// A conversation in the room, heard through `microphone`: the app's own capture, such as an iPhone's. Nothing
+    /// else is recorded. `start` starts the source and `stop` stops it. The other parameters are the Mac's.
+    public convenience init(title: String, source: String, microphone: any MeetingAudioSource,
+                            engine: any PCMSpeechEngine, recognition: RecognitionOptions = .init(language: "en"),
+                            root: URL = MeetingStorage.root,
+                            onSegment: @escaping @Sendable (TranscriptSegment) -> Void,
+                            onEvent: @escaping @Sendable (String) -> Void = { _ in },
+                            onProblem: @escaping @Sendable (MeetingSessionProblem) -> Void = { _ in }) throws {
+        try self.init(title: title, source: source, target: Self.microphoneOnly, microphone: { microphone }, system: nil,
+                      recordMicrophone: true, cancelsEchoLive: false, engine: engine, recognition: recognition, root: root,
+                      liveSpeakers: nil, microphoneSpeakers: nil, onSegment: onSegment, onEvent: onEvent, onProblem: onProblem)
+    }
+
+    /// What session.json says an in-person recording heard.
+    static let microphoneOnly = "microphone only"
+
+    /// Without `system` the recording is in person.
+    private init(title: String, source: String, target: String,
+                 microphone: @escaping () -> any MeetingAudioSource,
+                 system: (() -> any MeetingAudioSource)?, recordMicrophone: Bool, cancelsEchoLive: Bool,
+                 engine: any PCMSpeechEngine, recognition: RecognitionOptions, root: URL, liveSpeakers: LiveSpeakers?,
+                 microphoneSpeakers: LiveSpeakers?,
+                 onSegment: @escaping @Sendable (TranscriptSegment) -> Void,
+                 onEvent: @escaping @Sendable (String) -> Void,
+                 onProblem: @escaping @Sendable (MeetingSessionProblem) -> Void) throws {
         let now = Date()
         directory = try MeetingStorage.newDirectory(title: title, date: now, in: root)
-        self.target = target
+        inPerson = system == nil
+        microphoneSource = microphone
+        systemSource = system
         self.recordMicrophone = recordMicrophone
         self.cancelsEchoLive = cancelsEchoLive
-        self.defaults = defaults
         self.engine = engine
         self.recognition = recognition
         self.onSegment = onSegment
-        self.liveSpeakers = target == .none ? nil : liveSpeakers
-        self.microphoneSpeakers = target == .none ? nil : microphoneSpeakers
+        self.liveSpeakers = system == nil ? nil : liveSpeakers
+        self.microphoneSpeakers = system == nil ? nil : microphoneSpeakers
         self.onEvent = onEvent
         self.onProblem = onProblem
-        info = MeetingSessionInfo(title: title, source: source, target: target.description, startedAt: now)
-        info.kind = target == .none ? .inPerson : .call
+        info = MeetingSessionInfo(title: title, source: source, target: target, startedAt: now)
+        info.kind = system == nil ? .inPerson : .call
         info.language = recognition.language
         let segmentsURL = directory.appendingPathComponent("segments.jsonl")
         let eventsURL = directory.appendingPathComponent("events.log")
@@ -142,6 +181,7 @@ public final class MeetingSession: @unchecked Sendable {
 
     public var startedAt: Date { lock.withLock { info.startedAt } }
 
+    #if os(macOS)
     /// The mic being recorded, and why; nil before capture starts or while none is open.
     public var microphoneInUse: MeetingMicrophone? { (lock.withLock { microphoneCapture } as? MicrophoneCapture)?.inUse }
 
@@ -151,6 +191,7 @@ public final class MeetingSession: @unchecked Sendable {
         let (microphone, tap) = lock.withLock { (self.microphoneCapture as? MicrophoneCapture, self.tap as? SystemAudioTap) }
         return (microphone?.isLost ?? false, microphone?.silent, tap?.isLost ?? false)
     }
+    #endif
 
     public var backlog: Int { lock.withLock { transcriber?.backlog ?? 0 } }
 
@@ -181,14 +222,34 @@ public final class MeetingSession: @unchecked Sendable {
         }
     }
 
+    #if os(macOS)
     /// Starts capture and the live transcript. With `offer`, the call heard since it was offered comes first: the
     /// timeline starts at its first buffered sample (`startedAt` moves back with it), the buffered audio goes through
     /// the same recorders as live audio, and the offer's running captures carry on into them with nothing lost or
     /// repeated. A track the offer couldn't capture is started here.
     public func start(handingOver offer: OfferBuffer? = nil) async throws {
         let heard = await offer?.freeze()
+        try start(firstHost: heard?.firstHost, running: (heard?.microphone, heard?.system)) { microphone, system, log, problem in
+            guard let offer, heard != nil else { return false }
+            return offer.handOver(microphone: microphone, system: system, onEvent: log, onProblem: problem)
+        }
+    }
+    #else
+    /// Starts capture and the live transcript.
+    public func start() async throws {
+        try start(firstHost: nil, running: (nil, nil)) { _, _, _, _ in false }
+    }
+    #endif
+
+    /// `firstHost` and `running` are what an offer heard and the captures it left running; `handOver` passes its
+    /// buffered audio and those captures to the recorders, and answers whether it did.
+    private func start(firstHost: Double?, running: (microphone: (any MeetingAudioSource)?, system: (any MeetingAudioSource)?),
+                       handOver: (_ microphone: @escaping @Sendable (CapturedBuffer) -> Void,
+                                  _ system: @escaping @Sendable (CapturedBuffer) -> Void,
+                                  _ log: @escaping @Sendable (Date, String) -> Void,
+                                  _ problem: @escaping @Sendable (MeetingCaptureProblem) -> Void) -> Bool) throws {
         let hostNow = HostClock.now, now = Date()
-        let hostStart = heard?.firstHost ?? hostNow
+        let hostStart = firstHost ?? hostNow
         let started = now.addingTimeInterval(hostStart - hostNow)
         // Before the transcriber exists: a model dictation already loaded is ready at once, and that line comes after.
         log("preparing speech model")
@@ -207,7 +268,6 @@ public final class MeetingSession: @unchecked Sendable {
             lock.withLock { failWrite(error) }
         }
         // An in-person conversation has no call audio: no tap and no system track.
-        let inPerson = target == .none
         let submit: @Sendable (SpeechChunk) -> Void = { transcriber.submit($0) }
         // The microphone's voices are told apart from what the live transcript hears: without the call's sound when
         // that's being taken out, so the call's own voices on the loudspeakers aren't taken for people in the room.
@@ -229,8 +289,8 @@ public final class MeetingSession: @unchecked Sendable {
                                                         onChunk: submit,
                                                         onSamples: onSystemSamples, onEvent: event,
                                                         onWriteFailure: writeFailed)
-        let microphoneCapture: any MeetingAudioSource = heard?.microphone ?? MicrophoneCapture(call: target, defaults: defaults)
-        let tap: (any MeetingAudioSource)? = inPerson ? nil : heard?.system ?? SystemAudioTap(target: target)
+        let microphoneCapture: any MeetingAudioSource = running.microphone ?? microphoneSource()
+        let tap: (any MeetingAudioSource)? = inPerson ? nil : running.system ?? systemSource?()
         lock.withLock {
             info.startedAt = started
             self.transcriber = transcriber
@@ -240,12 +300,14 @@ public final class MeetingSession: @unchecked Sendable {
             self.microphoneCapture = microphoneCapture
             self.tap = tap
         }
-        if let tap, let system, heard?.system == nil {
+        if let tap, let system, running.system == nil {
             try tap.start(onEvent: event, onProblem: problem) { system.append($0) }
         }
+        #if os(macOS)
         if let tap = tap as? SystemAudioTap { lock.withLock { info.systemFormat = tap.formatDescription } }
+        #endif
         // A mic heard since the offer is running already.
-        if heard?.microphone == nil {
+        if running.microphone == nil {
             if inPerson {
                 // Without the mic there is nothing to record.
                 try microphoneCapture.start(onEvent: event, onProblem: problem) { microphone.append($0) }
@@ -255,11 +317,9 @@ public final class MeetingSession: @unchecked Sendable {
                 log("microphone unavailable, recording system audio only: \(error.localizedDescription)")
             } }
         }
-        if let offer, heard != nil {
-            let handed = offer.handOver(microphone: { microphone.append($0) }, system: { system?.append($0) },
-                                        onEvent: { [weak self] date, message in self?.log(message, at: date) }, onProblem: problem)
-            if handed { log(String(format: "included %.1f s heard before acceptance", hostNow - hostStart)) }
-        }
+        let handed = handOver({ microphone.append($0) }, { system?.append($0) },
+                              { [weak self] date, message in self?.log(message, at: date) }, problem)
+        if handed { log(String(format: "included %.1f s heard before acceptance", hostNow - hostStart)) }
         // Capture is already running; chunks wait in the transcriber's queue while it loads the model.
         saveInfo()
     }

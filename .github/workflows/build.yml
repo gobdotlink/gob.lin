@@ -79,4 +79,4 @@ jobs:
       - name: Build Xcode app without local signing credentials
         run: xcodebuild -project Goblin.xcodeproj -scheme Goblin -configuration Release -derivedDataPath DerivedData ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build
       - name: Build the shared libraries for iPhone
-        run: xcodebuild -scheme GoblinEngines -destination generic/platform=iOS -derivedDataPath DerivedData CODE_SIGNING_ALLOWED=NO build
+        run: xcodebuild -scheme GoblinMeetings -destination generic/platform=iOS -derivedDataPath DerivedData CODE_SIGNING_ALLOWED=NO build

@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 
 /// One top-level window of a call app, as Accessibility reports it: its role, subrole and title, nothing inside it.
@@ -221,3 +222,4 @@ extension CallApp {
         return windows.map(\.title).first(where: MeetingDetector.looksLikeMeeting) ?? name
     }
 }
+#endif

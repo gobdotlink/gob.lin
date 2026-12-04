@@ -1,3 +1,4 @@
+#if os(macOS)
 import CoreMedia
 import CoreVideo
 import Foundation
@@ -783,3 +784,4 @@ private final class StreamOutput: NSObject, SCStreamOutput, SCStreamDelegate, @u
         recorder?.lost(self, error: nil)
     }
 }
+#endif
