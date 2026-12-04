@@ -100,7 +100,11 @@ struct PeopleSettingsView: View {
             StatusRow(meetings.learningVoices ? .waiting : .ready, Text(summary)) {
                 Button("Turn Off…") { confirmingForget = true }
                     .confirmationDialog("Forget every voice?", isPresented: $confirmingForget) {
-                        Button("Turn Off and Forget", role: .destructive) { meetings.setRememberVoices(false) }
+                        Button("Turn Off and Forget", role: .destructive) {
+                            player.stop()
+                            playing = nil
+                            meetings.setRememberVoices(false)
+                        }
                         Button("Cancel", role: .cancel) {}
                     } message: {
                         Text("I'll delete the voiceprints of everyone in People on this Mac. Names already given in meetings stay.")
