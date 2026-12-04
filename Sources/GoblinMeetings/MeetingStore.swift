@@ -78,6 +78,8 @@ public enum MeetingStoreError: Error, LocalizedError, Equatable {
     case noEarlierNotes
     /// No shared screen with this number in the meeting.
     case screenNotFound(Int)
+    /// The meeting came from another device: there's no recording here to process.
+    case notRecordedHere(String)
 
     public var errorDescription: String? {
         switch self {
@@ -90,6 +92,7 @@ public enum MeetingStoreError: Error, LocalizedError, Equatable {
         case .invalidCorrection: "Type what was heard and how it should be spelled, up to \(MeetingCorrections.maximumLength) characters each."
         case .noEarlierNotes: "There's no earlier version of these notes."
         case .screenNotFound(let screen): "This meeting has no shared screen \(screen)."
+        case .notRecordedHere(let id): "\(id) was recorded on another device, so there's nothing to process here."
         }
     }
 }
@@ -566,6 +569,12 @@ public actor MeetingStore {
         recording.remove(id)
         // Still being written, by this app or another process: processing now would read half a recording.
         if Self.session(directory)?.endedAt == nil, Self.recentlyWritten(directory) { throw MeetingStoreError.busy(id) }
+        // A meeting that arrived from another device has no lines or audio of its own: a run would write an empty
+        // transcript over the one it came with, and that would then sync back to every device.
+        let recorded = [MeetingStorage.segmentsFile] + MeetingTrack.allCases.map(MeetingStorage.audioFile)
+        guard recorded.contains(where: { FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path) }) else {
+            throw MeetingStoreError.notRecordedHere(id)
+        }
         guard processing.insert(id).inserted else { throw MeetingStoreError.busy(id) }
         defer { processing.remove(id) }
         var started = MeetingMetadata.read(directory)

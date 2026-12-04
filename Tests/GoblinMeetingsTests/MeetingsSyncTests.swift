@@ -168,6 +168,9 @@ private actor Cloud {
     #expect(try await phone.store.fullMarkdown(id).contains("ship the Kestrel release"))
     // Nothing tries to process a meeting that has no recording.
     #expect(await phone.store.repairUnfinished().isEmpty)
+    // Asked to anyway, processing refuses: a run would replace the transcript that arrived with an empty one.
+    await #expect(throws: MeetingStoreError.notRecordedHere(id)) { try await phone.store.process(id) }
+    #expect(try await phone.store.detail(id).turns.map(\.text) == ours.turns.map(\.text))
 
     // What arrived is what was sent: the phone has nothing to say, and would send the same record.
     #expect(try await phone.sync.pendingChanges() == SyncedLibraryPending())
