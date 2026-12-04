@@ -589,6 +589,11 @@ public actor HistoryStore {
         return removed
     }
 
+    /// Whether iCloud has confirmed a dictation or the settings, so History's zone existed.
+    public func hasConfirmedRecords() throws -> Bool {
+        try database.meta(MetaKey.settingsServer) != nil || !database.query("SELECT 1 FROM sync WHERE server IS NOT NULL LIMIT 1").isEmpty
+    }
+
     /// Forgets everything this device knew about iCloud, after a sign-out, an account switch or iCloud's copy being
     /// deleted. This device's own dictations stay, to upload again; one already in iCloud merges rather than
     /// duplicating. Other devices' dictations belong to the iCloud account and go, unless `keepingOthers`, when

@@ -250,6 +250,9 @@ struct HistoryCloudKit: HistorySyncTransport {
                 @unknown default: break
                 }
             case .fetchedDatabaseChanges(let changes):
+                let zones = changes.modifications.map(\.zoneID)
+                if zones.contains(HistorySync.zoneID) { await owner.handle(.zoneFound) }
+                if zones.contains(HistorySync.libraryZoneID) { await owner.handle(.libraryZoneFound) }
                 for deletion in changes.deletions where [HistorySync.zoneID, HistorySync.libraryZoneID].contains(deletion.zoneID) {
                     let reason: HistorySyncZoneDeletion = switch deletion.reason {
                     case .purged: .purged

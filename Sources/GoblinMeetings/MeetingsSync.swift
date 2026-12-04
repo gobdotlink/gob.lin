@@ -71,6 +71,12 @@ public final class MeetingsSync: SyncedLibrary {
     }
 
     public func deleteMissing(fetched: Set<String>) async throws { report(try await store.syncDeleteMissing(fetched: fetched)) }
+
+    public func hasConfirmedRecords() async throws -> Bool {
+        let ledger = await store.ledger()
+        return ledger.meetings.values.contains { $0.server != nil } || ledger.people.values.contains { $0.server != nil }
+            || ledger.declined.server != nil
+    }
     public func signedOut() async throws { report(try await store.syncForget(others: true, server: false)) }
 
     public func forgetServerState(keepingOthers: Bool) async throws {
