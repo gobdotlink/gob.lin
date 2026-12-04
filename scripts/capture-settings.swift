@@ -146,13 +146,14 @@ struct SettingsCapture {
                     }
                 }
                 if wanted("icloud") {
-                    // General's iCloud group with both switches, once for each History sync status.
+                    // General's iCloud group with its switches, once for each sync status.
                     model.settingsSelection = .general
                     model.dictionary.canSync = true
                     let statuses: [(String, HistorySyncStatus)] = [("syncing", .syncing), ("waiting", .waitingForAccount), ("full", .iCloudFull),
                                                                    ("update", .needsUpdate), ("purged", .purged), ("account", .differentAccount), ("off", .off)]
                     for (name, status) in statuses {
                         model.historySync.preview(status)
+                        model.meetingsSync.preview(status)
                         for dark in [false, true] {
                             try await shoot("settings-icloud-\(name)\(dark ? "-dark" : "")", SettingsView(model: model, speechModels: model.speechModels),
                                             size: NSSize(width: 1040, height: 1080), dark: dark)

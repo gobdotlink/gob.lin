@@ -104,6 +104,9 @@ struct MeetingMetadata: Codable, Sendable, Equatable {
     var audioDeletedAt: Date?
     /// Set when a processing run starts and cleared when it ends, so a run the app never finished is run again.
     var pending = false
+    /// The meeting's name in iCloud, the same on every device, given when Sync Meetings first sees it. The folder's
+    /// name can't be one: it can hold any text.
+    var syncID: UUID?
 
     init() {}
 
@@ -115,6 +118,7 @@ struct MeetingMetadata: Codable, Sendable, Equatable {
         failure = try container.decodeIfPresent(String.self, forKey: .failure)
         audioDeletedAt = try container.decodeIfPresent(Date.self, forKey: .audioDeletedAt)
         pending = try container.decodeIfPresent(Bool.self, forKey: .pending) ?? false
+        syncID = try container.decodeIfPresent(UUID.self, forKey: .syncID)
     }
 
     static func read(_ directory: URL) -> MeetingMetadata {
@@ -139,8 +143,10 @@ public actor MeetingStore {
     static let liveWriteWindow: TimeInterval = 10
 
     public nonisolated let root: URL
-    private let options: MeetingPostProcessOptions
-    private var recording: Set<String> = []
+    let options: MeetingPostProcessOptions
+    private(set) var recording: Set<String> = []
+    /// What Sync Meetings knows of iCloud's copy, read from the meetings folder when first needed. See `MeetingsSync`.
+    var syncLedger: MeetingSyncLedger?
     private(set) var processing: Set<String> = []
     /// Whether each transcript.json decodes, keyed by path and remembered until the file changes.
     private var transcriptChecks: [String: (stamp: TranscriptStamp, readable: Bool)] = [:]
@@ -490,12 +496,15 @@ public actor MeetingStore {
         try metadata.write(directory)
     }
 
+    /// Deletes the meeting here and, once iCloud has it, on every device.
     public func delete(_ id: String) throws {
         let directory = try directory(for: id)
         try ensureIdle(id, directory)
         // What the meeting taught about voices goes first: once the folder is gone nothing points back to it.
         try options.voices?.people.forget(meetingID: id)
+        let syncID = MeetingMetadata.read(directory).syncID
         try FileManager.default.removeItem(at: directory)
+        noteDeleted(syncID)
     }
 
     /// Deletes one shared screen: its image and its entry in screens.json. Returns both, for `restoreScreen` to undo it.
@@ -714,7 +723,7 @@ public actor MeetingStore {
         try? JSONEncoder.pretty.encode(report).write(to: url, options: .atomic)
     }
 
-    private func ensureIdle(_ id: String, _ directory: URL) throws {
+    func ensureIdle(_ id: String, _ directory: URL) throws {
         if recording.contains(id) || processing.contains(id) { throw MeetingStoreError.busy(id) }
         let session = Self.session(directory)
         if session?.endedAt == nil, Self.recentlyWritten(directory) { throw MeetingStoreError.busy(id) }

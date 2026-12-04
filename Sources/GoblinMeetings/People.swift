@@ -78,7 +78,8 @@ public enum PeopleError: Error, LocalizedError, Equatable {
     }
 }
 
-/// People and their voices, in `gob.lin/People/people.json` beside the Meetings folder. Everything stays on this Mac.
+/// People and their voices, in `gob.lin/People/people.json` beside the Meetings folder. They stay on this device unless
+/// Sync Meetings is on (`MeetingsSync`).
 ///
 /// A meeting's samples are always rebuilt from the meeting as it stands (`learn`), so renaming a voice moves its sample
 /// to the new name, and unnaming it takes the sample away: the library follows what the person decided.

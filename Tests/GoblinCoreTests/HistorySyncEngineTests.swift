@@ -10,14 +10,19 @@ private let start = Date(timeIntervalSince1970: 1_800_000_000)
 
 /// `CKSyncEngine` and iCloud in miniature. Fetches and sends queue up in order and `run` plays them one at a time, as
 /// the engine does. A failed save leaves the pending list unless it's one the engine retries itself (`.other` here).
-private actor FakeCloud: HistorySyncTransport {
-    struct Record { var body: Data, format = HistorySync.formatVersion, fields = Data(UUID().uuidString.utf8), created: Date }
+/// The library's zone is `shelf`; like the real engine, a fetch leaves out the zone of whichever isn't syncing.
+actor FakeCloud: HistorySyncTransport {
+    struct Record { var body: Data, format = HistorySync.formatVersion, fields = Data(UUID().uuidString.utf8), created: Date, type = "" }
     enum Operation { case fetch, send }
 
     var records: [String: Record] = [:]
     /// Record names in the order they changed; a name with no record is a deletion.
     var log: [String] = []
     var token = 0
+    var shelf: [String: Record] = [:]
+    var shelfLog: [String] = []
+    var shelfToken = 0
+    private(set) var libraryZonesQueued = 0
     var pending: [HistorySyncChange] = []
     var operations: [Operation] = []
     var now = start
@@ -46,7 +51,9 @@ private actor FakeCloud: HistorySyncTransport {
         let connections = connections
         guard connections.count > adopted else { return }
         adopted = connections.count
-        token = connections.last!.flatMap { Int(String(decoding: $0, as: UTF8.self)) } ?? 0
+        let tokens = connections.last!.map { String(decoding: $0, as: UTF8.self).split(separator: " ").compactMap { Int($0) } } ?? []
+        token = tokens.first ?? 0
+        shelfToken = tokens.dropFirst().first ?? 0
         pending = []
         operations = []
     }
@@ -60,6 +67,7 @@ private actor FakeCloud: HistorySyncTransport {
 
     func unqueue(_ changes: [HistorySyncChange]) { adopt(); pending.removeAll(where: changes.contains) }
     func queueZone() { adopt(); zonesQueued += 1 }
+    func queueLibraryZone() { adopt(); libraryZonesQueued += 1 }
     func fetch() { adopt(); schedule(.fetch) }
     func send() { adopt(); schedule(.send) }
     func account() -> HistorySyncAccount? { adopt(); return user }
@@ -94,22 +102,81 @@ private actor FakeCloud: HistorySyncTransport {
     private func fetch(into engine: HistorySyncEngine) async {
         fetches += 1
         guard !fetchFails else { await engine.handle(.fetchFinished(succeeded: false)); return }
+        let attached = await engine.attached
         // From no state, iCloud returns what exists and no deletions.
         var changes: [HistoryRemote] = [], deletions: [String] = []
-        for name in Set(log[min(token, log.count)...]) {
-            if let record = records[name] { changes.append(remote(name, record)) } else if token > 0 { deletions.append(name) }
+        if attached.history {
+            for name in Set(log[min(token, log.count)...]) {
+                if let record = records[name] { changes.append(remote(name, record)) } else if token > 0 { deletions.append(name) }
+            }
+            token = log.count
         }
-        token = log.count
         if !changes.isEmpty || !deletions.isEmpty { await engine.handle(.fetched(changes, deletions: deletions)) }
-        await engine.handle(.state(Data(String(token).utf8)))
+        if attached.library {
+            var saves: [SyncedRemoteRecord] = [], gone: [String] = []
+            for name in Set(shelfLog[min(shelfToken, shelfLog.count)...]) {
+                if let record = shelf[name] { saves.append(libraryRemote(name, record)) } else if shelfToken > 0 { gone.append(name) }
+            }
+            shelfToken = shelfLog.count
+            if !saves.isEmpty || !gone.isEmpty { await engine.handle(.libraryFetched(saves, deletions: gone)) }
+        }
+        await engine.handle(.state(Data("\(token) \(shelfToken)".utf8)))
         await engine.handle(.fetchFinished(succeeded: true))
     }
+
+    /// A request of the library's records, answered by the same rules as History's.
+    private func sendLibrary(_ batch: HistorySyncBatch, to engine: HistorySyncEngine) async {
+        var sent: [HistorySyncSent] = [], failed: [HistorySyncFailure] = []
+        let tooBig = batch.librarySaves.map(\.record.body.count).reduce(0, +) > maximumBatchBytes
+        for (name, outgoing) in batch.librarySaves {
+            var failure: HistorySyncFailure? = tooBig ? .tooBig(name) : failing[name]
+            if failure == nil, let existing = shelf[name], outgoing.serverFields != existing.fields {
+                failure = .libraryConflict(libraryRemote(name, existing))
+            }
+            if failure == nil, shelf[name] == nil, outgoing.serverFields != nil { failure = .gone(name) }
+            if let failure {
+                failed.append(failure)
+                if case .other = failure { continue }
+            } else {
+                let record = Record(body: outgoing.body, format: outgoing.formatVersion, created: now, type: outgoing.type)
+                shelf[name] = record
+                shelfLog.append(name)
+                sent.append(HistorySyncSent(name: name, serverFields: record.fields, created: record.created))
+            }
+            pending.removeAll { $0 == .librarySave(name) }
+        }
+        for name in batch.libraryDeletions {
+            pending.removeAll { $0 == .libraryDelete(name) }
+            if shelf.removeValue(forKey: name) != nil { shelfLog.append(name) }
+        }
+        await engine.handle(.librarySent(sent, deleted: batch.libraryDeletions, failed: failed))
+    }
+
+    func libraryRemote(_ name: String, _ record: Record) -> SyncedRemoteRecord {
+        SyncedRemoteRecord(name: name, type: record.type, body: record.body, formatVersion: record.format, serverFields: record.fields)
+    }
+
+    /// Another device's library record, saved or changed now.
+    func putOnShelf(_ name: String, _ text: String, format: Int = 1) {
+        shelf[name] = Record(body: Data(text.utf8), format: format, created: now, type: "Book")
+        shelfLog.append(name)
+    }
+
+    func removeFromShelf(_ name: String) {
+        shelf[name] = nil
+        shelfLog.append(name)
+    }
+
+    func wipeShelf() { shelf = [:]; shelfLog = []; shelfToken = 0 }
+    func set(failing name: String, _ failure: HistorySyncFailure?) { failing[name] = failure }
+    var shelved: [String: String] { shelf.mapValues { String(decoding: $0.body, as: UTF8.self) } }
 
     private func send(from engine: HistorySyncEngine) async {
         guard !pending.isEmpty else { return }
         while !pending.isEmpty, let batch = await engine.nextBatch(pending) {
             batches.append(batch.count)
             if let hook = beforeAcknowledging { beforeAcknowledging = nil; try? await hook() }
+            if batch.isLibrary { await sendLibrary(batch, to: engine); continue }
             var sent: [HistorySyncSent] = [], failed: [HistorySyncFailure] = []
             let tooBig = batch.saves.map(\.record.body.count).reduce(0, +) > maximumBatchBytes
             for (name, outgoing) in batch.saves {

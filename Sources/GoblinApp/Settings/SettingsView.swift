@@ -202,6 +202,7 @@ private struct GeneralSettingsView: View {
     @ObservedObject private var permissions: PermissionModel
     @ObservedObject private var dictionary: DictionaryModel
     @ObservedObject private var historySync: HistorySyncModel
+    @ObservedObject private var meetingsSync: MeetingsSyncModel
     @AppStorage("feedbackSoundsEnabled") private var sounds = true
     @AppStorage("audio.pauseMediaWhileDictating") private var pauseMedia = false
     @AppStorage("audio.muteWhileDictating") private var muteAudio = false
@@ -217,6 +218,7 @@ private struct GeneralSettingsView: View {
         _permissions = ObservedObject(wrappedValue: model.permissions)
         _dictionary = ObservedObject(wrappedValue: model.dictionary)
         _historySync = ObservedObject(wrappedValue: model.historySync)
+        _meetingsSync = ObservedObject(wrappedValue: model.meetingsSync)
     }
 
     var body: some View {
@@ -279,7 +281,7 @@ private struct GeneralSettingsView: View {
                 Text("I watch for 30 seconds. Password fields and password managers are never watched.")
             }
         } header: { CapsHeader("Behaviour") }
-        if dictionary.canSync || historySync.isAvailable {
+        if dictionary.canSync || historySync.isAvailable || meetingsSync.isAvailable {
             Section {
                 if dictionary.canSync {
                     Toggle(isOn: $dictionary.syncsWithICloud) {
@@ -296,6 +298,14 @@ private struct GeneralSettingsView: View {
                         Text("Keep trims only this Mac. Deleting a dictation deletes it on every device. Each dictation names the device that made it. Turning this off leaves the copy in iCloud.")
                     }
                     historySyncStatus
+                }
+                if meetingsSync.isAvailable {
+                    Toggle(isOn: Binding(get: { meetingsSync.isOn }, set: { on in Task { await meetingsSync.setOn(on) } })) {
+                        Text("Sync Meetings")
+                        Text("Your meetings' transcripts, notes and named voices, in your own iCloud. Recordings stay here.").rowDetail()
+                        Text("Deleting a meeting deletes it on every device. Shared screens stay on the Mac that kept them, and voices sync only while Remember voices is on. Turning this off leaves the copy in iCloud.")
+                    }
+                    meetingsSyncStatus
                 }
             } header: { CapsHeader("iCloud") }
         }
@@ -371,6 +381,34 @@ private struct GeneralSettingsView: View {
             StatusRow(.off, Text("Your gob.lin data was deleted from iCloud, so I turned History sync off. Everything on this Mac stayed."))
         case .differentAccount:
             StatusRow(.off, Text("A different iCloud account signed in, so I turned History sync off. This Mac's dictations stayed."))
+        }
+    }
+
+    @ViewBuilder private var meetingsSyncStatus: some View {
+        switch meetingsSync.status {
+        case .off: EmptyView()
+        case .syncing: StatusRow(.ready, Text("I'm syncing Meetings with your iCloud."))
+        case .waitingForAccount:
+            StatusRow(.waiting, Text("I'm waiting for iCloud. No meeting leaves this Mac until it's back.")) {
+                // One button fixes both: History's row, just above, has it when History waits too.
+                if historySync.status != .waitingForAccount {
+                    Button("Open iCloud Settings…") {
+                        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.systempreferences.AppleIDSettings?iCloud")!)
+                    }
+                }
+            }
+        case .iCloudFull:
+            StatusRow(.waiting, Text("Your iCloud is full, so I've stopped sending meetings. They're safe here.")) {
+                if historySync.status != .iCloudFull { Button("Try Again") { historySync.syncNow() } }
+            }
+        case .needsUpdate:
+            StatusRow(.waiting, Text("Some meetings come from a newer gob.lin, so I'm leaving them out until you update.")) {
+                Button("Check for Updates…") { model.settingsSelection = .about; model.updates.check() }
+            }
+        case .purged:
+            StatusRow(.off, Text("Your gob.lin data was deleted from iCloud, so I turned Meetings sync off. Everything on this Mac stayed."))
+        case .differentAccount:
+            StatusRow(.off, Text("A different iCloud account signed in, so I turned Meetings sync off. This Mac's recordings stayed."))
         }
     }
 

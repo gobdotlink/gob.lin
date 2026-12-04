@@ -7,10 +7,14 @@ import Security
 extension HistorySyncEngine {
     /// Starts History sync, or returns nil without creating anything CloudKit when the switch is off or this app isn't
     /// entitled to gob.lin's iCloud container. Call `stop()` before letting it go.
-    public static func start(store: HistoryStore,
-                             retention: @escaping @Sendable () async -> HistoryRetention) async -> HistorySyncEngine? {
-        guard (try? await store.isSyncEnabled()) == true, isAvailable() else { return nil }
-        let engine = HistorySyncEngine(store: store, retention: retention)
+    ///
+    /// `library` is what else syncs through this engine, given only while its own switch is on. With it the engine
+    /// starts whether or not History's switch is on.
+    public static func start(store: HistoryStore, retention: @escaping @Sendable () async -> HistoryRetention,
+                             library: (any SyncedLibrary)? = nil) async -> HistorySyncEngine? {
+        let historyOn = (try? await store.isSyncEnabled()) == true
+        guard historyOn || library != nil, isAvailable() else { return nil }
+        let engine = HistorySyncEngine(store: store, retention: retention, library: library)
         do {
             try await engine.begin { HistoryCloudKit(serialization: $0, owner: engine) }
         } catch {
@@ -35,12 +39,36 @@ extension HistorySyncEngine {
     }
 
     func isCurrent(_ engine: CKSyncEngine) -> Bool { (transport as? HistoryCloudKit)?.engine === engine }
+
+    /// Every zone but the one whose switch is off, so none of its records are fetched.
+    func fetchOptions() -> CKSyncEngine.FetchChangesOptions {
+        let (history, library) = attached
+        if history && library { return .init() }
+        return .init(scope: .allExcluding([history ? HistorySync.libraryZoneID : HistorySync.zoneID]))
+    }
 }
 
 extension HistorySync {
     static var zoneID: CKRecordZone.ID { CKRecordZone.ID(zoneName: "History") }
+    /// Where a `SyncedLibrary`'s records live. Builds from before it existed fetch every zone and take a record for
+    /// History's by its type alone, so nothing in this zone may ever be a `Dictation` or a `Settings`.
+    static var libraryZoneID: CKRecordZone.ID { CKRecordZone.ID(zoneName: "Meetings") }
     static let dictationType = "Dictation"
     static let settingsType = "Settings"
+
+    /// The library's record to save, as `record(named:_:)` makes History's.
+    static func libraryRecord(named name: String, _ outgoing: SyncedOutgoingRecord) -> CKRecord {
+        let record = outgoing.serverFields.flatMap(Self.record(systemFields:))
+            ?? CKRecord(recordType: outgoing.type, recordID: CKRecord.ID(recordName: name, zoneID: libraryZoneID))
+        record["body"] = outgoing.body
+        record["format"] = outgoing.formatVersion
+        return record
+    }
+
+    static func libraryRemote(_ record: CKRecord) -> SyncedRemoteRecord {
+        SyncedRemoteRecord(name: record.recordID.recordName, type: record.recordType, body: record["body"] as? Data ?? Data(),
+                           formatVersion: record["format"] as? Int ?? 1, serverFields: systemFields(record))
+    }
 
     /// The record to save: iCloud's last copy of it with the body written over it, or a new one.
     static func record(named name: String, _ outgoing: HistoryOutgoingRecord) -> CKRecord {
@@ -87,6 +115,8 @@ extension HistorySync {
     static func failure(_ record: CKRecord, _ error: CKError) -> HistorySyncFailure {
         let name = record.recordID.recordName
         switch error.code {
+        case .serverRecordChanged where record.recordID.zoneID == libraryZoneID:
+            return error.serverRecord.map { .libraryConflict(libraryRemote($0)) } ?? .other(name)
         case .serverRecordChanged: return error.serverRecord.flatMap { remote($0) }.map(HistorySyncFailure.conflict) ?? .other(name)
         case .zoneNotFound: return .missingZone(name)
         case .unknownItem: return .gone(name)
@@ -128,6 +158,10 @@ struct HistoryCloudKit: HistorySyncTransport {
         engine.state.add(pendingDatabaseChanges: [.saveZone(CKRecordZone(zoneID: HistorySync.zoneID))])
     }
 
+    func queueLibraryZone() async {
+        engine.state.add(pendingDatabaseChanges: [.saveZone(CKRecordZone(zoneID: HistorySync.libraryZoneID))])
+    }
+
     // Started, not awaited: the engine delivers their events to the delegate, which may be waiting on this call. Only
     // this call's return says whether the fetch succeeded, after the engine has delivered all of its events.
     // Detached, because these are often asked for from inside a delegate callback: a task started there inherits the
@@ -135,7 +169,7 @@ struct HistoryCloudKit: HistorySyncTransport {
     func fetch() async {
         Task.detached { [engine, delegate] in
             var succeeded = true
-            do { try await engine.fetchChanges() } catch {
+            do { try await engine.fetchChanges(await delegate.owner.fetchOptions()) } catch {
                 succeeded = false
                 HistorySyncEngine.log.error("Fetch failed with CloudKit error \((error as? CKError)?.code.rawValue ?? -1, privacy: .public)")
             }
@@ -181,6 +215,19 @@ struct HistoryCloudKit: HistorySyncTransport {
         switch change {
         case .save(let name): .saveRecord(CKRecord.ID(recordName: name, zoneID: HistorySync.zoneID))
         case .delete(let name): .deleteRecord(CKRecord.ID(recordName: name, zoneID: HistorySync.zoneID))
+        case .librarySave(let name): .saveRecord(CKRecord.ID(recordName: name, zoneID: HistorySync.libraryZoneID))
+        case .libraryDelete(let name): .deleteRecord(CKRecord.ID(recordName: name, zoneID: HistorySync.libraryZoneID))
+        }
+    }
+
+    /// The other way: nil for a change in a zone that's neither History's nor the library's.
+    private static func change(_ pending: CKSyncEngine.PendingRecordZoneChange) -> HistorySyncChange? {
+        switch pending {
+        case .saveRecord(let id) where id.zoneID == HistorySync.libraryZoneID: .librarySave(id.recordName)
+        case .deleteRecord(let id) where id.zoneID == HistorySync.libraryZoneID: .libraryDelete(id.recordName)
+        case .saveRecord(let id) where id.zoneID == HistorySync.zoneID: .save(id.recordName)
+        case .deleteRecord(let id) where id.zoneID == HistorySync.zoneID: .delete(id.recordName)
+        default: nil
         }
     }
 
@@ -203,33 +250,46 @@ struct HistoryCloudKit: HistorySyncTransport {
                 @unknown default: break
                 }
             case .fetchedDatabaseChanges(let changes):
-                for deletion in changes.deletions where deletion.zoneID == HistorySync.zoneID {
+                for deletion in changes.deletions where [HistorySync.zoneID, HistorySync.libraryZoneID].contains(deletion.zoneID) {
                     let reason: HistorySyncZoneDeletion = switch deletion.reason {
                     case .purged: .purged
                     case .encryptedDataReset: .encryptedDataReset
                     default: .deleted
                     }
-                    await owner.handle(.zoneDeleted(reason))
+                    await owner.handle(deletion.zoneID == HistorySync.zoneID ? .zoneDeleted(reason) : .libraryZoneDeleted(reason))
                 }
             case .fetchedRecordZoneChanges(let changes):
-                await owner.handle(.fetched(changes.modifications.compactMap { HistorySync.remote($0.record) },
-                                            deletions: changes.deletions.filter { $0.recordType == HistorySync.dictationType }
+                let library = HistorySync.libraryZoneID
+                await owner.handle(.fetched(changes.modifications.filter { $0.record.recordID.zoneID != library }
+                                                .compactMap { HistorySync.remote($0.record) },
+                                            deletions: changes.deletions
+                                                .filter { $0.recordType == HistorySync.dictationType && $0.recordID.zoneID != library }
                                                 .map(\.recordID.recordName)))
+                let records = changes.modifications.map(\.record).filter { $0.recordID.zoneID == library }
+                let deletions = changes.deletions.map(\.recordID).filter { $0.zoneID == library }
+                if !records.isEmpty || !deletions.isEmpty {
+                    await owner.handle(.libraryFetched(records.map(HistorySync.libraryRemote), deletions: deletions.map(\.recordName)))
+                }
             case .didFetchRecordZoneChanges(let result):
-                if result.zoneID == HistorySync.zoneID, let error = result.error {
+                if [HistorySync.zoneID, HistorySync.libraryZoneID].contains(result.zoneID), let error = result.error {
                     HistorySyncEngine.log.error("Zone fetch failed with CloudKit error \(error.code.rawValue, privacy: .public)")
                     await owner.handle(.fetchFailed)
                 }
             case .sentRecordZoneChanges(let sent):
-                await owner.handle(.sent(sent.savedRecords.map {
-                                             HistorySyncSent(name: $0.recordID.recordName, serverFields: HistorySync.systemFields($0),
-                                                             created: $0.creationDate ?? Date())
-                                         },
-                                         // iCloud having no such record, or no zone, counts as deleted.
-                                         deleted: sent.deletedRecordIDs.map(\.recordName)
-                                             + sent.failedRecordDeletes.filter { [.unknownItem, .zoneNotFound].contains($0.value.code) }
-                                                 .map(\.key.recordName),
-                                         failed: sent.failedRecordSaves.map { HistorySync.failure($0.record, $0.error) }))
+                // A request holds one family's records, so its answer is one family's too.
+                let library = HistorySync.libraryZoneID
+                let ids = sent.savedRecords.map(\.recordID) + sent.deletedRecordIDs + sent.failedRecordSaves.map(\.record.recordID)
+                    + sent.failedRecordDeletes.keys
+                let saved = sent.savedRecords.map {
+                    HistorySyncSent(name: $0.recordID.recordName, serverFields: HistorySync.systemFields($0),
+                                    created: $0.creationDate ?? Date())
+                }
+                // iCloud having no such record, or no zone, counts as deleted.
+                let deleted = sent.deletedRecordIDs.map(\.recordName)
+                    + sent.failedRecordDeletes.filter { [.unknownItem, .zoneNotFound].contains($0.value.code) }.map(\.key.recordName)
+                let failed = sent.failedRecordSaves.map { HistorySync.failure($0.record, $0.error) }
+                await owner.handle(ids.contains { $0.zoneID == library } ? .librarySent(saved, deleted: deleted, failed: failed)
+                                                                         : .sent(saved, deleted: deleted, failed: failed))
             case .didSendChanges:
                 await owner.handle(.sendFinished)
             default:
@@ -246,17 +306,18 @@ struct HistoryCloudKit: HistorySyncTransport {
                                        syncEngine: CKSyncEngine) async -> CKSyncEngine.RecordZoneChangeBatch? {
             guard await owner.isCurrent(syncEngine) else { return nil }
             let pending = syncEngine.state.pendingRecordZoneChanges.filter { context.options.scope.contains($0) }
-                .compactMap { change -> HistorySyncChange? in
-                    switch change {
-                    case .saveRecord(let id): .save(id.recordName)
-                    case .deleteRecord(let id): .delete(id.recordName)
-                    @unknown default: nil
-                    }
-                }
+                .compactMap(HistoryCloudKit.change)
             guard let batch = await owner.nextBatch(pending) else { return nil }
             return CKSyncEngine.RecordZoneChangeBatch(
-                recordsToSave: batch.saves.map { HistorySync.record(named: $0.name, $0.record) },
-                recordIDsToDelete: batch.deletions.map { CKRecord.ID(recordName: $0, zoneID: HistorySync.zoneID) })
+                recordsToSave: batch.saves.map { HistorySync.record(named: $0.name, $0.record) }
+                    + batch.librarySaves.map { HistorySync.libraryRecord(named: $0.name, $0.record) },
+                recordIDsToDelete: batch.deletions.map { CKRecord.ID(recordName: $0, zoneID: HistorySync.zoneID) }
+                    + batch.libraryDeletions.map { CKRecord.ID(recordName: $0, zoneID: HistorySync.libraryZoneID) })
+        }
+
+        /// The fetches the engine starts by itself, on a push or its own schedule, leave out the same zone ours do.
+        func nextFetchChangesOptions(_ context: CKSyncEngine.FetchChangesContext, syncEngine: CKSyncEngine) async -> CKSyncEngine.FetchChangesOptions {
+            await owner.fetchOptions()
         }
     }
 }
