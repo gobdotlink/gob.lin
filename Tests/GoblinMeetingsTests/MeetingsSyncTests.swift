@@ -369,6 +369,8 @@ private actor Cloud {
     // Renamed in Finder: still the same meeting in iCloud.
     var name = "Planning renamed"
     try FileManager.default.moveItem(at: directory, to: mac.root.appendingPathComponent(name))
+    // Before any scan, deleting it would still reach iCloud, and its confirmation says so.
+    #expect(await mac.sync.hasICloudCopy(of: name))
     try await cloud.push(mac)
     #expect(MeetingMetadata.read(mac.root.appendingPathComponent(name)).syncID == original)
     #expect(await Set(cloud.records.keys) == [original.uuidString])

@@ -375,13 +375,25 @@ extension MeetingStore {
     /// A copy's deletion leaves its original's record alone. A meeting.json that lost its name is found by folder.
     func noteDeleted(folder: String, syncID: UUID?) {
         try? updateLedger { ledger in
-            if let id = syncID?.uuidString {
-                guard ledger.meetings[id] != nil, !holdsElsewhere(id, ledger, than: root.appendingPathComponent(folder)) else { return }
-                ledger.meetings[id]!.deleted = true
-            } else {
-                for (id, row) in ledger.meetings where row.folder == folder { ledger.meetings[id]!.deleted = true }
-            }
+            for id in records(deleting: folder, syncID: syncID, ledger) { ledger.meetings[id]!.deleted = true }
         }
+    }
+
+    /// Whether deleting the meeting in this folder would delete a record iCloud has: what its confirmation warns about.
+    func deletingReachesICloud(folder: String) -> Bool {
+        let ledger = ledger()
+        let syncID = MeetingMetadata.read(root.appendingPathComponent(folder, isDirectory: true)).syncID
+        return records(deleting: folder, syncID: syncID, ledger).contains { ledger.meetings[$0]!.server != nil && !ledger.meetings[$0]!.deleted }
+    }
+
+    /// The records deleting this folder's meeting marks: meeting.json's own unless the folder is a copy whose original
+    /// still holds it, or by folder when meeting.json lost its name.
+    private func records(deleting folder: String, syncID: UUID?, _ ledger: MeetingSyncLedger) -> [String] {
+        if let id = syncID?.uuidString {
+            guard ledger.meetings[id] != nil, !holdsElsewhere(id, ledger, than: root.appendingPathComponent(folder)) else { return [] }
+            return [id]
+        }
+        return ledger.meetings.filter { $0.value.folder == folder }.map(\.key)
     }
 
     /// Whether the ledger's folder for `id` is another directory than `directory` that still holds it, the original

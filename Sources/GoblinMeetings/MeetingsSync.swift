@@ -44,8 +44,9 @@ public final class MeetingsSync: SyncedLibrary {
 
     /// Whether iCloud has a copy of the meeting with this ID, as far as this device knows. A meeting deleted while Sync
     /// Meetings is off goes from the other devices once it's back on, so its confirmation says so when this is true.
+    /// Found the same way the deletion finds it, so a folder renamed in Finder still warns.
     public func hasICloudCopy(of meetingID: String) async -> Bool {
-        await store.ledger().meetings.values.contains { $0.folder == meetingID && $0.server != nil && !$0.deleted }
+        await store.deletingReachesICloud(folder: meetingID)
     }
 
     /// What to show while no engine is running: on, off, or why sync turned itself off.
