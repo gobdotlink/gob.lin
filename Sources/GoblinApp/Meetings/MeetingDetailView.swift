@@ -190,7 +190,7 @@ struct MeetingDetailView: View {
         MeetingTranscriptPanel(turns: turns, marks: detail?.marks ?? [], screens: shared, colors: colors, unnamed: Set(lanes.filter(\.needsName).map(\.name)),
                                you: you, finished: detail != nil && meeting.state == .ready,
                                player: player, summary: transcriptLine, focus: $transcriptFocus,
-                               onName: { who($0) }, onCorrect: correct, onPutBack: putBack,
+                               onName: { who($0) }, onCorrect: correct, onPutBack: putBack, onMove: move,
                                onCopy: { try? await store.markdown(meeting.id) }, onClose: { showsTranscript = false })
     }
 
@@ -647,6 +647,47 @@ struct MeetingDetailView: View {
                 undo = nil
                 failure = error.localizedDescription
             }
+            reloads += 1
+            onEdited()
+        }
+    }
+
+    // MARK: Lines
+
+    /// Gives a transcript line to another speaker, or a new one (nil), with Undo on the page and in the Edit menu. The
+    /// line takes its new name at once when it has one; saving makes the voices' voiceprints again, which takes a moment.
+    private func move(_ turn: TranscriptTurn, to speaker: String?) {
+        if let speaker, var shown = detail, let index = shown.turns.firstIndex(where: { $0.id == turn.id }) {
+            shown.turns[index].speaker = speaker
+            detail = shown
+            lanes = MeetingTimeline.lanes(shown.turns, kind: meeting.kind)
+        }
+        undo = nil
+        edits += 1
+        let number = edits
+        let previous = saving
+        let at = MeetingTimeline.clock(turn.start)
+        saving = Task {
+            await previous?.value
+            do {
+                let moved = try await store.moveTurn(meeting.id, turn, to: speaker)
+                let revert = { putLinesBack(moved.previous) }
+                registerUndo("Change Speaker", revert)
+                if number == edits { undo = Undo(message: "Gave the line at \(at) to \(moved.speaker).", revert: revert) }
+                failure = nil
+            } catch { failure = error.localizedDescription }
+            reloads += 1
+            onEdited()
+        }
+    }
+
+    private func putLinesBack(_ labels: [UUID: String]) {
+        undo = nil
+        edits += 1
+        let previous = saving
+        saving = Task {
+            await previous?.value
+            do { _ = try await store.setLineLabels(meeting.id, labels) } catch { failure = error.localizedDescription }
             reloads += 1
             onEdited()
         }

@@ -322,6 +322,119 @@ public actor MeetingStore {
         return try learnThenRender(directory)
     }
 
+    /// Gives one paragraph of the transcript, as the page shows it, to another voice: `speaker` is a name shown for a
+    /// voice heard on the same track, or nil for a voice of its own, numbered after the others. The speaker model
+    /// sometimes puts two people in one voice; this fixes what checking the voices after the call didn't. Returns each
+    /// moved line's label before, for `setLineLabels` to put back, and the name the lines now show.
+    public func moveTurn(_ id: String, _ turn: TranscriptTurn, to speaker: String?) async throws -> MovedLines {
+        let directory = try directory(for: id)
+        guard !processing.contains(id) else { throw MeetingStoreError.busy(id) }
+        try MeetingPostProcessor.finishRelabel(directory)
+        let base = try Self.attributed(directory)
+        let names = MeetingPostProcessor.speakerNames(directory)
+        let moving = Self.lines(of: turn, in: base, names: names)
+        guard !moving.isEmpty else { throw MeetingStoreError.speakerNotFound(turn.speaker) }
+        let label: String
+        if let speaker {
+            let theirs = base.filter { $0.track == turn.track && Self.shown($0, names) == speaker }
+            guard let most = Dictionary(grouping: theirs, by: { $0.label ?? $0.speaker }).max(by: { $0.value.count < $1.value.count })?.key
+            else { throw MeetingStoreError.speakerNotFound(speaker) }
+            label = most
+        } else {
+            label = Self.newVoiceLabel(base, names: names)
+        }
+        let previous = Dictionary(uniqueKeysWithValues: moving.map { (base[$0].id, base[$0].label ?? base[$0].speaker) })
+        _ = try await setLineLabels(id, previous.mapValues { _ in label })
+        return MovedLines(previous: previous, speaker: names[label] ?? label)
+    }
+
+    /// What `moveTurn` did: each line's label before, and the name the lines show now.
+    public struct MovedLines: Sendable {
+        public var previous: [UUID: String]
+        public var speaker: String
+    }
+
+    /// Puts lines of attributed.json, by id, under the given labels, makes the meeting's voiceprints again from the
+    /// voices as they now are, and re-renders. The undo for `moveTurn`.
+    @discardableResult
+    public func setLineLabels(_ id: String, _ labels: [UUID: String]) async throws -> [TranscriptTurn] {
+        let directory = try directory(for: id)
+        guard !processing.contains(id) else { throw MeetingStoreError.busy(id) }
+        try MeetingPostProcessor.finishRelabel(directory)
+        var base = try Self.attributed(directory)
+        for index in base.indices {
+            guard let label = labels[base[index].id] else { continue }
+            base[index].label = label
+            base[index].speaker = label
+        }
+        // Lines aren't joined here: their ids are what an undo puts back.
+        try JSONEncoder.pretty.encode(base).write(to: directory.appendingPathComponent(MeetingStorage.attributedFile), options: .atomic)
+        do { try await revoice(id, directory) } catch {
+            if error is CancellationError { throw error }
+            // The voices stay as they were; the lines are where the person put them either way.
+        }
+        return try learnThenRender(directory)
+    }
+
+    /// The lines of attributed.json one rendered paragraph is made of: its track, its time, its shown name.
+    static func lines(of turn: TranscriptTurn, in base: [TranscriptTurn], names: [String: String]) -> [Int] {
+        base.indices.filter { index in
+            let line = base[index]
+            return line.track == turn.track && line.start >= turn.start - 0.01 && line.end <= turn.end + 0.01
+                && shown(line, names) == turn.speaker
+        }
+    }
+
+    private static func shown(_ line: TranscriptTurn, _ names: [String: String]) -> String {
+        let label = line.label ?? line.speaker
+        return names[label] ?? label
+    }
+
+    /// "Speaker N" numbered after every voice the meeting has, named or not.
+    static func newVoiceLabel(_ base: [TranscriptTurn], names: [String: String]) -> String {
+        let numbers = (base.compactMap(\.label) + Array(names.keys)).compactMap { label -> Int? in
+            guard MeetingTimeline.isUnnamed(label) else { return nil }
+            return Int(label.dropFirst("Speaker ".count))
+        }
+        return "Speaker \((numbers.max() ?? 0) + 1)"
+    }
+
+    private static func attributed(_ directory: URL) throws -> [TranscriptTurn] {
+        let url = directory.appendingPathComponent(MeetingStorage.attributedFile)
+        guard FileManager.default.fileExists(atPath: url.path) else { throw MeetingStoreError.noTranscript(directory.lastPathComponent) }
+        return try JSONDecoder.meeting.decode([TranscriptTurn].self, from: Data(contentsOf: url))
+    }
+
+    /// Voiceprints again after lines moved between voices, while the audio is kept: each voice's print is made from its
+    /// lines, so a moved line takes its sound with it. Voices waiting for a name get fresh suggestions; nothing is named.
+    private func revoice(_ id: String, _ directory: URL) async throws {
+        guard let voiceOptions = options.voices, voiceOptions.enabled(), let saved = MeetingVoices.read(directory),
+              MeetingTrack.allCases.contains(where: { FileManager.default.fileExists(atPath: directory.appendingPathComponent(MeetingStorage.audioFile($0)).path) })
+        else { return }
+        let attribution = Self.attributionStamp(directory)
+        let voices = try await VoiceStretches.voices(inMeeting: directory, embed: voiceOptions.embed, dictationSpans: options.dictationSpans)
+        try Task.checkCancellation()
+        // Turned off, or the lines changed again, while that was embedding.
+        guard voiceOptions.enabled(), isCurrent(id, attribution) else { return }
+        let names = MeetingPostProcessor.speakerNames(directory)
+        let people = voiceOptions.people.people().map { person in
+            var person = person
+            person.samples.removeAll { $0.meetingID == id }
+            return person
+        }
+        let open = voices.filter { VoiceMatching.waitsForName($0.label, names: names) }
+        let suggestions = VoiceMatching.bestPerLane(VoiceMatching.match(open, people: people, participants: MeetingParticipants.read(directory),
+                                                                        inPerson: Self.session(directory)?.kind == .inPerson), names: names)
+            .mapValues { match in
+                var match = match
+                match.named = false
+                return match
+            }
+        // Names given from a voice before keep their mark while the meeting still uses them.
+        let standing = saved.matches.filter { label, match in match.named && names[label] == match.name && voices.contains { $0.label == label } }
+        try MeetingVoices(voices: voices, matches: standing.merging(suggestions) { old, _ in old }).write(directory)
+    }
+
     // MARK: Voices
 
     /// The person says a voice I named from People is right: it stops reading as a guess. The name, and what People
