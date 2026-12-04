@@ -50,6 +50,8 @@ final class MeetingsSyncModel: ObservableObject {
             .store(in: &subscriptions)
     }
 
+    func hasICloudCopy(of meetingID: String) async -> Bool { await sync.hasICloudCopy(of: meetingID) }
+
     func setOn(_ on: Bool) async {
         guard host.isAvailable, on != isOn else { return }
         do { try await sync.setEnabled(on) } catch { return }
