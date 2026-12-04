@@ -16,6 +16,18 @@ func theMeetingSpeakerModelIsPinnedLikeTheSpeechModels(preset: String) throws {
     #expect(manifest.files.allSatisfy { $0.path == ($0.destination == "learnable_sil_emb.bin" ? "" : "monolithic/v2/") + $0.destination })
 }
 
+@Test func theIPhoneSpeakerModelIsPinnedWithItsProjection() throws {
+    let manifest = SpeechModelAssets.manifest(for: "nemotron-3-diarization-c128-split-w8a8")
+    let bundle = "Nemotron3Diarizer_c128_split_w8a8.mlmodelc/"
+    // A split build loads only with the projection beside it.
+    #expect(Set(manifest.files.map(\.destination)) == [bundle + "analytics/coremldata.bin", bundle + "coremldata.bin",
+                                                       bundle + "model.mil", bundle + "weights/weight.bin",
+                                                       "learnable_sil_emb.bin", "pre_encode_proj_t.bin"])
+    // The same conversion as the Mac's presets, so both tell voices apart with one checkpoint.
+    #expect(Set(manifest.files.map(\.revision)) == Set(SpeechModelAssets.manifest(for: "nemotron-3-diarization-offline").files.map(\.revision)))
+    #expect(manifest.files.allSatisfy { $0.sha256.count == 64 && $0.sha256.allSatisfy(\.isHexDigit) && $0.size > 0 })
+}
+
 @Test func pinnedFilesInAnEmptyFolderAreNotDownloaded() throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("pinned-\(UUID().uuidString)")
     let files = PinnedModelFiles(manifestID: "nemotron-3-diarization-offline", directory: directory)

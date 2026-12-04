@@ -1,3 +1,4 @@
+import CoreML
 import FluidAudio
 import Foundation
 import GoblinCore
@@ -99,7 +100,16 @@ public enum MeetingSpeakerModel {
     }
 
     static func config(preset: String) -> Nemotron3Config {
-        preset == "fast32" ? .fast32 : (preset == "fast128" ? .fast128 : .offline)
+        Nemotron3Config.preset(named: preset) ?? .offline
+    }
+
+    /// Where the model may run. An iPhone finishes a meeting in the background, where iOS allows no GPU work.
+    static var computeUnits: MLComputeUnits {
+        #if os(iOS)
+        .cpuAndNeuralEngine
+        #else
+        .all
+        #endif
     }
 
     /// The compiled bundle FluidAudio loads for a preset, which the pinned files must hold.
@@ -121,7 +131,14 @@ public struct MeetingVoiceOptions: Sendable {
 }
 
 public struct MeetingPostProcessOptions: Sendable {
-    public static let presets = ["offline", "fast32", "fast128"]
+    public static let presets = ["offline", "fast32", "fast128", "c128-split-w8a8"]
+    /// What tells voices apart after Stop. A Mac uses `offline`, which gets no Neural Engine; an iPhone the half-size
+    /// preset that runs wholly on it.
+    #if os(iOS)
+    public static let defaultPreset = "c128-split-w8a8"
+    #else
+    public static let defaultPreset = "offline"
+    #endif
 
     public var preset: String
     public var diarizer: MeetingDiarizer
@@ -145,7 +162,7 @@ public struct MeetingPostProcessOptions: Sendable {
     /// (0...1), then nil once they're done or failed; it's never called when the models are already on this Mac.
     /// Without an `echoCanceller`, LocalVQE comes with the default diarizer only: options with an injected diarizer
     /// (tests) cancel no echo unless given a canceller too, so they never fetch a model.
-    public init(preset: String = "offline", diarizer: MeetingDiarizer? = nil,
+    public init(preset: String = MeetingPostProcessOptions.defaultPreset, diarizer: MeetingDiarizer? = nil,
                 dictationSpans: (@Sendable (MeetingSessionInfo) async -> [ClosedRange<Double>])? = nil,
                 modelDownload: (@Sendable (Double?) -> Void)? = nil, transcribeLater: MeetingLateTranscriber? = nil,
                 echoCanceller: MeetingEchoCanceller? = nil) {
@@ -167,7 +184,8 @@ public struct MeetingPostProcessOptions: Sendable {
             let loadStart = Date()
             try await acquire(files, named: "the speaker model", modelDownload: modelDownload, log: log)
             log("loading Nemotron 3 (\(preset))")
-            let models = try await Nemotron3Models.load(config: config, directory: files.directory)
+            let models = try await Nemotron3Models.load(config: config, directory: files.directory,
+                                                        computeUnits: MeetingSpeakerModel.computeUnits)
             let loadSeconds = Date().timeIntervalSince(loadStart)
             let diarizer = Nemotron3Diarizer(config: config, models: models)
             let start = Date()
@@ -195,7 +213,7 @@ public enum MeetingPostProcessor {
     /// The system track's label when no voices could be told apart and the call has no single other participant.
     public static let unknownRemoteLabel = "Them"
 
-    public static func run(directory: URL, preset: String = "offline",
+    public static func run(directory: URL, preset: String = MeetingPostProcessOptions.defaultPreset,
                            log: @Sendable (String) -> Void = { _ in }) async throws -> [TranscriptTurn] {
         try await run(directory: directory, options: MeetingPostProcessOptions(preset: preset), log: log)
     }

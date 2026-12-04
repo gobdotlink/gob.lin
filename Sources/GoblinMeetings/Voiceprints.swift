@@ -43,10 +43,16 @@ public actor VoiceprintEmbedder {
     init(directory: URL) throws {
         let cpu = MLModelConfiguration()
         cpu.computeUnits = .cpuOnly
-        let gpu = MLModelConfiguration()
-        gpu.computeUnits = .cpuAndGPU
+        // The model is 32-bit, which the Neural Engine doesn't run. An iPhone finishes a meeting in the background,
+        // where iOS allows no GPU work, so there it stays on the CPU.
+        #if os(iOS)
+        let embedding = cpu
+        #else
+        let embedding = MLModelConfiguration()
+        embedding.computeUnits = .cpuAndGPU
+        #endif
         preprocessor = try MLModel(contentsOf: directory.appendingPathComponent("\(VoiceprintModel.preprocessor).mlmodelc"), configuration: cpu)
-        model = try MLModel(contentsOf: directory.appendingPathComponent("\(VoiceprintModel.model).mlmodelc"), configuration: gpu)
+        model = try MLModel(contentsOf: directory.appendingPathComponent("\(VoiceprintModel.model).mlmodelc"), configuration: embedding)
     }
 
     /// Downloads and checks the pinned files when they're missing, then loads them.
