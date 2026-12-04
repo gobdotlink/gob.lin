@@ -212,7 +212,16 @@ private enum Voices {
     let processed = try await store.process(id)
     try await store.deleteAudio(id)
 
-    _ = try await store.moveTurn(id, processed[0], to: "Speaker 2")
+    let moved = try await store.moveTurn(id, processed[0], to: "Speaker 2")
     // Speaker 1's voiceprint was made from the lines that left it and can't be made again; Speaker 2's is still its own.
     #expect(try #require(MeetingVoices.read(directory)).voices.map(\.label) == ["Speaker 2"])
+    #expect(moved.kept == ["Speaker 2": Voices.print(5)])
+
+    // Undo takes the lines from Speaker 2 again, but its voiceprint never held them, so it stays.
+    _ = try await store.setLineLabels(id, moved.previous, keeping: moved.kept)
+    #expect(try #require(MeetingVoices.read(directory)).voices.map(\.label) == ["Speaker 2"])
+    // Without what Undo kept, a voice losing lines it may have been made from loses its voiceprint.
+    let again = try await store.moveTurn(id, try await store.detail(id).turns[0], to: "Speaker 2")
+    _ = try await store.setLineLabels(id, again.previous)
+    #expect(try #require(MeetingVoices.read(directory)).voices.isEmpty)
 }

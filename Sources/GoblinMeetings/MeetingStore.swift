@@ -350,19 +350,25 @@ public actor MeetingStore {
         }
         let previous = Dictionary(uniqueKeysWithValues: moving.map { (base[$0].id, base[$0].label ?? base[$0].speaker) })
         _ = try await setLineLabels(id, previous.mapValues { _ in label })
-        return MovedLines(previous: previous, speaker: names[label] ?? label)
+        // The voiceprint the lines' new voice has now. Made without them when the audio is gone, it stays good when
+        // Undo takes them away again.
+        let kept = MeetingVoices.read(directory)?.voices.first { $0.label == label }?.embedding
+        return MovedLines(previous: previous, speaker: names[label] ?? label, kept: kept.map { [label: $0] } ?? [:])
     }
 
-    /// What `moveTurn` did: each line's label before, and the name the lines show now.
+    /// What `moveTurn` did: each line's label before, the name the lines show now, and the voiceprint their new voice
+    /// had afterwards, which `setLineLabels` keeps on Undo while it's unchanged.
     public struct MovedLines: Sendable {
         public var previous: [UUID: String]
         public var speaker: String
+        public var kept: [String: [Float]] = [:]
     }
 
     /// Puts lines of attributed.json, by id, under the given labels, makes the meeting's voiceprints again from the
     /// voices as they now are, and re-renders. The undo for `moveTurn`.
     @discardableResult
-    public func setLineLabels(_ id: String, _ labels: [UUID: String]) async throws -> [TranscriptTurn] {
+    /// `keeping` is `MovedLines.kept`: a voiceprint made without the lines being taken back isn't dropped for losing them.
+    public func setLineLabels(_ id: String, _ labels: [UUID: String], keeping: [String: [Float]] = [:]) async throws -> [TranscriptTurn] {
         let directory = try directory(for: id)
         guard !processing.contains(id) else { throw MeetingStoreError.busy(id) }
         try Self.prepareAttribution(directory)
@@ -377,15 +383,21 @@ public actor MeetingStore {
         }
         // Lines aren't joined here: their ids are what an undo puts back.
         try JSONEncoder.pretty.encode(base).write(to: directory.appendingPathComponent(MeetingStorage.attributedFile), options: .atomic)
+        let written = Self.attributionStamp(directory)
         var rebuilt = false
         do { rebuilt = try await revoice(id, directory) } catch {
             if error is CancellationError { throw error }
         }
         // Without the audio (or the voice model) to make them again, a voiceprint that holds sound from lines it no
-        // longer has goes, so People doesn't keep learning someone else's voice under its name.
-        if !rebuilt, !losing.isEmpty, var saved = MeetingVoices.read(directory) {
-            saved.voices.removeAll { losing.contains($0.label) }
-            for label in losing { saved.matches[label] = nil }
+        // longer has goes, so People doesn't keep learning someone else's voice under its name. Not when a later edit
+        // has changed the lines since: the voiceprints are that edit's now.
+        if !rebuilt, !losing.isEmpty, isCurrent(id, written), var saved = MeetingVoices.read(directory) {
+            let stale = losing.filter { label in
+                guard let kept = keeping[label] else { return true }
+                return saved.voices.first { $0.label == label }?.embedding != kept
+            }
+            saved.voices.removeAll { stale.contains($0.label) }
+            for label in stale { saved.matches[label] = nil }
             try saved.write(directory)
         }
         return try learnThenRender(directory)

@@ -54,7 +54,7 @@ public enum VoiceRegrouping {
             let clean = VoiceStretches.pieces(ofTurn: index, in: turns, overlaps: overlaps + excluded, budget: .infinity)
             let seconds = clean.reduce(0) { $0 + ($1.upperBound - $1.lowerBound) }
             guard seconds >= minimumSeconds else { continue }
-            let pieces = VoiceStretches.pieces(ofTurn: index, in: turns, overlaps: overlaps + excluded)
+            let pieces = seconds <= VoiceStretches.budget ? clean : VoiceStretches.pieces(ofTurn: index, in: turns, overlaps: overlaps + excluded)
             let embedding = try await embed(VoiceStretches.samples(pieces, from: audio))
             lines.append(Line(index: index, label: turns[index].label ?? turns[index].speaker, seconds: seconds,
                               embedding: Voiceprint.normalized(embedding)))

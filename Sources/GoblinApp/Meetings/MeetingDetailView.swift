@@ -674,7 +674,7 @@ struct MeetingDetailView: View {
             await previous?.value
             do {
                 let moved = try await store.moveTurn(meeting.id, turn, to: speaker)
-                let revert = { putLinesBack(moved.previous) }
+                let revert = { putLinesBack(moved.previous, keeping: moved.kept) }
                 registerUndo("Change Speaker", revert)
                 if number == edits { undo = Undo(message: "Gave the line at \(at) to \(moved.speaker).", revert: revert) }
                 failure = nil
@@ -684,13 +684,13 @@ struct MeetingDetailView: View {
         }
     }
 
-    private func putLinesBack(_ labels: [UUID: String]) {
+    private func putLinesBack(_ labels: [UUID: String], keeping: [String: [Float]]) {
         undo = nil
         edits += 1
         let previous = saving
         saving = Task {
             await previous?.value
-            do { _ = try await store.setLineLabels(meeting.id, labels) } catch { failure = error.localizedDescription }
+            do { _ = try await store.setLineLabels(meeting.id, labels, keeping: keeping) } catch { failure = error.localizedDescription }
             reloads += 1
             onEdited()
         }
