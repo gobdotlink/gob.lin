@@ -55,7 +55,7 @@ struct PeopleSettingsView: View {
             } header: { CapsHeader("Voices") } footer: {
                 Text("A voiceprint is a short list of numbers made from a few seconds of someone's voice, enough to recognise it again. I make one for each voice you name in a meeting, in calls and in the room, and "
                      + (syncs ? "keep it on this Mac and, with Sync Meetings, in your iCloud. Deleting a meeting forgets what it taught me; turning Remember voices off forgets everyone on this Mac, while the copies in iCloud and on your other devices stay."
-                        : "keep it on this Mac. Deleting a meeting forgets what it taught me; turning Remember voices off forgets everyone."))
+                        : "keep it on this Mac while Sync Meetings is off. Deleting a meeting forgets what it taught me; turning Remember voices off forgets everyone on this Mac, while any copies Sync Meetings sent before stay in iCloud and on your other devices."))
             }
 
             if let me {
@@ -99,7 +99,7 @@ struct PeopleSettingsView: View {
                         Button("Turn Off and Forget", role: .destructive) { meetings.setRememberVoices(false) }
                         Button("Cancel", role: .cancel) {}
                     } message: {
-                        Text("I'll delete the voiceprints of everyone in People. Names already given in meetings stay.")
+                        Text("I'll delete the voiceprints of everyone in People on this Mac. Names already given in meetings stay.")
                     }
             }
         }
