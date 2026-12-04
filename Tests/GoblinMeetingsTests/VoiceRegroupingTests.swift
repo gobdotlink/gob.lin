@@ -111,6 +111,8 @@ private enum Voices {
     let voices = try #require(MeetingVoices.read(directory))
     #expect(voices.voices.map(\.label) == ["Speaker 2"])
     #expect(voices.voices.first?.embedding == Voices.print(4))
+    // Made again with the moved lines, so Undo has nothing to keep it for.
+    #expect(moved.kept.isEmpty)
 
     // Undo puts every line back under its own voice, and each voice's voiceprint with it.
     let restored = try await store.setLineLabels(id, moved.previous)

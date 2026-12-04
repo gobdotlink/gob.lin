@@ -349,10 +349,10 @@ public actor MeetingStore {
             label = Self.newVoiceLabel(base, names: names)
         }
         let previous = Dictionary(uniqueKeysWithValues: moving.map { (base[$0].id, base[$0].label ?? base[$0].speaker) })
-        _ = try await setLineLabels(id, previous.mapValues { _ in label })
-        // The voiceprint the lines' new voice has now. Made without them when the audio is gone, it stays good when
-        // Undo takes them away again.
-        let kept = MeetingVoices.read(directory)?.voices.first { $0.label == label }?.embedding
+        let rebuilt = try await relabel(id, previous.mapValues { _ in label }).rebuilt
+        // The voiceprint the lines' new voice kept, when it couldn't be made again with them: it stays good when Undo
+        // takes them away again. One made again with them holds their sound, so Undo treats it like any other.
+        let kept = rebuilt ? nil : MeetingVoices.read(directory)?.voices.first { $0.label == label }?.embedding
         return MovedLines(previous: previous, speaker: names[label] ?? label, kept: kept.map { [label: $0] } ?? [:])
     }
 
@@ -365,10 +365,16 @@ public actor MeetingStore {
     }
 
     /// Puts lines of attributed.json, by id, under the given labels, makes the meeting's voiceprints again from the
-    /// voices as they now are, and re-renders. The undo for `moveTurn`.
+    /// voices as they now are, and re-renders. The undo for `moveTurn`. `keeping` is `MovedLines.kept`: a voiceprint made
+    /// without the lines being taken back isn't dropped for losing them.
     @discardableResult
-    /// `keeping` is `MovedLines.kept`: a voiceprint made without the lines being taken back isn't dropped for losing them.
     public func setLineLabels(_ id: String, _ labels: [UUID: String], keeping: [String: [Float]] = [:]) async throws -> [TranscriptTurn] {
+        try await relabel(id, labels, keeping: keeping).turns
+    }
+
+    /// `setLineLabels`, also saying whether the voiceprints were made again.
+    private func relabel(_ id: String, _ labels: [UUID: String],
+                         keeping: [String: [Float]] = [:]) async throws -> (turns: [TranscriptTurn], rebuilt: Bool) {
         let directory = try directory(for: id)
         guard !processing.contains(id) else { throw MeetingStoreError.busy(id) }
         try Self.prepareAttribution(directory)
@@ -400,7 +406,7 @@ public actor MeetingStore {
             for label in stale { saved.matches[label] = nil }
             try saved.write(directory)
         }
-        return try learnThenRender(directory)
+        return (try learnThenRender(directory), rebuilt)
     }
 
     /// attributed.json as it stands: a cut-off relabel finished, or made from an older transcript's names first.
