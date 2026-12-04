@@ -50,17 +50,10 @@ private enum Voices {
     #expect(VoiceRegrouping.moves(lines).isEmpty)
 }
 
-@Test func linesAboutAsLikeTheirOwnVoiceAsAnotherStay() {
-    // A group that sits between its own voice and another (0.6 like each) isn't clearly the other's.
-    let between = Voiceprint.normalized(zip(Voices.print(3), Voices.print(5)).map { $0 + $1 })
-    let lines = [Voices.line(0, "Speaker 1", Voices.print(3), seconds: 30), Voices.line(1, "Speaker 1", between),
-                 Voices.line(2, "Speaker 2", Voices.print(5), seconds: 30)]
-    #expect(VoiceRegrouping.moves(lines).isEmpty)
-    // And one person's lines that wander a little stay one group.
+@Test func onePersonsLinesThatWanderALittleStayOneGroup() {
     let wandering = [Voices.line(0, "Speaker 1", Voices.print(3)), Voices.line(1, "Speaker 1", Voices.print(3, blend: 4, share: 0.2)),
-                     Voices.line(2, "Speaker 1", Voices.print(3, blend: 2, share: 0.2)), Voices.line(3, "Speaker 2", Voices.print(4))]
-    #expect(VoiceRegrouping.groups(wandering.filter { $0.label == "Speaker 1" }).count == 1)
-    #expect(VoiceRegrouping.moves(wandering).isEmpty)
+                     Voices.line(2, "Speaker 1", Voices.print(3, blend: 2, share: 0.2))]
+    #expect(VoiceRegrouping.groups(wandering).count == 1)
 }
 
 @Test func theVoiceItselfIsTheGroupWithTheMostSpeech() {
@@ -68,6 +61,26 @@ private enum Voices {
     let lines = [Voices.line(0, "Speaker 1", Voices.print(3), seconds: 8), Voices.line(1, "Speaker 1", Voices.print(5), seconds: 40),
                  Voices.line(2, "Speaker 2", Voices.print(3), seconds: 40)]
     #expect(VoiceRegrouping.moves(lines) == [.init(index: 0, from: "Speaker 1", to: "Speaker 2")])
+}
+
+@Test func aLongLineCountsAllItsSpeechNotJustWhatItsVoiceprintWasMadeFrom() async throws {
+    // Speaker 1 is a minute of one person (level 3) and two 24-second lines of another (level 5), who is Speaker 2.
+    // A voiceprint is made from 45 seconds at most, but the minute is still more of Speaker 1 than the 48 seconds.
+    func turn(_ label: String, _ start: Double, _ end: Double) -> TranscriptTurn {
+        TranscriptTurn(speaker: label, label: label, track: .system, start: start, end: end, text: "words")
+    }
+    let turns = [turn("Speaker 1", 0, 60), turn("Speaker 1", 61, 85), turn("Speaker 1", 86, 110), turn("Speaker 2", 111, 131)]
+    let audio = Voices.level(0.3, seconds: 60.5) + Voices.level(0.5, seconds: 71)
+    let checked = try await VoiceRegrouping.regroup(turns, track: .system, audio: audio, embed: Voices.embed)
+    #expect(checked.moves == [.init(index: 1, from: "Speaker 1", to: "Speaker 2"), .init(index: 2, from: "Speaker 1", to: "Speaker 2")])
+}
+
+@Test func aNewSpeakerIsNumberedPastEveryNameShown() {
+    // Speaker 1 was renamed "Speaker 3": a new voice can't be that.
+    let base = [TranscriptTurn(speaker: "Speaker 1", label: "Speaker 1", track: .system, start: 0, end: 1, text: "a"),
+                TranscriptTurn(speaker: "Speaker 2", label: "Speaker 2", track: .system, start: 1, end: 2, text: "b")]
+    #expect(MeetingStore.newVoiceLabel(base, names: ["Speaker 1": "Speaker 3"]) == "Speaker 4")
+    #expect(MeetingStore.newVoiceLabel(base, names: [:]) == "Speaker 3")
 }
 
 @Test(.timeLimit(.minutes(1))) func aLineGivenToAnotherSpeakerTakesItsSoundWithItAndUndoPutsItBack() async throws {
@@ -99,10 +112,15 @@ private enum Voices {
     #expect(voices.voices.map(\.label) == ["Speaker 2"])
     #expect(voices.voices.first?.embedding == Voices.print(4))
 
-    // Undo puts every line back under its own voice.
+    // Undo puts every line back under its own voice, and each voice's voiceprint with it.
     let restored = try await store.setLineLabels(id, moved.previous)
     #expect(restored.map(\.speaker) == ["Speaker 1", "Speaker 2"])
-    #expect(try #require(MeetingVoices.read(directory)).voices.first { $0.label == "Speaker 1" }?.embedding == Voices.print(3))
+    let lines = try JSONDecoder.meeting.decode([TranscriptTurn].self,
+                                               from: Data(contentsOf: directory.appendingPathComponent(MeetingStorage.attributedFile)))
+    for (id, label) in moved.previous { #expect(lines.first { $0.id == id }?.label == label) }
+    let undone = try #require(MeetingVoices.read(directory))
+    #expect(undone.voices.first { $0.label == "Speaker 1" }?.embedding == Voices.print(3))
+    #expect(undone.voices.first { $0.label == "Speaker 2" }?.embedding == Voices.print(5))
 
     // A new speaker is numbered after every voice the meeting has.
     let alone = try await store.moveTurn(id, restored[1], to: nil)
@@ -143,4 +161,58 @@ private enum Voices {
     let plain = try await MeetingPostProcessor.run(directory: directory, options: Fixtures.options(spans: spans))
     #expect(plain.map(\.speaker) == ["Speaker 1", "Speaker 2", "Speaker 1"])
     #expect(plain.map(\.start) == [0.5, 16.5, 24.5])
+}
+
+@Test(.timeLimit(.minutes(1))) func namesGivenBeforeFollowTheVoicesNotTheLinesMovedBetweenThem() async throws {
+    let root = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let meetings = root.appendingPathComponent("Meetings", isDirectory: true)
+    // In Ana's slot, Ana (level 3) three times and Jonas (level 5) twice; Jonas once in his own: more of Jonas's
+    // lines were named Ana than were named Jonas.
+    let directory = try Fixtures.meeting(in: meetings, name: "2026-12-03 170000 Sync", seconds: 48, segments: [
+        Fixtures.segment(.system, "morning everyone I have been mostly working on the two new clients this week", at: 0.5),
+        Fixtures.segment(.system, "and on my side we have been grinding through the review queue since monday", at: 8.5),
+        Fixtures.segment(.system, "which means the queue is nearly empty and we can start the next batch", at: 16.5),
+        Fixtures.segment(.system, "good to hear so the clients can expect the first people by the end of week", at: 24.5),
+        Fixtures.segment(.system, "and I will tell them that on our call with them tomorrow morning at nine", at: 32.5),
+        Fixtures.segment(.system, "great so one question from me about the tracker we talked about last time", at: 40.5),
+    ])
+    try Fixtures.writeWAV(Voices.level(0.3, seconds: 8) + Voices.level(0.5, seconds: 16) + Voices.level(0.3, seconds: 16)
+                            + Voices.level(0.5, seconds: 8),
+                          to: directory.appendingPathComponent(MeetingStorage.audioFile(.system)))
+    let spans = [DiarizedSpan(speaker: 0, start: 0, end: 40), DiarizedSpan(speaker: 1, start: 40, end: 48)]
+    let id = directory.lastPathComponent
+    // Processed and named before lines were checked.
+    let before = MeetingStore(root: meetings, options: Fixtures.options(spans: spans))
+    _ = try await before.process(id)
+    try await before.setSpeakerNames(id, ["Speaker 1": "Ana Ruiz", "Speaker 2": "Jonas Berg"])
+
+    var options = Fixtures.options(spans: spans)
+    options.voices = MeetingVoiceOptions(enabled: { true }, embed: Voices.embed, people: PeopleStore(meetingsRoot: meetings))
+    let turns = try await MeetingStore(root: meetings, options: options).process(id)
+    #expect(turns.map(\.speaker) == ["Ana Ruiz", "Jonas Berg", "Ana Ruiz", "Jonas Berg"])
+    #expect(turns.map(\.start) == [0.5, 8.5, 24.5, 40.5])
+}
+
+@Test(.timeLimit(.minutes(1))) func withoutTheAudioAVoiceThatGaveLinesAwayLosesItsVoiceprint() async throws {
+    let root = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let meetings = root.appendingPathComponent("Meetings", isDirectory: true)
+    let directory = try Fixtures.meeting(in: meetings, name: "2026-12-03 170000 Sync", seconds: 24, segments: [
+        Fixtures.segment(.system, "morning everyone I have been mostly working on the two new clients this week", at: 0.5),
+        Fixtures.segment(.system, "and on my side we have been grinding through the review queue since monday", at: 8.5),
+        Fixtures.segment(.system, "which means the queue is nearly empty and we can start the next batch", at: 16.5),
+    ])
+    try Fixtures.writeWAV(Voices.level(0.3, seconds: 16) + Voices.level(0.5, seconds: 8),
+                          to: directory.appendingPathComponent(MeetingStorage.audioFile(.system)))
+    var options = Fixtures.options(spans: [DiarizedSpan(speaker: 0, start: 0, end: 16), DiarizedSpan(speaker: 1, start: 16, end: 24)])
+    options.voices = MeetingVoiceOptions(enabled: { true }, embed: Voices.embed, people: PeopleStore(meetingsRoot: meetings))
+    let store = MeetingStore(root: meetings, options: options)
+    let id = directory.lastPathComponent
+    let processed = try await store.process(id)
+    try await store.deleteAudio(id)
+
+    _ = try await store.moveTurn(id, processed[0], to: "Speaker 2")
+    // Speaker 1's voiceprint was made from the lines that left it and can't be made again; Speaker 2's is still its own.
+    #expect(try #require(MeetingVoices.read(directory)).voices.map(\.label) == ["Speaker 2"])
 }

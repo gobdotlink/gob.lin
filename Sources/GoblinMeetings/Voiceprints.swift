@@ -238,14 +238,15 @@ public enum VoiceStretches {
     }
 
     /// The clean stretches of `turns[index]` alone: its kept words, minus every other turn on its track and `overlaps`.
-    static func pieces(ofTurn index: Int, in turns: [TranscriptTurn], overlaps: [ClosedRange<Double>] = []) -> [ClosedRange<Double>] {
+    static func pieces(ofTurn index: Int, in turns: [TranscriptTurn], overlaps: [ClosedRange<Double>] = [],
+                       budget: Double = budget) -> [ClosedRange<Double>] {
         let turn = turns[index]
         let others = turns.indices.filter { $0 != index && turns[$0].track == turn.track }.map { turns[$0].start...turns[$0].end }
-        return pieces([turn], others: others + overlaps)
+        return pieces([turn], others: others + overlaps, budget: budget)
     }
 
     /// `mine`'s spoken runs without any of `others`, longest first up to `budget` seconds, in time order.
-    static func pieces(_ mine: [TranscriptTurn], others: [ClosedRange<Double>]) -> [ClosedRange<Double>] {
+    static func pieces(_ mine: [TranscriptTurn], others: [ClosedRange<Double>], budget: Double = budget) -> [ClosedRange<Double>] {
         let others = others.sorted { $0.lowerBound < $1.lowerBound }
         var pieces: [ClosedRange<Double>] = []
         for run in mine.flatMap(spokenRuns) where run.upperBound > run.lowerBound {

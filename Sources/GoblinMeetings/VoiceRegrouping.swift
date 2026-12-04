@@ -32,8 +32,11 @@ public enum VoiceRegrouping {
     struct Line {
         var index: Int
         var label: String
+        /// The line's clean speech: how much of its voice it is.
         var seconds: Double
         var embedding: [Float]
+        /// What its voiceprint was made from, which is as far as the voiceprint speaks for it.
+        var sampled: Double { min(seconds, VoiceStretches.budget) }
     }
 
     /// `turns` on `track` with their lines moved where they belong; other tracks' turns are left alone. `audio` is that
@@ -46,13 +49,17 @@ public enum VoiceRegrouping {
         var lines: [Line] = []
         for index in turns.indices where turns[index].track == track {
             try Task.checkCancellation()
-            let pieces = VoiceStretches.pieces(ofTurn: index, in: turns, overlaps: overlaps + excluded)
-            let seconds = pieces.reduce(0) { $0 + ($1.upperBound - $1.lowerBound) }
+            // All of the line's clean speech says how much of the voice it is; the voiceprint is made from no more of
+            // it than a voice's is.
+            let clean = VoiceStretches.pieces(ofTurn: index, in: turns, overlaps: overlaps + excluded, budget: .infinity)
+            let seconds = clean.reduce(0) { $0 + ($1.upperBound - $1.lowerBound) }
             guard seconds >= minimumSeconds else { continue }
+            let pieces = VoiceStretches.pieces(ofTurn: index, in: turns, overlaps: overlaps + excluded)
             let embedding = try await embed(VoiceStretches.samples(pieces, from: audio))
             lines.append(Line(index: index, label: turns[index].label ?? turns[index].speaker, seconds: seconds,
                               embedding: Voiceprint.normalized(embedding)))
         }
+        try Task.checkCancellation()
         let moves = moves(lines)
         var result = turns
         for move in moves {
@@ -118,7 +125,7 @@ public enum VoiceRegrouping {
         guard let first = group.first else { return [] }
         var sum = [Float](repeating: 0, count: first.embedding.count)
         for line in group where line.embedding.count == sum.count {
-            for index in sum.indices { sum[index] += Float(line.seconds) * line.embedding[index] }
+            for index in sum.indices { sum[index] += Float(line.sampled) * line.embedding[index] }
         }
         return Voiceprint.normalized(sum)
     }

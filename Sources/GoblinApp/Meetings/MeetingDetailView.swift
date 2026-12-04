@@ -657,7 +657,10 @@ struct MeetingDetailView: View {
     /// Gives a transcript line to another speaker, or a new one (nil), with Undo on the page and in the Edit menu. The
     /// line takes its new name at once when it has one; saving makes the voices' voiceprints again, which takes a moment.
     private func move(_ turn: TranscriptTurn, to speaker: String?) {
-        if let speaker, var shown = detail, let index = shown.turns.firstIndex(where: { $0.id == turn.id }) {
+        // Not for your own line on a call: its label still says it's yours until the save, and would make the lane it
+        // joins yours too meanwhile.
+        if let speaker, turn.label != MeetingPostProcessor.microphoneLabel,
+           var shown = detail, let index = shown.turns.firstIndex(where: { $0.id == turn.id }) {
             shown.turns[index].speaker = speaker
             detail = shown
             lanes = MeetingTimeline.lanes(shown.turns, kind: meeting.kind)

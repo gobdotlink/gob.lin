@@ -339,14 +339,23 @@ public enum MeetingPostProcessor {
         turns = merge(turns, by: { $0.label ?? $0.speaker })
         // The speaker model sometimes puts someone in another voice's slot; with voiceprints, each voice is checked line
         // by line and lines that sound like another voice move to it, before the voices' own voiceprints are made.
-        if let voiceOptions, Set(spans.map(\.speaker)).count > 1 {
-            let track: MeetingTrack = inPerson ? .microphone : .system
+        // Names given before a run are carried by when each voice talked, from the lines the speaker model gave it: a
+        // line moved here belonged to the old voice it was attributed to, and would carry that voice's name over.
+        var carryFrom: [TranscriptTurn]?
+        let track: MeetingTrack = inPerson ? .microphone : .system
+        if let voiceOptions, voiceOptions.enabled(), Set(turns.filter { $0.track == track }.map { $0.label ?? $0.speaker }).count > 1 {
             do {
                 let checked = try await VoiceRegrouping.regroup(turns, track: track, audio: diarizedSamples,
                                                                 overlaps: VoiceStretches.overlaps(spans),
                                                                 excluded: track == .microphone ? muted + dictations : [],
                                                                 embed: voiceOptions.embed)
-                if !checked.moves.isEmpty {
+                try Task.checkCancellation()
+                // Turned off while lines were being checked: the speaker model's voices stand, as without voiceprints.
+                if !checked.moves.isEmpty, !voiceOptions.enabled() {
+                    log("voices: Remember voices was turned off, so no lines were moved")
+                } else if !checked.moves.isEmpty {
+                    let moved = Set(checked.moves.map(\.index))
+                    carryFrom = checked.turns.indices.filter { !moved.contains($0) }.map { checked.turns[$0] }
                     // Labels and times only: the log never holds what was said.
                     let summary = Dictionary(grouping: checked.moves) { "\($0.from) to \($0.to)" }
                         .map { pair, moves in
@@ -378,7 +387,7 @@ public enum MeetingPostProcessor {
         let names = speakerNames(directory)
         if !names.isEmpty, let data = try? Data(contentsOf: attributedURL),
            let previous = try? JSONDecoder.meeting.decode([TranscriptTurn].self, from: data) {
-            let carried = carryNames(names, from: previous, to: turns, others: others)
+            let carried = carryNames(names, from: previous, to: carryFrom ?? turns, others: others)
             namesCleared = carried.cleared
             try JSONEncoder.pretty.encode(Relabel(turns: turns, names: carried.names))
                 .write(to: directory.appendingPathComponent(MeetingStorage.relabelFile), options: .atomic)
