@@ -147,6 +147,8 @@ struct MeetingNotesAPITests {
         let tooLong = json(["error": ["message": "Your input exceeds the context window of this model.", "code": "context_length_exceeded"]])
         #expect(await failure(openAI, replies: [(400, tooLong)]) as? NotesAPIError == .tooLong(model: "gpt-6-luna"))
         #expect(await failure(openAI, replies: [(401, "{}")])?.localizedDescription == "OpenAI didn't take your key. Check it in Cleanup, then try again.")
+        let noAccess = json(["error": ["message": "Project does not have access to model gpt-6-luna."]])
+        #expect(await failure(openAI, replies: [(403, noAccess)]) as? NotesAPIError == .keyRefused("OpenAI", "Project does not have access to model gpt-6-luna."))
         let quota = json(["error": ["message": "You exceeded your current quota."]])
         #expect(await failure(openAI, replies: [(429, quota)])?.localizedDescription == "OpenAI is limiting your key. It said: You exceeded your current quota.")
         #expect(await failure(openAI, replies: [(503, "busy")])?.localizedDescription == "OpenAI answered with error 503.")

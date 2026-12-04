@@ -117,7 +117,7 @@ public enum MeetingNotesAPI {
             return NotesAPIError.tooLong(model: model)
         }
         switch status {
-        case 401, 403: return NotesAPIError.keyRefused(provider)
+        case 401, 403: return NotesAPIError.keyRefused(provider, said)
         case 429: return NotesAPIError.limited(provider, said)
         default: return NotesAPIError.answered(provider, status, said)
         }
@@ -130,7 +130,8 @@ public enum NotesAPIError: Error, LocalizedError, Equatable {
     /// These Cleanup settings can't write notes; the message says what to do. See `MeetingNotesAPI.problem`.
     case unavailable(String)
     case unreachable(String)
-    case keyRefused(String)
+    /// 401 or 403, with the provider's own reason when it gave one: it can be the model or the region, not the key.
+    case keyRefused(String, String?)
     /// Rate or spending limits, with the provider's own reason when it gave one.
     case limited(String, String?)
     /// Any other HTTP error, with the provider's own reason when it gave one.
@@ -147,7 +148,7 @@ public enum NotesAPIError: Error, LocalizedError, Equatable {
         switch self {
         case .unavailable(let message): return message
         case .unreachable(let provider): return "I couldn't reach \(provider). Check your connection and try again."
-        case .keyRefused(let provider): return "\(provider) didn't take your key. Check it in Cleanup, then try again."
+        case .keyRefused(let provider, let said): return "\(provider) didn't take your key. Check it in Cleanup, then try again." + with(said)
         case .limited(let provider, let said): return "\(provider) is limiting your key." + with(said)
         case .answered(let provider, let status, let said): return "\(provider) answered with error \(status)." + with(said)
         case .timedOut(let provider): return "\(provider) took too long to answer."
