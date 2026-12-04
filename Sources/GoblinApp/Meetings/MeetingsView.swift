@@ -20,6 +20,8 @@ struct MeetingsView: View {
     @State private var revision = 0
     @State private var copied = false
     @State private var deleting: Deletion?
+    /// iCloud has a copy of the meeting being deleted, read as its confirmation opens.
+    @State private var deletingInICloud = false
     /// Why the last delete didn't go through, until it's dismissed.
     @State private var editFailure: String?
     /// The transcript beside the selected meeting, remembered like an inspector.
@@ -86,7 +88,7 @@ struct MeetingsView: View {
                             // A rewrite still running would write the notes again once it lands.
                             Button("Delete Notes…") { deleting = .notes(meeting) }.disabled(meetings.notes.writing.contains(meeting.id))
                             Button("Delete Audio Only…") { deleting = .audio(meeting) }.disabled(!meeting.hasAudio)
-                            Button("Delete Meeting…", role: .destructive) { deleting = .meeting(meeting) }
+                            Button("Delete Meeting…", role: .destructive) { confirmDelete(meeting) }
                         }
                         // A menu with its chevron gets a glass of its own; without it, it shares the copy button's, as History's buttons do.
                         .menuIndicator(.hidden)
@@ -130,10 +132,23 @@ struct MeetingsView: View {
             } message: { deletion in
                 switch deletion {
                 case .audio: Text("I'll keep the transcript, names and marks, but you won't be able to play it.")
-                case .meeting: Text("This removes its transcript, names, marks and audio from this Mac.")
-                case .notes: Text("I'll keep the transcript, names and marks. You can write new notes any time.")
+                case .meeting:
+                    Text(model.meetingsSync.isOn ? "This removes its transcript, names, marks and audio from this Mac, and the meeting from your other devices."
+                         : deletingInICloud ? "This removes its transcript, names, marks and audio from this Mac, and the meeting from your other devices once Sync Meetings is back on."
+                         : "This removes its transcript, names, marks and audio from this Mac.")
+                case .notes:
+                    Text(model.meetingsSync.isOn ? "I'll keep the transcript, names and marks. The notes and their earlier versions go from your other devices too."
+                                                 : "I'll keep the transcript, names and marks. You can write new notes any time.")
                 }
             }
+    }
+
+    /// Asks before deleting, once it's known whether the deletion reaches other devices later.
+    private func confirmDelete(_ meeting: StoredMeeting) {
+        Task {
+            deletingInICloud = await model.meetingsSync.hasICloudCopy(of: meeting.id)
+            deleting = .meeting(meeting)
+        }
     }
 
     private struct ListKey: Equatable {
@@ -143,7 +158,7 @@ struct MeetingsView: View {
 
     @ViewBuilder private var content: some View {
         if loaded, list.isEmpty {
-            EmptyMeetingsView(enabled: meetings.enabled, canRecord: meetings.canStart) { meetings.startConversation() }
+            EmptyMeetingsView(enabled: meetings.enabled, syncs: model.meetingsSync.isOn, canRecord: meetings.canStart) { meetings.startConversation() }
         } else {
             HStack(spacing: 0) {
                 VStack(spacing: 0) {
@@ -234,18 +249,23 @@ struct MeetingsView: View {
     private var storageFooter: some View {
         let sizes = [ByteCountFormatter.string(fromByteCount: Int64(audioBytes), countStyle: .file)]
             + (screenBytes > 0 ? ["screens \(ByteCountFormatter.string(fromByteCount: Int64(screenBytes), countStyle: .file))"] : [])
-        return Button { model.settingsSelection = .meetingRecording } label: {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text((["Audio kept 1 week"] + sizes).joined(separator: " · "))
-                    .font(.meta).foregroundStyle(.secondary).monospacedDigit()
-                Spacer(minLength: 0)
-                Text("Change…").font(.meta).foregroundStyle(GoblinBrand.mossText)
+        let kept = Text((["Audio kept 1 week"] + sizes).joined(separator: " · ")).font(.meta).foregroundStyle(.secondary).monospacedDigit()
+        return Group { if meetings.enabled {
+            Button { model.settingsSelection = .meetingRecording } label: {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    kept
+                    Spacer(minLength: 0)
+                    Text("Change…").font(.meta).foregroundStyle(GoblinBrand.mossText)
+                }
+                .padding(.horizontal, 16).padding(.vertical, 12)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 16).padding(.vertical, 12)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel((["Audio kept 1 week"] + sizes + ["Open Meeting Recording settings"]).joined(separator: ". "))
+            .buttonStyle(.plain)
+            .accessibilityLabel((["Audio kept 1 week"] + sizes + ["Open Meeting Recording settings"]).joined(separator: ". "))
+        } else {
+            // Meeting Recording is hidden while Meetings is off, so there is nowhere for Change… to lead.
+            kept.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16).padding(.vertical, 12)
+        } }
         .overlay(alignment: .top) { Divider() }
     }
 
@@ -274,7 +294,7 @@ struct MeetingsView: View {
                                     // As the toolbar's Delete: the store refuses either while the meeting is busy.
                                     let busy = meeting.state == .recording || meeting.state == .processing
                                     Button("Delete Audio Only…") { deleting = .audio(meeting) }.disabled(busy || !meeting.hasAudio)
-                                    Button("Delete Meeting…", role: .destructive) { deleting = .meeting(meeting) }.disabled(busy)
+                                    Button("Delete Meeting…", role: .destructive) { confirmDelete(meeting) }.disabled(busy)
                                 }
                         }
                     }
@@ -444,6 +464,8 @@ struct MeetingIcon: View {
 /// No meetings yet: a rare surface, so the full goblin, asleep. While Meetings is on, the one button records the room.
 struct EmptyMeetingsView: View {
     var enabled = true
+    /// Sync Meetings is on: with Meetings off, the page is here for meetings recorded on other devices.
+    var syncs = false
     /// False while a recording runs, starts or is still closing.
     var canRecord = true
     var recordConversation: () -> Void = {}
@@ -452,16 +474,18 @@ struct EmptyMeetingsView: View {
         VStack(spacing: 0) {
             PixelSprite(sprite: .closed, scale: 2)
                 .overlay(alignment: .topTrailing) { PixelSprite(sprite: .zz, scale: 2).offset(x: 22, y: -2) }
-            Text("No calls on tape yet.").font(.cardTitle).padding(.top, 18)
+            Text(enabled || !syncs ? "No calls on tape yet." : "No meetings here yet.").font(.cardTitle).padding(.top, 18)
             Text(enabled ? "When Zoom, Meet or FaceTime picks up your mic, I'll ask before I record anything."
-                         : "Turn on Meetings in General, and I'll ask before I record your next call.")
+                 : syncs ? "Meetings from your other devices show up here once they've synced. Turn on Meetings in General, and I'll record on this Mac too."
+                 : "Turn on Meetings in General, and I'll ask before I record your next call.")
                 .foregroundStyle(.secondary).frame(maxWidth: 380).padding(.top, 4)
             if enabled {
                 Button(action: recordConversation) { Label("Record Conversation", systemImage: "record.circle") }
                     .prominent().controlSize(.large).buttonBorderShape(.capsule).disabled(!canRecord)
                     .help("Record the people talking around this Mac from your mic. \(MeetingsController.consentLine)")
                     .padding(.top, 18)
-                Text("For people in the room with you. Meetings stay on this Mac.")
+                Text(syncs ? "For people in the room with you. Recordings stay on this Mac; transcripts and notes sync."
+                     : "For people in the room with you. Meetings stay on this Mac.")
                     .font(.meta).foregroundStyle(.secondary).frame(maxWidth: 380).padding(.top, 8)
             }
         }

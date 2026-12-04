@@ -1,3 +1,4 @@
+#if os(macOS)
 import AVFoundation
 import CoreAudio
 import Foundation
@@ -399,15 +400,4 @@ private final class Sink: AudioInputSink, @unchecked Sendable {
         }
     }
 }
-
-/// Something that went wrong with capture mid-recording, or came right again, for the controller to say.
-public enum MeetingCaptureProblem: Sendable, Equatable {
-    /// The mic stopped and couldn't be reopened; the call's sound may still be recording.
-    case microphoneLost
-    case microphoneRestored
-    /// The open mic is muted, at zero volume or sending only zeros; nil once it's heard again.
-    case microphoneSilence(InputSilence?)
-    /// The call's sound stopped arriving and the tap couldn't be rebuilt.
-    case systemAudioLost
-    case systemAudioRestored
-}
+#endif

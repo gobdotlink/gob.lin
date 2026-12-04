@@ -1,14 +1,7 @@
+#if os(macOS)
 import AVFoundation
 import Foundation
 import GoblinEngines
-
-/// One track's capture: the mic, or the call's sound. `MicrophoneCapture` and `SystemAudioTap`; tests use fakes.
-public protocol MeetingAudioSource: AnyObject, Sendable {
-    func start(onEvent: @escaping @Sendable (String) -> Void,
-               onProblem: @escaping @Sendable (MeetingCaptureProblem) -> Void,
-               handler: @escaping @Sendable (CapturedBuffer) -> Void) throws
-    func stop()
-}
 
 extension MicrophoneCapture: MeetingAudioSource {}
 extension SystemAudioTap: MeetingAudioSource {}
@@ -273,3 +266,4 @@ final class OfferRelay: @unchecked Sendable {
         held(track).reduce(0) { $0 + Double($1.samples.count) / $1.sampleRate }
     }
 }
+#endif

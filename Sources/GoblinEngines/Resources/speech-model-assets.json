@@ -3967,6 +3967,59 @@
       }
     ]
   },
+  "nemotron-3-diarization-c128-split-w8a8": {
+    "languages": [],
+    "files": [
+      {
+        "repository": "FluidInference/nemotron-3-diarization-coreml",
+        "revision": "25a90f97f254428d4b30374b76af9c74fdee8327",
+        "path": "split/Nemotron3Diarizer_c128_split_w8a8.mlmodelc/analytics/coremldata.bin",
+        "destination": "Nemotron3Diarizer_c128_split_w8a8.mlmodelc/analytics/coremldata.bin",
+        "size": 243,
+        "sha256": "9522ac23edf90deb9bc4d3ef97ca435a90df499d346c4806351784b5a8decb60"
+      },
+      {
+        "repository": "FluidInference/nemotron-3-diarization-coreml",
+        "revision": "25a90f97f254428d4b30374b76af9c74fdee8327",
+        "path": "split/Nemotron3Diarizer_c128_split_w8a8.mlmodelc/coremldata.bin",
+        "destination": "Nemotron3Diarizer_c128_split_w8a8.mlmodelc/coremldata.bin",
+        "size": 605,
+        "sha256": "777c6c6240baef5973b99b6984e9bb3a1f6a4812de28d3c65317be8911491421"
+      },
+      {
+        "repository": "FluidInference/nemotron-3-diarization-coreml",
+        "revision": "25a90f97f254428d4b30374b76af9c74fdee8327",
+        "path": "split/Nemotron3Diarizer_c128_split_w8a8.mlmodelc/model.mil",
+        "destination": "Nemotron3Diarizer_c128_split_w8a8.mlmodelc/model.mil",
+        "size": 759134,
+        "sha256": "fdc429dae043fd0e10c9c91408a6002df6b90c71ef5c30877c56f7796abb6c53"
+      },
+      {
+        "repository": "FluidInference/nemotron-3-diarization-coreml",
+        "revision": "25a90f97f254428d4b30374b76af9c74fdee8327",
+        "path": "split/Nemotron3Diarizer_c128_split_w8a8.mlmodelc/weights/weight.bin",
+        "destination": "Nemotron3Diarizer_c128_split_w8a8.mlmodelc/weights/weight.bin",
+        "size": 99249792,
+        "sha256": "9a4c5de6ba011560713206b76c357d99ee596d1f1a58c66368b82834f9e12f95"
+      },
+      {
+        "repository": "FluidInference/nemotron-3-diarization-coreml",
+        "revision": "25a90f97f254428d4b30374b76af9c74fdee8327",
+        "path": "learnable_sil_emb.bin",
+        "destination": "learnable_sil_emb.bin",
+        "size": 2048,
+        "sha256": "d4417b3c0eabdf7c47032fac2b5b5a7ee83d819a6ddda8fd8eaf74e2b5cc4ac7"
+      },
+      {
+        "repository": "FluidInference/nemotron-3-diarization-coreml",
+        "revision": "25a90f97f254428d4b30374b76af9c74fdee8327",
+        "path": "pre_encode_proj_t.bin",
+        "destination": "pre_encode_proj_t.bin",
+        "size": 2097152,
+        "sha256": "eb15b89e7af9813331a7d8db02e83e30bf97463d272c748e72086bafd4e81c60"
+      }
+    ]
+  },
   "campplus-v2": {
     "languages": [],
     "files": [

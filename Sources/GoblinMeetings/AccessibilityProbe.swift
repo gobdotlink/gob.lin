@@ -1,3 +1,4 @@
+#if os(macOS)
 import AppKit
 import ApplicationServices
 import Foundation
@@ -742,3 +743,4 @@ public final class AccessibilityProbe: @unchecked Sendable {
         try? handle.close()
     }
 }
+#endif

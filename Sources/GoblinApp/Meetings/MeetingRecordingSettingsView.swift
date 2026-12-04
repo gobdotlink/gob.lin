@@ -59,6 +59,8 @@ struct MeetingsGeneralSection: View {
 /// Settings → Meeting Recording: the switch, what happens when a call starts, and what's kept.
 struct MeetingRecordingSettingsView: View {
     @ObservedObject var meetings: MeetingsController
+    /// Sync Meetings is on, so People's voiceprints are in iCloud too.
+    var syncs = false
     /// Shows the People page.
     var openPeople: () -> Void = {}
     @ObservedObject private var systemAudio = SystemAudioAccess.shared
@@ -137,7 +139,9 @@ struct MeetingRecordingSettingsView: View {
             })) {
                 Text("Remember voices")
                 Text("Keeps voiceprints on this Mac so I can name people next time.").rowDetail()
-                Text("I make a voiceprint of each voice you name, in calls and in the room, and name that person when I hear them again. Close calls are offered in Who's this? instead. Voiceprints never leave this Mac, and turning this off forgets them all.")
+                Text("I make a voiceprint of each voice you name, in calls and in the room, and name that person when I hear them again. Close calls are offered in Who's this? instead. "
+                     + (syncs ? "Sync Meetings keeps People's voiceprints in your iCloud too. Turning this off forgets the ones on this Mac; the copies in iCloud and on your other devices stay."
+                        : "Voiceprints stay on this Mac while Sync Meetings is off. Turning this off forgets the ones on this Mac; any that Sync Meetings sent before stay in iCloud and on your other devices."))
             }
             // On the row, not the section: a section's modifiers reach its small-caps header too.
             // Only turning voices on and off waits for Meetings; deleting what's left never does.
@@ -146,7 +150,7 @@ struct MeetingRecordingSettingsView: View {
                 Button("Turn Off and Forget", role: .destructive) { meetings.setRememberVoices(false) }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("I'll delete the voiceprints of everyone in People. Names already given in meetings stay.")
+                Text("I'll delete the voiceprints of everyone in People on this Mac. Names already given in meetings stay.")
             }
             if meetings.rememberVoices, let failure = meetings.voiceLearningFailure, !meetings.learningVoices {
                 StatusRow(.problem, Text("I couldn't learn from every meeting. \(failure)")) {

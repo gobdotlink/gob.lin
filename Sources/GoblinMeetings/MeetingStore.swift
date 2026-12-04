@@ -42,6 +42,9 @@ public struct MeetingSummary: Codable, Sendable, Identifiable, Hashable {
     public var kind: MeetingKind = .call
     /// How many shared screens were kept (`MeetingScreens`); nil or 0 when nobody shared.
     public var screens: Int? = nil
+    /// The meeting came from another device and was never recorded on this one. Its recording stayed there, so there
+    /// is nothing here to play or to process again; `hasAudio` is false for another reason than deleted audio.
+    public var recordedElsewhere = false
 }
 
 public struct MeetingDetail: Codable, Sendable {
@@ -78,6 +81,8 @@ public enum MeetingStoreError: Error, LocalizedError, Equatable {
     case noEarlierNotes
     /// No shared screen with this number in the meeting.
     case screenNotFound(Int)
+    /// The meeting came from another device: there's no recording here to process.
+    case notRecordedHere(String)
 
     public var errorDescription: String? {
         switch self {
@@ -90,6 +95,7 @@ public enum MeetingStoreError: Error, LocalizedError, Equatable {
         case .invalidCorrection: "Type what was heard and how it should be spelled, up to \(MeetingCorrections.maximumLength) characters each."
         case .noEarlierNotes: "There's no earlier version of these notes."
         case .screenNotFound(let screen): "This meeting has no shared screen \(screen)."
+        case .notRecordedHere(let id): "\(id) was recorded on another device, so there's nothing to process here."
         }
     }
 }
@@ -104,6 +110,9 @@ struct MeetingMetadata: Codable, Sendable, Equatable {
     var audioDeletedAt: Date?
     /// Set when a processing run starts and cleared when it ends, so a run the app never finished is run again.
     var pending = false
+    /// The meeting's name in iCloud, the same on every device, given when Sync Meetings first sees it. The folder's
+    /// name can't be one: it can hold any text.
+    var syncID: UUID?
 
     init() {}
 
@@ -115,6 +124,7 @@ struct MeetingMetadata: Codable, Sendable, Equatable {
         failure = try container.decodeIfPresent(String.self, forKey: .failure)
         audioDeletedAt = try container.decodeIfPresent(Date.self, forKey: .audioDeletedAt)
         pending = try container.decodeIfPresent(Bool.self, forKey: .pending) ?? false
+        syncID = try container.decodeIfPresent(UUID.self, forKey: .syncID)
     }
 
     static func read(_ directory: URL) -> MeetingMetadata {
@@ -139,8 +149,13 @@ public actor MeetingStore {
     static let liveWriteWindow: TimeInterval = 10
 
     public nonisolated let root: URL
-    private let options: MeetingPostProcessOptions
-    private var recording: Set<String> = []
+    let options: MeetingPostProcessOptions
+    private(set) var recording: Set<String> = []
+    /// What Sync Meetings knows of iCloud's copy, read from the meetings folder when first needed. See `MeetingsSync`.
+    var syncLedger: MeetingSyncLedger?
+    /// People's records came from iCloud while Remember voices was off, and were left out, since the last fetch of
+    /// everything ended.
+    var peopleSkipped = false
     private(set) var processing: Set<String> = []
     /// Whether each transcript.json decodes, keyed by path and remembered until the file changes.
     private var transcriptChecks: [String: (stamp: TranscriptStamp, readable: Bool)] = [:]
@@ -490,12 +505,15 @@ public actor MeetingStore {
         try metadata.write(directory)
     }
 
+    /// Deletes the meeting here and, once iCloud has it, on every device.
     public func delete(_ id: String) throws {
         let directory = try directory(for: id)
         try ensureIdle(id, directory)
         // What the meeting taught about voices goes first: once the folder is gone nothing points back to it.
         try options.voices?.people.forget(meetingID: id)
+        let syncID = MeetingMetadata.read(directory).syncID
         try FileManager.default.removeItem(at: directory)
+        noteDeleted(folder: id, syncID: syncID)
     }
 
     /// Deletes one shared screen: its image and its entry in screens.json. Returns both, for `restoreScreen` to undo it.
@@ -557,6 +575,9 @@ public actor MeetingStore {
         recording.remove(id)
         // Still being written, by this app or another process: processing now would read half a recording.
         if Self.session(directory)?.endedAt == nil, Self.recentlyWritten(directory) { throw MeetingStoreError.busy(id) }
+        // A meeting that arrived from another device has no lines or audio of its own: a run would write an empty
+        // transcript over the one it came with, and that would then sync back to every device.
+        guard Self.wasRecordedHere(directory) else { throw MeetingStoreError.notRecordedHere(id) }
         guard processing.insert(id).inserted else { throw MeetingStoreError.busy(id) }
         defer { processing.remove(id) }
         var started = MeetingMetadata.read(directory)
@@ -604,8 +625,8 @@ public actor MeetingStore {
     /// At launch: finishes every recording that stopped without Stop (patches WAV header sizes from the
     /// file length, sets the end time from the last timing entry, marks it interrupted) and processes
     /// meetings left without a transcript. Returns the IDs it touched. Recovers what was transcribed
-    /// live, plus what a quit left in deferred.jsonl; speech still queued when the app crashed is not
-    /// re-transcribed.
+    /// live, plus what a quit left in deferred.jsonl; speech still queued when the app was killed is
+    /// transcribed from the audio by the same pass.
     @discardableResult
     public func repairUnfinished(log: @escaping @Sendable (String) -> Void = { _ in }) async -> [String] {
         var touched: [String] = []
@@ -714,7 +735,7 @@ public actor MeetingStore {
         try? JSONEncoder.pretty.encode(report).write(to: url, options: .atomic)
     }
 
-    private func ensureIdle(_ id: String, _ directory: URL) throws {
+    func ensureIdle(_ id: String, _ directory: URL) throws {
         if recording.contains(id) || processing.contains(id) { throw MeetingStoreError.busy(id) }
         let session = Self.session(directory)
         if session?.endedAt == nil, Self.recentlyWritten(directory) { throw MeetingStoreError.busy(id) }
@@ -783,7 +804,14 @@ public actor MeetingStore {
                               },
                               starred: metadata.starred, failure: failure, directory: directory,
                               stopReason: session?.stopReason, kind: session?.kind ?? .call,
-                              screens: screenCount > 0 ? screenCount : nil)
+                              screens: screenCount > 0 ? screenCount : nil, recordedElsewhere: !Self.wasRecordedHere(directory))
+    }
+
+    /// Whether the folder holds anything a recording wrote: its live lines, or a track's audio. A meeting that arrived
+    /// from another device has neither, and one whose audio was deleted here keeps its lines.
+    public static func wasRecordedHere(_ directory: URL) -> Bool {
+        ([MeetingStorage.segmentsFile] + MeetingTrack.allCases.map(MeetingStorage.audioFile))
+            .contains { FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path) }
     }
 
     /// Decodes transcript.json once per version of the file; a list refresh only checks its date and size.

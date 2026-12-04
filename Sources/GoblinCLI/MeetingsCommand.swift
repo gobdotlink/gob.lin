@@ -9,7 +9,7 @@ enum MeetingsCommand {
     static let usage = """
     Usage: goblin meetings list [--root <dir>]
            goblin meetings show <id> [--markdown] [--root <dir>]
-           goblin meetings process <folder> [--preset offline|fast32|fast128] [--no-echo-cancel] [--remember-voices]
+           goblin meetings process <folder> [--preset offline|fast32|fast128|c128-split-w8a8] [--no-echo-cancel] [--remember-voices]
              [--verbose]
            goblin meetings export-fixture <id> <destination> [--root <dir>]
            goblin meetings voices <folder>
@@ -20,7 +20,7 @@ enum MeetingsCommand {
            goblin meetings notes-tools
       notes writes notes.json into the meeting, or only to --out when given; --print-prompt sends nothing.
            goblin meetings simulate --system <audio> [--mic <audio>] [--echo <gain>] [--title <text>]
-             [--preset offline|fast32|fast128] [--no-echo-cancel] [--root <dir>] [--verbose]
+             [--preset offline|fast32|fast128|c128-split-w8a8] [--no-echo-cancel] [--root <dir>] [--verbose]
       process --remember-voices does what the app does with Remember voices on: voiceprints, names from the People
       beside the meetings folder, which then learns from the meeting, and a shared microphone told apart by voice.
       simulate writes to a new temporary folder unless --root is given. --no-echo-cancel keeps the call's sound in the
@@ -41,6 +41,9 @@ enum MeetingsCommand {
                 let folder = URL(fileURLWithPath: argument, isDirectory: true)
                 return FileManager.default.fileExists(atPath: folder.appendingPathComponent(MeetingStorage.deferredFile).path)
                     || (cancelsEcho && MeetingPostProcessor.cancelsEcho(in: folder))
+                    // A recording cut short with speech still unwritten: processing cuts that speech from the audio.
+                    || (try? JSONDecoder.meetingDates.decode(MeetingSessionInfo.self, from: Data(contentsOf:
+                        folder.appendingPathComponent(MeetingStorage.sessionFile))))?.transcriptOpen == true
             }
         default: return false
         }

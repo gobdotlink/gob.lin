@@ -1,3 +1,4 @@
+#if os(macOS)
 import AppKit
 import CoreAudio
 import Foundation
@@ -138,3 +139,4 @@ enum SystemAudioRecovery {
         }
     }
 }
+#endif

@@ -179,7 +179,8 @@ struct MeetingDetailView: View {
                 MeetingAskBar(meeting: meeting, notes: savedNotes, model: notesModel,
                               strip: MeetingPlayerStrip(duration: meeting.duration, lanes: lanes, marks: detail?.marks ?? [], colors: colors,
                                                         player: player, screens: shared,
-                                                        audioDeleted: detail.map { $0.microphoneAudio == nil && $0.systemAudio == nil } ?? false),
+                                                        audioDeleted: detail.map { $0.microphoneAudio == nil && $0.systemAudio == nil } ?? false,
+                                                        recordedElsewhere: meeting.recordedElsewhere),
                               onWrite: write, onEditTemplates: { editingTemplates = true })
             }
         }
@@ -336,7 +337,8 @@ struct MeetingDetailView: View {
         guard detail != nil else { return nil }
         let lines = turns.isEmpty ? nil : turns.count == 1 ? "1 line" : "\(turns.count) lines"
         let audio: String
-        if !meeting.hasAudio { audio = "audio deleted" }
+        if meeting.recordedElsewhere { audio = "audio on the device that recorded it" }
+        else if !meeting.hasAudio { audio = "audio deleted" }
         else if meeting.starred { audio = "audio kept while starred" }
         else {
             let until = (meeting.endedAt ?? meeting.startedAt).addingTimeInterval(MeetingStore.audioRetention)

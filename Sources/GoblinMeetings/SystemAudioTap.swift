@@ -1,23 +1,8 @@
+#if os(macOS)
 import AudioToolbox
 import CoreAudio
 import Foundation
 import Synchronization
-
-public enum MeetingCaptureError: Error, LocalizedError {
-    case coreAudio(String, OSStatus)
-    case noOutputDevice
-    case noCallAppAudio
-    case microphone(String)
-
-    public var errorDescription: String? {
-        switch self {
-        case .coreAudio(let step, let status): "Core Audio failed to \(step) (\(status))."
-        case .noOutputDevice: "There is no audio output device to tap."
-        case .noCallAppAudio: "The call app has no audio processes to tap."
-        case .microphone(let detail): "The microphone could not start: \(detail)"
-        }
-    }
-}
 
 /// What the system-audio track hears.
 public enum SystemAudioTarget: Sendable, Hashable, CustomStringConvertible {
@@ -30,35 +15,11 @@ public enum SystemAudioTarget: Sendable, Hashable, CustomStringConvertible {
 
     public var description: String {
         switch self {
-        case .none: "microphone only"
+        case .none: MeetingSession.microphoneOnly
         case .everything: "all system audio"
         case .app(let bundleIDs, let processes): "app \(bundleIDs.joined(separator: ",")) (\(processes.count) processes)"
         }
     }
-}
-
-/// Mono float samples from one capture callback, stamped with the host clock.
-public struct CapturedBuffer: Sendable {
-    public let samples: [Float]
-    public let sampleRate: Double
-    public let hostSeconds: Double
-    /// The first buffer after the capture reopened: the time before it passed with nothing recorded, however short,
-    /// so the track fills it rather than treating it as clock jitter.
-    public var resumes = false
-}
-
-public enum HostClock {
-    private static let timebase: mach_timebase_info_data_t = {
-        var info = mach_timebase_info_data_t()
-        mach_timebase_info(&info)
-        return info
-    }()
-
-    public static func seconds(_ hostTime: UInt64) -> Double {
-        Double(hostTime) * Double(timebase.numer) / Double(timebase.denom) / 1_000_000_000
-    }
-
-    public static var now: Double { seconds(mach_absolute_time()) }
 }
 
 /// A Core Audio process tap in a private aggregate device. Requires `NSAudioCaptureUsageDescription`;
@@ -480,3 +441,4 @@ private final class Heartbeat: Sendable {
 private final class Flag: Sendable {
     let value = Atomic<Bool>(false)
 }
+#endif

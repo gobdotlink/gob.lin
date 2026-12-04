@@ -344,7 +344,9 @@ func theSpeakerModelLoadsFromGoblinsOwnModelFolder(preset: String) {
     let files = MeetingSpeakerModel.files(preset: preset)
     #expect(files.directory.lastPathComponent == MeetingSpeakerModel.folder)
     #expect(files.directory.deletingLastPathComponent().lastPathComponent == "models")
-    #expect(MeetingSpeakerModel.bundleName(preset: preset) == "Nemotron3Diarizer_\(preset).mlmodelc")
+    // The iPhone's preset is a split build, whose file is named for its shape.
+    let name = preset == "c128-split-w8a8" ? "c128_split_w8a8" : preset
+    #expect(MeetingSpeakerModel.bundleName(preset: preset) == "Nemotron3Diarizer_\(name).mlmodelc")
 }
 
 @Test func aProcessingRunStoppedByQuitIsRunAgainAtLaunch() async throws {
