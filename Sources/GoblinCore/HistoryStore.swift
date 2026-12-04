@@ -220,24 +220,39 @@ public actor HistoryStore {
             tally = try JSONDecoder().decode(HoardTally.self, from: Data(saved.utf8))
             first = false
         }
+        // A tally from a build that counted no devices: the dictations it counted that History still holds count their
+        // devices now, and nothing else again. The tally saved below says it's done, so it happens once.
+        let catchingUp = !tally.countsDevices
+        if catchingUp {
+            try database.forEachRow("""
+                SELECT created_at, json_extract(metadata, '$.wordCount'), \(Self.entryDevice), devices.kind, json_extract(metadata, '$.offline')
+                FROM entries JOIN hoard_counted ON hoard_counted.id = entries.id
+                LEFT JOIN devices ON devices.id = \(Self.entryDevice) ORDER BY created_at, entries.id
+                """, [.text(deviceID), .text(deviceID)]) { row in
+                guard let timestamp = Double(row[0] ?? ""), timestamp.isFinite else { return }
+                tally.addDevice(date: Date(timeIntervalSince1970: timestamp), words: max(0, Int(row[1] ?? "") ?? 0), device: row[2],
+                                deviceKind: row[3], offline: row[4] == "1", calendar: calendar)
+            }
+            tally.finishCountingDevices()
+        }
         var counted: [String] = []
         // Oldest first, so the ten-minute and per-day memories fill in order. Laughter is read from what was heard,
         // before cleanup or the dictionary could change it.
         try database.forEachRow("""
             SELECT entries.id, created_at, json_extract(metadata, '$.wordCount'), json_extract(metadata, '$.audioDuration'),
                    COALESCE(NULLIF(json_extract(metadata, '$.targetBundleIdentifier'), ''), NULLIF(app_name, '')),
-                   devices.kind, json_extract(metadata, '$.tone'), raw_text
+                   devices.kind, json_extract(metadata, '$.tone'), raw_text, \(Self.entryDevice), json_extract(metadata, '$.offline')
             FROM entries LEFT JOIN devices ON devices.id = \(Self.entryDevice)
             LEFT JOIN hoard_counted ON hoard_counted.id = entries.id
             WHERE hoard_counted.id IS NULL ORDER BY created_at, entries.id
-            """, [.text(deviceID)]) { row in
+            """, [.text(deviceID), .text(deviceID)]) { row in
             guard let id = row[0], let timestamp = Double(row[1] ?? ""), timestamp.isFinite else { return }
             tally.add(date: Date(timeIntervalSince1970: timestamp), words: max(0, Int(row[2] ?? "") ?? 0),
-                      duration: row[3].flatMap(Double.init), application: row[4], deviceKind: row[5], tone: row[6],
-                      text: row[7], calendar: calendar)
+                      duration: row[3].flatMap(Double.init), application: row[4], device: row[8], deviceKind: row[5],
+                      offline: row[9] == "1", tone: row[6], text: row[7], calendar: calendar)
             counted.append(id)
         }
-        guard first || !counted.isEmpty else { return (tally, first) }
+        guard first || catchingUp || !counted.isEmpty else { return (tally, first) }
         for id in counted { try database.run("INSERT OR IGNORE INTO hoard_counted (id) VALUES (?)", [.text(id)]) }
         try database.setMeta(MetaKey.hoardTally, String(decoding: try JSONEncoder().encode(tally), as: UTF8.self))
         return (tally, first)

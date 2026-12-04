@@ -49,7 +49,7 @@ struct HoardView: View {
                         StatusRow(.problem, Text("I can't read History right now, so dictation progress may be behind."))
                     }
                 }
-                ForEach(shelves, id: \.self) { shelf in
+                ForEach(shelves(stats), id: \.self) { shelf in
                     Section {
                         shelfGrid(shelf, stats: stats)
                     } header: {
@@ -133,10 +133,12 @@ struct HoardView: View {
 
     // MARK: Shelves
 
-    /// Meeting shelves show while Meetings is on, or once they hold something.
-    private var shelves: [HoardShelf] {
+    /// Meeting shelves show while Meetings is on and the iPhone's once an iPhone has dictated, or once they hold
+    /// something.
+    private func shelves(_ stats: HoardStats) -> [HoardShelf] {
         HoardShelf.allCases.filter { shelf in
-            !shelf.needsMeetings || meetings.enabled || Hoard.shelf(shelf).contains(where: found)
+            if Hoard.shelf(shelf).contains(where: found) { return true }
+            return shelf == .phone ? stats.value(.phone) > 0 : !shelf.needsMeetings || meetings.enabled
         }
     }
 
@@ -164,7 +166,7 @@ struct HoardView: View {
     /// The next treasure on each shown shelf, closest first. Streaks and big days count a personal best, not a running
     /// total, so they never read as nearly there.
     private func closest(_ stats: HoardStats) -> [Rung] {
-        shelves.filter { ![.secrets, .streak, .bigDay].contains($0) }.compactMap { shelf in
+        shelves(stats).filter { ![.secrets, .streak, .bigDay].contains($0) }.compactMap { shelf in
             Hoard.shelf(shelf).first { !found($0) }.flatMap { measured($0) ? Rung(treasure: $0, fraction: fraction($0, stats)) : nil }
         }
         .sorted { $0.fraction > $1.fraction }

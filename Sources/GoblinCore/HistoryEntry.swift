@@ -57,6 +57,9 @@ public struct HistoryEntry: Codable, Sendable, Equatable, Identifiable {
     /// The ID of the device that made this entry. Nil means it was made here, before devices were recorded,
     /// so every reader treats nil as this device.
     public var device: String?
+    /// True when the device had no network connection as the take was made. Nil when it had one, or when the build
+    /// that made the entry doesn't say.
+    public var offline: Bool?
     public internal(set) var audioFilename: String?
 
     public init(id: UUID = UUID(), rawText: String, finalText: String, tone: String = "formal",
@@ -64,7 +67,7 @@ public struct HistoryEntry: Codable, Sendable, Equatable, Identifiable {
                 targetApplicationName: String? = nil, dictionaryBundleIdentifier: String? = nil, dictionaryProject: String? = nil, createdAt: Date = Date(),
                 completedAt: Date = Date(), audioDuration: Double = 0, model: String = "",
                 latencies: DictationTimings = DictationTimings(), starred: Bool = false, processingWarning: String? = nil,
-                profile: String? = nil, profileID: String? = nil) {
+                profile: String? = nil, profileID: String? = nil, offline: Bool? = nil) {
         self.id = id
         self.rawText = rawText
         self.finalText = finalText
@@ -84,6 +87,7 @@ public struct HistoryEntry: Codable, Sendable, Equatable, Identifiable {
         self.processingWarning = processingWarning
         self.profile = profile
         self.profileID = profileID
+        self.offline = offline
         self.audioFilename = nil
     }
 }

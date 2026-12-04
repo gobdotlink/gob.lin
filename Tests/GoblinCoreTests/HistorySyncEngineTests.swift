@@ -635,10 +635,12 @@ final class HistorySyncEngineTests {
             #expect(await cloud.fetches > fetches)
             #expect(await cloud.batches.count == batches)
             #expect(await relaunched.status == .waitingForAccount)
+            #expect(await !relaunched.hasIdentifiedAccount)
 
             await cloud.set(user: .signedIn(next))
             await relaunched.syncNow()
             #expect(await cloud.run(relaunched))
+            #expect(await relaunched.hasIdentifiedAccount == sends)
             #expect(await cloud.dictations.contains(new) == sends)
             #expect(try await store.isSyncEnabled() == sends)
             #expect(await relaunched.status == (sends ? .syncing : .differentAccount))

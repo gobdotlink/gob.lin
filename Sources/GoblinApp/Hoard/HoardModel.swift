@@ -29,12 +29,16 @@ final class HoardModel: ObservableObject {
     /// The last tally History gave, so other shelves keep counting while it can't be read.
     private var lastTally: HoardTally?
     private var subscriptions: Set<AnyCancellable> = []
+    /// The iCloud key-value store in a build signed for it; nil in any other, which never touches iCloud. Read once,
+    /// before screenshots set `canSync` to show the switch.
+    private let cloud: NSUbiquitousKeyValueStore?
 
     init(defaults: UserDefaults, history: HistoryModel, meetings: MeetingsController, dictionary: DictionaryModel) {
         self.defaults = defaults
         self.history = history
         self.meetings = meetings
         self.dictionary = dictionary
+        cloud = dictionary.canSync ? .default : nil
         var ledger = defaults.data(forKey: Self.ledgerKey).flatMap { try? JSONDecoder().decode(HoardLedger.self, from: $0) } ?? HoardLedger()
         // Words the old milestones counted stay counted, even if History has since been cleared or trimmed.
         if !ledger.started { ledger.legacyWords = max(ledger.legacyWords, Self.legacyKeys.map(defaults.integer).max() ?? 0) }
@@ -62,6 +66,20 @@ final class HoardModel: ObservableObject {
         }.store(in: &subscriptions)
         meetings.$meetings.map { Set($0.filter { $0.state == .ready }.map(\.id)) }.removeDuplicates().dropFirst()
             .sink { [weak self] _ in self?.recount(meetings: true) }.store(in: &subscriptions)
+        // Another device wrote the Hoard's copy, or History sync began syncing. Both hop to the main queue first:
+        // iCloud posts from its own thread, and a change is published before it's set. Word that iCloud's storage is
+        // full, or that its account changed, brings nothing from another device. The account is History sync's to
+        // judge: it turns itself off when the account isn't the same person's.
+        if let cloud, let sync = history.sync {
+            NotificationCenter.default.publisher(for: NSUbiquitousKeyValueStore.didChangeExternallyNotification, object: cloud)
+                .receive(on: DispatchQueue.main)
+                .filter {
+                    let reason = $0.userInfo?[NSUbiquitousKeyValueStoreChangeReasonKey] as? Int
+                    return reason != NSUbiquitousKeyValueStoreQuotaViolationChange && reason != NSUbiquitousKeyValueStoreAccountChange
+                }
+                .map { _ in }.merge(with: sync.$isSyncing.removeDuplicates().filter { $0 }.receive(on: DispatchQueue.main).map { _ in })
+                .sink { [weak self] in self?.syncWithICloud() }.store(in: &subscriptions)
+        }
     }
 
     var unseenCount: Int { ledger.unseen.count }
@@ -135,6 +153,7 @@ final class HoardModel: ObservableObject {
         let found = ledger.record(Hoard.earned(stats, now: now), now: now, quietly: first)
         self.stats = stats
         save()
+        syncWithICloud()
         for key in Self.legacyKeys { defaults.removeObject(forKey: key) }
         return found
     }
@@ -146,6 +165,22 @@ final class HoardModel: ObservableObject {
             let marks = (try? await store.detail(summary.id).marks.count) ?? 0
             ledger.meetings.add(id: summary.id, seconds: summary.duration, voices: Set(summary.speakers).count, marks: marks)
         }
+    }
+
+    /// Shares the Hoard with the person's other devices while History syncs: Sync History is on and iCloud has said
+    /// the same person is signed in. What other devices found is filed here, not new and not celebrated, and the copy
+    /// is written back only when this Mac adds to it (`HoardLedger.syncRound`).
+    // ponytail: the meters show this Mac's own numbers, never a larger one from another device, so a second Mac with
+    // fewer meetings shows less progress than the first. Read the copy's `numbers` into `stats` if that matters.
+    // ponytail: the numbers move with every dictation, so each one writes the copy (about 10 KB); iCloud spaces out
+    // frequent writes itself. A count in the moment before History sync notices a new iCloud account can still write
+    // this Mac's finds there.
+    private func syncWithICloud() {
+        guard let cloud, history.sync?.isSyncing == true else { return }
+        var synced = ledger
+        let push = synced.syncRound(remote: cloud.data(forKey: SyncedHoard.cloudKey), stats: stats)
+        if synced != ledger { ledger = synced; save() }
+        if let push { cloud.set(push, forKey: SyncedHoard.cloudKey) }
     }
 
     private func save() {

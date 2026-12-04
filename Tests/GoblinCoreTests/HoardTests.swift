@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import Testing
 @testable import GoblinCore
 
@@ -12,8 +13,9 @@ struct HoardTests {
     private func date(_ value: String) -> Date { ISO8601DateFormatter().date(from: value)! }
 
     private func add(_ tally: inout HoardTally, _ when: String, words: Int = 3, app: String? = nil, device: String? = nil,
-                     tone: String? = "formal", text: String? = nil, seconds: Double? = nil) {
-        tally.add(date: date(when), words: words, duration: seconds, application: app, deviceKind: device, tone: tone, text: text, calendar: utc)
+                     tone: String? = "formal", text: String? = nil, seconds: Double? = nil, id: String? = nil, offline: Bool = false) {
+        tally.add(date: date(when), words: words, duration: seconds, application: app, device: id, deviceKind: device,
+                  offline: offline, tone: tone, text: text, calendar: utc)
     }
 
     // MARK: Catalogue
@@ -21,7 +23,7 @@ struct HoardTests {
     @Test func catalogueIDsAreUniqueAndShelvesAreOrdered() {
         let ids = Hoard.treasures.map(\.id)
         #expect(Set(ids).count == ids.count)
-        #expect(Hoard.treasures.count == 107)
+        #expect(Hoard.treasures.count == 117)
         for shelf in HoardShelf.allCases where shelf != .secrets {
             let rungs = Hoard.shelf(shelf)
             #expect(!rungs.isEmpty)
@@ -42,6 +44,7 @@ struct HoardTests {
         #expect(HoardShelf.talk.phrase(121) == "2 hours 1 minute")
         #expect(HoardShelf.dictations.phrase(1) == "1 dictation")
         #expect(HoardShelf.streak.phrase(3) == "3 days in a row")
+        #expect(HoardShelf.phone.phrase(1) == "1 iPhone word" && HoardShelf.phone.phrase(1_000) == "\(1_000.formatted()) iPhone words")
     }
 
     // MARK: Reaching thresholds
@@ -97,6 +100,41 @@ struct HoardTests {
         add(&tally, "2027-01-01T13:00:00Z")
         add(&tally, "2026-10-31T13:00:00Z", text: "Ha-ha-ha, very funny")
         #expect(tally.found == [.night, .early, .monologue, .pocket, .newYear, .halloween, .cackle])
+    }
+
+    @Test func iPhoneSecretsNeedAnIPhone() {
+        var tally = HoardTally()
+        // A Mac finds none of them, and neither does an iPhone just outside each edge.
+        add(&tally, "2026-11-27T23:30:00Z", words: 200, device: HistoryDevice.mac, offline: true)
+        add(&tally, "2026-11-28T22:59:00Z", words: 199, device: HistoryDevice.iPhone)
+        add(&tally, "2026-11-29T01:00:00Z", device: HistoryDevice.iPhone)
+        #expect(tally.found == [.pocket] && tally.phoneWords == 202 && tally.words == 402)
+        add(&tally, "2026-11-30T23:00:00Z", words: 200, device: HistoryDevice.iPhone)
+        #expect(tally.found == [.pocket, .thumbsFree, .pillowTalk])
+        var late = HoardTally()
+        add(&late, "2026-12-01T00:59:00Z", device: HistoryDevice.iPhone, offline: true)
+        #expect(late.found == [.pocket, .pillowTalk, .offGrid])
+    }
+
+    @Test func tagTeamNeedsOneDayAndAHordeThreeDevices() {
+        var tally = HoardTally()
+        add(&tally, "2026-11-27T09:00:00Z", device: HistoryDevice.mac, id: "mac")
+        add(&tally, "2026-11-28T09:00:00Z", device: HistoryDevice.iPhone, id: "phone")
+        add(&tally, "2026-11-28T10:00:00Z", device: HistoryDevice.iPhone, id: "phone")
+        // A dictation that names no device isn't a third one.
+        add(&tally, "2026-11-28T11:00:00Z", id: HistorySync.unknownDevice)
+        #expect(tally.devices == ["mac", "phone"] && !tally.found.contains(.tagTeam) && !tally.found.contains(.horde))
+        // Another Mac's dictation from the iPhone's day, synced in late.
+        add(&tally, "2026-11-29T09:00:00Z", device: HistoryDevice.mac, id: "mac")
+        add(&tally, "2026-11-28T20:00:00Z", device: HistoryDevice.mac, id: "studio")
+        #expect(tally.found.isSuperset(of: [.tagTeam, .horde]))
+        // An iPhone's take that syncs in after more than a week of other days still finds the Mac's from its day,
+        // and the days aren't kept once it has.
+        var late = HoardTally()
+        for day in 1...10 { add(&late, "2026-11-\(day < 10 ? "0" : "")\(day)T09:00:00Z", device: HistoryDevice.mac, id: "mac") }
+        #expect(late.dayKinds.count == 10)
+        add(&late, "2026-11-01T20:00:00Z", device: HistoryDevice.iPhone, id: "phone")
+        #expect(late.found.contains(.tagTeam) && late.dayKinds.isEmpty)
     }
 
     @Test func laughterNeedsThreeHas() {
@@ -156,6 +194,8 @@ struct HoardTests {
         #expect(ledger.noticed == [.lurker] && !ledger.started && ledger.legacyWords == 0)
         let tally = try JSONDecoder().decode(HoardTally.self, from: Data(#"{"words":12,"found":["night","someday"]}"#.utf8))
         #expect(tally.words == 12 && tally.found == [.night])
+        // Only a tally from before devices were counted asks History to count them.
+        #expect(try !tally.countsDevices && JSONDecoder().decode(HoardTally.self, from: JSONEncoder().encode(HoardTally())).countsDevices)
         var round = HoardLedger()
         round.record(["words-100"])
         #expect(try JSONDecoder().decode(HoardLedger.self, from: JSONEncoder().encode(round)) == round)
@@ -276,5 +316,39 @@ struct HoardTests {
         #expect(try await store.applyRetention(HistoryRetention(maximumUnstarredCount: 0)) == 1)
         let tally = try await store.hoardTally(calendar: utc).tally
         #expect(tally.dictations == 1 && tally.words == 2 && tally.found.contains(.cackle))
+    }
+
+    @Test func devicesOfCountedDictationsAreCountedOnce() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("hoard-test-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = try HistoryStore(directory: directory)
+        try await store.saveDevice(id: "phone", kind: HistoryDevice.iPhone, name: "iPhone")
+        func phone(_ text: String, _ when: String, offline: Bool? = nil) -> HistoryEntry {
+            var entry = HistoryEntry(rawText: "", finalText: text, createdAt: date(when), offline: offline)
+            entry.device = "phone"
+            return entry
+        }
+        _ = try await store.insert(HistoryEntry(rawText: "", finalText: "one two three", createdAt: date("2026-11-27T12:00:00Z")))
+        _ = try await store.insert(phone(Array(repeating: "word", count: 200).joined(separator: " "), "2026-11-27T23:30:00Z", offline: true))
+        // A fresh install counts devices as it goes.
+        let fresh = try await store.hoardTally(calendar: utc).tally
+        #expect(fresh.phoneWords == 200 && fresh.devices == [store.deviceID, "phone"])
+        #expect(fresh.found == [.pocket, .tagTeam, .thumbsFree, .pillowTalk, .offGrid])
+
+        // The same History as a build from before devices left it: both dictations counted, none of their devices.
+        var database: OpaquePointer?
+        let opened = sqlite3_open(directory.appendingPathComponent("history.sqlite").path, &database)
+        let rewritten = sqlite3_exec(database, #"UPDATE meta SET value = '{"words":203,"dictations":2,"found":["pocket"]}' WHERE key = 'hoard.tally'"#, nil, nil, nil)
+        sqlite3_close(database)
+        #expect(opened == SQLITE_OK && rewritten == SQLITE_OK)
+        // Saving counts before the Hoard asks, in this Mac's time zone, so only what no time zone changes is checked.
+        _ = try await store.insert(phone("four five", "2026-11-28T12:00:00Z"))
+        let caught = try await store.hoardTally(calendar: utc).tally
+        #expect(caught.words == 205 && caught.dictations == 3 && caught.phoneWords == 202 && caught.devices == fresh.devices)
+        #expect(caught.found.isSuperset(of: [.thumbsFree, .offGrid]) && caught.countsDevices)
+        #expect(try await store.hoardTally(calendar: utc).tally == caught)
+        _ = try await store.insert(phone("six", "2026-11-28T13:00:00Z"))
+        #expect(try await store.hoardTally(calendar: utc).tally.phoneWords == 203)
     }
 }

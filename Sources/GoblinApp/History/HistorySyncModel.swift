@@ -10,8 +10,15 @@ import os
 final class HistorySyncModel: ObservableObject {
     /// Whether this build may sync History. Without it the switch doesn't show, and Diagnostics says why.
     private(set) var isAvailable: Bool
-    @Published private(set) var isOn = false
+    @Published private(set) var isOn = false { didSet { updateSyncing() } }
     @Published private(set) var status: HistorySyncStatus = .off
+    /// The switch is on, the running connection says it's syncing, and iCloud has told it the same account as before
+    /// is signed in. The status alone won't do: at launch it's what was saved, and the connection reads as syncing
+    /// before iCloud has answered. Nor will the switch, which goes off before the connection has closed. What rides
+    /// on History sync, the Hoard's copy, waits for this.
+    @Published private(set) var isSyncing = false
+    /// The running connection had identified the account when it last gave a status.
+    private var identified = false
     var onStatus: ((DiagnosticHistorySync) -> Void)?
     private let history: HistoryModel
     private var engine: HistorySyncEngine?
@@ -105,6 +112,8 @@ final class HistorySyncModel: ObservableObject {
     private func disconnect() async {
         let engine = engine
         self.engine = nil
+        identified = false
+        updateSyncing()
         await engine?.stop()
     }
 
@@ -122,7 +131,9 @@ final class HistorySyncModel: ObservableObject {
         Task { [weak self] in
             for await update in started.updates {
                 switch update {
-                case .status(let status): self?.show(status)
+                case .status(let status):
+                    let identified = await started.hasIdentifiedAccount
+                    self?.show(status, identified: identified)
                 case .historyChanged: await self?.history.remoteChanged()
                 }
             }
@@ -138,10 +149,17 @@ final class HistorySyncModel: ObservableObject {
         self.status = status
     }
 
-    private func show(_ status: HistorySyncStatus) {
+    private func show(_ status: HistorySyncStatus, identified: Bool = false) {
         self.status = status
+        self.identified = identified
         // Sync turned itself off; the status row says why.
         if status == .purged || status == .differentAccount { isOn = false }
+        updateSyncing()
         onStatus?(.status(status))
+    }
+
+    private func updateSyncing() {
+        let syncing = isOn && identified && [.syncing, .iCloudFull, .needsUpdate].contains(status)
+        if syncing != isSyncing { isSyncing = syncing }
     }
 }
