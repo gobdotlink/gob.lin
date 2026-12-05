@@ -523,7 +523,9 @@ struct AudioCaptureCheck {
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { throw AudioCaptureFailure(.permissionMissing) }
         let devices = try AudioInputDevices.list()
         let builtIn = devices.first { $0.name.localizedCaseInsensitiveContains("MacBook") || $0.name.localizedCaseInsensitiveContains("Built-in") }
-        let external = devices.first { $0.name.localizedCaseInsensitiveContains("DJI") }
+        // The external mic to test, by part of its name: GOBLIN_CAPTURE_PROBE_EXTERNAL=AirPods for a Bluetooth headset.
+        let externalName = ProcessInfo.processInfo.environment["GOBLIN_CAPTURE_PROBE_EXTERNAL"] ?? "DJI"
+        let external = devices.first { $0.name.localizedCaseInsensitiveContains(externalName) }
         let service = AudioCaptureService.shared
         let root = Bundle.main.bundleIdentifier == "app.goblin.dictation" ? Bundle.main.bundleURL.deletingLastPathComponent() : FileManager.default.temporaryDirectory.appendingPathComponent("goblin-native-capture-" + UUID().uuidString)
         let configURL = root.appendingPathComponent("native-config.json")
@@ -572,17 +574,20 @@ struct AudioCaptureCheck {
         evidence.report(label: bluetooth ? "verified Bluetooth device, not kept warm" : "verified device warm", audio: audio)
         try await service.setWarmMicrophone(enabled: false, ranking: MicrophoneRanking())
         // Key-down opens the mic silently so the take starts with pre-roll; a key-down without a take gives it back,
-        // and one whose take never comes closes on its own. Bluetooth waits for the take, as in warm mode.
+        // and one whose take never comes closes on its own. Bluetooth opens early only once its headset is in High
+        // Stereo; otherwise it waits for the take, as in warm mode.
         try await service.prepareForTake(ranking: only(verifiedUID))
         let preparedInput = await service.inputResolution
-        precondition(bluetooth ? preparedInput == nil : preparedInput != nil, "Key-down opens the microphone, except Bluetooth")
-        try await Task.sleep(for: .milliseconds(300))
+        precondition(bluetooth || preparedInput != nil, "Key-down opens a wired microphone")
+        // A Bluetooth link skips its first tenth of a second or so, so it gets longer to deliver pre-roll; both stay
+        // inside the 2 s an unused key-down input is kept.
+        try await Task.sleep(for: .milliseconds(bluetooth ? 1000 : 300))
         let preparedEvidence = CaptureEvidence()
         let preparedID = try await service.start(ranking: only(verifiedUID), directory: directory, onEvent: preparedEvidence.record)
         try await Task.sleep(for: .seconds(bluetooth ? 3 : 1))
         let preparedAudio = try await service.stop(sessionID: preparedID)
         try preparedEvidence.check(preparedAudio, requireNonzero: true)
-        precondition(bluetooth ? preparedAudio.preRollSampleCount == 0 : preparedAudio.preRollSampleCount > 0, "A take after key-down keeps its pre-roll")
+        precondition(preparedInput == nil ? preparedAudio.preRollSampleCount == 0 : preparedAudio.preRollSampleCount > 0, "A take after key-down keeps its pre-roll")
         preparedEvidence.report(label: "verified device opened at key-down", audio: preparedAudio)
         let afterTake = await service.inputResolution
         precondition(afterTake == nil, "Without warm mode the take closes the microphone")

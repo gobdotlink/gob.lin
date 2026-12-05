@@ -988,8 +988,10 @@ final class AppModel: ObservableObject {
         guard servicesEnabled, !shuttingDown, activeCapture == nil else { return }
         let enabled = permissions.snapshot.microphone == .authorized && defaults.bool(forKey: "audio.keepMicrophoneWarm")
         let ranking = microphones.ranking
+        let highStereo = defaults.object(forKey: "audio.bluetoothHighStereo") as? Bool ?? true
         warmTask = Task { [previous = warmTask, capture, weak self] in
             await previous?.value
+            await capture.setHighStereo(enabled: highStereo)
             do { try await capture.setWarmMicrophone(enabled: enabled, ranking: ranking) }
             // A dictation took the microphone first; it reapplies this when it finishes.
             catch let failure as AudioCaptureFailure where failure.kind == .alreadyRecording {}

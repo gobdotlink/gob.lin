@@ -23,6 +23,8 @@ public final class AudioCaptureService {
     public nonisolated static let shared = AudioCaptureService()
     public private(set) var activeSessionID: UUID?
     public private(set) var warmMicrophoneEnabled = false
+    /// Switch a Bluetooth headset to High Stereo before its mic opens; see `BluetoothHighStereo`.
+    public private(set) var highStereoEnabled = true
     public private(set) var inputResolution: AudioInputResolution?
     private var warmRanking = MicrophoneRanking()
     /// Set while an input opened at key-down waits for its take; see `prepareForTake`.
@@ -164,14 +166,21 @@ public final class AudioCaptureService {
         } else if previews.isEmpty && prepared == nil { closeInput() }
     }
 
+    public func setHighStereo(enabled: Bool) { highStereoEnabled = enabled }
+
     /// Key-down, before tap or hold is known: opens the ranked microphone silently, so the take that begins at the
     /// threshold starts with the pre-roll warm mode keeps instead of waiting for a cold open. An input already open
-    /// (warm, or a settings preview) is left to its owner, and a Bluetooth microphone waits for the take, as in warm mode.
+    /// (warm, or a settings preview) is left to its owner. A Bluetooth microphone opens early only in High Stereo;
+    /// otherwise it waits for the take, so a key-down that starts nothing never drops headphones to call quality.
     /// Nothing is recorded: the pre-roll stays in memory, and the input closes if no take starts within the limit.
     public func prepareForTake(ranking: MicrophoneRanking) throws {
         guard activeSessionID == nil, input == nil, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
         let resolved = try AudioInputDevices.resolve(ranking)
-        guard resolved.device.kind != .bluetooth else { return }
+        if resolved.device.kind == .bluetooth {
+            guard highStereoEnabled else { return }
+            // A switch that timed out may still land; the release undoes it after the linger.
+            guard BluetoothHighStereo.shared.engage(for: resolved.device) else { BluetoothHighStereo.shared.release(); return }
+        }
         do { try prepareInput(resolved); try startInput() }
         catch { closeInput(); throw error }
         let token = UUID()
@@ -218,10 +227,12 @@ public final class AudioCaptureService {
         warmMicrophoneEnabled = false; previews.removeAll()
         if let id = activeSessionID { try? await cancel(sessionID: id) }
         closeInput()
+        BluetoothHighStereo.shared.releaseNow()
     }
 
-    /// Warm mode never holds a Bluetooth microphone open: that would keep headphones at call quality
-    /// between dictations. A Bluetooth microphone opens at key-down instead.
+    /// Warm mode never holds a Bluetooth microphone open: that would keep headphones in call mode between
+    /// dictations, where even High Stereo turns off Spatial Audio and makes a stem squeeze mute instead of pause.
+    /// A Bluetooth microphone opens at key-down instead.
     private func openWarm() throws {
         let resolved = try AudioInputDevices.resolve(warmRanking)
         guard resolved.device.kind != .bluetooth else { if previews.isEmpty { closeInput() }; return }
@@ -233,21 +244,24 @@ public final class AudioCaptureService {
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { throw AudioCaptureFailure(.permissionMissing) }
         if let input, resolved.device.id == input.device.id, input.isHealthy { inputResolution = resolved; return }
         closeInput()
-        let input = try AudioInputUnit(device: resolved.device)
+        let input = try openUnit(resolved.device)
         let token = UUID(); generation = token
         let previewDelivery = CapturePreviewDelivery { [weak self] rms in
             guard let self, self.generation == token, let resolution = self.inputResolution else { return }
             self.notifyPreviews(.input(device: resolution, rms: rms))
         }
-        let processor = try CaptureProcessor(format: input.format, resolution: resolved, preview: { rms in
-            previewDelivery.update(rms)
-        }, onFailure: { [weak self] failure in
-            Task { @CaptureActor [weak self] in
-                guard let self, self.generation == token else { return }
-                self.closeInput(keepProcessor: self.activeSessionID != nil)
-                self.notifyPreviews(.failed(failure))
-            }
-        })
+        let processor: CaptureProcessor
+        do {
+            processor = try CaptureProcessor(format: input.format, resolution: resolved, preview: { rms in
+                previewDelivery.update(rms)
+            }, onFailure: { [weak self] failure in
+                Task { @CaptureActor [weak self] in
+                    guard let self, self.generation == token else { return }
+                    self.closeInput(keepProcessor: self.activeSessionID != nil)
+                    self.notifyPreviews(.failed(failure))
+                }
+            })
+        } catch { discard(input); throw error }
         self.input = input; self.processor = processor; inputResolution = resolved
         watch(input, token: token, processor: processor)
         sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: nil) { @Sendable [weak self] _ in
@@ -295,10 +309,11 @@ public final class AudioCaptureService {
     /// carries on. Only when nothing opens within the outage limit does it end, with its audio kept, as before.
     private func reroute() {
         guard let processor, processor.inputBroken, let old = input, activeSessionID != nil, terminalTask == nil else { return }
-        old.close()
+        discard(old)
         guard processor.outageFor < Self.outageLimit else { processor.interrupt(.configurationChanged); return }
         let dead = AudioInputDevices.isAlive(old.device.id) ? nil : old.device.id
         var attempted: AudioDeviceID?
+        var opened: AudioInputUnit?
         do {
             // Never onto a mic the lid has silenced: that would record zeros with no warning for 15 s.
             let usable: (AudioInputDevice) -> Bool = { $0.id != dead && !$0.silencedByLid }
@@ -310,7 +325,8 @@ public final class AudioCaptureService {
                 resolved = try AudioInputDevices.resolve(sessionRanking, keeping: usable)
             }
             attempted = resolved.device.id
-            let unit = try AudioInputUnit(device: resolved.device)
+            let unit = try openUnit(resolved.device)
+            opened = unit
             // Opening can block; a mic that opens after the limit doesn't rescue the take.
             guard processor.outageFor < Self.outageLimit else { throw AudioCaptureFailure(.configurationChanged) }
             try processor.rebind(format: unit.format, resolution: resolved)
@@ -323,8 +339,10 @@ public final class AudioCaptureService {
             // A mic that won't open is left out of the next try, and macOS can still name an unplugged mic as
             // default for a moment: the watchdog tries again within the 2 s and three-rebind limits.
             if let attempted { unopenable.insert(attempted) }
+            if let opened, opened !== input { discard(opened) }
             processor.inputBroke()
         } catch {
+            if let opened, opened !== input { discard(opened) }
             processor.interrupt(.configurationChanged)
         }
     }
@@ -350,6 +368,22 @@ public final class AudioCaptureService {
         DispatchQueue.main.async {
             MainActor.assumeIsolated { for observer in observers { observer(event) } }
         }
+    }
+
+    /// A Bluetooth headset goes to High Stereo first, when that's on, so the mic opens straight into it.
+    private func openUnit(_ device: AudioInputDevice) throws -> AudioInputUnit {
+        guard highStereoEnabled, device.kind == .bluetooth else { return try AudioInputUnit(device: device) }
+        BluetoothHighStereo.shared.engage(for: device)
+        // An input that never opens never closes, so its switch is undone here.
+        do { return try AudioInputUnit(device: device) } catch { BluetoothHighStereo.shared.release(); throw error }
+    }
+
+    /// Closes an input that may have switched its headset to High Stereo, and lets the switch go after the linger.
+    /// Every input gob.lin opened ends here, installed or not, so no switch is left behind.
+    private func discard(_ unit: AudioInputUnit) {
+        unit.close()
+        // Only a Bluetooth input: closing another mic mustn't restart a headset's linger.
+        if unit.device.kind == .bluetooth { BluetoothHighStereo.shared.release() }
     }
 
     private func startInput() throws {
@@ -378,7 +412,8 @@ public final class AudioCaptureService {
         watchdog?.cancel(); watchdog = nil
         if let sleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver); self.sleepObserver = nil }
         processor?.pause()
-        input?.close(); input = nil; inputResolution = nil
+        if let input { discard(input) }
+        input = nil; inputResolution = nil
         if !keepProcessor { processor = nil }
     }
 }

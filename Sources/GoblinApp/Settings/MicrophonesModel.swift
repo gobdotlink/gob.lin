@@ -10,6 +10,8 @@ final class MicrophonesModel: ObservableObject {
     @Published private(set) var devices: [InputDevice] = []
     @Published private(set) var defaultUID: String?
     @Published private(set) var ranking: MicrophoneRanking
+    /// What a Bluetooth mic does to its headphones' sound, with the mic it was read from.
+    @Published private var headset: (uid: String, status: HighStereoStatus)?
     /// Called once for each microphone seen for the first time, after it's remembered below the line.
     var onNewMicrophone: (MicrophoneFacts) -> Void = { _ in }
     private let defaults: UserDefaults
@@ -22,7 +24,8 @@ final class MicrophonesModel: ObservableObject {
     // Off the main queue, so a blocked main thread never holds up a device change.
     private static let listenerQueue = DispatchQueue(label: "app.goblin.microphone-changes")
 
-    init(devices: [InputDevice]? = nil, defaultUID: String? = nil, defaults: UserDefaults, diagnostics: DiagnosticsModel? = nil) {
+    init(devices: [InputDevice]? = nil, defaultUID: String? = nil, highStereo: HighStereoStatus? = nil, defaults: UserDefaults, diagnostics: DiagnosticsModel? = nil) {
+        if let highStereo, let uid = defaultUID { headset = (uid, highStereo) }
         self.defaults = defaults
         self.diagnostics = diagnostics
         monitorSystem = devices == nil
@@ -71,11 +74,28 @@ final class MicrophonesModel: ObservableObject {
     /// The lid sends no CoreAudio notice, so the once-a-second poll asks.
     func checkLid() {
         guard monitorSystem else { return }
+        refreshHighStereo()
         let closed = AudioInputDevices.lidClosed()
         guard closed != lidClosed else { return }
         lidClosed = closed
         refresh()
     }
+
+    /// The headset's mode changes with no device notice, so the once-a-second poll reads it, off the main thread.
+    private func refreshHighStereo() {
+        guard let device = inUse else { if headset != nil { headset = nil }; return }
+        Task {
+            let status = await Task.detached { BluetoothHighStereo.status(of: device) }.value
+            // A read that finishes after the mic changed is dropped; the next poll reads the new one. Compared with what's
+            // stored, not what's shown, so another mic's entry is cleared rather than left to show if that mic comes back.
+            guard inUse?.uid == device.uid else { return }
+            let changed = status.map { headset?.uid != device.uid || headset?.status != $0 } ?? (headset != nil)
+            if changed { headset = status.map { (device.uid, $0) } }
+        }
+    }
+
+    /// Nil unless the mic in use is Bluetooth and its headset's mode was read for this mic.
+    var highStereo: HighStereoStatus? { headset.flatMap { $0.uid == inUse?.uid ? $0.status : nil } }
 
     var choice: MicrophoneChoice? { ranking.resolve(connected: devices.map(\.facts), systemDefault: defaultUID) }
 
