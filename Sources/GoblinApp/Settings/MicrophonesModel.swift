@@ -86,9 +86,11 @@ final class MicrophonesModel: ObservableObject {
         guard let device = inUse else { if headset != nil { headset = nil }; return }
         Task {
             let status = await Task.detached { BluetoothHighStereo.status(of: device) }.value
-            // A read that finishes after the mic changed is dropped; the next poll reads the new one.
-            guard inUse?.uid == device.uid, status != highStereo else { return }
-            headset = status.map { (device.uid, $0) }
+            // A read that finishes after the mic changed is dropped; the next poll reads the new one. Compared with what's
+            // stored, not what's shown, so another mic's entry is cleared rather than left to show if that mic comes back.
+            guard inUse?.uid == device.uid else { return }
+            let changed = status.map { headset?.uid != device.uid || headset?.status != $0 } ?? (headset != nil)
+            if changed { headset = status.map { (device.uid, $0) } }
         }
     }
 
