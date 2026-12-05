@@ -523,7 +523,9 @@ struct AudioCaptureCheck {
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { throw AudioCaptureFailure(.permissionMissing) }
         let devices = try AudioInputDevices.list()
         let builtIn = devices.first { $0.name.localizedCaseInsensitiveContains("MacBook") || $0.name.localizedCaseInsensitiveContains("Built-in") }
-        let external = devices.first { $0.name.localizedCaseInsensitiveContains("DJI") }
+        // The external mic to test, by part of its name: GOBLIN_CAPTURE_PROBE_EXTERNAL=AirPods for a Bluetooth headset.
+        let externalName = ProcessInfo.processInfo.environment["GOBLIN_CAPTURE_PROBE_EXTERNAL"] ?? "DJI"
+        let external = devices.first { $0.name.localizedCaseInsensitiveContains(externalName) }
         let service = AudioCaptureService.shared
         let root = Bundle.main.bundleIdentifier == "app.goblin.dictation" ? Bundle.main.bundleURL.deletingLastPathComponent() : FileManager.default.temporaryDirectory.appendingPathComponent("goblin-native-capture-" + UUID().uuidString)
         let configURL = root.appendingPathComponent("native-config.json")
