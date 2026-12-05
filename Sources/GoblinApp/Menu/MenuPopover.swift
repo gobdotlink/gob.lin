@@ -220,6 +220,7 @@ private struct PopoverMicrophone: View {
     @ObservedObject var preview: AudioPreviewModel
     @ObservedObject var microphones: MicrophonesModel
     let editRanking: () -> Void
+    @AppStorage("audio.bluetoothHighStereo") private var highStereoOn = true
     @State private var levels = Array(repeating: 0.0, count: 16)
     @State private var testing = false
 
@@ -277,7 +278,7 @@ private struct PopoverMicrophone: View {
                     .accessibilityValue(testing ? "Level only. Nothing is recorded or saved." : "")
             }
             .padding(.trailing, PopoverModule.bleed).frame(height: SettingRow.height)
-            if let line = preview.silenceNotice ?? preview.error ?? standIn {
+            if let line = preview.silenceNotice ?? preview.error ?? standIn ?? headphones {
                 Text(line).font(.meta).lineLimit(1)
                     .foregroundStyle(preview.silenceNotice == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(.red))
                     .padding(.leading, PopoverModule.bleed + SettingRow.circle + 10).padding(.trailing, PopoverModule.bleed).padding(.bottom, 7)
@@ -316,6 +317,19 @@ private struct PopoverMicrophone: View {
         guard let passed = microphones.passedOver else { return nil }
         if testing { return "Testing \(deviceName)." }
         return passed.lidClosed ? "Using this while the lid is closed." : "Using this until \(passed.entry.name) connects."
+    }
+
+    /// What a Bluetooth mic does to its headphones' sound, so call quality is never a surprise.
+    private var headphones: String? {
+        func kHz(_ rate: Double) -> String { "\((rate / 1000).formatted(.number.precision(.fractionLength(0...1)))) kHz" }
+        switch microphones.highStereo {
+        case nil: return nil
+        case .highStereo(let rate): return "High Stereo · \(kHz(rate))"
+        case .callQuality(let rate): return "Call quality · \(kHz(rate))"
+        case .ready: return highStereoOn ? "Stays in High Stereo while I listen." : "High Stereo is off · Settings › Audio"
+        case .blocked: return "A Bluetooth keyboard or mouse blocks High Stereo."
+        case .unsupported: return "Drops to call quality while I listen."
+        }
     }
 
     private func startTest() {

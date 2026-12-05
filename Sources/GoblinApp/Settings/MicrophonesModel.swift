@@ -10,6 +10,8 @@ final class MicrophonesModel: ObservableObject {
     @Published private(set) var devices: [InputDevice] = []
     @Published private(set) var defaultUID: String?
     @Published private(set) var ranking: MicrophoneRanking
+    /// What the mic in use does to its headphones' sound; nil unless it's Bluetooth.
+    @Published private(set) var highStereo: HighStereoStatus?
     /// Called once for each microphone seen for the first time, after it's remembered below the line.
     var onNewMicrophone: (MicrophoneFacts) -> Void = { _ in }
     private let defaults: UserDefaults
@@ -22,7 +24,8 @@ final class MicrophonesModel: ObservableObject {
     // Off the main queue, so a blocked main thread never holds up a device change.
     private static let listenerQueue = DispatchQueue(label: "app.goblin.microphone-changes")
 
-    init(devices: [InputDevice]? = nil, defaultUID: String? = nil, defaults: UserDefaults, diagnostics: DiagnosticsModel? = nil) {
+    init(devices: [InputDevice]? = nil, defaultUID: String? = nil, highStereo: HighStereoStatus? = nil, defaults: UserDefaults, diagnostics: DiagnosticsModel? = nil) {
+        self.highStereo = highStereo
         self.defaults = defaults
         self.diagnostics = diagnostics
         monitorSystem = devices == nil
@@ -71,10 +74,20 @@ final class MicrophonesModel: ObservableObject {
     /// The lid sends no CoreAudio notice, so the once-a-second poll asks.
     func checkLid() {
         guard monitorSystem else { return }
+        refreshHighStereo()
         let closed = AudioInputDevices.lidClosed()
         guard closed != lidClosed else { return }
         lidClosed = closed
         refresh()
+    }
+
+    /// The headset's mode changes with no device notice, so the once-a-second poll reads it, off the main thread.
+    private func refreshHighStereo() {
+        let device = inUse
+        Task {
+            let status = await Task.detached { device.flatMap(BluetoothHighStereo.status(of:)) }.value
+            if status != highStereo { highStereo = status }
+        }
     }
 
     var choice: MicrophoneChoice? { ranking.resolve(connected: devices.map(\.facts), systemDefault: defaultUID) }

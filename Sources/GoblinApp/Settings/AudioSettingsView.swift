@@ -100,6 +100,7 @@ struct AudioSettingsView: View {
     @ObservedObject var preview: AudioPreviewModel
     @ObservedObject var microphones: MicrophonesModel
     @AppStorage("audio.keepMicrophoneWarm") private var keepMicrophoneWarm = false
+    @AppStorage("audio.bluetoothHighStereo") private var bluetoothHighStereo = true
 
     var body: some View {
         let entries = Array(microphones.ranking.entries.enumerated()), line = microphones.ranking.line
@@ -122,6 +123,15 @@ struct AudioSettingsView: View {
                 Text("Keeps half a second of audio in memory; nothing is saved until you record.")
                 Text("Bluetooth mics are never kept warm, so headphones keep their full sound.")
                 Text("With this off, wait for Listening before you speak.")
+            }
+            // Always shown, AirPods or not, so it can be found before they're ever connected.
+            Toggle(isOn: $bluetoothHighStereo) {
+                Text("Keep AirPods in High Stereo while dictating")
+                Text("Music stays in full stereo instead of dropping to call quality.").rowDetail()
+                Text("Works with AirPods Pro 2 or later and AirPods 4, when their mic is the one in use. Other headphones drop to call quality as before.")
+                Text("macOS doesn't allow it while a Bluetooth keyboard, mouse or game controller is connected.")
+                Text("If music is playing the moment the mic opens, they can stay at 24 kHz for that dictation.")
+                Text("As on any call, squeezing the stem mutes instead of pausing, and Spatial Audio turns off until I'm done.")
             }
         } header: { Text("Input") }
         Section {
