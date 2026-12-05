@@ -137,11 +137,25 @@ public final class BluetoothHighStereo: @unchecked Sendable {
 
     // MARK: CoreAudio
 
-    /// The headset's output side: the same device when it has output streams, else its related Bluetooth device that does.
+    /// The headset's output side: the same device when it has output streams, else its related Bluetooth device that does,
+    /// else the device whose UID swaps the input's ":input" for ":output". AirPods Pro 3 on macOS 26 list the two halves
+    /// as separate devices that don't name each other as related, so only the UID ties them.
     private static func output(for input: AudioDeviceID) -> AudioDeviceID? {
         if hasOutput(input) { return input }
-        return objects(input, kAudioDevicePropertyRelatedDevices).first { $0 != input && hasOutput($0)
-            && [kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE].contains(number($0, kAudioDevicePropertyTransportType)) }
+        let bluetooth = [kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE]
+        if let related = objects(input, kAudioDevicePropertyRelatedDevices).first(where: { $0 != input && hasOutput($0)
+            && bluetooth.contains(number($0, kAudioDevicePropertyTransportType) ?? 0) }) { return related }
+        guard let uid = string(input, kAudioDevicePropertyDeviceUID), uid.hasSuffix(":input") else { return nil }
+        let outputUID = String(uid.dropLast(":input".count)) + ":output"
+        return objects(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDevices).first { string($0, kAudioDevicePropertyDeviceUID) == outputUID && hasOutput($0) }
+    }
+
+    private static func string(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector) -> String? {
+        var address = address(selector)
+        var value: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &value) == noErr else { return nil }
+        return value?.takeRetainedValue() as String?
     }
 
     /// Whether any app, gob.lin included, is recording from this mic. Not the device's running flag: AirPods are one
