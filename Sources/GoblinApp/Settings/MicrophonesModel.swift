@@ -10,8 +10,8 @@ final class MicrophonesModel: ObservableObject {
     @Published private(set) var devices: [InputDevice] = []
     @Published private(set) var defaultUID: String?
     @Published private(set) var ranking: MicrophoneRanking
-    /// What the mic in use does to its headphones' sound; nil unless it's Bluetooth.
-    @Published private(set) var highStereo: HighStereoStatus?
+    /// What a Bluetooth mic does to its headphones' sound, with the mic it was read from.
+    @Published private var headset: (uid: String, status: HighStereoStatus)?
     /// Called once for each microphone seen for the first time, after it's remembered below the line.
     var onNewMicrophone: (MicrophoneFacts) -> Void = { _ in }
     private let defaults: UserDefaults
@@ -25,7 +25,7 @@ final class MicrophonesModel: ObservableObject {
     private static let listenerQueue = DispatchQueue(label: "app.goblin.microphone-changes")
 
     init(devices: [InputDevice]? = nil, defaultUID: String? = nil, highStereo: HighStereoStatus? = nil, defaults: UserDefaults, diagnostics: DiagnosticsModel? = nil) {
-        self.highStereo = highStereo
+        if let highStereo, let uid = defaultUID { headset = (uid, highStereo) }
         self.defaults = defaults
         self.diagnostics = diagnostics
         monitorSystem = devices == nil
@@ -83,12 +83,17 @@ final class MicrophonesModel: ObservableObject {
 
     /// The headset's mode changes with no device notice, so the once-a-second poll reads it, off the main thread.
     private func refreshHighStereo() {
-        let device = inUse
+        guard let device = inUse else { if headset != nil { headset = nil }; return }
         Task {
-            let status = await Task.detached { device.flatMap(BluetoothHighStereo.status(of:)) }.value
-            if status != highStereo { highStereo = status }
+            let status = await Task.detached { BluetoothHighStereo.status(of: device) }.value
+            // A read that finishes after the mic changed is dropped; the next poll reads the new one.
+            guard inUse?.uid == device.uid, status != highStereo else { return }
+            headset = status.map { (device.uid, $0) }
         }
     }
+
+    /// Nil unless the mic in use is Bluetooth and its headset's mode was read for this mic.
+    var highStereo: HighStereoStatus? { headset.flatMap { $0.uid == inUse?.uid ? $0.status : nil } }
 
     var choice: MicrophoneChoice? { ranking.resolve(connected: devices.map(\.facts), systemDefault: defaultUID) }
 

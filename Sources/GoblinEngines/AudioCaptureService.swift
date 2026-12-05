@@ -176,7 +176,10 @@ public final class AudioCaptureService {
     public func prepareForTake(ranking: MicrophoneRanking) throws {
         guard activeSessionID == nil, input == nil, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
         let resolved = try AudioInputDevices.resolve(ranking)
-        guard resolved.device.kind != .bluetooth || highStereoEnabled && BluetoothHighStereo.shared.engage(for: resolved.device) else { return }
+        if resolved.device.kind == .bluetooth {
+            // A switch that timed out may still land; the release undoes it after the linger.
+            guard highStereoEnabled, BluetoothHighStereo.shared.engage(for: resolved.device) else { BluetoothHighStereo.shared.release(); return }
+        }
         do { try prepareInput(resolved); try startInput() }
         catch { closeInput(); throw error }
         let token = UUID()
@@ -302,7 +305,8 @@ public final class AudioCaptureService {
     /// carries on. Only when nothing opens within the outage limit does it end, with its audio kept, as before.
     private func reroute() {
         guard let processor, processor.inputBroken, let old = input, activeSessionID != nil, terminalTask == nil else { return }
-        old.close(); BluetoothHighStereo.shared.release()
+        old.close()
+        if old.device.kind == .bluetooth { BluetoothHighStereo.shared.release() }
         guard processor.outageFor < Self.outageLimit else { processor.interrupt(.configurationChanged); return }
         let dead = AudioInputDevices.isAlive(old.device.id) ? nil : old.device.id
         var attempted: AudioDeviceID?
@@ -361,8 +365,10 @@ public final class AudioCaptureService {
 
     /// A Bluetooth headset goes to High Stereo first, when that's on, so the mic opens straight into it.
     private func openUnit(_ device: AudioInputDevice) throws -> AudioInputUnit {
-        if highStereoEnabled { BluetoothHighStereo.shared.engage(for: device) }
-        return try AudioInputUnit(device: device)
+        guard highStereoEnabled, device.kind == .bluetooth else { return try AudioInputUnit(device: device) }
+        BluetoothHighStereo.shared.engage(for: device)
+        // An input that never opens never closes, so its switch is undone here.
+        do { return try AudioInputUnit(device: device) } catch { BluetoothHighStereo.shared.release(); throw error }
     }
 
     private func startInput() throws {
@@ -391,7 +397,11 @@ public final class AudioCaptureService {
         watchdog?.cancel(); watchdog = nil
         if let sleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver); self.sleepObserver = nil }
         processor?.pause()
-        if let input { input.close(); BluetoothHighStereo.shared.release() }
+        if let input {
+            input.close()
+            // Only a Bluetooth input: closing another mic mustn't restart a headset's linger.
+            if input.device.kind == .bluetooth { BluetoothHighStereo.shared.release() }
+        }
         input = nil; inputResolution = nil
         if !keepProcessor { processor = nil }
     }

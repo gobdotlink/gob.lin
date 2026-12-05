@@ -17,10 +17,14 @@ public enum HighStereoStatus: Sendable, Equatable {
     /// In call mode at a call rate, 16 or 24 kHz.
     case callQuality(rate: Double)
 
-    /// Below 44.1 kHz, call mode is the narrow call codec, not High Stereo.
-    public init(supported: Bool, allowed: Bool?, inCallMode: Bool, rate: Double) {
-        if inCallMode { self = rate >= 44_100 ? .highStereo(rate: rate) : .callQuality(rate: rate) }
-        else if !supported { self = .unsupported }
+    /// Below 44.1 kHz, call mode is the narrow call codec, not High Stereo. Nil when the headset's mode or rate can't be
+    /// read, or it's in a mode this doesn't know (Bluetooth LE audio): better no line than a wrong one.
+    public init?(supported: Bool, allowed: Bool?, inCallMode: Bool, inMusicMode: Bool, rate: Double) {
+        if inCallMode {
+            guard rate > 0 else { return nil }
+            self = rate >= 44_100 ? .highStereo(rate: rate) : .callQuality(rate: rate)
+        } else if !supported { self = .unsupported }
+        else if !inMusicMode { return nil }
         else if allowed == false { self = .blocked }
         else { self = .ready }
     }
@@ -61,9 +65,9 @@ public final class BluetoothHighStereo: @unchecked Sendable {
     /// Nil unless the microphone is Bluetooth. Reads the device, so call it off the main thread.
     public static func status(of input: AudioInputDevice) -> HighStereoStatus? {
         guard input.kind == .bluetooth, let output = output(for: input.id) else { return nil }
-        let settable = isFormatSettable(output)
+        let settable = isFormatSettable(output), profile = number(output, profileSelector)
         return HighStereoStatus(supported: settable && number(output, supportedSelector) == 1, allowed: number(output, allowedSelector).map { $0 != 0 },
-                                inCallMode: number(output, profileSelector) == callProfile, rate: rate(output))
+                                inCallMode: profile == callProfile, inMusicMode: profile == musicProfile, rate: rate(output))
     }
 
     /// Before the mic opens. Blocks until the headset reports call mode, up to 1.5 s. True when it's in High Stereo
@@ -79,13 +83,13 @@ public final class BluetoothHighStereo: @unchecked Sendable {
         queue.async { [self] in
             guard engaged != nil else { return }
             let token = UUID(); releaseToken = token
-            queue.asyncAfter(deadline: .now() + Self.linger) { [self] in performRelease(token) }
+            queue.asyncAfter(deadline: .now() + Self.linger) { [self] in performRelease(token, waits: true) }
         }
     }
 
     /// When gob.lin quits: back to music mode now, so the headset isn't left in call mode.
     public func releaseNow() {
-        queue.sync { performRelease(nil) }
+        queue.sync { performRelease(nil, waits: false) }
     }
 
     private func performEngage(_ inputID: AudioDeviceID) -> Bool {
@@ -94,21 +98,24 @@ public final class BluetoothHighStereo: @unchecked Sendable {
         if let engaged, engaged.output == output {
             if Self.number(output, Self.profileSelector) == Self.callProfile { return true }
             self.engaged = nil
-        } else if engaged != nil { performRelease(nil) }
+        } else if engaged != nil { performRelease(nil, waits: true) }
         guard Self.number(output, Self.supportedSelector) == 1, Self.number(output, Self.allowedSelector) != 0, Self.isFormatSettable(output),
               // Already in call mode means another app opened the mic first; the driver ignores the request then.
               Self.number(output, Self.profileSelector) == Self.musicProfile else { return false }
-        // Changing mode makes the driver put back the volume it kept for calls; the listener's own level goes back after.
+        // Changing mode makes the driver put back the volume it kept for calls; the listener's own level goes back once
+        // the switch is confirmed, so the driver can't write over it afterwards.
         let volume = Self.volume(output)
         guard Self.setFormat(output, 1) else { return false }
+        // Owned from here even if the wait times out: the driver can still finish the switch, and the release undoes it.
         engaged = (output, inputID)
         let reached = Self.wait(timeout: 1.5) { Self.number(output, Self.profileSelector) == Self.callProfile }
-        if let volume { Self.setVolume(output, volume) }
+        if reached, let volume { Self.setVolume(output, volume) }
         return reached
     }
 
-    /// `token` nil releases now; otherwise only if no request came since the release was scheduled.
-    private func performRelease(_ token: UUID?) {
+    /// `token` nil releases now; otherwise only if no request came since the release was scheduled. Without `waits` (quitting)
+    /// the volume isn't put back, since it could land before the driver's own.
+    private func performRelease(_ token: UUID?, waits: Bool) {
         if let token, token != releaseToken { return }
         guard let pair = engaged else { return }
         let (output, input) = pair
@@ -118,14 +125,13 @@ public final class BluetoothHighStereo: @unchecked Sendable {
         // When gob.lin's own input just closed, it can still count for a moment.
         let idle = Self.wait(timeout: 0.3) { !Self.micInUse(input) }
         if !idle, let token {
-            queue.asyncAfter(deadline: .now() + Self.busyRetry) { [self] in performRelease(token) }
+            queue.asyncAfter(deadline: .now() + Self.busyRetry) { [self] in performRelease(token, waits: true) }
             return
         }
         engaged = nil
         let volume = Self.volume(output)
         guard Self.setFormat(output, 0) else { return }
-        // Quitting doesn't wait for the headset; the next launch finds it in music mode or leaves it to macOS.
-        if token != nil { _ = Self.wait(timeout: 1) { Self.number(output, Self.profileSelector) != Self.callProfile } }
+        guard waits, Self.wait(timeout: 1, until: { Self.number(output, Self.profileSelector) == Self.musicProfile }) else { return }
         if let volume { Self.setVolume(output, volume) }
     }
 
@@ -214,9 +220,9 @@ public final class BluetoothHighStereo: @unchecked Sendable {
 
     /// Polls every 20 ms: each wait is a second or two at most, on the switch's own queue.
     private static func wait(timeout: TimeInterval, until done: () -> Bool) -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
+        let deadline = DispatchTime.now() + timeout
         while !done() {
-            if Date() >= deadline { return false }
+            if DispatchTime.now() >= deadline { return false }
             Thread.sleep(forTimeInterval: 0.02)
         }
         return true

@@ -30,6 +30,8 @@ struct MenuPopover: View {
         }
         .padding(8)
         .frame(width: 360)
+        // The model's preferences, as in Settings, so a harness with its own reads its own.
+        .defaultAppStorage(model.defaults)
         // The gaps between modules count too, so the eyes don't snap back between rows.
         .contentShape(.rect)
         .onContinuousHover(coordinateSpace: .global, perform: eyes.follow)
