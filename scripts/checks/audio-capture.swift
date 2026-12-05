@@ -577,7 +577,9 @@ struct AudioCaptureCheck {
         try await service.prepareForTake(ranking: only(verifiedUID))
         let preparedInput = await service.inputResolution
         precondition(bluetooth || preparedInput != nil, "Key-down opens a wired microphone")
-        try await Task.sleep(for: .milliseconds(300))
+        // A Bluetooth link skips its first tenth of a second or so, so it gets longer to deliver pre-roll; both stay
+        // inside the 2 s an unused key-down input is kept.
+        try await Task.sleep(for: .milliseconds(bluetooth ? 1000 : 300))
         let preparedEvidence = CaptureEvidence()
         let preparedID = try await service.start(ranking: only(verifiedUID), directory: directory, onEvent: preparedEvidence.record)
         try await Task.sleep(for: .seconds(bluetooth ? 3 : 1))
