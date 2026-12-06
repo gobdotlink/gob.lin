@@ -526,6 +526,7 @@ struct AudioCaptureCheck {
         // The external mic to test, by part of its name: GOBLIN_CAPTURE_PROBE_EXTERNAL=AirPods for a Bluetooth headset.
         let externalName = ProcessInfo.processInfo.environment["GOBLIN_CAPTURE_PROBE_EXTERNAL"] ?? "DJI"
         let external = devices.first { $0.name.localizedCaseInsensitiveContains(externalName) }
+        precondition(external != nil || ProcessInfo.processInfo.environment["GOBLIN_CAPTURE_PROBE_EXTERNAL"] == nil, "No microphone matches \(externalName)")
         let service = AudioCaptureService.shared
         let root = Bundle.main.bundleIdentifier == "app.goblin.dictation" ? Bundle.main.bundleURL.deletingLastPathComponent() : FileManager.default.temporaryDirectory.appendingPathComponent("goblin-native-capture-" + UUID().uuidString)
         let configURL = root.appendingPathComponent("native-config.json")
@@ -550,7 +551,9 @@ struct AudioCaptureCheck {
                 let audio = try await service.stop(sessionID: id)
                 evidence.report(label: "\(label) on \(actual?.name ?? "unknown")", audio: audio)
                 try evidence.check(audio, requireNonzero: true)
-                verified = actual
+                // The named external mic, once it works, is the one the warm and key-down checks below run on;
+                // otherwise the last mic that worked, which can be the system default from the fallback scenario.
+                if verified == nil || verified?.uid != external?.uid { verified = actual }
             } catch {
                 evidence.report(label: label + " failed")
                 print("Hardware scenario \(label) unmet: \(error.localizedDescription)"); fflush(nil)
