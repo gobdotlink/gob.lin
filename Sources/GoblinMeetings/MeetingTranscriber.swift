@@ -60,7 +60,7 @@ public final class MeetingTranscriber: @unchecked Sendable {
         self.maximumBacklog = maximumBacklog
         self.onDeferred = onDeferred
         // Each yield says a chunk is waiting; the worker takes whatever has queued by the time it looks.
-        let (stream, continuation) = AsyncStream<Void>.makeStream()
+        let (stream, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         self.continuation = continuation
         worker = Task.detached(priority: .userInitiated) { [engine, lock] in
             // Chunks queue up while the model loads; capture never waits for it.
@@ -70,7 +70,8 @@ public final class MeetingTranscriber: @unchecked Sendable {
                     let started = Date()
                     do {
                         let segments = try await Self.transcribe(batch.map(\.chunk), engine: engine, options: options)
-                        let milliseconds = Date().timeIntervalSince(started) * 1_000 / Double(max(segments.count, 1))
+                        // Lines from one pass share its time: each waited for all of it.
+                        let milliseconds = Date().timeIntervalSince(started) * 1_000
                         for var segment in segments {
                             segment.decodeMilliseconds = milliseconds
                             onSegment(segment)
@@ -117,12 +118,21 @@ public final class MeetingTranscriber: @unchecked Sendable {
             samples += chunk.samples
         }
         let result = try await engine.transcribe(samples: samples, options: options)
+        // Without word timings, words can't be told apart by chunk: one chunk at a time, then.
+        if result.tokens.isEmpty, !result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            var segments: [TranscriptSegment] = []
+            for chunk in chunks { if let segment = try await transcribe(chunk, engine: engine, options: options) { segments.append(segment) } }
+            return segments
+        }
         var lines = [[TranscriptWord]](repeating: [], count: chunks.count)
         for word in WordAssembly.words(from: result, offset: 0) {
-            // The chunk a word starts in, gap included, put back at that chunk's place in the meeting.
+            // The chunk a word starts in, gap included, put back at that chunk's place in the meeting and kept
+            // inside that chunk's audio.
             let index = starts.lastIndex { $0 <= word.start } ?? 0
             let shift = chunks[index].startSeconds - starts[index]
-            lines[index].append(TranscriptWord(text: word.text, start: word.start + shift, end: word.end + shift))
+            let end = starts[index] + Double(chunks[index].samples.count) / MeetingAudio.sampleRate
+            let start = min(word.start, end)
+            lines[index].append(TranscriptWord(text: word.text, start: start + shift, end: min(max(word.end, start), end) + shift))
         }
         return zip(chunks, lines).compactMap { chunk, words in
             guard let first = words.first, let last = words.last else { return nil }

@@ -50,3 +50,36 @@ private func chunk(_ track: MeetingTrack, at second: Double) -> SpeechChunk {
     #expect(lines.map(\.text) == ["w0", "w0", "w1", "w2", "w0"])
     #expect(transcriber.backlog == 0)
 }
+
+/// Answers a batch with fixed words, timed or not.
+private struct FixedEngine: PCMSpeechEngine {
+    let identifier = "fixed"
+    let maximumWindowSamples = 16_000 * 15
+    let timed: Bool
+    func prepare() async throws {}
+    func unload() async {}
+    func transcribe(_ request: TranscriptionRequest) async throws -> TranscriptionResult { TranscriptionResult(text: "") }
+    func transcribe(samples: [Float], options: RecognitionOptions) async throws -> TranscriptionResult {
+        guard samples.count > 16_000 else { return TranscriptionResult(text: "one") }
+        // "long" starts near the first chunk's end and runs into the gap and the next chunk.
+        return TranscriptionResult(text: "long next", tokens: timed ? [
+            TranscriptionToken(text: "▁long", startSeconds: 0.9, endSeconds: 1.5, confidence: 1),
+            TranscriptionToken(text: "▁next", startSeconds: 1.5, endSeconds: 1.8, confidence: 1),
+        ] : [])
+    }
+}
+
+@Test func aWordRunningPastItsChunkEndsWithItsChunk() async throws {
+    let lines = try await MeetingTranscriber.transcribe([chunk(.microphone, at: 10), chunk(.microphone, at: 20)],
+                                                       engine: FixedEngine(timed: true), options: RecognitionOptions())
+    #expect(lines.map(\.text) == ["long", "next"])
+    #expect(lines[0].end == 11)
+    #expect(lines[1].start == 20.2)
+}
+
+@Test func aBatchWithoutWordTimingsGoesOneChunkAtATime() async throws {
+    let lines = try await MeetingTranscriber.transcribe([chunk(.microphone, at: 10), chunk(.microphone, at: 20)],
+                                                       engine: FixedEngine(timed: false), options: RecognitionOptions())
+    #expect(lines.map(\.text) == ["one", "one"])
+    #expect(lines.map(\.start) == [10, 20])
+}
