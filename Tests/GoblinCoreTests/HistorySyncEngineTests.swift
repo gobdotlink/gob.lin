@@ -11,8 +11,9 @@ private let start = Date(timeIntervalSince1970: 1_800_000_000)
 /// `CKSyncEngine` and iCloud in miniature. Fetches and sends queue up in order and `run` plays them one at a time, as
 /// the engine does. A failed save leaves the pending list unless it's one the engine retries itself (`.other` here).
 /// The library's zone is `shelf`; like the real engine, a fetch leaves out the zone of whichever isn't syncing. A zone
-/// exists once it's asked for or another device has saved in it, and a fetch from no state reports each that exists. A
-/// zone save goes up at once, ahead of any fetch, which the real engine may do too.
+/// exists once another device has saved in it, or once a send after a fetch has made it: the real engine was seen
+/// fetching before it made a zone. A fetch from no state reports each zone that exists, and the deletion of each that
+/// was deleted and is still gone, as iCloud does.
 actor FakeCloud: HistorySyncTransport {
     struct Record { var body: Data, format = HistorySync.formatVersion, fields = Data(UUID().uuidString.utf8), created: Date, type = "" }
     enum Operation { case fetch, send }
@@ -26,6 +27,9 @@ actor FakeCloud: HistorySyncTransport {
     var shelfToken = 0
     private(set) var libraryZonesQueued = 0
     var zone = false, shelfZone = false
+    private var zoneQueued = false, shelfZoneQueued = false
+    /// The zone was deleted once.
+    private var zoneGone = false, shelfZoneGone = false
     var pending: [HistorySyncChange] = []
     var operations: [Operation] = []
     var now = start
@@ -43,6 +47,8 @@ actor FakeCloud: HistorySyncTransport {
     /// Recorded as `connect` runs, which can't wait for this actor; the engine's side starts over from each one.
     private nonisolated let connectionLog = Mutex<[Data?]>([])
     private var adopted = 0
+    /// The engine has a database change token: it resumed from saved state, or has fetched since it connected.
+    private var resumed = false
     nonisolated var connections: [Data?] { connectionLog.withLock { $0 } }
 
     nonisolated func connect(_ serialization: Data?) -> FakeCloud {
@@ -57,6 +63,7 @@ actor FakeCloud: HistorySyncTransport {
         let tokens = connections.last!.map { String(decoding: $0, as: UTF8.self).split(separator: " ").compactMap { Int($0) } } ?? []
         token = tokens.first ?? 0
         shelfToken = tokens.dropFirst().first ?? 0
+        resumed = connections.last! != nil
         pending = []
         operations = []
     }
@@ -69,8 +76,8 @@ actor FakeCloud: HistorySyncTransport {
     }
 
     func unqueue(_ changes: [HistorySyncChange]) { adopt(); pending.removeAll(where: changes.contains) }
-    func queueZone() { adopt(); zonesQueued += 1; zone = true }
-    func queueLibraryZone() { adopt(); libraryZonesQueued += 1; shelfZone = true }
+    func queueZone() { adopt(); zonesQueued += 1; zoneQueued = true }
+    func queueLibraryZone() { adopt(); libraryZonesQueued += 1; shelfZoneQueued = true }
     func fetch() { adopt(); schedule(.fetch) }
     func send() { adopt(); schedule(.send) }
     func account() -> HistorySyncAccount? { adopt(); return user }
@@ -106,6 +113,12 @@ actor FakeCloud: HistorySyncTransport {
         fetches += 1
         guard !fetchFails else { await engine.handle(.fetchFinished(succeeded: false)); return }
         let attached = await engine.attached
+        defer { resumed = true }
+        if !resumed {
+            // Whether the real engine drops a pending save of a zone it reports deleted isn't documented; here it does.
+            if !zone, zoneGone { await engine.handle(.zoneDeleted(.deleted)); zoneQueued = false }
+            if !shelfZone, shelfZoneGone { await engine.handle(.libraryZoneDeleted(.deleted)); shelfZoneQueued = false }
+        }
         // From no state, iCloud returns what exists and no deletions.
         var changes: [HistoryRemote] = [], deletions: [String] = []
         if attached.history, zone, token == 0 { await engine.handle(.zoneFound) }
@@ -174,11 +187,15 @@ actor FakeCloud: HistorySyncTransport {
     }
 
     /// The library's zone is deleted, as from iCloud's settings or after a reset.
-    func wipeShelf() { shelf = [:]; shelfLog = []; shelfToken = 0; shelfZone = false }
+    func wipeShelf() { shelf = [:]; shelfLog = []; shelfToken = 0; shelfZone = false; shelfZoneGone = true }
     func set(failing name: String, _ failure: HistorySyncFailure?) { failing[name] = failure }
     var shelved: [String: String] { shelf.mapValues { String(decoding: $0.body, as: UTF8.self) } }
 
     private func send(from engine: HistorySyncEngine) async {
+        if resumed {
+            if zoneQueued { zone = true; zoneQueued = false }
+            if shelfZoneQueued { shelfZone = true; shelfZoneQueued = false }
+        }
         guard !pending.isEmpty else { return }
         while !pending.isEmpty, let batch = await engine.nextBatch(pending) {
             batches.append(batch.count)
@@ -253,7 +270,7 @@ actor FakeCloud: HistorySyncTransport {
     }
 
     /// iCloud's copy is gone with its zone, as after a reset or a deletion in iCloud's settings.
-    func wipe() { records = [:]; log = []; token = 0; zone = false }
+    func wipe() { records = [:]; log = []; token = 0; zone = false; zoneGone = true }
 
     func set(user: HistorySyncAccount?) { self.user = user }
     func set(fetchFails: Bool) { self.fetchFails = fetchFails }
@@ -453,6 +470,19 @@ final class HistorySyncEngineTests {
         #expect(try await ids(other) == [otherMine, otherTheirs])
         #expect(await otherCloud.dictations == [otherMine])
         #expect(await otherEngine.status == .syncing)
+    }
+
+    @Test func aZoneDeletedBeforeThisDeviceHadAnythingInICloudIsMadeAgain() async throws {
+        // The account's History zone was deleted once and is still gone, which every fetch from no state hears.
+        let store = try await makeStore(), cloud = FakeCloud()
+        await cloud.wipe()
+        let mine = try await add(store)
+        let engine = try await makeEngine(store, cloud)
+        #expect(await cloud.run(engine))
+        #expect(try await store.isSyncEnabled())
+        #expect(await engine.status == .syncing)
+        #expect(await cloud.zone)
+        #expect(await cloud.dictations == [mine])
     }
 
     @Test func onlyARealSignOutRemovesOtherDevicesDictations() async throws {
