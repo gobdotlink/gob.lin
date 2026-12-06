@@ -11,6 +11,7 @@ swiftc -parse-as-library -swift-version 6 -warnings-as-errors -target "$(uname -
     Sources/GoblinEngines/AudioInputDevice.swift Sources/GoblinEngines/CapturedAudio.swift \
     Sources/GoblinEngines/CaptureFile.swift Sources/GoblinEngines/CaptureProcessor.swift \
     Sources/GoblinEngines/FeedbackSounds.swift \
-    Sources/GoblinEngines/AudioCaptureService.swift scripts/checks/audio-capture.swift \
+    Sources/GoblinEngines/AudioCaptureService.swift Sources/GoblinEngines/BluetoothHighStereo.swift \
+    scripts/checks/audio-capture.swift \
     -o .build/capture-check/check
 .build/capture-check/check "$@"
