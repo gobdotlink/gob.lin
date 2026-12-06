@@ -6,9 +6,9 @@ import os
 /// dictation's own loaded engine, so there is one copy in memory; otherwise a Parakeet v3 the meeting loads for itself and unloads when it ends. It holds no lease
 /// on dictation's model: the model can still be switched or unloaded mid-meeting, so it is looked up again for every
 /// chunk. Every decode waits its turn behind dictation through `SpeechPriorityGate`.
-actor MeetingSpeechEngine: PCMSpeechEngine {
-    nonisolated let identifier = SpeechModelCatalog.parakeet.id
-    nonisolated let maximumWindowSamples = 240_000
+public actor MeetingSpeechEngine: PCMSpeechEngine {
+    public nonisolated let identifier = SpeechModelCatalog.parakeet.id
+    public nonisolated let maximumWindowSamples = 240_000
     private let gate: SpeechPriorityGate
     private let dictationEngine: @Sendable () async throws -> (any PCMSpeechEngine)?
     private let onSource: @Sendable (String) -> Void
@@ -21,7 +21,7 @@ actor MeetingSpeechEngine: PCMSpeechEngine {
     /// `onSource` hears which model the transcript uses, each time that changes. `onDownload` hears how far the
     /// meeting's own Parakeet has downloaded (0...1) the first time it's needed, then nil once it's done or failed;
     /// it's never called when the model is already on this Mac.
-    init(gate: SpeechPriorityGate, dictationEngine: @escaping @Sendable () async throws -> (any PCMSpeechEngine)?,
+    public init(gate: SpeechPriorityGate, dictationEngine: @escaping @Sendable () async throws -> (any PCMSpeechEngine)?,
          onSource: @escaping @Sendable (String) -> Void = { _ in }, onDownload: @escaping @Sendable (Double?) -> Void = { _ in }) {
         self.gate = gate
         self.dictationEngine = dictationEngine
@@ -29,13 +29,36 @@ actor MeetingSpeechEngine: PCMSpeechEngine {
         self.onDownload = onDownload
     }
 
-    func prepare() async throws { _ = try await resolve() }
+    /// The options the meeting's Parakeet takes for dictation's language; one it doesn't know falls back to detection.
+    public static func recognition(language: String) -> RecognitionOptions {
+        SpeechModelCatalog.parakeet.capabilities.options(for: language)
+    }
+
+    /// Transcribes what a live transcript left for after Stop, with an engine of its own for the job: dictation's
+    /// when that's Parakeet, else a Parakeet loaded and unloaded here.
+    public static func lateTranscriber(gate: SpeechPriorityGate,
+                                       dictationEngine: @escaping @Sendable () async throws -> (any PCMSpeechEngine)?,
+                                       onDownload: @escaping @Sendable (Double?) -> Void = { _ in }) -> MeetingLateTranscriber {
+        { chunks, options in
+            let engine = MeetingSpeechEngine(gate: gate, dictationEngine: dictationEngine, onDownload: onDownload)
+            do {
+                let segments = try await MeetingTranscriber.transcribeAll(chunks, engine: engine, options: options)
+                await engine.unload()
+                return segments
+            } catch {
+                await engine.unload()
+                throw error
+            }
+        }
+    }
+
+    public func prepare() async throws { _ = try await resolve() }
 
     /// The model last announced to `onSource`, such as one an offer loaded before its recording began.
-    var announced: String? { source }
+    public var announced: String? { source }
 
     /// Unloads the meeting's own copy, if it made one. Dictation's engine is never unloaded from here.
-    func unload() async {
+    public func unload() async {
         let runtime = own, ready = ownReady
         own = nil
         ownReady = nil
@@ -45,12 +68,12 @@ actor MeetingSpeechEngine: PCMSpeechEngine {
         await runtime?.engine.unload()
     }
 
-    func transcribe(_ request: TranscriptionRequest) async throws -> TranscriptionResult {
+    public func transcribe(_ request: TranscriptionRequest) async throws -> TranscriptionResult {
         let engine = try await resolve()
         return try await gate.runBackground { try await engine.transcribe(request) }
     }
 
-    func transcribe(samples: [Float], options: RecognitionOptions) async throws -> TranscriptionResult {
+    public func transcribe(samples: [Float], options: RecognitionOptions) async throws -> TranscriptionResult {
         // The engine is found before waiting for a turn, so loading a model never counts as time dictation waited.
         let engine = try await resolve()
         do {

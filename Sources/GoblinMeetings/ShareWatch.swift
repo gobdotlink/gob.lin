@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 
 extension CallShare {
@@ -82,3 +83,4 @@ extension CallShare {
         return "shared screens: \(own ? "your" : "someone's") share showed for \(Int(UnkeptShare.after)) s with nothing captured; \(reason)"
     }
 }
+#endif

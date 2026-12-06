@@ -61,6 +61,7 @@ public struct NotesModelOption: Codable, Sendable, Equatable, Hashable, Identifi
     }
 }
 
+#if os(macOS)
 /// A tool found on this Mac.
 public struct NotesToolInstall: Sendable, Equatable {
     public var tool: NotesTool
@@ -642,6 +643,8 @@ final class LockedData: @unchecked Sendable {
     }
 }
 
+#endif
+
 /// Finding the JSON object in a model's text, which may come wrapped in a code fence or a sentence.
 enum MeetingNotesJSON {
     static func object(in text: String) -> Data? {
@@ -653,6 +656,7 @@ enum MeetingNotesJSON {
     }
 }
 
+#if os(macOS)
 /// Runs a command to the end with a deadline, collecting its output.
 enum ToolProcess {
     struct Result: Sendable {
@@ -739,3 +743,4 @@ final class LockedFlag: @unchecked Sendable {
     /// True the first time only.
     func set() -> Bool { lock.withLock { if isSet { return false }; isSet = true; return true } }
 }
+#endif

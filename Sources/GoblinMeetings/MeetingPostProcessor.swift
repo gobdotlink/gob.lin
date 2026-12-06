@@ -1,3 +1,4 @@
+import CoreML
 import FluidAudio
 import Foundation
 import GoblinCore
@@ -42,6 +43,16 @@ public struct PostProcessReport: Codable, Sendable {
     /// dropped from either.
     public var liveMicrophoneWords: Int? = nil
     public var echoCancelledMicrophoneWords: Int? = nil
+    /// What the run cost, for reading on the device that ran it. The length of the audio voices were told apart in.
+    public var audioSeconds: Double? = nil
+    /// Chunks the live transcript left for after Stop, and how long transcribing them took. Kept from the run that
+    /// transcribed them when a later run finds none left.
+    public var deferredChunks: Int? = nil
+    public var deferredTranscribeSeconds: Double? = nil
+    /// How long making voiceprints and matching them against People took; nil with Remember voices off.
+    public var voiceSeconds: Double? = nil
+    /// The most memory the app held during the run.
+    public var peakMemoryMegabytes: Double? = nil
 }
 
 /// What split the system track into voices: spans plus how long loading and running took.
@@ -99,7 +110,16 @@ public enum MeetingSpeakerModel {
     }
 
     static func config(preset: String) -> Nemotron3Config {
-        preset == "fast32" ? .fast32 : (preset == "fast128" ? .fast128 : .offline)
+        Nemotron3Config.preset(named: preset) ?? .offline
+    }
+
+    /// Where the model may run. An iPhone finishes a meeting in the background, where iOS allows no GPU work.
+    static var computeUnits: MLComputeUnits {
+        #if os(iOS)
+        .cpuAndNeuralEngine
+        #else
+        .all
+        #endif
     }
 
     /// The compiled bundle FluidAudio loads for a preset, which the pinned files must hold.
@@ -121,7 +141,14 @@ public struct MeetingVoiceOptions: Sendable {
 }
 
 public struct MeetingPostProcessOptions: Sendable {
-    public static let presets = ["offline", "fast32", "fast128"]
+    public static let presets = ["offline", "fast32", "fast128", "c128-split-w8a8"]
+    /// What tells voices apart after Stop. A Mac uses `offline`, which gets no Neural Engine; an iPhone the half-size
+    /// preset, whose model runs on it while its feature preparation and input projection run on the CPU.
+    #if os(iOS)
+    public static let defaultPreset = "c128-split-w8a8"
+    #else
+    public static let defaultPreset = "offline"
+    #endif
 
     public var preset: String
     public var diarizer: MeetingDiarizer
@@ -145,7 +172,7 @@ public struct MeetingPostProcessOptions: Sendable {
     /// (0...1), then nil once they're done or failed; it's never called when the models are already on this Mac.
     /// Without an `echoCanceller`, LocalVQE comes with the default diarizer only: options with an injected diarizer
     /// (tests) cancel no echo unless given a canceller too, so they never fetch a model.
-    public init(preset: String = "offline", diarizer: MeetingDiarizer? = nil,
+    public init(preset: String = MeetingPostProcessOptions.defaultPreset, diarizer: MeetingDiarizer? = nil,
                 dictationSpans: (@Sendable (MeetingSessionInfo) async -> [ClosedRange<Double>])? = nil,
                 modelDownload: (@Sendable (Double?) -> Void)? = nil, transcribeLater: MeetingLateTranscriber? = nil,
                 echoCanceller: MeetingEchoCanceller? = nil) {
@@ -167,7 +194,8 @@ public struct MeetingPostProcessOptions: Sendable {
             let loadStart = Date()
             try await acquire(files, named: "the speaker model", modelDownload: modelDownload, log: log)
             log("loading Nemotron 3 (\(preset))")
-            let models = try await Nemotron3Models.load(config: config, directory: files.directory)
+            let models = try await Nemotron3Models.load(config: config, directory: files.directory,
+                                                        computeUnits: MeetingSpeakerModel.computeUnits)
             let loadSeconds = Date().timeIntervalSince(loadStart)
             let diarizer = Nemotron3Diarizer(config: config, models: models)
             let start = Date()
@@ -187,15 +215,15 @@ public struct MeetingPostProcessOptions: Sendable {
 /// Files: microphone-echo-cancelled.jsonl (a call's microphone lines after echo cancellation), diarization.json (spans),
 /// attributed.json (turns under their diarized label), then `render` applies speakers.json names and writes
 /// transcript.json, transcript.md and postprocess.json. The recording's own files are never changed here, except that
-/// speech the live transcript deferred is added to segments.jsonl. Renaming a speaker only re-renders; it never re-runs
-/// diarization.
+/// speech the live transcript deferred is added to segments.jsonl, and speech a killed app still held in memory is
+/// deferred first. Renaming a speaker only re-renders; it never re-runs diarization.
 public enum MeetingPostProcessor {
     /// The microphone's label; speakers.json can rename it like any other.
     public static let microphoneLabel = "You"
     /// The system track's label when no voices could be told apart and the call has no single other participant.
     public static let unknownRemoteLabel = "Them"
 
-    public static func run(directory: URL, preset: String = "offline",
+    public static func run(directory: URL, preset: String = MeetingPostProcessOptions.defaultPreset,
                            log: @Sendable (String) -> Void = { _ in }) async throws -> [TranscriptTurn] {
         try await run(directory: directory, options: MeetingPostProcessOptions(preset: preset), log: log)
     }
@@ -204,7 +232,11 @@ public enum MeetingPostProcessor {
                            log: @Sendable (String) -> Void = { _ in }) async throws -> [TranscriptTurn] {
         let session = try? JSONDecoder.meeting.decode(MeetingSessionInfo.self,
                                                       from: Data(contentsOf: directory.appendingPathComponent(MeetingStorage.sessionFile)))
+        let memory = PeakMemory()
+        if let session, session.transcriptOpen == true { try deferUntranscribed(directory: directory, session: session, log: log) }
+        let deferredCount = deferredChunks(directory).count, deferredStart = Date()
         try await transcribeDeferred(directory: directory, session: session, options: options, log: log)
+        let deferredSeconds = Date().timeIntervalSince(deferredStart)
         var segments = try loadSegments(directory.appendingPathComponent(MeetingStorage.segmentsFile))
 
         // Speakers on the system track; for a conversation in the room, on the microphone track.
@@ -364,7 +396,11 @@ public enum MeetingPostProcessor {
             try JSONEncoder.pretty.encode(turns).write(to: attributedURL, options: .atomic)
         }
         try JSONEncoder.pretty.encode(participants).write(to: directory.appendingPathComponent(MeetingStorage.participantsFile), options: .atomic)
+        var voiceSeconds: Double?
         if let voices = options.voices, voices.enabled() {
+            let voicesStart = Date()
+            defer { voiceSeconds = Date().timeIntervalSince(voicesStart) }
+            log("voices: matching them against People")
             // A voice that couldn't be recognised is only a name not filled in: the transcript is still finished.
             do {
                 var audio: [MeetingTrack: [Float]] = [:]
@@ -386,6 +422,13 @@ public enum MeetingPostProcessor {
                                        speakers: [:], echoSegmentsDropped: echoDropped, dictationSegmentsDropped: dictationDropped,
                                        mutedSegmentsDropped: mutedDropped, turns: 0,
                                        afterCallSegmentsDropped: afterCallDropped, namesCleared: namesCleared.isEmpty ? nil : namesCleared)
+        let earlier = try? JSONDecoder.meeting.decode(PostProcessReport.self,
+                                                      from: Data(contentsOf: directory.appendingPathComponent(MeetingStorage.reportFile)))
+        report.audioSeconds = Double(diarizedSamples.count) / MeetingAudio.sampleRate
+        report.deferredChunks = deferredCount > 0 ? deferredCount : earlier?.deferredChunks
+        report.deferredTranscribeSeconds = deferredCount > 0 ? deferredSeconds : earlier?.deferredTranscribeSeconds
+        report.voiceSeconds = voiceSeconds
+        report.peakMemoryMegabytes = memory.megabytes
         switch echo {
         case .notRun: break
         case .failed: report.echoCancelled = false
@@ -571,6 +614,44 @@ public enum MeetingPostProcessor {
         let decoder = JSONDecoder()
         let chunks = Set(text.split(separator: "\n").compactMap { try? decoder.decode(DeferredChunk.self, from: Data($0.utf8)) })
         return chunks.sorted { ($0.track.rawValue, $0.startSample) < ($1.track.rawValue, $1.startSample) }
+    }
+
+    /// For a recording whose app was killed while speech still waited for the speech model in memory: leaves that speech
+    /// for `transcribeDeferred`, then marks the session as seen to. The transcript took each track's chunks in order, so
+    /// what it never got to is everything after the track's last line. Each track's audio is cut again, and each chunk is
+    /// clipped to start after that line and past any chunk already in deferred.jsonl that holds its start; what's left is
+    /// added. Every sample after the last line is then left once or more: a cut that moved can repeat a word where it
+    /// runs into a chunk already left, and never drops one.
+    static func deferUntranscribed(directory: URL, session: MeetingSessionInfo, log: @Sendable (String) -> Void) throws {
+        let segments = try loadSegments(directory.appendingPathComponent(MeetingStorage.segmentsFile))
+        let known = deferredChunks(directory)
+        var left: [DeferredChunk] = []
+        for track in MeetingTrack.allCases {
+            let url = directory.appendingPathComponent(MeetingStorage.audioFile(track))
+            guard FileManager.default.fileExists(atPath: url.path) else { continue }
+            // The first sample after the last line, so no line heard live is ever taken for one transcribed again.
+            let heard = segments.filter { $0.track == track }.map { Int(($0.end * MeetingAudio.sampleRate).rounded(.down)) + 1 }.max() ?? 0
+            let saved = known.filter { $0.track == track }
+            for chunk in SpeechChunker.chunks(of: try WAVFile.readSamples(url), track: track) {
+                let end = chunk.startSample + chunk.samples.count
+                var start = max(chunk.startSample, heard)
+                while let range = saved.first(where: { $0.startSample <= start && start < $0.startSample + $0.sampleCount }) {
+                    start = range.startSample + range.sampleCount
+                }
+                if start < end { left.append(DeferredChunk(track: track, startSample: start, sampleCount: end - start)) }
+            }
+        }
+        if !left.isEmpty {
+            let url = directory.appendingPathComponent(MeetingStorage.deferredFile)
+            // After a line break of its own, in case the kill tore the last line.
+            var lines = ((try? Data(contentsOf: url)) ?? Data()) + Data([0x0A])
+            for chunk in left { lines += try JSONEncoder().encode(chunk) + Data([0x0A]) }
+            try lines.write(to: url, options: .atomic)
+            log("\(left.count) chunks were still waiting for the speech model when the recording was cut short")
+        }
+        var session = session
+        session.transcriptOpen = nil
+        try JSONEncoder.pretty.encode(session).write(to: directory.appendingPathComponent(MeetingStorage.sessionFile), options: .atomic)
     }
 
     /// Transcribes what the live transcript left for after the call from the tracks' audio, adds it to segments.jsonl

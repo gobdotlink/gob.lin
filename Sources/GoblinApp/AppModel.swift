@@ -20,6 +20,7 @@ final class AppModel: ObservableObject {
     let dictionary: DictionaryModel
     let history: HistoryModel
     let historySync: HistorySyncModel
+    let meetingsSync: MeetingsSyncModel
     let permissions: PermissionModel
     let hotkeys: HotkeyService
     let insertion: TextInsertionService
@@ -91,6 +92,9 @@ final class AppModel: ObservableObject {
         history = HistoryModel(directory: dataDirectory, defaults: defaults)
         historySync = HistorySyncModel(history: history, enabled: servicesEnabled)
         history.sync = historySync
+        meetingsSync = MeetingsSyncModel(meetings: meetings, host: historySync)
+        // Notes can be written for a meeting whenever its page shows: with Meetings on, or with Sync Meetings on.
+        meetings.notes.meetingsEnabled = { [weak meetings, weak meetingsSync] in meetings?.enabled == true || meetingsSync?.isOn == true }
         let dictionaryRepository = dataDirectory.map { DictionaryRepository(url: $0.appendingPathComponent("dictionary.json")) } ?? .applicationDefault
         dictionary = DictionaryModel(repository: dictionaryRepository, defaults: defaults)
         hoard = HoardModel(defaults: defaults, history: history, meetings: meetings, dictionary: dictionary)
@@ -269,7 +273,11 @@ final class AppModel: ObservableObject {
         // every change counts as it happens, and a treasure waits for the next dictation's moment.
         hoard.start()
         historySync.onStatus = { [diagnostics] in diagnostics.setHistorySync($0) }
-        Task { [historySync] in await historySync.start() }
+        Task { [historySync, meetingsSync] in
+            // Sync Meetings' switch is read first, so the one engine starts with or without it.
+            await meetingsSync.start()
+            await historySync.start()
+        }
         NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification).sink { [weak self] _ in
             Task { @MainActor in self?.historySync.syncNow() }
         }.store(in: &subscriptions)

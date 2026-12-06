@@ -460,15 +460,30 @@ public actor RewriteClient {
 
     public init(session: URLSession? = nil, hardTimeout: TimeInterval = RewriteClient.hardTimeout) {
         timeout = hardTimeout
-        if let session { self.session = session }
-        else {
-            let configuration = URLSessionConfiguration.ephemeral
-            configuration.timeoutIntervalForRequest = hardTimeout
-            configuration.timeoutIntervalForResource = hardTimeout
-            configuration.httpCookieStorage = nil
-            configuration.urlCache = nil
-            self.session = URLSession(configuration: configuration, delegate: NoRewriteRedirects(), delegateQueue: nil)
-        }
+        self.session = session ?? Self.session(timeout: hardTimeout)
+    }
+
+    /// A session for provider requests: nothing kept between them, no redirects followed, and `timeout` seconds for a
+    /// whole request.
+    static func session(timeout: TimeInterval) -> URLSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = timeout
+        configuration.timeoutIntervalForResource = timeout
+        configuration.httpCookieStorage = nil
+        configuration.urlCache = nil
+        return URLSession(configuration: configuration, delegate: NoRewriteRedirects(), delegateQueue: nil)
+    }
+
+    /// The POST that carries `body` to a provider, with the key in the headers its API reads.
+    static func post(_ body: [String: Any], to endpoint: URL, provider: RewriteProvider, apiKey: String, timeout: TimeInterval) throws -> URLRequest {
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.timeoutInterval = timeout
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(GoblinMetadata.userAgent, forHTTPHeaderField: "User-Agent")
+        for (field, value) in provider.authorizationHeaders(apiKey: apiKey) { request.setValue(value, forHTTPHeaderField: field) }
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        return request
     }
 
     /// Opens the provider's connection while the user is still speaking, so the cleanup sent at key-up skips the
@@ -522,21 +537,11 @@ public actor RewriteClient {
             while true {
                 try Task.checkCancellation()
                 var body = try settings.requestParameters(automaticEffort: effort)
-                if anthropic || responses {
-                    body[anthropic ? "system" : "instructions"] = messages.filter { $0["role"] == "system" }.compactMap { $0["content"] }.joined(separator: "\n\n")
-                    body[anthropic ? "messages" : "input"] = messages.filter { $0["role"] != "system" }
-                } else {
-                    body["messages"] = messages
-                }
-                var request = URLRequest(url: endpoint)
-                request.httpMethod = "POST"
+                settings.provider.place(messages, in: &body)
                 let remaining = ContinuousClock.now.duration(to: deadline).components
                 guard remaining.seconds >= 0, remaining.attoseconds >= 0 else { throw RewriteFailure.timeout }
-                request.timeoutInterval = max(0.001, Double(remaining.seconds) + Double(remaining.attoseconds) / 1e18)
-                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                request.setValue(GoblinMetadata.userAgent, forHTTPHeaderField: "User-Agent")
-                for (field, value) in settings.provider.authorizationHeaders(apiKey: apiKey) { request.setValue(value, forHTTPHeaderField: field) }
-                request.httpBody = try JSONSerialization.data(withJSONObject: body)
+                let request = try Self.post(body, to: endpoint, provider: settings.provider, apiKey: apiKey,
+                                            timeout: max(0.001, Double(remaining.seconds) + Double(remaining.attoseconds) / 1e18))
                 let (data, response) = try await fetch(request, deadline: deadline)
                 guard ContinuousClock.now < deadline else { throw RewriteFailure.timeout }
                 guard let response = response as? HTTPURLResponse else { throw RewriteFailure.invalidResponse }
@@ -553,34 +558,12 @@ public actor RewriteClient {
                         || error.message.localizedCaseInsensitiveContains("service tier") {
                         throw RewriteFailure.configuration("\(settings.provider.title) won't run \(settings.model) at \(tier.capitalized) speed for this key. Choose another speed.")
                     }
-                    // Show the provider's own reason when it gives one: it names the refused value, so no per-model rules are needed.
-                    if let message = Self.providerError(data)?.message, !message.isEmpty {
-                        throw RewriteFailure.rejected(status: response.statusCode, message: String(message.prefix(400)))
-                    }
-                    throw RewriteFailure.httpStatus(response.statusCode)
+                    throw Self.failure(status: response.statusCode, data)
                 }
-                let text: String, stopped: Bool
-                if anthropic {
-                    let reply = try JSONDecoder().decode(MessagesResponse.self, from: data)
-                    guard reply.stop_reason == "end_turn" || reply.stop_reason == "stop_sequence" else { throw RewriteFailure.invalidResponse }
-                    text = reply.content.filter { $0.type == "text" }.compactMap(\.text).joined()
-                    stopped = true
-                } else if responses {
-                    let reply = try JSONDecoder().decode(ResponsesReply.self, from: data)
-                    let parts = reply.output.filter { $0.type == "message" }.flatMap { $0.content ?? [] }
-                    // Incomplete means cut off by the token limit or a content filter: never type half a cleanup.
-                    guard reply.status == "completed", !parts.contains(where: { $0.type == "refusal" }) else { throw RewriteFailure.invalidResponse }
-                    text = parts.filter { $0.type == "output_text" }.compactMap(\.text).joined()
-                    stopped = true
-                } else {
-                    let reply = try JSONDecoder().decode(ChatResponse.self, from: data)
-                    guard let choice = reply.choices.first, choice.finish_reason == nil || choice.finish_reason == "stop",
-                          choice.message.refusal == nil || choice.message.refusal?.isEmpty == true else {
-                        throw RewriteFailure.invalidResponse
-                    }
-                    text = choice.message.content ?? ""
-                    stopped = choice.finish_reason == "stop"
-                }
+                let reply = try RewriteReply(data, provider: settings.provider)
+                // Cut off by the token limit, refused or filtered: never type half a cleanup.
+                guard reply.ending == .finished || reply.ending == .unstated else { throw RewriteFailure.invalidResponse }
+                let text = reply.text, stopped = reply.ending == .finished
                 // Cerebras omits content entirely when the model intentionally emits
                 // nothing. Accept that only with an explicit normal stop and sound-only
                 // input; missing text must never erase substantive dictation.
@@ -609,7 +592,14 @@ public actor RewriteClient {
         return ["none", "low"].first { !rejected.contains($0) }
     }
 
-    private static func providerError(_ data: Data) -> (param: String?, message: String)? {
+    /// The failure for an HTTP error. With the provider's own reason when it gives one: it names the refused value, so
+    /// no per-model rules are needed.
+    static func failure(status: Int, _ data: Data) -> RewriteFailure {
+        if let message = providerError(data)?.message, !message.isEmpty { return .rejected(status: status, message: String(message.prefix(400))) }
+        return .httpStatus(status)
+    }
+
+    static func providerError(_ data: Data) -> (param: String?, message: String)? {
         struct ErrorResponse: Decodable {
             struct Detail: Decodable { var message: String?; var param: String? }
             var error: Detail
@@ -640,32 +630,6 @@ public actor RewriteClient {
             guard let value = try await group.next() else { throw RewriteFailure.transport }
             return value
         }
-    }
-
-    private struct ChatResponse: Decodable {
-        struct Choice: Decodable {
-            struct Message: Decodable { var content: String?; var refusal: String? }
-            var message: Message
-            var finish_reason: String?
-        }
-        var choices: [Choice]
-    }
-
-    /// Text arrives in `output_text` parts of `message` items, after any `reasoning` items.
-    private struct ResponsesReply: Decodable {
-        struct Item: Decodable {
-            struct Part: Decodable { var type: String; var text: String? }
-            var type: String
-            var content: [Part]?
-        }
-        var status: String?
-        var output: [Item]
-    }
-
-    private struct MessagesResponse: Decodable {
-        struct Block: Decodable { var type: String; var text: String? }
-        var content: [Block]
-        var stop_reason: String?
     }
 }
 

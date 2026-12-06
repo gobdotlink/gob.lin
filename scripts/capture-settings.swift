@@ -146,13 +146,14 @@ struct SettingsCapture {
                     }
                 }
                 if wanted("icloud") {
-                    // General's iCloud group with both switches, once for each History sync status.
+                    // General's iCloud group with its switches, once for each sync status.
                     model.settingsSelection = .general
                     model.dictionary.canSync = true
                     let statuses: [(String, HistorySyncStatus)] = [("syncing", .syncing), ("waiting", .waitingForAccount), ("full", .iCloudFull),
                                                                    ("update", .needsUpdate), ("purged", .purged), ("account", .differentAccount), ("off", .off)]
                     for (name, status) in statuses {
                         model.historySync.preview(status)
+                        model.meetingsSync.preview(status)
                         for dark in [false, true] {
                             try await shoot("settings-icloud-\(name)\(dark ? "-dark" : "")", SettingsView(model: model, speechModels: model.speechModels),
                                             size: NSSize(width: 1040, height: 1080), dark: dark)
@@ -381,6 +382,38 @@ struct SettingsCapture {
                     for (name, overlay) in overlayPhases() {
                         try await shoot("overlay-\(name)", ZStack { Wallpaper(); DictationOverlay(model: overlay) },
                                         size: DictationOverlay.panelSize, dark: name.hasSuffix("dark"))
+                    }
+                }
+                if wanted("synced") {
+                    // A Mac that records nothing and reads what another device recorded: Meetings off, Sync Meetings on,
+                    // and the conversation as it arrives, without its recording. Last, as it changes the samples.
+                    // First the empty page while this Mac records too: what stays here and what syncs.
+                    empty.meetingsSync.preview(.syncing)
+                    empty.settingsSelection = .meetings
+                    for dark in [false, true] {
+                        try await shoot("meetings-empty-syncing" + (dark ? "-dark" : ""), SettingsView(model: empty), size: NSSize(width: 1100, height: 720),
+                                        dark: dark, settle: .milliseconds(1_000))
+                    }
+                    defaults.set(false, forKey: MeetingsController.enabledKey)
+                    let folder = model.meetings.library.store.root.appendingPathComponent(sampleMeetings.inPerson)
+                    for file in [MeetingStorage.segmentsFile] + MeetingTrack.allCases.map(MeetingStorage.audioFile) {
+                        try? FileManager.default.removeItem(at: folder.appendingPathComponent(file))
+                    }
+                    model.meetings.refreshList()
+                    for (name, shown) in [("meetings-synced", model), ("meetings-synced-empty", empty)] {
+                        shown.meetingsSync.preview(.syncing)
+                        shown.settingsSelection = .meetings
+                        for dark in [false, true] {
+                            shown.meetings.focusedMeetingID = sampleMeetings.inPerson
+                            try await shoot(name + (dark ? "-dark" : ""), SettingsView(model: shown, speechModels: shown.speechModels),
+                                            size: NSSize(width: 1180, height: 860), dark: dark, settle: .milliseconds(1_200))
+                        }
+                    }
+                    // People, where Remember voices turns off while Meeting Recording is hidden.
+                    model.settingsSelection = .people
+                    for dark in [false, true] {
+                        try await shoot("people-synced" + (dark ? "-dark" : ""), SettingsView(model: model, speechModels: model.speechModels),
+                                        size: NSSize(width: 1040, height: 1080), dark: dark)
                     }
                 }
             } catch { captureFailed = true; print("Capture failed: \(error)") }

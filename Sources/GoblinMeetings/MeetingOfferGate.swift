@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 
 /// Ask, Always or Never, per call app. Apps not set are Ask.
@@ -84,3 +85,4 @@ public struct MeetingOfferGate: Sendable {
         previous != nil && current == nil
     }
 }
+#endif

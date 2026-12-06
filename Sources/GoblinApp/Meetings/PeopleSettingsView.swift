@@ -6,6 +6,8 @@ import SwiftUI
 /// someone is named in a meeting (or a 1:1 names them), and names them in the next calls and conversations.
 struct PeopleSettingsView: View {
     @ObservedObject var meetings: MeetingsController
+    /// Sync Meetings is on, so the voiceprints are in iCloud too.
+    var syncs = false
     /// Opens a meeting on the Meetings page.
     let openMeeting: (String) -> Void
 
@@ -14,6 +16,7 @@ struct PeopleSettingsView: View {
     @State private var renaming: Person?
     @State private var newName = ""
     @State private var forgetting: Person?
+    @State private var confirmingForget = false
 
     private var me: Person? { meetings.people.first(where: \.isMe) }
     private var others: [Person] { meetings.people.filter { !$0.isMe } }
@@ -50,7 +53,9 @@ struct PeopleSettingsView: View {
                     .onAppear { meetings.refreshPeople() }
                     .onDisappear { player.stop() }
             } header: { CapsHeader("Voices") } footer: {
-                Text("A voiceprint is a short list of numbers made from a few seconds of someone's voice, enough to recognise it again. I make one for each voice you name in a meeting, in calls and in the room, and keep it on this Mac. Deleting a meeting forgets what it taught me; turning Remember voices off forgets everyone.")
+                Text("A voiceprint is a short list of numbers made from a few seconds of someone's voice, enough to recognise it again. I make one for each voice you name in a meeting, in calls and in the room, and "
+                     + (syncs ? "keep it on this Mac and, with Sync Meetings, in your iCloud. Deleting a meeting forgets what it taught me; turning Remember voices off forgets everyone on this Mac, while the copies in iCloud and on your other devices stay."
+                        : "keep it on this Mac while Sync Meetings is off. Deleting a meeting forgets what it taught me; turning Remember voices off forgets everyone on this Mac, while any copies Sync Meetings sent before stay in iCloud and on your other devices."))
             }
 
             if let me {
@@ -82,22 +87,41 @@ struct PeopleSettingsView: View {
             StatusRow(.problem, Text("That change didn't save. \(failure)")) {
                 Button("OK") { meetings.peopleEditFailure = nil }
             }
+        } else if !meetings.rememberVoices, let failure = meetings.voiceCleanupFailure {
+            StatusRow(.problem, Text("I couldn't delete every voiceprint. \(failure)")) {
+                Button("Try Again") {
+                    player.stop()
+                    playing = nil
+                    Task { await meetings.forgetVoices() }
+                }
+            }
         } else if !meetings.rememberVoices {
             StatusRow(.off, Text("Remember voices is off, so I don't keep anyone's voice.")) {
                 Button("Turn On") { meetings.setRememberVoices(true) }
             }
-        } else if meetings.learningVoices {
-            StatusRow(.waiting, Text("Learning voices from the meetings you've already named…"))
-        } else if meetings.people.isEmpty {
-            StatusRow(.ready, Text("I don't know anyone's voice yet. Name a voice in a meeting and I'll remember it."))
         } else {
-            StatusRow(.ready, Text(summary))
+            // The same switch as Meeting Recording's, which is hidden while only Sync Meetings shows this page.
+            StatusRow(meetings.learningVoices ? .waiting : .ready, Text(summary)) {
+                Button("Turn Off…") { confirmingForget = true }
+                    .confirmationDialog("Forget every voice?", isPresented: $confirmingForget) {
+                        Button("Turn Off and Forget", role: .destructive) {
+                            player.stop()
+                            playing = nil
+                            meetings.setRememberVoices(false)
+                        }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("I'll delete the voiceprints of everyone in People on this Mac. Names already given in meetings stay.")
+                    }
+            }
         }
     }
 
     private var root: URL { meetings.library.store.root }
 
     private var summary: String {
+        if meetings.learningVoices { return "Learning voices from the meetings you've already named…" }
+        if meetings.people.isEmpty { return "I don't know anyone's voice yet. Name a voice in a meeting and I'll remember it." }
         let count = others.count
         return count == 0 ? "I only know your voice so far." : "I know \(count) \(count == 1 ? "person" : "people") by voice."
     }
@@ -201,7 +225,9 @@ private struct SampleRow: View {
             }
             .buttonStyle(.plain)
             .disabled(!hasAudio)
-            .help(hasAudio ? "Play this voice" : "This meeting's audio is gone; the voiceprint stays.")
+            .help(hasAudio ? "Play this voice"
+                  : MeetingStore.wasRecordedHere(audio.deletingLastPathComponent()) ? "This meeting's audio is gone; the voiceprint stays."
+                  : "This voice was heard on another device. Its audio isn't on this Mac; the voiceprint is here.")
             .accessibilityLabel(isPlaying ? "Stop" : "Play \(sample.meetingTitle)")
             Button(action: onOpen) {
                 VStack(alignment: .leading, spacing: 1) {
