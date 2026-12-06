@@ -32,15 +32,19 @@ public enum DeferralReason: Sendable, Equatable {
     case failed(String)
 }
 
-/// Transcribes speech chunks from both tracks in arrival order on one speech engine.
+/// Transcribes speech chunks from both tracks in arrival order on one speech engine. Chunks that have queued up behind
+/// the engine go to it together, one track at a time, as far as its window allows: a pass costs about the same for a
+/// second of speech as for its whole window, so a slower device catches up instead of falling further behind.
 public final class MeetingTranscriber: @unchecked Sendable {
     private let engine: any PCMSpeechEngine
-    private let continuation: AsyncStream<(Int, SpeechChunk)>.Continuation
+    private let continuation: AsyncStream<Void>.Continuation
     private let maximumBacklog: Int?
     private let onDeferred: @Sendable (DeferredChunk, DeferralReason) -> Void
     private var worker: Task<Void, Never>?
     private let lock = NSLock()
     private var queued: [Int: DeferredChunk] = [:]
+    /// Chunks not yet given to the engine, oldest first.
+    private var waiting: [(id: Int, chunk: SpeechChunk)] = []
     private var nextID = 0
     private var abandoned = false
 
@@ -55,26 +59,85 @@ public final class MeetingTranscriber: @unchecked Sendable {
         self.engine = engine
         self.maximumBacklog = maximumBacklog
         self.onDeferred = onDeferred
-        let (stream, continuation) = AsyncStream<(Int, SpeechChunk)>.makeStream()
+        // Each yield says a chunk is waiting; the worker takes whatever has queued by the time it looks.
+        let (stream, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         self.continuation = continuation
         worker = Task.detached(priority: .userInitiated) { [engine, lock] in
             // Chunks queue up while the model loads; capture never waits for it.
             do { try await engine.prepare(); onReady() } catch { onError("speech model failed to load: \(error.localizedDescription)") }
-            for await (id, chunk) in stream {
-                guard lock.withLock({ !self.abandoned }) else { break }
-                let started = Date()
-                do {
-                    if let segment = try await Self.transcribe(chunk, engine: engine, options: options) {
-                        var segment = segment
-                        segment.decodeMilliseconds = Date().timeIntervalSince(started) * 1_000
-                        onSegment(segment)
+            for await _ in stream {
+                while let batch = self.nextBatch() {
+                    let started = Date()
+                    do {
+                        let segments = try await Self.transcribe(batch.map(\.chunk), engine: engine, options: options)
+                        // Lines from one pass share its time: each waited for all of it.
+                        let milliseconds = Date().timeIntervalSince(started) * 1_000
+                        for var segment in segments {
+                            segment.decodeMilliseconds = milliseconds
+                            onSegment(segment)
+                        }
+                    } catch {
+                        for (_, chunk) in batch {
+                            onError("transcription failed for a \(chunk.track.rawValue) chunk: \(error.localizedDescription)")
+                            onDeferred(DeferredChunk(chunk), .failed(error.localizedDescription))
+                        }
                     }
-                } catch {
-                    onError("transcription failed for a \(chunk.track.rawValue) chunk: \(error.localizedDescription)")
-                    onDeferred(DeferredChunk(chunk), .failed(error.localizedDescription))
+                    lock.withLock { batch.forEach { self.queued.removeValue(forKey: $0.id) } }
                 }
-                lock.withLock { _ = self.queued.removeValue(forKey: id) }
             }
+        }
+    }
+
+    /// The oldest waiting chunk, with the ones after it on the same track that fit the engine's window beside it.
+    private func nextBatch() -> [(id: Int, chunk: SpeechChunk)]? {
+        lock.withLock {
+            guard !abandoned, !waiting.isEmpty else { return nil }
+            var batch = [waiting.removeFirst()]
+            var samples = batch[0].chunk.samples.count
+            while let next = waiting.first, next.chunk.track == batch[0].chunk.track,
+                  samples + Self.gap + next.chunk.samples.count <= engine.maximumWindowSamples {
+                samples += Self.gap + next.chunk.samples.count
+                batch.append(waiting.removeFirst())
+            }
+            return batch
+        }
+    }
+
+    /// Silence between chunks given to the engine together, so the last word of one doesn't run into the next.
+    static let gap = Int(0.3 * MeetingAudio.sampleRate)
+
+    /// Chunks of one track in one pass, each chunk's words back on its own line at its own place in the meeting.
+    static func transcribe(_ chunks: [SpeechChunk], engine: any PCMSpeechEngine,
+                           options: RecognitionOptions) async throws -> [TranscriptSegment] {
+        guard chunks.count > 1 else { return try await transcribe(chunks[0], engine: engine, options: options).map { [$0] } ?? [] }
+        var samples: [Float] = []
+        var starts: [Double] = []
+        for chunk in chunks {
+            if !samples.isEmpty { samples += [Float](repeating: 0, count: gap) }
+            starts.append(Double(samples.count) / MeetingAudio.sampleRate)
+            samples += chunk.samples
+        }
+        let result = try await engine.transcribe(samples: samples, options: options)
+        // Without word timings, words can't be told apart by chunk: one chunk at a time, then.
+        if result.tokens.isEmpty, !result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            var segments: [TranscriptSegment] = []
+            for chunk in chunks { if let segment = try await transcribe(chunk, engine: engine, options: options) { segments.append(segment) } }
+            return segments
+        }
+        var lines = [[TranscriptWord]](repeating: [], count: chunks.count)
+        for word in WordAssembly.words(from: result, offset: 0) {
+            // The chunk a word starts in, gap included, put back at that chunk's place in the meeting and kept
+            // inside that chunk's audio.
+            let index = starts.lastIndex { $0 <= word.start } ?? 0
+            let shift = chunks[index].startSeconds - starts[index]
+            let end = starts[index] + Double(chunks[index].samples.count) / MeetingAudio.sampleRate
+            let start = min(word.start, end)
+            lines[index].append(TranscriptWord(text: word.text, start: start + shift, end: min(max(word.end, start), end) + shift))
+        }
+        return zip(chunks, lines).compactMap { chunk, words in
+            guard let first = words.first, let last = words.last else { return nil }
+            return TranscriptSegment(track: chunk.track, start: first.start, end: last.end,
+                                     text: words.map(\.text).joined(separator: " "), words: words, decodeMilliseconds: 0)
         }
     }
 
@@ -112,13 +175,14 @@ public final class MeetingTranscriber: @unchecked Sendable {
             if let maximumBacklog, queued.count >= maximumBacklog { return nil }
             nextID += 1
             queued[nextID] = DeferredChunk(chunk)
+            waiting.append((nextID, chunk))
             return nextID
         }
-        guard let id else {
+        guard id != nil else {
             onDeferred(DeferredChunk(chunk), .behind)
             return
         }
-        continuation.yield((id, chunk))
+        continuation.yield()
     }
 
     public func finish() async {
@@ -132,7 +196,7 @@ public final class MeetingTranscriber: @unchecked Sendable {
         continuation.finish()
         return lock.withLock {
             abandoned = true
-            defer { queued.removeAll() }
+            defer { queued.removeAll(); waiting.removeAll() }
             return queued.sorted { $0.key < $1.key }.map(\.value)
         }
     }
