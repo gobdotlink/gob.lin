@@ -330,6 +330,19 @@ final class SyncedLibraryTests {
         #expect(await resetCloud.shelved == ["here": "mine", "there": "theirs"])
     }
 
+    @Test func aLibraryZoneDeletedBeforeThisDeviceHadAnythingInICloudIsMadeAgain() async throws {
+        // The account's library zone was deleted once and is still gone, which every fetch from no state hears.
+        let store = try await makeStore(syncing: false), shelf = Shelf(), cloud = FakeCloud()
+        await cloud.wipeShelf()
+        await shelf.write("here", "mine")
+        let engine = try await makeEngine(store, cloud, shelf)
+        #expect(await cloud.run(engine))
+        #expect(await shelf.turnedOff == nil)
+        #expect(shelf.status == .syncing)
+        #expect(await cloud.shelfZone)
+        #expect(await cloud.shelved == ["here": "mine"])
+    }
+
     @Test func theLibrarysZoneDeletedWhileItsSwitchWasOffKeepsItsRecordsHereAndTurnsItOff() async throws {
         // Off while History syncs, its zone deleted from iCloud meanwhile, then turned on again.
         let (store, shelf, cloud, engine, mine, theirs) = try await synced()

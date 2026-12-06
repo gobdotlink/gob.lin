@@ -381,7 +381,8 @@ public actor HistorySyncEngine {
         if historyOn {
             try await store.markJoined()
             try? await purgeIfNeeded()
-            // A save found no zone. Had the zone been deleted, this fetch would have said so; it didn't, so make it.
+            // A save found no zone, or its deletion took nothing from here: make it. Only now, as the engine may drop
+            // a save of a zone it reports deleted.
             if zoneMissing { zoneMissing = false; await transport?.queueZone() }
         }
         if libraryZoneMissing, library != nil { libraryZoneMissing = false; await transport?.queueLibraryZone() }
@@ -622,6 +623,10 @@ public actor HistorySyncEngine {
         Self.log.info("iCloud's History zone was deleted: \(String(describing: deletion), privacy: .public)")
         switch Self.outcome(of: deletion) {
         case .keepAndTurnOff:
+            // With nothing confirmed, it took nothing from here. iCloud reports a zone's deletion to every fetch from no
+            // state while the zone is gone, so a device new to an account that once had it makes it again. A key reset
+            // below still starts over, so what was queued before it, such as an offline Delete All, never goes up.
+            guard try await store.hasConfirmedRecords() else { zoneMissing = true; return }
             // Stop first, so nothing more goes up even if the cleanup below fails.
             await historyTurnsItselfOff(account: saved.account, purged: true)
             defer { continuation.finish() }
@@ -640,16 +645,17 @@ public actor HistorySyncEngine {
 
     /// The same for the library's zone: what it holds stays here either way.
     private func libraryZoneDeleted(_ deletion: HistorySyncZoneDeletion) async throws {
-        guard library != nil else { return }
+        guard let library else { return }
         Self.log.info("iCloud's library zone was deleted: \(String(describing: deletion), privacy: .public)")
         switch Self.outcome(of: deletion) {
         case .keepAndTurnOff:
+            guard try await library.hasConfirmedRecords() else { libraryZoneMissing = true; return }
             guard let leaving = await libraryTurnsItselfOff(account: saved.libraryAccount) else { return }
             try await leaving.forgetServerState(keepingOthers: true)
             try await leaving.turnedOff(.purged)
             try await persist()
         case .uploadAgain:
-            try await library?.forgetServerState(keepingOthers: true)
+            try await library.forgetServerState(keepingOthers: true)
             saved.serialization = nil
             saved.refetch = true
             try await persist()
