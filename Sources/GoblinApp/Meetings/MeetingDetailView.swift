@@ -582,8 +582,13 @@ struct MeetingDetailView: View {
         // At once on the page; the save follows, then the notes as saved.
         savedNotes?.actionItems[index].done = done ? true : nil
         Task {
-            do { try await store.setActionItemDone(meeting.id, item: index, shown: item, done: done) } catch { failure = error.localizedDescription }
-            reloads += 1
+            do {
+                try await store.setActionItemDone(meeting.id, item: index, shown: item, done: done)
+                onEdited()
+            } catch {
+                failure = error.localizedDescription
+                reloads += 1
+            }
         }
     }
 

@@ -727,7 +727,7 @@ public actor HistorySyncEngine {
             // A fetch may have settled an already queued save. Check again after removing it:
             // a concurrent edit could have tried to queue the same name while it was still there.
             await transport.unqueue(settled)
-            await queuePending(library: settled.contains(where: \.isLibrary))
+            await queuePending(history: settled.contains { !$0.isLibrary }, library: settled.contains(where: \.isLibrary))
         }
         lastBatchCount = batch.count
         guard batch.count > 0 else { return nil }
@@ -741,10 +741,10 @@ public actor HistorySyncEngine {
         return try await store.outgoingRecord(id: id, pendingOnly: true)
     }
 
-    private func queuePending(library asksLibrary: Bool = true) async {
+    private func queuePending(history asksHistory: Bool = true, library asksLibrary: Bool = true) async {
         guard let transport else { return }
         var changes: [HistorySyncChange] = []
-        if historyOn {
+        if asksHistory, historyOn {
             guard let pending = try? await store.pendingChanges() else { return }
             changes = pending.saves.map { HistorySyncChange.save($0.uuidString) } + pending.deletions.map { .delete($0.uuidString) }
             if pending.settings { changes.append(.save(HistorySync.settingsName)) }

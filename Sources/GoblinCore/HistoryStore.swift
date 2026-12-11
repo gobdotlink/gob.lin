@@ -150,11 +150,17 @@ public actor HistoryStore {
 
     /// Sizes of History's smart lists and per-app lists, busiest app first.
     public func counts() throws -> HistoryCounts {
-        // The unnamed group contributes to the totals but has no app list of its own.
+        // LIMIT -1 keeps SQLite from flattening the subquery into the aggregate. The sorter
+        // then carries just these fields instead of each entry's full metadata and text.
         let groups = try database.query("""
-            SELECT app_name, MAX(json_extract(metadata, '$.targetBundleIdentifier')), COUNT(*), SUM(starred),
-                   SUM(json_extract(metadata, '$.processingWarning') IS NOT NULL), SUM(json_extract(metadata, '$.audioDuration'))
-            FROM entries GROUP BY app_name ORDER BY COUNT(*) DESC, app_name
+            SELECT app_name, MAX(bundle), COUNT(*), SUM(starred), SUM(warned), SUM(duration)
+            FROM (
+                SELECT app_name, starred, json_extract(metadata, '$.targetBundleIdentifier') AS bundle,
+                       json_extract(metadata, '$.processingWarning') IS NOT NULL AS warned,
+                       json_extract(metadata, '$.audioDuration') AS duration
+                FROM entries LIMIT -1
+            )
+            GROUP BY app_name ORDER BY COUNT(*) DESC, app_name
             """)
         var result = HistoryCounts()
         for row in groups {

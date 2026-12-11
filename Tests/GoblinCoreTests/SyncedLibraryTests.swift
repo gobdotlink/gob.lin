@@ -170,8 +170,15 @@ final class SyncedLibraryTests {
 
     @Test func aHistoryChangeDoesNotScanTheLibraryAndConfirmedSavesAreNotEchoed() async throws {
         let (store, shelf, cloud, engine, mine, _) = try await synced()
-        let scans = await shelf.scans, batches = await cloud.batches
-        try await store.setStarred(true, id: mine)
+        let batches = await cloud.batches
+        // Settling a library save shouldn't pick up unrelated History edits before historyChanged runs.
+        await cloud.queue([.librarySave("here")])
+        await cloud.set(beforeUnqueuing: { try await store.setStarred(true, id: mine) })
+        #expect(await cloud.run(engine))
+        #expect(try await store.pendingChanges().saves == [mine])
+        #expect(await cloud.pending.isEmpty)
+
+        let scans = await shelf.scans
         await engine.historyChanged()
         #expect(await shelf.scans == scans)
         #expect(await cloud.run(engine))
