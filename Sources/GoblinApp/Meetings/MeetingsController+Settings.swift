@@ -115,4 +115,6 @@ extension MeetingsController.AppPolicy {
 extension Notification.Name {
     /// A meeting's names, audio or existence changed from the Meetings page, so counts elsewhere refresh.
     static let meetingsEdited = Notification.Name("app.goblin.meetings.edited")
+    /// A checkbox changed the notes to sync, but no meeting summary or badge changed.
+    static let meetingActionItemChanged = Notification.Name("app.goblin.meetings.actionItemChanged")
 }

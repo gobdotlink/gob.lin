@@ -178,6 +178,10 @@ final class SyncedLibraryTests {
         #expect(try await store.pendingChanges().saves == [mine])
         #expect(await cloud.pending.isEmpty)
 
+        // A local library notification must also leave the pending dictation alone.
+        await engine.libraryChanged()
+        #expect(await cloud.pending.isEmpty)
+
         let scans = await shelf.scans
         await engine.historyChanged()
         #expect(await shelf.scans == scans)
@@ -268,6 +272,8 @@ final class SyncedLibraryTests {
         engine = try await makeEngine(other, otherCloud, nil)
         let later = try await add(other, "later")
         await shelf.write("here", "changed while off")
+        await engine.libraryChanged()
+        #expect(await otherCloud.pending.isEmpty)
         await engine.historyChanged()
         #expect(await otherCloud.run(engine))
         #expect(await otherCloud.dictations == [unsent, unfetched, later])

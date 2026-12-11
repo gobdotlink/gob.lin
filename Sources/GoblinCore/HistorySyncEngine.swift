@@ -184,7 +184,7 @@ public actor HistorySyncEngine {
     /// Call after a local change to what the library holds.
     public func libraryChanged() async {
         if await libraryNeedsEverything() { return await fetchAll() }
-        await queuePending()
+        await queuePending(history: false)
     }
 
     /// Fetches, then sends. For launch, coming to the foreground, or the person asking; it also retries after iCloud
@@ -752,7 +752,7 @@ public actor HistorySyncEngine {
         if asksLibrary, let library, let pending = try? await library.pendingChanges() {
             changes += pending.saves.map(HistorySyncChange.librarySave) + pending.deletions.map(HistorySyncChange.libraryDelete)
         }
-        await transport.queue(changes)
+        if !changes.isEmpty { await transport.queue(changes) }
     }
 
     private func persist() async throws {

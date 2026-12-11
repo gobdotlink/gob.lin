@@ -584,11 +584,11 @@ struct MeetingDetailView: View {
         Task {
             do {
                 try await store.setActionItemDone(meeting.id, item: index, shown: item, done: done)
-                onEdited()
+                NotificationCenter.default.post(name: .meetingActionItemChanged, object: nil)
             } catch {
                 failure = error.localizedDescription
-                reloads += 1
             }
+            reloads += 1
         }
     }
 
