@@ -342,6 +342,7 @@ private func transcript(_ directory: URL) throws -> [TranscriptTurn] {
 @Test(arguments: MeetingPostProcessOptions.presets)
 func theSpeakerModelLoadsFromGoblinsOwnModelFolder(preset: String) {
     let files = MeetingSpeakerModel.files(preset: preset)
+    #expect(files === MeetingSpeakerModel.files(preset: preset))
     #expect(files.directory.lastPathComponent == MeetingSpeakerModel.folder)
     #expect(files.directory.deletingLastPathComponent().lastPathComponent == "models")
     // The iPhone's preset is a split build, whose file is named for its shape.
@@ -392,6 +393,22 @@ func theSpeakerModelLoadsFromGoblinsOwnModelFolder(preset: String) {
     #expect(try await failing.summary(id).state == .failed)
     #expect(MeetingMetadata.read(directory).pending == false)
     #expect(await failing.repairUnfinished().isEmpty)
+}
+
+@Test func aMeetingWithoutAReportListsSpeakersInOrderUntilItsTranscriptChanges() async throws {
+    let root = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let directory = try threeVoiceMeeting(in: root)
+    let url = directory.appendingPathComponent(MeetingStorage.transcriptFile)
+    let store = MeetingStore(root: root, options: Fixtures.options(spans: []))
+    let turns = ["Zoe", "Ava", "Zoe"].map { TranscriptTurn(speaker: $0, track: .system, start: 0, end: 1, text: "Hi") }
+    try JSONEncoder().encode(turns).write(to: url)
+    for _ in 0..<2 { #expect(await store.list().first?.speakers == ["Zoe", "Ava"]) }
+    try Data("[]".utf8).write(to: url, options: .atomic)
+    let empty = try await store.summary(directory.lastPathComponent)
+    #expect(empty.speakers.isEmpty && empty.state == .ready)
+    try Data("[".utf8).write(to: url, options: .atomic)
+    #expect(await store.list().first?.state == .failed)
 }
 
 @Test func aTranscriptThatWontDecodeIsFailedNotReady() async throws {

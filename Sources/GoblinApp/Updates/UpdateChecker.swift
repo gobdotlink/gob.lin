@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import CryptoKit
 import GoblinCore
 
 enum UpdateFailure: Error, LocalizedError {
@@ -61,6 +62,25 @@ struct GitHubRelease: Decodable, Sendable {
     }
 }
 
+/// Keep only decoded metadata in memory. Even a manual check must contact GitHub.
+struct ReleaseValidator {
+    private let credential: SHA256.Digest?
+    let tag: String
+    let release: GitHubRelease
+
+    init?(response: URLResponse, token: String?, release: GitHubRelease) {
+        guard let tag = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "ETag"),
+              !tag.isEmpty, release.archive != nil else { return nil }
+        self.tag = tag
+        self.release = release
+        credential = token.map { SHA256.hash(data: Data($0.utf8)) }
+    }
+
+    func matches(_ token: String?) -> Bool {
+        credential == token.map { SHA256.hash(data: Data($0.utf8)) }
+    }
+}
+
 @MainActor
 final class UpdateChecker: ObservableObject {
     enum Phase: Equatable {
@@ -82,6 +102,7 @@ final class UpdateChecker: ObservableObject {
     private var timer: Timer?
     private var task: Task<Void, Never>?
     private var release: GitHubRelease?
+    private var validator: ReleaseValidator?
 
     var currentVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? GoblinMetadata.version
@@ -231,9 +252,15 @@ final class UpdateChecker: ObservableObject {
     private func latestRelease(token: String?) async throws -> GitHubRelease {
         let session = URLSession(configuration: .ephemeral, delegate: UpdateRedirects(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
-        let (data, response) = try await session.data(for: request(path: "releases/latest", token: token, accept: "application/vnd.github+json"))
+        var request = request(path: "releases/latest", token: token, accept: "application/vnd.github+json")
+        if validator?.matches(token) != true { validator = nil }
+        request.setValue(validator?.tag, forHTTPHeaderField: "If-None-Match")
+        let (data, response) = try await session.data(for: request)
+        if (response as? HTTPURLResponse)?.statusCode == 304, let validator { return validator.release }
         try validate(response, authenticated: token != nil)
-        return try JSONDecoder().decode(GitHubRelease.self, from: data)
+        let latest = try JSONDecoder().decode(GitHubRelease.self, from: data)
+        validator = ReleaseValidator(response: response, token: token, release: latest)
+        return latest
     }
 
     private func validate(_ response: URLResponse, authenticated: Bool) throws {

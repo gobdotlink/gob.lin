@@ -25,6 +25,11 @@ struct UpdateChecks {
         }
         let redirects = UpdateRedirects()
         let url = URL(string: "https://api.github.com/repos/example/example")!
+        let tagged = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["ETag": #"W/"abc""#])!
+        let validator = ReleaseValidator(response: tagged, token: "one", release: release)!
+        require(validator.matches("one") && validator.tag == #"W/"abc""#, "Preserve weak release validators")
+        require(!validator.matches(nil) && !validator.matches("two"), "Do not reuse metadata across accounts")
+        require(ReleaseValidator(response: URLResponse(), token: nil, release: release) == nil, "Missing tag must force a full check")
         let response = HTTPURLResponse(url: url, statusCode: 302, httpVersion: nil, headerFields: nil)!
         let session = URLSession(configuration: .ephemeral)
         defer { session.invalidateAndCancel() }

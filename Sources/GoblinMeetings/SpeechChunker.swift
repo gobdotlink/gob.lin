@@ -21,15 +21,21 @@ struct SpeechChunker {
     /// A whole track's chunks, as feeding it in any number of pieces and then finishing would cut it. It is fed a second
     /// at a time, so the frames waiting to be read never hold a second copy of an hour's audio.
     static func chunks(of samples: [Float], track: MeetingTrack) -> [SpeechChunk] {
-        var chunker = SpeechChunker(track: track)
         var chunks: [SpeechChunk] = []
+        forEachChunk(of: samples, track: track) { chunks.append($0) }
+        return chunks
+    }
+
+    /// Recovery records only chunk boundaries. Let each chunk go as soon as it has been measured.
+    static func forEachChunk(of samples: [Float], track: MeetingTrack, _ visit: (SpeechChunk) -> Void) {
+        var chunker = SpeechChunker(track: track)
         var start = 0
         while start < samples.count {
             let end = min(start + Int(MeetingAudio.sampleRate), samples.count)
-            chunks += chunker.feed(Array(samples[start..<end]))
+            chunker.feed(Array(samples[start..<end])).forEach(visit)
             start = end
         }
-        return chunks + chunker.finish()
+        chunker.finish().forEach(visit)
     }
 
     /// Takes the samples that follow the ones fed before and returns the chunks they completed.

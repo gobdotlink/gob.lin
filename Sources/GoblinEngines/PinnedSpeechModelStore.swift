@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 public enum SpeechModelStoreError: Error, LocalizedError {
@@ -63,7 +64,26 @@ actor SpeechArtifactCache {
     let directory: URL
     private let manifest: SpeechModelManifest
     private let configuration: URLSessionConfiguration
-    private var validated = false
+    // Only reuse verification within this process and while the file is unchanged. A replacement
+    // can have the same length and modification date, so also check its identity and change time.
+    private struct FileStamp: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let changedSeconds: Int
+        let changedNanoseconds: Int
+
+        init(_ url: URL, size: Int64) throws {
+            var info = stat()
+            guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size == size else {
+                throw SpeechModelStoreError.invalidCache
+            }
+            device = info.st_dev
+            inode = info.st_ino
+            changedSeconds = info.st_ctimespec.tv_sec
+            changedNanoseconds = info.st_ctimespec.tv_nsec
+        }
+    }
+    private var verified: [String: FileStamp] = [:]
     private var acquiring = false
 
     init(directory: URL, manifest: SpeechModelManifest, configuration: URLSessionConfiguration = .ephemeral) {
@@ -86,9 +106,13 @@ actor SpeechArtifactCache {
             try Task.checkCancellation()
             let destination = try safeDestination(file)
             if FileManager.default.fileExists(atPath: destination.path) {
-                try verify(file, at: destination, hash: !validated)
+                let stamp = try FileStamp(destination, size: file.size)
+                if verified[file.destination] != stamp {
+                    guard try ModelAssetDownload.digest(destination) == file.sha256,
+                          try FileStamp(destination, size: file.size) == stamp else { throw SpeechModelStoreError.invalidCache }
+                    verified[file.destination] = stamp
+                }
             } else {
-                validated = false
                 try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true,
                                                        attributes: [.posixPermissions: 0o700])
                 let prior = complete
@@ -98,12 +122,11 @@ actor SpeechArtifactCache {
                     progress(.init(phase: .downloading, fractionCompleted: total == 0 ? nil : Double(prior + bytes) / Double(total),
                                    component: component))
                 }
-                try verify(file, at: destination, hash: false)
+                verified[file.destination] = try FileStamp(destination, size: file.size)
                 downloaded = true
             }
             complete += file.size
         }
-        validated = true
         return downloaded ? .installed : .cached
     }
 
@@ -114,7 +137,7 @@ actor SpeechArtifactCache {
             throw SpeechModelStoreError.invalidDirectory
         }
         if FileManager.default.fileExists(atPath: directory.path) { try FileManager.default.removeItem(at: directory) }
-        validated = false
+        verified.removeAll()
     }
 
     private func safeDestination(_ file: SpeechModelAsset) throws -> URL {
@@ -130,14 +153,6 @@ actor SpeechArtifactCache {
         guard (try? directory.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true,
               destination.resolvingSymlinksInPath().path.hasPrefix(root) else { throw SpeechModelStoreError.invalidDirectory }
         return destination
-    }
-
-    private func verify(_ file: SpeechModelAsset, at url: URL, hash: Bool) throws {
-        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
-        guard values.isRegularFile == true, values.isSymbolicLink != true, values.fileSize == Int(file.size) else {
-            throw SpeechModelStoreError.invalidCache
-        }
-        if hash, try ModelAssetDownload.digest(url) != file.sha256 { throw SpeechModelStoreError.invalidCache }
     }
 }
 
@@ -161,7 +176,7 @@ public actor PinnedModelFiles {
         cache = SpeechArtifactCache(directory: directory, manifest: SpeechModelAssets.manifest(for: manifestID))
     }
 
-    /// Hashes every file on first use, then checks presence and size; downloads what's missing.
+    /// Hashes every file on first use, then rehashes changed files; downloads what's missing.
     public func ensureAvailable(progress: @escaping @Sendable (SpeechModelPreparationProgress) -> Void = { _ in })
         async throws -> SpeechModelCacheUse {
         if let running { return try await running.value }

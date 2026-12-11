@@ -150,12 +150,24 @@ public actor HistoryStore {
 
     /// Sizes of History's smart lists and per-app lists, busiest app first.
     public func counts() throws -> HistoryCounts {
-        let totals = try database.query("SELECT COUNT(*), COALESCE(SUM(starred), 0), COALESCE(SUM(json_extract(metadata, '$.processingWarning') IS NOT NULL), 0), COALESCE(SUM(json_extract(metadata, '$.audioDuration')), 0) FROM entries").first ?? []
-        let number = { (index: Int) in totals.indices.contains(index) ? Int(totals[index] ?? "") ?? 0 : 0 }
-        let applications = try database.query("SELECT app_name, MAX(json_extract(metadata, '$.targetBundleIdentifier')), COUNT(*) FROM entries WHERE app_name != '' GROUP BY app_name ORDER BY COUNT(*) DESC, app_name")
-            .compactMap { row in row[0].map { HistoryCounts.Application(name: $0, bundleIdentifier: row[1], count: Int(row[2] ?? "") ?? 0) } }
-        let seconds = totals.indices.contains(3) ? Double(totals[3] ?? "") ?? 0 : 0
-        return HistoryCounts(total: number(0), starred: number(1), withWarnings: number(2), totalSeconds: seconds, applications: applications)
+        // The unnamed group contributes to the totals but has no app list of its own.
+        let groups = try database.query("""
+            SELECT app_name, MAX(json_extract(metadata, '$.targetBundleIdentifier')), COUNT(*), SUM(starred),
+                   SUM(json_extract(metadata, '$.processingWarning') IS NOT NULL), SUM(json_extract(metadata, '$.audioDuration'))
+            FROM entries GROUP BY app_name ORDER BY COUNT(*) DESC, app_name
+            """)
+        var result = HistoryCounts()
+        for row in groups {
+            let count = Int(row[2] ?? "") ?? 0
+            result.total += count
+            result.starred += Int(row[3] ?? "") ?? 0
+            result.withWarnings += Int(row[4] ?? "") ?? 0
+            result.totalSeconds += Double(row[5] ?? "") ?? 0
+            if let name = row[0], !name.isEmpty {
+                result.applications.append(.init(name: name, bundleIdentifier: row[1], count: count))
+            }
+        }
+        return result
     }
 
     public func entry(id: UUID) throws -> HistoryEntry {
@@ -237,14 +249,15 @@ public actor HistoryStore {
         }
         var counted: [String] = []
         // Oldest first, so the ten-minute and per-day memories fill in order. Laughter is read from what was heard,
-        // before cleanup or the dictionary could change it.
+        // before cleanup or the dictionary could change it. NOT EXISTS lets SQLite skip counted IDs
+        // using the date index before reading their text and extracting the device from their JSON.
         try database.forEachRow("""
             SELECT entries.id, created_at, json_extract(metadata, '$.wordCount'), json_extract(metadata, '$.audioDuration'),
                    COALESCE(NULLIF(json_extract(metadata, '$.targetBundleIdentifier'), ''), NULLIF(app_name, '')),
                    devices.kind, json_extract(metadata, '$.tone'), raw_text, \(Self.entryDevice), json_extract(metadata, '$.offline')
             FROM entries LEFT JOIN devices ON devices.id = \(Self.entryDevice)
-            LEFT JOIN hoard_counted ON hoard_counted.id = entries.id
-            WHERE hoard_counted.id IS NULL ORDER BY created_at, entries.id
+            WHERE NOT EXISTS (SELECT 1 FROM hoard_counted WHERE hoard_counted.id = entries.id)
+            ORDER BY created_at, entries.id
             """, [.text(deviceID), .text(deviceID)]) { row in
             guard let id = row[0], let timestamp = Double(row[1] ?? ""), timestamp.isFinite else { return }
             tally.add(date: Date(timeIntervalSince1970: timestamp), words: max(0, Int(row[2] ?? "") ?? 0),
@@ -441,6 +454,13 @@ public actor HistoryStore {
         try database.setMeta(MetaKey.joined, "1")
     }
 
+    /// Recheck the same condition when sending: a fetch can settle a save already queued by the engine.
+    private static let pendingSave = """
+        ((sync.server IS NULL AND \(HistoryStore.entryDevice) = ?)
+           OR (sync.server IS NOT NULL AND (sync.pending & \(SyncPending.edits)) != 0))
+        AND (COALESCE(sync.pending, 0) & \(SyncPending.localOnly)) = 0
+        """
+
     /// What this device still has to send.
     ///
     /// The engine must fetch before it sends. A device that was away during a Delete All learns of it from the fetch
@@ -449,9 +469,7 @@ public actor HistoryStore {
         var changes = HistoryPendingChanges()
         changes.saves = try database.query("""
             SELECT entries.id FROM entries LEFT JOIN sync ON sync.id = entries.id
-            WHERE ((sync.server IS NULL AND \(Self.entryDevice) = ?)
-               OR (sync.server IS NOT NULL AND (sync.pending & \(SyncPending.edits)) != 0))
-              AND (COALESCE(sync.pending, 0) & \(SyncPending.localOnly)) = 0
+            WHERE \(Self.pendingSave)
             ORDER BY entries.created_at DESC, entries.id DESC
             """, [.text(deviceID), .text(deviceID)]).compactMap { $0[0].flatMap(UUID.init(uuidString:)) }
         changes.deletions = try database.query("SELECT id FROM sync WHERE (pending & \(SyncPending.delete)) != 0")
@@ -464,11 +482,17 @@ public actor HistoryStore {
     /// The record to send for a dictation, or nil when it's gone. It notes that the upload has started, so a change
     /// made before iCloud answers is sent afterwards even if sync is turned off meanwhile.
     public func outgoingRecord(id: UUID) throws -> HistoryOutgoingRecord? {
+        try outgoingRecord(id: id, pendingOnly: false)
+    }
+
+    func outgoingRecord(id: UUID, pendingOnly: Bool) throws -> HistoryOutgoingRecord? {
         try database.run("INSERT OR IGNORE INTO sync (id) SELECT id FROM entries WHERE id = ?", [.text(id.uuidString)])
         guard let row = try database.query("""
             SELECT entries.metadata, sync.server, COALESCE(sync.revision, 0), devices.kind, devices.name FROM entries
-            LEFT JOIN sync ON sync.id = entries.id LEFT JOIN devices ON devices.id = \(Self.entryDevice) WHERE entries.id = ?
-            """, [.text(deviceID), .text(id.uuidString)]).first, let metadata = row[0] else { return nil }
+            LEFT JOIN sync ON sync.id = entries.id LEFT JOIN devices ON devices.id = \(Self.entryDevice)
+            WHERE entries.id = ? AND (? OR (\(Self.pendingSave)))
+            """, [.text(deviceID), .text(id.uuidString), .number(pendingOnly ? 0 : 1), .text(deviceID), .text(deviceID)]).first,
+              let metadata = row[0] else { return nil }
         let named = row[3].flatMap { kind in row[4].map { (kind: kind, name: $0) } }
         return HistoryOutgoingRecord(body: try HistorySync.body(metadata: metadata, device: deviceID, named: named),
                                      serverFields: row[1].flatMap { Data(base64Encoded: $0) }, revision: Int(row[2] ?? "") ?? 0)
@@ -483,14 +507,21 @@ public actor HistoryStore {
     /// iCloud saved the record `outgoingRecord` built at `revision`. Changes made since stay pending. A dictation
     /// deleted while its record was on its way becomes a deletion to send.
     public func markSent(id: UUID, serverFields: Data, serverCreated: Date, revision: Int) throws {
+        try markSent([(id, serverFields, serverCreated, revision)])
+    }
+
+    /// Commit a whole response together so entries on the same SQLite page share a WAL frame.
+    func markSent(_ records: [(id: UUID, serverFields: Data, serverCreated: Date, revision: Int)]) throws {
         try database.transaction {
-            let exists = try !database.query("SELECT 1 FROM entries WHERE id = ?", [.text(id.uuidString)]).isEmpty
-            try database.run("""
-                INSERT INTO sync (id, server, created) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET
-                    server = excluded.server, created = excluded.created,
-                    pending = CASE WHEN sync.revision = ? THEN 0 ELSE sync.pending END
-                """, [.text(id.uuidString), .text(serverFields.base64EncodedString()), .number(serverCreated.timeIntervalSince1970), .number(Double(revision))])
-            if !exists { try database.run("UPDATE sync SET pending = \(SyncPending.delete) WHERE id = ?", [.text(id.uuidString)]) }
+            for (id, serverFields, serverCreated, revision) in records {
+                let exists = try !database.query("SELECT 1 FROM entries WHERE id = ?", [.text(id.uuidString)]).isEmpty
+                try database.run("""
+                    INSERT INTO sync (id, server, created) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET
+                        server = excluded.server, created = excluded.created,
+                        pending = CASE WHEN sync.revision = ? THEN 0 ELSE sync.pending END
+                    """, [.text(id.uuidString), .text(serverFields.base64EncodedString()), .number(serverCreated.timeIntervalSince1970), .number(Double(revision))])
+                if !exists { try database.run("UPDATE sync SET pending = \(SyncPending.delete) WHERE id = ?", [.text(id.uuidString)]) }
+            }
         }
     }
 

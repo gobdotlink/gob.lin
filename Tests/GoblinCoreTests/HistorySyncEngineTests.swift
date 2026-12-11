@@ -39,6 +39,7 @@ actor FakeCloud: HistorySyncTransport {
     var fetchFails = false
     var maximumBatchBytes = Int.max
     var beforeAcknowledging: (@Sendable () async throws -> Void)?
+    var beforeUnqueuing: (@Sendable () async throws -> Void)?
     var onStop: (@Sendable () async -> Void)?
     private(set) var fetches = 0, zonesQueued = 0, stops = 0
     private(set) var batches: [Int] = []
@@ -75,7 +76,11 @@ actor FakeCloud: HistorySyncTransport {
         if !new.isEmpty { schedule(.send) }
     }
 
-    func unqueue(_ changes: [HistorySyncChange]) { adopt(); pending.removeAll(where: changes.contains) }
+    func unqueue(_ changes: [HistorySyncChange]) async {
+        adopt()
+        if let hook = beforeUnqueuing { beforeUnqueuing = nil; try? await hook() }
+        pending.removeAll(where: changes.contains)
+    }
     func queueZone() { adopt(); zonesQueued += 1; zoneQueued = true }
     func queueLibraryZone() { adopt(); libraryZonesQueued += 1; shelfZoneQueued = true }
     func fetch() { adopt(); schedule(.fetch) }
@@ -275,6 +280,7 @@ actor FakeCloud: HistorySyncTransport {
     func set(user: HistorySyncAccount?) { self.user = user }
     func set(fetchFails: Bool) { self.fetchFails = fetchFails }
     func set(beforeAcknowledging: @escaping @Sendable () async throws -> Void) { self.beforeAcknowledging = beforeAcknowledging }
+    func set(beforeUnqueuing: @escaping @Sendable () async throws -> Void) { self.beforeUnqueuing = beforeUnqueuing }
     func set(onStop: @escaping @Sendable () async -> Void) { self.onStop = onStop }
     func set(failing name: UUID, _ failure: HistorySyncFailure?) { failing[name.uuidString] = failure }
     func set(listingFails: Bool) { self.listingFails = listingFails }

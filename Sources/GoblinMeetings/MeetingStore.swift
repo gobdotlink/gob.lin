@@ -157,8 +157,8 @@ public actor MeetingStore {
     /// everything ended.
     var peopleSkipped = false
     private(set) var processing: Set<String> = []
-    /// Whether each transcript.json decodes, keyed by path and remembered until the file changes.
-    private var transcriptChecks: [String: (stamp: TranscriptStamp, readable: Bool)] = [:]
+    /// A nil speaker list means the transcript did not decode. Never keep the transcript itself.
+    private var transcriptChecks: [String: (stamp: TranscriptStamp, speakers: [String]?)] = [:]
 
     struct TranscriptStamp: Equatable {
         var modified: Date?
@@ -770,7 +770,7 @@ public actor MeetingStore {
             state = .failed
         } else if metadata.pending || !hasTranscript {
             state = .processing
-        } else if !transcriptReadable(transcriptURL) {
+        } else if transcriptSpeakers(transcriptURL) == nil {
             state = .failed
             failure = Self.unreadableTranscript
         } else {
@@ -787,9 +787,9 @@ public actor MeetingStore {
         if let data = try? Data(contentsOf: directory.appendingPathComponent(MeetingStorage.reportFile)),
            let report = try? JSONDecoder.meeting.decode(PostProcessReport.self, from: data) {
             speakers = report.speakers.sorted { ($0.value, $1.key) > ($1.value, $0.key) }.map(\.key)
-        } else if hasTranscript, let data = try? Data(contentsOf: directory.appendingPathComponent(MeetingStorage.transcriptFile)),
-                  let turns = try? JSONDecoder.meeting.decode([TranscriptTurn].self, from: data) {
-            for turn in turns where !speakers.contains(turn.speaker) { speakers.append(turn.speaker) }
+        } else if hasTranscript {
+            // A meeting from another device has no processing report.
+            speakers = transcriptSpeakers(transcriptURL) ?? []
         }
         // Only the index is read; the images aren't touched.
         let screenCount = MeetingScreens.load(from: directory).count
@@ -815,13 +815,17 @@ public actor MeetingStore {
     }
 
     /// Decodes transcript.json once per version of the file; a list refresh only checks its date and size.
-    private func transcriptReadable(_ url: URL) -> Bool {
+    private func transcriptSpeakers(_ url: URL) -> [String]? {
         let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
         let stamp = TranscriptStamp(modified: values?.contentModificationDate, size: values?.fileSize)
-        if let known = transcriptChecks[url.path], known.stamp == stamp { return known.readable }
-        let readable = (try? Data(contentsOf: url)).map { (try? JSONDecoder.meeting.decode([TranscriptTurn].self, from: $0)) != nil } ?? false
-        transcriptChecks[url.path] = (stamp, readable)
-        return readable
+        if let known = transcriptChecks[url.path], known.stamp == stamp { return known.speakers }
+        let turns = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder.meeting.decode([TranscriptTurn].self, from: $0) }
+        let speakers = turns.map { turns in
+            var seen = Set<String>()
+            return turns.compactMap { seen.insert($0.speaker).inserted ? $0.speaker : nil }
+        }
+        transcriptChecks[url.path] = (stamp, speakers)
+        return speakers
     }
 
     static func isMeetingFolder(_ directory: URL) -> Bool {

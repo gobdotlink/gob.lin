@@ -106,6 +106,23 @@ struct RewriteSafetyTests {
         #expect(system.contains("write them as a list") && system.contains("Do not start paragraphs on your own."))
     }
 
+    @Test func aRecentRewriteWarmsOnlyItsOwnEndpoint() async throws {
+        RewriteStubState.shared.prepare([StubReply(status: 200, body: success), StubReply(status: 405, body: "")])
+        let client = client()
+        let raw = "See https://example.org/a/b"
+        _ = await client.rewrite(raw, settings: settings, apiKey: "fixture-key")
+        await client.prewarm(settings)
+        var other = settings
+        other.baseURL = "https://other.invalid/v1"
+        await client.prewarm(other)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while RewriteStubState.shared.received().count < 2, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        let requests = RewriteStubState.shared.received()
+        #expect(requests.map(\.httpMethod) == ["POST", "HEAD"])
+        #expect(requests.last?.url == (try other.endpoint()))
+        #expect(String(decoding: try #require(requests.first?.httpBody), as: UTF8.self).contains(raw))
+    }
+
     @Test func prewarmOpensTheConnectionWithoutKeyOrText() async throws {
         RewriteStubState.shared.prepare([StubReply(status: 405, body: "")])
         let client = client()

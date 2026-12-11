@@ -283,7 +283,7 @@ enum ClaudeCodeCLI {
         }
         let message: [String: Any] = ["type": "user", "message": ["role": "user", "content": content]]
         // Strings and arrays only: serialisation can't fail.
-        return ((try? JSONSerialization.data(withJSONObject: message)) ?? Data()) + Data([0x0A])
+        return ((try? JSONSerialization.data(withJSONObject: message, options: .withoutEscapingSlashes)) ?? Data()) + Data([0x0A])
     }
 
     /// The structured answer from the result object: all of `--output-format json`'s output, or stream-json's
@@ -324,6 +324,14 @@ enum ClaudeCodeCLI {
 /// approval, on OpenAI, with Codex's tools, the person's MCP servers and web search turned off, and the answer held to the schema. Uses the
 /// Codex the person installed and signed in to.
 enum CodexAppServer {
+    // Keep item/completed for the answer: turn/completed can omit the items. Skip token deltas and
+    // start events that echo the transcript. Older servers can still send them and the reader ignores them.
+    static let unusedNotifications = [
+        "account/rateLimits/updated", "remoteControl/status/changed",
+        "thread/started", "thread/status/changed", "thread/tokenUsage/updated", "turn/started", "item/started",
+        "item/agentMessage/delta", "item/reasoning/summaryTextDelta", "item/reasoning/summaryPartAdded", "item/reasoning/textDelta"
+    ]
+
     /// Features that give the model tools or reach outside the conversation. Set to false by config key, which a
     /// Codex that doesn't know a name ignores (`--disable` would refuse to start).
     static let disabledFeatures = ["shell_tool", "unified_exec", "unified_exec_tty", "view_image", "apps", "plugins", "remote_plugin",
@@ -400,7 +408,7 @@ enum CodexAppServer {
     static func complete(_ request: NotesModelRequest, install: NotesToolInstall) async throws -> Data {
         let scratch = try NotesTools.scratchDirectory()
         defer { try? FileManager.default.removeItem(at: scratch) }
-        let server = try await Connection.start(install: install, directory: scratch)
+        let server = try await Connection.start(install: install, directory: scratch, skipping: unusedNotifications)
         defer { server.stop() }
         let deadline = Date().addingTimeInterval(request.timeout)
         // Pictures go in by path, from the scratch folder: each after its label.
@@ -475,7 +483,7 @@ enum CodexAppServer {
             self.lines = lines
         }
 
-        static func start(install: NotesToolInstall, directory: URL) async throws -> Connection {
+        static func start(install: NotesToolInstall, directory: URL, skipping notifications: [String] = []) async throws -> Connection {
             let process = Process()
             process.executableURL = install.executable
             process.arguments = CodexAppServer.arguments(mcpServers: try await CodexAppServer.mcpServersTurnedOff(install, directory: directory))
@@ -503,7 +511,9 @@ enum CodexAppServer {
             }
             do { try process.run() } catch { throw MeetingNotesError.failed(.codex, "it wouldn't start: \(error.localizedDescription)") }
             do {
-                _ = try await connection.request("initialize", ["clientInfo": ["name": "gob_lin", "title": "gob.lin", "version": "1"]], timeout: 30)
+                var params: [String: Any] = ["clientInfo": ["name": "gob_lin", "title": "gob.lin", "version": "1"]]
+                if !notifications.isEmpty { params["capabilities"] = ["optOutNotificationMethods": notifications] }
+                _ = try await connection.request("initialize", params, timeout: 30)
                 try connection.send(["method": "initialized"])
             } catch {
                 // The callers' cleanup isn't in place yet, so a server that won't initialise is stopped here.
@@ -519,7 +529,7 @@ enum CodexAppServer {
         }
 
         func send(_ message: [String: Any]) throws {
-            var data = try JSONSerialization.data(withJSONObject: message)
+            var data = try JSONSerialization.data(withJSONObject: message, options: .withoutEscapingSlashes)
             data.append(0x0A)
             try input.write(contentsOf: data)
         }

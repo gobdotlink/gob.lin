@@ -64,6 +64,20 @@ final class HistorySyncTests {
         return store
     }
 
+    @Test func historyCountsIncludeUnnamedEntriesAndSortApplicationsByUse() async throws {
+        let store = try await makeStore(syncing: false)
+        #expect(try await store.counts() == HistoryCounts())
+        for name in ["Beta", "Alpha", "Beta", "Gamma", nil] {
+            _ = try await store.insert(HistoryEntry(rawText: "sample", finalText: "sample", targetBundleIdentifier: name,
+                                                     targetApplicationName: name, audioDuration: 1.5, starred: name == "Beta",
+                                                     processingWarning: name == nil ? "warning" : nil))
+        }
+        let counts = try await store.counts()
+        #expect(counts.total == 5 && counts.starred == 2 && counts.withWarnings == 1 && counts.totalSeconds == 7.5)
+        #expect(counts.applications.map(\.name) == ["Beta", "Alpha", "Gamma"])
+        #expect(counts.applications.map(\.count) == [2, 1, 1])
+    }
+
     @Test func theBodyLeavesOutTheRecordingAndKeepsKeysItDoesNotKnow() throws {
         var entry = HistoryEntry(rawText: "a", finalText: "a")
         entry.audioFilename = "recording.wav"
@@ -153,8 +167,11 @@ final class HistorySyncTests {
         let first = try await mac.outgoingRecord(id: starred)!, second = try await mac.outgoingRecord(id: deleted)!
         try await mac.setStarred(true, id: starred)
         try await mac.delete(id: deleted)
-        try await mac.markSent(id: starred, serverFields: Data("a".utf8), serverCreated: start, revision: first.revision)
-        try await mac.markSent(id: deleted, serverFields: Data("b".utf8), serverCreated: start, revision: second.revision)
+        let unchanged = try await add(mac)
+        let current = try await mac.outgoingRecord(id: unchanged)!
+        try await mac.markSent([(starred, Data("a".utf8), start, first.revision),
+                                (deleted, Data("b".utf8), start, second.revision),
+                                (unchanged, Data("c".utf8), start, current.revision)])
         #expect(try await mac.pendingChanges().saves == [starred])
         #expect(try await mac.pendingChanges().deletions == [deleted])
         #expect(try await mac.outgoingRecord(id: starred)!.serverFields == Data("a".utf8))

@@ -124,6 +124,28 @@ struct MeetingNotesAPITests {
         #expect(notes.written.api == "groq" && notes.title == "Kestral Friday release plan")
     }
 
+    @Test func onlyAnExplicitSchemaRefusalAndSuccessfulRetryAvoidResendingTheTranscript() async throws {
+        let refusal = json(["error": ["message": "This model does not support json_schema."]])
+        let chat = json(["choices": [["message": ["content": answer], "finish_reason": "stop"]]])
+        func send(_ replies: [(Int, String)], key: String = "test-key", model: String = "fixture-model") async throws {
+            var settings = cleanup(.groq)
+            settings.model = model
+            _ = try await RewriteCompletion.send(system: "Write notes", user: "A synthetic meeting", schema: MeetingNotesPrompt.schemaData,
+                                                 settings: settings, apiKey: key, timeout: 5, session: ProviderStub.session(replies))
+        }
+        await #expect(throws: RewriteFailure.self) { try await send([(400, refusal), (500, "{}")]) }
+        try await send([(422, refusal), (200, chat)])
+        #expect(ProviderStub.bodies.count == 2 && ProviderStub.bodies[0]["response_format"] != nil)
+        try await send([(200, chat)])
+        let body = try #require(ProviderStub.bodies.first)
+        #expect(body["response_format"] == nil)
+        #expect((body["messages"] as? [[String: String]])?.first?["content"]?.contains("JSON Schema") == true)
+        try await send([(200, chat)], key: "another-key")
+        #expect(ProviderStub.bodies.first?["response_format"] != nil)
+        try await send([(200, chat)], model: "another-model")
+        #expect(ProviderStub.bodies.first?["response_format"] != nil)
+    }
+
     // What can't work says so before anything is sent, and what a provider refuses is said in plain words.
     @Test func failuresSayWhatHappenedAndNothingIsSentWithoutCause() async throws {
         let request = NotesModelRequest(instructions: "Write notes.", input: "A made-up meeting.")

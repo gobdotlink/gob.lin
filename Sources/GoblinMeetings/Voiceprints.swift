@@ -9,7 +9,7 @@ import GoblinEngines
 public enum VoiceprintModel {
     public static let folder = "campplus-v2"
     public static let manifestID = "campplus-v2"
-    public static var files: PinnedModelFiles { PinnedModelFiles(manifestID: manifestID, folder: folder) }
+    public static let files = PinnedModelFiles(manifestID: manifestID, folder: folder)
     static let preprocessor = "CamPlusPreprocessor_v2"
     static let model = "CamPlusPlus_v2"
     public static let dimensions = 192
@@ -261,15 +261,31 @@ public enum VoiceStretches {
         return chosen.sorted { $0.lowerBound < $1.lowerBound }
     }
 
-    /// The pieces' samples end to end.
-    static func samples(_ pieces: [ClosedRange<Double>], from track: [Float]) -> [Float] {
-        var result: [Float] = []
-        for piece in pieces {
-            let start = max(0, Int(piece.lowerBound * MeetingAudio.sampleRate))
-            let end = min(track.count, Int(piece.upperBound * MeetingAudio.sampleRate))
-            if end > start { result.append(contentsOf: track[start..<end]) }
+    /// Post-processing already has the samples. Backfilling saved meetings needs just the chosen pieces.
+    private enum Audio {
+        case decoded([Float])
+        case saved(WAVFile.Reader)
+
+        var count: Int {
+            switch self {
+            case .decoded(let track): track.count
+            case .saved(let reader): reader.count
+            }
         }
-        return result
+
+        func samples(_ pieces: [ClosedRange<Double>]) throws -> [Float] {
+            var result: [Float] = []
+            for piece in pieces {
+                let start = max(0, Int(piece.lowerBound * MeetingAudio.sampleRate))
+                let end = min(count, Int(piece.upperBound * MeetingAudio.sampleRate))
+                guard end > start else { continue }
+                switch self {
+                case .decoded(let track): result.append(contentsOf: track[start..<end])
+                case .saved(let reader): result.append(contentsOf: try reader.samples(start..<end))
+                }
+            }
+            return result
+        }
     }
 
     /// A voiceprint for every voice in `turns` with enough clean speech. Unnamed and named voices alike: a label is what
@@ -321,6 +337,13 @@ public enum VoiceStretches {
     public static func voices(in turns: [TranscriptTurn], audio: [MeetingTrack: [Float]], inPerson: Bool,
                               spans: [MeetingTrack: [DiarizedSpan]] = [:], microphoneExcluded: [ClosedRange<Double>] = [],
                               embed: VoiceprintEmbed) async throws -> [MeetingVoice] {
+        try await voices(in: turns, audio: audio.mapValues(Audio.decoded), inPerson: inPerson, spans: spans,
+                         microphoneExcluded: microphoneExcluded, embed: embed)
+    }
+
+    private static func voices(in turns: [TranscriptTurn], audio: [MeetingTrack: Audio], inPerson: Bool,
+                               spans: [MeetingTrack: [DiarizedSpan]], microphoneExcluded: [ClosedRange<Double>],
+                               embed: VoiceprintEmbed) async throws -> [MeetingVoice] {
         let overlapping = spans.mapValues(overlaps)
         var seen: [(String, MeetingTrack)] = []
         for turn in turns where !seen.contains(where: { $0.0 == (turn.label ?? turn.speaker) && $0.1 == turn.track }) {
@@ -330,7 +353,7 @@ public enum VoiceStretches {
         for (label, track) in seen {
             // Turned off meanwhile: no more voices are embedded.
             try Task.checkCancellation()
-            guard let samples = audio[track], !samples.isEmpty else { continue }
+            guard let recording = audio[track], recording.count > 0 else { continue }
             // The mic hears the call's playback; the call's track never hears the mic.
             let pieces = pieces(of: label, in: turns, track: track, crossTrack: !inPerson && track == .microphone,
                                 overlaps: (overlapping[track] ?? []) + (track == .microphone ? microphoneExcluded : []))
@@ -338,7 +361,7 @@ public enum VoiceStretches {
             guard seconds >= minimumSeconds, let longest = pieces.max(by: { ($0.upperBound - $0.lowerBound) < ($1.upperBound - $1.lowerBound) }) else {
                 continue
             }
-            let embedding = try await embed(Self.samples(pieces, from: samples))
+            let embedding = try await embed(recording.samples(pieces))
             voices.append(MeetingVoice(label: label, track: track, seconds: seconds, clipStart: longest.lowerBound,
                                        clipEnd: min(longest.upperBound, longest.lowerBound + 12), embedding: embedding))
         }
@@ -358,10 +381,10 @@ extension VoiceStretches {
         let turns = try JSONDecoder.meeting.decode([TranscriptTurn].self, from: data)
         let session = try? JSONDecoder.meeting.decode(MeetingSessionInfo.self,
                                                       from: Data(contentsOf: directory.appendingPathComponent(MeetingStorage.sessionFile)))
-        var audio: [MeetingTrack: [Float]] = [:]
+        var audio: [MeetingTrack: Audio] = [:]
         for track in MeetingTrack.allCases {
             let file = directory.appendingPathComponent(MeetingStorage.audioFile(track))
-            if FileManager.default.fileExists(atPath: file.path) { audio[track] = try WAVFile.readSamples(file) }
+            if FileManager.default.fileExists(atPath: file.path) { audio[track] = .saved(try WAVFile.Reader(file)) }
         }
         let inPerson = session?.kind == .inPerson
         func saved(_ file: String) -> [DiarizedSpan]? {

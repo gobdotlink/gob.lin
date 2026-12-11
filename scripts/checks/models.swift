@@ -73,6 +73,7 @@ private final class DownloadFixtureProtocol: URLProtocol, @unchecked Sendable {
         let body: Data
         var headers: [String: String] = [:]
         var suspend = false
+        var omitLength = false
     }
     private static let handler = Mutex<(@Sendable (URLRequest) -> Reply)?>(nil)
     static func respond(_ value: @escaping @Sendable (URLRequest) -> Reply) { handler.withLock { $0 = value } }
@@ -81,7 +82,7 @@ private final class DownloadFixtureProtocol: URLProtocol, @unchecked Sendable {
     override func startLoading() {
         let reply = Self.handler.withLock { $0! }(request)
         var headers = reply.headers
-        if headers["Content-Length"] == nil { headers["Content-Length"] = String(reply.body.count) }
+        if !reply.omitLength, headers["Content-Length"] == nil { headers["Content-Length"] = String(reply.body.count) }
         client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: reply.status,
             httpVersion: "HTTP/1.1", headerFields: headers)!, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: reply.body)
@@ -366,12 +367,15 @@ private final class DownloadFixtureProtocol: URLProtocol, @unchecked Sendable {
         let data = Data("fixture".utf8)
         let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         let asset = SpeechModelAsset(repository: "test/speech", revision: String(repeating: "a", count: 40),
-                                     path: "model.bin", destination: "model.bin", size: Int64(data.count), sha256: digest)
+                                     path: "vocab.json", destination: "vocab.json", size: Int64(data.count), sha256: digest)
         let manifest = SpeechModelManifest(languages: ["en"], files: [asset])
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [DownloadFixtureProtocol.self]
-        let destination = directory.appendingPathComponent("model.bin")
-        DownloadFixtureProtocol.respond { _ in .init(status: 200, body: data) }
+        let destination = directory.appendingPathComponent(asset.destination)
+        DownloadFixtureProtocol.respond { request in
+            precondition(request.value(forHTTPHeaderField: "Accept-Encoding") == "gzip", "Text should allow compression")
+            return .init(status: 200, body: data)
+        }
         let store = SpeechArtifactCache(directory: directory, manifest: manifest, configuration: configuration)
         try expect(try await store.ensureAvailable(progress: { _ in }) == .installed, "Fresh verified acquisition failed")
         try expect(try Data(contentsOf: destination) == data, "Installed bytes differ from upstream hash")
@@ -388,6 +392,7 @@ private final class DownloadFixtureProtocol: URLProtocol, @unchecked Sendable {
         let partial = destination.appendingPathExtension("partial")
         try data.prefix(3).write(to: partial)
         DownloadFixtureProtocol.respond { request in
+            precondition(request.value(forHTTPHeaderField: "Accept-Encoding") == "identity", "Range needs file offsets")
             precondition(request.value(forHTTPHeaderField: "Range") == "bytes=3-", "Interrupted transfer did not resume")
             return .init(status: 206, body: data.dropFirst(3), headers: ["Content-Range": "bytes 3-6/7"])
         }
@@ -414,6 +419,18 @@ private final class DownloadFixtureProtocol: URLProtocol, @unchecked Sendable {
         let streamDigest = SHA256.hash(data: stream).map { String(format: "%02x", $0) }.joined()
         let streamAsset = SpeechModelAsset(repository: asset.repository, revision: asset.revision, path: asset.path,
                                           destination: asset.destination, size: Int64(stream.count), sha256: streamDigest)
+        // Early EOF without a transport error. Re-request only the unseen suffix.
+        let first = Mutex(true)
+        DownloadFixtureProtocol.respond { request in
+            if first.withLock({ flag in defer { flag = false }; return flag }) {
+                return .init(status: 200, body: stream.prefix(196_608), omitLength: true)
+            }
+            precondition(request.value(forHTTPHeaderField: "Range") == "bytes=196608-", "Short response was discarded")
+            return .init(status: 206, body: stream.dropFirst(196_608), headers: ["Content-Range": "bytes 196608-262143/262144"])
+        }
+        try await ModelAssetDownload.download(streamAsset, to: destination, configuration: configuration, progress: { _ in })
+        try expect(try Data(contentsOf: destination) == stream, "Short response did not resume correctly")
+        try FileManager.default.removeItem(at: destination)
         let streamedPrefix = 65_536
         DownloadFixtureProtocol.respond { _ in .init(status: 200, body: stream.prefix(streamedPrefix), headers: ["Content-Length": "262144"], suspend: true) }
         let cancel = Task { try await ModelAssetDownload.download(streamAsset, to: destination, configuration: configuration, progress: { _ in }) }
