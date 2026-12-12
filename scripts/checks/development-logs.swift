@@ -10,6 +10,24 @@ struct DevelopmentLogsCheck {
         let environment = DiagnosticEnvironment(microphonePermission: .granted, accessibilityPermission: .denied,
             inputMonitoringPermission: .granted, microphoneNames: ["PRIVATE DEVICE NAME"], defaultMicrophoneName: "PRIVATE DEVICE NAME")
         let model = DiagnosticsModel(environment: environment, logDirectory: directory.appendingPathComponent("logs"))
+        let export = directory.appendingPathComponent("export.txt")
+        if CommandLine.arguments.contains("--without-stamp") {
+            try model.exportLogs(to: export)
+            let text = try String(contentsOf: export, encoding: .utf8)
+            precondition(text.contains("Source: unknown · modified: unknown"))
+            let events = try text.split(separator: "\n").filter { $0.hasPrefix("{") }.map {
+                try JSONSerialization.jsonObject(with: Data($0.utf8)) as! [String: Any]
+            }
+            guard let startup = events.first(where: { $0["event"] as? String == "appStarted" }),
+                  let build = startup["build"] as? [String: Any] else {
+                preconditionFailure("Expected a startup event with build metadata in the export")
+            }
+            precondition(build["sourceRevision"] as? String == "unknown")
+            precondition(build["sourceModified"] == nil)
+            print("Unstamped diagnostics report unknown source state and omit the modification flag.")
+            return
+        }
+        precondition(UUID(uuidString: model.developmentLog.build.buildID) != nil)
         let launch = model.developmentLog.launchID.uuidString
         model.report(.rewrite(.configuration("PRIVATE CREDENTIAL AND TRANSCRIPT")))
         for _ in 0..<5 { model.report(.rewriteConfiguration) }
@@ -22,7 +40,6 @@ struct DevelopmentLogsCheck {
         model.resolve(.rewrite)
         model.recordTimings(DictationTimings(rewriteMilliseconds: 12))
         let next = DiagnosticsModel(environment: environment, logDirectory: model.developmentLog.directory)
-        let export = directory.appendingPathComponent("export.txt")
         try next.exportLogs(to: export)
         text = try String(contentsOf: export, encoding: .utf8)
         precondition(text.contains(launch) && text.contains(next.developmentLog.launchID.uuidString))

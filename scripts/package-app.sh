@@ -1,9 +1,14 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [ "$#" -gt 1 ]; then printf 'Usage: scripts/package-app.sh [output-directory]\n' >&2; exit 2; fi
-destination="${1:-dist}"
-scripts/build.sh release
+if [ "${1:-}" = --release-products ]; then
+    scripts/build.sh "$@"
+    destination=dist
+else
+    if [ "$#" -gt 1 ]; then printf 'Usage: scripts/package-app.sh [output-directory]\n' >&2; exit 2; fi
+    destination="${1:-dist}"
+    scripts/build.sh release
+fi
 app=.build/app/gob.lin.app
 version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/Info.plist)
 mkdir -p "$destination"

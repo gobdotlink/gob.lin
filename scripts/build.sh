@@ -3,7 +3,17 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 configuration="${1:-release}"
-case "$configuration" in debug|release) ;; *) printf 'Usage: scripts/build.sh [debug|release]\n' >&2; exit 2 ;; esac
+case "$configuration" in
+    debug|release) ;;
+    --release-products)
+        # CI already built this tag before loading the signing key. Never fall back to SwiftPM here.
+        if [[ $# != 2 || -z "$2" || ! -x "$2/GoblinApp" || ! -d "$2/Goblin_GoblinEngines.bundle" ]]; then
+            printf 'Expected the release executable and resources from the build step.\n' >&2
+            exit 1
+        fi
+        ;;
+    *) printf 'Usage: scripts/build.sh [debug|release]\n' >&2; exit 2 ;;
+esac
 # History sync's CloudKit environment is Production unless GOBLIN_ICLOUD_ENVIRONMENT says Development. Naming one
 # asks for History sync, so a build that can't have it stops instead of signing without it.
 environment="${GOBLIN_ICLOUD_ENVIRONMENT:-Production}"
@@ -47,8 +57,14 @@ case "$certificate" in
         ;;
 esac
 
-swift build -c "$configuration" --disable-build-manifest-caching
-binary_directory=$(swift build -c "$configuration" --show-bin-path)
+if [ "$configuration" = --release-products ]; then
+    binary_directory=$2
+elif [ "$configuration" = release ]; then
+    binary_directory=$(scripts/compile-release.sh)
+else
+    swift build -c "$configuration" --product GoblinApp --disable-build-manifest-caching
+    binary_directory=$(swift build -c "$configuration" --show-bin-path)
+fi
 staging=$(mktemp -d .build/bundle.XXXXXX)
 trap 'rm -rf "$staging"' EXIT
 app="$staging/gob.lin.app"
@@ -62,6 +78,18 @@ for resource in "$binary_directory"/*.bundle; do
     [ -d "$resource" ] || continue
     cp -R "$resource" "$app/Contents/Resources/"
 done
+# Swift Build nests bundle resources. Native SwiftPM uses a flat bundle.
+core="$app/Contents/Resources/Goblin_GoblinCore.bundle"
+stamp="$core/Contents/Resources/GoblinBuildStamp.json"
+[ -f "$stamp" ] || stamp="$core/GoblinBuildStamp.json"
+plutil -extract id raw -expect string "$stamp" >/dev/null
+if [ "$configuration" = --release-products ]; then
+    revision=$(plutil -extract revision raw -expect string "$stamp")
+    if [[ -z "${GITHUB_SHA:-}" || "$revision" != "$GITHUB_SHA" ]]; then
+        printf 'Release products do not match the tagged commit.\n' >&2
+        exit 1
+    fi
+fi
 
 # Match without a pipe: under pipefail, an early-exiting grep can make a match look like a miss.
 entitlements=Resources/Goblin.entitlements
