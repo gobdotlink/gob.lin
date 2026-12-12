@@ -16,6 +16,7 @@ final class ActiveDictation {
     let onEvent: @Sendable (AudioCaptureEvent) -> Void
     var captureID: UUID?
     var captureReadyAt: ContinuousClock.Instant?
+    var commandReleasedAt: ContinuousClock.Instant?
     var audioReduction: AudioReductionSession?
     var sounds: FeedbackSounds?
     var startTask: Task<Void, Never>?

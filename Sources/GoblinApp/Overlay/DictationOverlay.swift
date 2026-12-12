@@ -533,6 +533,9 @@ private struct NoticeCopy {
         case .hotkeyUnavailable:
             sentence = "The talk key isn't working right now."
             detail = "Talk key › check General settings"
+        case .pasteShortcutUnavailable:
+            sentence = "The Paste Last Dictation shortcut isn't available right now."
+            detail = "Insert › use Paste Last Dictation in the menu bar"
         default:
             break
         }

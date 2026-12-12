@@ -18,6 +18,8 @@ final class HotkeyService: ObservableObject {
     @Published private(set) var recorderActive = false
     @Published private(set) var lastFailure: DiagnosticFailure?
     var onAction: ((HotkeyStateMachine.Action) -> Void)?
+    /// Suspends other exclusive Carbon shortcuts while recording, and resumes them only after the talk key re-registers.
+    var onShortcutsSuspendedChange: ((Bool) -> Void)?
     /// While the model works, Escape still cancels the edit.
     var pendingCommand: (id: UUID, cancel: () -> Void)? { didSet { configureTap() } }
 
@@ -39,8 +41,10 @@ final class HotkeyService: ObservableObject {
     private var secureTimer: Timer?
     private var holdTimer: Timer?
     private var releaseTask: Task<Void, Never>?
-    private var pendingRelease: TimeInterval?
+    private let clockOrigin = ContinuousClock.now
+    private var pendingRelease: (instant: ContinuousClock.Instant, seconds: TimeInterval)?
     private(set) var commandReleasedAt: ContinuousClock.Instant?
+    private var otherShortcutsSuspended = false
     private var handler: EventHandlerRef?
     private var carbonShortcut: EventHotKeyRef?
     private var carbonEscape: EventHotKeyRef?
@@ -200,6 +204,7 @@ final class HotkeyService: ObservableObject {
         commandConflict = nil
         recorderActive = false
         start()
+        setOtherShortcutsSuspended(false)
     }
 
     func setRecorderActive(_ active: Bool) {
@@ -211,9 +216,19 @@ final class HotkeyService: ObservableObject {
             cancelRecording()
             unregisterCarbonShortcut()
             setCarbonEscape(false)
+            configureTap()
+            setOtherShortcutsSuspended(true)
+        } else {
+            registerCarbonShortcut()
+            configureTap()
+            setOtherShortcutsSuspended(false)
         }
-        else { registerCarbonShortcut() }
-        configureTap()
+    }
+
+    private func setOtherShortcutsSuspended(_ suspended: Bool) {
+        guard suspended != otherShortcutsSuspended else { return }
+        otherShortcutsSuspended = suspended
+        onShortcutsSuspendedChange?(suspended)
     }
 
     func processingCompleted() {
@@ -238,9 +253,14 @@ final class HotkeyService: ObservableObject {
 
     private func restart() { stop(); permissions.refresh(); start() }
 
+    private func seconds(at instant: ContinuousClock.Instant) -> TimeInterval {
+        let duration = clockOrigin.duration(to: instant).components
+        return Double(duration.seconds) + Double(duration.attoseconds) / 1e18
+    }
+
     private func receive(_ input: HotkeyEventTap.Input, at timestamp: ContinuousClock.Instant = .now) {
         guard tap != nil, !recorderActive, permissions.snapshot.accessibility else { return }
-        let now = ProcessInfo.processInfo.systemUptime
+        let eventTime = seconds(at: timestamp)
         switch input {
         case .press, .commandPress:
             let command = input == .commandPress
@@ -248,22 +268,23 @@ final class HotkeyService: ObservableObject {
                 releaseTask?.cancel()
                 pendingRelease = nil
                 // Macro keys can repeat by sending a rapid up/down pair. Only merge
-                // edges of the same binding, keeping the original hold threshold.
-                if state.pressedIsCommand == command, now - released < 0.015 {
-                    apply(state.tick(at: now))
+                // edges of the same binding using physical event intervals, keeping the original hold threshold.
+                if state.pressedIsCommand == command, eventTime - released.seconds < 0.015 {
+                    apply(state.tick(at: eventTime))
                     return
                 }
                 holdTimer?.invalidate()
-                apply(state.release(at: released))
+                apply(state.release(at: released.seconds))
             }
             guard state.pressedIsCommand == nil, !command || (!secureInput && recording == nil) else { return }
-            let accepted = state.press(at: now, command: command)
+            let accepted = state.press(at: eventTime, command: command)
             guard state.pressedIsCommand == command else { return }
+            let remaining = max(0, seconds(at: timestamp.advanced(by: .milliseconds(300))) - seconds(at: .now))
             holdTimer?.invalidate()
-            holdTimer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: false) { [weak self] _ in
+            holdTimer = Timer.scheduledTimer(withTimeInterval: remaining, repeats: false) { [weak self] _ in
                 Task { @MainActor in
                     guard let self, self.pendingRelease == nil else { return }
-                    self.apply(self.state.tick(at: ProcessInfo.processInfo.systemUptime))
+                    self.apply(self.state.tick(at: self.seconds(at: .now)))
                 }
             }
             // After the threshold timer is set, so preparing can't delay it.
@@ -271,13 +292,15 @@ final class HotkeyService: ObservableObject {
         case .release, .commandRelease:
             guard state.pressedIsCommand == (input == .commandRelease), pendingRelease == nil else { return }
             if input == .commandRelease { commandReleasedAt = timestamp }
-            pendingRelease = now
+            pendingRelease = (timestamp, eventTime)
+            let graceDeadline = timestamp.advanced(by: .milliseconds(15))
             releaseTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(15))
+                let grace = ContinuousClock.now.duration(to: graceDeadline)
+                if grace > .zero { try? await Task.sleep(for: grace) }
                 guard !Task.isCancelled, let self else { return }
                 self.pendingRelease = nil
                 self.holdTimer?.invalidate()
-                self.apply(self.state.release(at: now))
+                self.apply(self.state.release(at: eventTime))
             }
         case .chord, .commandChord:
             guard state.pressedIsCommand == (input == .commandChord), pendingRelease == nil else { return }

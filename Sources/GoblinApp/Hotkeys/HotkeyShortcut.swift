@@ -169,14 +169,55 @@ struct HotkeyShortcut: Hashable, Sendable {
 
     /// What a modifier-key event means for a modifier-only shortcut: the last of its keys going down presses it,
     /// any of them coming up releases it, and an extra modifier while held is a chord.
-    func modifierChange(code: UInt16, flags: UInt64, held: Bool) -> ModifierChange? {
-        let generic = flags & Self.relevantFlags.rawValue, device = flags & Self.sideFlags
-        // Remappers can omit side bits but still identify the physical key that changed.
-        let required = generic & modifiers == modifiers && (device == 0 || device & sides == sides)
+    func modifierChange(code: UInt16, flags: UInt64, held: Bool, heldCodes: Set<UInt16>? = nil) -> ModifierChange? {
+        let generic = flags & Self.relevantFlags.rawValue
+        let rawDevice = flags & Self.sideFlags
+        let device: UInt64
+        if rawDevice != 0 {
+            device = rawDevice
+        } else if let heldCodes {
+            device = Self.modifierKeys.filter { heldCodes.contains($0.code) }.reduce(UInt64(0)) { $0 | $1.side }
+        } else {
+            // Without tracked keys or device-side bits, only the changing physical key provides side evidence.
+            let changed = Self.modifierKeys.first { $0.code == code && generic & $0.flag != 0 }
+            device = changed?.side ?? 0
+        }
+        let required = generic & modifiers == modifiers && device & sides == sides
         let extra = generic & ~modifiers != 0 || (sides != 0 && device & ~sides != 0)
         if held { return !required ? .release : extra ? .chord : nil }
         let ownKey = Self.modifierKeys.contains { $0.code == code && modifiers & $0.flag != 0 && (sides == 0 || $0.side == 0 || sides & $0.side != 0) }
         return required && !extra && ownKey ? .press : nil
+    }
+}
+
+/// Tracks held physical modifier key codes so side-specific shortcuts stay accurate
+/// when a remapper omits device-side bits from `flagsChanged` events.
+struct ModifierTracker: Sendable {
+    private(set) var held: Set<UInt16> = []
+
+    mutating func reset() { held.removeAll() }
+
+    mutating func update(code: UInt16, flags: UInt64) {
+        let generic = flags & HotkeyShortcut.relevantFlags.rawValue
+        let device = flags & HotkeyShortcut.sideFlags
+        if device != 0 {
+            held = Set(HotkeyShortcut.modifierKeys.compactMap { key in
+                if key.side != 0 { return device & key.side != 0 ? key.code : nil }
+                return generic & key.flag != 0 ? key.code : nil
+            })
+            return
+        }
+        held = held.filter { tracked in
+            HotkeyShortcut.modifierKeys.first(where: { $0.code == tracked }).map { generic & $0.flag != 0 } ?? false
+        }
+        guard let key = HotkeyShortcut.modifierKeys.first(where: { $0.code == code }) else { return }
+        guard generic & key.flag != 0 else { held.remove(code); return }
+        let siblingHeld = HotkeyShortcut.modifierKeys.contains { $0.flag == key.flag && $0.code != code && held.contains($0.code) }
+        if held.contains(code) {
+            if siblingHeld { held.remove(code) }
+        } else {
+            held.insert(code)
+        }
     }
 }
 

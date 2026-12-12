@@ -151,10 +151,10 @@ final class AppModel: ObservableObject {
                 if secure, !self.hotkeys.shortcut.worksUnderSecureInput { self.showFailure(.secureInputEnabled) }
             }
         }.store(in: &subscriptions)
-        hotkeys.$lastFailure.combineLatest(insertion.$shortcutFailure).sink { [weak self] hotkeyFailure, pasteFailure in
+        hotkeys.$lastFailure.combineLatest(insertion.$shortcutFailure).map { $0 ?? $1 }.removeDuplicates().sink { [weak self] failure in
             Task { @MainActor in
                 guard let self, !self.shuttingDown else { return }
-                if let failure = hotkeyFailure ?? pasteFailure { self.showFailure(failure) }
+                if let failure { self.showFailure(failure) }
                 else { self.diagnostics.resolve(.hotkeys) }
             }
         }.store(in: &subscriptions)
@@ -248,11 +248,11 @@ final class AppModel: ObservableObject {
         } : nil
         permissions.onboardingContent = { [weak self] in self.map { AnyView(OnboardingView(model: $0)) } ?? AnyView(EmptyView()) }
         hotkeys.onAction = { [weak self] action in self?.handleHotkey(action) }
-        hotkeys.$recorderActive.removeDuplicates().dropFirst().sink { [weak self] active in
+        hotkeys.onShortcutsSuspendedChange = { [weak self] suspended in
             guard let self, !self.shuttingDown else { return }
-            self.insertion.shortcutsSuspended = active
-            self.meetingSurfaces?.shortcutsSuspended = active
-        }.store(in: &subscriptions)
+            self.insertion.shortcutsSuspended = suspended
+            self.meetingSurfaces?.shortcutsSuspended = suspended
+        }
         insertion.lastTranscript = { [weak self] in self?.lastTranscript }
         insertion.onPasteRequested = { [weak self] in self?.pasteLastTranscript() }
         history.onRecorded = { [weak self] entry in
@@ -297,6 +297,10 @@ final class AppModel: ObservableObject {
     func pasteLastTranscript() {
         guard !shuttingDown else { return }
         guard let text = lastTranscript, !text.isEmpty else { showFailure(.noTranscriptAvailable); return }
+        if insertion.replacingSelection {
+            overlay.showCompletion(.error(OverlayNotice(message: "I skipped Paste Last Dictation while finishing a command.")), session: UUID())
+            return
+        }
         guard insertionTask == nil, !insertion.busy else { showFailure(.insertionNotAcknowledged); return }
         finishEditObservation()
         insertionTask = Task { @MainActor [weak self] in
@@ -328,6 +332,7 @@ final class AppModel: ObservableObject {
         guard configuration != appliedConfiguration else { return }
         // Profile edits land here too, a keystroke at a time; only a change to cleanup itself warms the model again.
         let cleanupChanged = configuration.rewriteSettings != appliedConfiguration?.rewriteSettings
+        if cleanupChanged { hotkeys.pendingCommand?.cancel() }
         appliedConfiguration = configuration
         overlay.position = OverlayPosition(rawValue: defaults.string(forKey: "overlayPosition") ?? "") ?? .bottom
         let settings = RewriteSettingsStore.load(defaults: defaults)
@@ -373,6 +378,7 @@ final class AppModel: ObservableObject {
 
     func reloadRewriteCredentials() {
         rewriteCredentials.reset()
+        hotkeys.pendingCommand?.cancel()
         appliedConfiguration = nil
         refreshConfiguration()
     }
@@ -835,6 +841,7 @@ final class AppModel: ObservableObject {
                 overlay.showCompletion(.error(OverlayNotice(message: "I wasn’t ready. Hold the shortcut until I’m listening.")), session: UUID())
                 return
             }
+            active.commandReleasedAt = released
         }
         // Key-up: what a meeting's mic hears from here on is no longer the dictation.
         meetings.dictationCaptureEnded(active.session.id)
@@ -866,8 +873,9 @@ final class AppModel: ObservableObject {
         if let captureID = active.captureID, !active.session.cancelled {
             let live = active.live, capture = self.capture, frames = active.frameTask
             let closing = Task.detached { () async throws -> CapturedAudio in
+                let audio = try await capture.stop(sessionID: captureID)
                 await live.stopPreview()
-                return try await capture.stop(sessionID: captureID)
+                return audio
             }
             active.captureStop = closing
             // Capture's terminal event ends the frame stream, so the transcriber has every frame once its consumer returns.
@@ -934,6 +942,19 @@ final class AppModel: ObservableObject {
                 let audio = try await stop.value
                 await active.frameTask?.value
                 try active.session.checkCancellation()
+                if active.session.commandSettings != nil {
+                    let allowed = active.commandReleasedAt.flatMap { released in
+                        audio.cutoffAt.map { Self.commandCutoffAllowed(released: released, cutoff: $0, bufferMilliseconds: audio.stopTiming?.buffer) }
+                    } ?? false
+                    guard allowed else {
+                        active.finalTranscript?.cancel()
+                        active.discardCommandAudio()
+                        if let id = active.session.overlayID {
+                            self.overlay.showCompletion(.error(OverlayNotice(message: "I couldn’t stop listening in time, so I kept your text.")), session: id)
+                        }
+                        return
+                    }
+                }
                 // AI cleanup starts before the final transcript: at the last pause while the key was held, at key-up
                 // for anything said since, then from the window's draft if the recording itself is recognized. A
                 // draft's cleanup is kept only when the final transcript has the same words; see `completeDictation`.
@@ -1180,6 +1201,13 @@ final class AppModel: ObservableObject {
         diagnostics.developmentLog.record(.appStopped, area: .application)
     }
 
+    /// Repeat-pair grace (15 ms) plus one input buffer (at least the capture pipeline's 120 ms ceiling).
+    static func commandCutoffAllowed(released: ContinuousClock.Instant, cutoff: ContinuousClock.Instant, bufferMilliseconds: Double?) -> Bool {
+        let buffer = max(120, bufferMilliseconds ?? 120)
+        let limit = Duration.milliseconds(15 + Int(buffer.rounded(.up)))
+        return cutoff >= released && released.duration(to: cutoff) <= limit
+    }
+
     /// Commands only use the final transcript and never enter History, Paste Last Dictation or the edit watcher.
     private func completeCommand(_ raw: String, command: DictationSession.CommandSettings, session: DictationSession, captureMilliseconds: Double) async {
         guard let id = session.overlayID, !session.cancelled else { return }
@@ -1240,7 +1268,9 @@ final class AppModel: ObservableObject {
             overlay.update(.inserted(result), session: id)
             overlay.hide(after: 0.6, session: id)
         case .replacedWithClipboardRecovery:
-            refuse("I replaced the selection. Choose Restore Previous Clipboard in the menu bar to get your clipboard back.")
+            refuse(overlay.owns(id)
+                ? "I replaced the selection. Choose Restore Previous Clipboard in the menu bar to get your clipboard back."
+                : "I replaced the selection, but couldn’t restore your clipboard automatically.")
         case .failure(.insertionClipboardBusy) where !sent:
             refuse("I couldn’t use the clipboard. I left your selection alone.")
         case .failure(.insertionTargetChanged) where !sent: refuse(settingsUnchanged() ? moved : changed)

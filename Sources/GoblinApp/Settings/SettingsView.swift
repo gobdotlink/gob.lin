@@ -87,7 +87,9 @@ struct SettingsView: View {
     @ViewBuilder
     private var sectionContents: some View {
         switch section {
-        case .general: GeneralSettingsView(model: model)
+        case .general:
+            let cleanup = RewriteSettingsStore.load(defaults: model.defaults)
+            GeneralSettingsView(model: model, cleanup: cleanup, cleanupProblem: model.commandCleanupProblem(cleanup))
         case .audio: AudioSettingsView(permissions: model.permissions, preview: model.audioPreview, microphones: model.microphones)
         case .model:
             if let speechModels { ModelSettingsView(service: speechModels) }
@@ -204,6 +206,8 @@ private struct StatusFooter: View {
 
 private struct GeneralSettingsView: View {
     let model: AppModel
+    let cleanup: RewriteSettings
+    let cleanupProblem: String?
     @ObservedObject private var hotkeys: HotkeyService
     @ObservedObject private var speechModels: SpeechModelService
     @ObservedObject private var insertion: TextInsertionService
@@ -219,8 +223,10 @@ private struct GeneralSettingsView: View {
     @State private var loginStatus = GeneralSettingsView.loginStatus
     @State private var loginError: String?
 
-    init(model: AppModel) {
+    init(model: AppModel, cleanup: RewriteSettings, cleanupProblem: String?) {
         self.model = model
+        self.cleanup = cleanup
+        self.cleanupProblem = cleanupProblem
         _hotkeys = ObservedObject(wrappedValue: model.hotkeys)
         _speechModels = ObservedObject(wrappedValue: model.speechModels)
         _insertion = ObservedObject(wrappedValue: model.insertion)
@@ -369,7 +375,6 @@ private struct GeneralSettingsView: View {
 
 
     private var commandMode: some View {
-        let cleanup = RewriteSettingsStore.load(defaults: model.defaults)
         let disclosure: String
         if !cleanup.enabled {
             disclosure = "When you use a command, Cleanup gets your full selection and instruction."
@@ -420,7 +425,7 @@ private struct GeneralSettingsView: View {
             StatusRow(.waiting, Text("Command Mode pauses while Secure Input is on."))
         } else if !hotkeys.tapReady {
             StatusRow(.waiting, Text("I’m getting the shortcut ready."))
-        } else if let problem = model.commandCleanupProblem(cleanup) {
+        } else if let problem = cleanupProblem {
             StatusRow(.waiting, Text(problem)) {
                 Button("Cleanup Settings…") { model.openSettings(.cleanup) }
             }

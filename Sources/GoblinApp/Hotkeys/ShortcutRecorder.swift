@@ -52,10 +52,15 @@ struct ShortcutRecorder: View {
                     Text(command ? "Press and release the keys. Press Esc to cancel."
                                  : "Press any key or combination, then let go. If nothing shows up, the keyboard isn't sending that key to the Mac.")
                         .foregroundStyle(GoblinBrand.plateDetail)
-                } else if let conflict = command ? service.commandConflict : service.talkConflict {
-                    Text(conflict).foregroundStyle(GoblinBrand.candleText)
-                } else if let current, let caution = current.caution, !command || service.commandLayoutConflict == nil {
-                    Text(command ? "I'll catch \(current.label) before other apps see it." : caution).foregroundStyle(GoblinBrand.candleText)
+                } else {
+                    if let conflict = command ? service.commandConflict : service.talkConflict {
+                        Text(current.map { "\(conflict) Keeping \($0.title)." } ?? conflict)
+                            .foregroundStyle(GoblinBrand.candleText)
+                    }
+                    if let current, let caution = current.caution, !command || service.commandLayoutConflict == nil {
+                        Text(command ? "I'll catch \(current.label) before other apps see it." : caution)
+                            .foregroundStyle(GoblinBrand.candleText)
+                    }
                 }
             }
             .font(.meta).multilineTextAlignment(.trailing).frame(maxWidth: 260, alignment: .trailing)

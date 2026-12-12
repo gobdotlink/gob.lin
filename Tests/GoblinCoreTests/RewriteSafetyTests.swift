@@ -122,6 +122,19 @@ struct RewriteSafetyTests {
         await #expect(throws: RewriteFailure.timeout) {
             try await VoiceCommand.apply("uppercase", to: "yes", settings: settings, apiKey: "fixture", session: stubSession(), timeout: 0.28)
         }
+
+        // An explicit model-wide schema refusal stays omitted across subsequent effort retries.
+        var fresh = settings
+        fresh.model = "schema-and-effort-model"
+        let unsupportedSchema = StubReply(status: 400, body: #"{"error":{"param":"response_format","message":"Model does not support response_format"}}"#)
+        state.prepare([unsupportedSchema, rejected, rejected, ok])
+        let combined = try await VoiceCommand.apply("uppercase", to: "yes", settings: fresh, apiKey: "fixture", session: stubSession())
+        #expect(combined == "YES")
+        let combinedBodies = try state.received().map { try JSONSerialization.jsonObject(with: $0.httpBody!) as! [String: Any] }
+        #expect(combinedBodies.count == 4)
+        #expect(combinedBodies[0]["response_format"] != nil)
+        #expect(combinedBodies.dropFirst().allSatisfy { $0["response_format"] == nil })
+        #expect(combinedBodies.map { $0["reasoning_effort"] as? String } == ["none", "none", "low", nil])
     }
 
     @Test func voiceCommandNeverTypesTheInstructionOnFailure() async throws {
@@ -470,5 +483,29 @@ struct RewriteSafetyTests {
         automatic.reasoning = .providerDefault
         automatic.extraRequestJSON = #"{"reasoning_effort":"none","temperature":0.4}"#
         #expect(try automatic.requestParameters(automaticEffort: nil)["temperature"] as? Double == 0.4)
+    }
+
+    @Test func overlappingCleanupsShareMergedEffortRejections() async throws {
+        let reject = #"{"error":{"message":"Unsupported reasoning_effort","param":"reasoning_effort"}}"#
+        // Order: slow starts with none (delayed 0.08s), fast rejects none + low and succeeds at nil;
+        // when slow's none rejection arrives, it must skip low and go straight to nil.
+        RewriteStubState.shared.prepare([
+            StubReply(status: 400, body: reject, delay: 0.08),
+            StubReply(status: 400, body: reject),
+            StubReply(status: 400, body: reject),
+            StubReply(status: 200, body: success),
+            StubReply(status: 200, body: success),
+        ])
+        let shared = client()
+        async let slow = shared.rewrite("First pause", settings: settings, apiKey: "fixture-key")
+        try await Task.sleep(for: .milliseconds(15))
+        async let fast = shared.rewrite("Release text", settings: settings, apiKey: "fixture-key")
+        let (first, second) = await (slow, fast)
+        #expect(first.failure == nil && second.failure == nil)
+        let efforts = try RewriteStubState.shared.received().map {
+            (try JSONSerialization.jsonObject(with: $0.httpBody!) as? [String: Any])?["reasoning_effort"] as? String
+        }
+        #expect(efforts.count == 5)
+        #expect(efforts.filter { $0 == "low" }.count == 1)
     }
 }

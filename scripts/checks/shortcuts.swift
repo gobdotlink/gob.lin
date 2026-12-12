@@ -94,6 +94,24 @@ func checkShortcuts() {
     expect(tap(rightControl, tapped(62)) == ["press", "release"], "Right Control presses and releases")
     expect(rightControl.modifierChange(code: 59, flags: control, held: false) == nil, "left Control without side flags stays distinct")
     expect(rightControl.modifierChange(code: 62, flags: control, held: false) == .press, "remapped right Control still works")
+    // Remappers that omit device-side bits still keep mixed-side chords and held opposite-side edges distinct.
+    let leftChord = HotkeyShortcut(modifierKeys: [59, 58]), rightChord = HotkeyShortcut(modifierKeys: [62, 61])
+    var tracker = ModifierTracker()
+    tracker.update(code: 59, flags: control)
+    tracker.update(code: 61, flags: control | option)
+    expect(leftChord.modifierChange(code: 61, flags: control | option, held: false, heldCodes: tracker.held) == nil
+           && rightChord.modifierChange(code: 61, flags: control | option, held: false, heldCodes: tracker.held) == nil,
+           "mixed-side modifiers without side flags never activate an unassigned side-specific chord")
+    let genericChord = HotkeyShortcut(keyCode: nil, modifiers: control | option, sides: 0, keyLabel: "Control + Option")
+    expect(genericChord.modifierChange(code: 61, flags: control | option, held: false, heldCodes: tracker.held) == .press,
+           "generic either-side modifier chords still activate without side flags")
+    tracker.reset()
+    tracker.update(code: 62, flags: control)
+    expect(rightControl.modifierChange(code: 62, flags: control, held: false, heldCodes: tracker.held) == .press, "right Control presses without side flags")
+    tracker.update(code: 59, flags: control)
+    expect(rightControl.modifierChange(code: 59, flags: control, held: true, heldCodes: tracker.held) == .chord, "adding left Control without side flags is a chord")
+    tracker.update(code: 62, flags: control)
+    expect(rightControl.modifierChange(code: 62, flags: control, held: true, heldCodes: tracker.held) == .release, "releasing right Control while left Control stays down releases")
     expect(tap(rightControl, [.modifier(62, true), .modifier(59, true), .modifier(59, false), .modifier(62, false)]) == ["press", "chord", "release"],
            "adding Left Control while holding Right Control is a chord")
     // Insert alone, in both modes. macOS adds the Fn flag to it.

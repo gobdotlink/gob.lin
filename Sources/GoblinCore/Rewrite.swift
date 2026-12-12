@@ -575,6 +575,7 @@ public actor RewriteClient {
                 if !(200..<300).contains(response.statusCode) {
                     if effort.retry(status: response.statusCode, data: data) {
                         rejectedEfforts[scope, default: []].formUnion(effort.rejected)
+                        effort = RewriteEffort(settings, rejected: rejectedEfforts[scope, default: []])
                         continue
                     }
                     // A chosen speed is never quietly dropped: it costs more, so say which one was turned down.

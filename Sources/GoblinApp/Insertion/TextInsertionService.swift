@@ -62,7 +62,7 @@ final class TextInsertionService: ObservableObject {
         didSet {
             if shortcutsSuspended {
                 if let pasteHotkey { UnregisterEventHotKey(pasteHotkey); self.pasteHotkey = nil }
-            } else { registerPasteHotkey() }
+            } else { registerPasteHotkey(resuming: true) }
         }
     }
     private let pasteboard: NSPasteboard
@@ -313,8 +313,11 @@ final class TextInsertionService: ObservableObject {
             if field.hasSameContext(as: now),
                let span = InsertionPolicy.replacementRange(text, at: range.location, expected: expected,
                                                            observed: now.value, caret: now.selection) {
+                let expectedCaret = NSRange(location: NSMaxRange(span), length: 0)
                 var range = CFRange(location: span.location, length: span.length)
-                if let selected = AXValueCreate(.cfRange, &range), !SecureInput.guards(field.pid), field.isStillFocused() {
+                if let selected = AXValueCreate(.cfRange, &range), !Task.isCancelled,
+                   !SecureInput.guards(field.pid), field.isStillFocused(),
+                   field.liveSelectionRange() == expectedCaret {
                     _ = AXUIElementSetAttributeValue(field.element, kAXSelectedTextRangeAttribute as CFString, selected)
                 }
             }
@@ -408,11 +411,12 @@ final class TextInsertionService: ObservableObject {
                 continue
             }
             let observed = FocusedText.read(pid: target.pid, element: target.element)
-            if !quirks.remoteDesktop, !replacingSelection || (target.hasSameContext(as: observed) && target.isStillFocused()),
+            if !quirks.remoteDesktop, !replacingSelection || target.hasSameContext(as: observed),
                InsertionPolicy.mayRestoreClipboard(providerRead: provider.hasBeenRead, targetPID: target.pid, focusedPID: observed.pid,
                                                     before: target.value, expected: expected, observed: observed.value, inserted: text,
                                                     ownedChangeCount: ownedCount, currentChangeCount: pasteboard.changeCount,
-                                                    replacingSelection: replacingSelection) {
+                                                    replacingSelection: replacingSelection),
+               !replacingSelection || (target.isStillFocused() && pasteboard.changeCount == ownedCount) {
                 if replacingSelection {
                     finishVerifiedPaste(restoring: snapshot, ownedCount: ownedCount)
                     return
@@ -438,7 +442,7 @@ final class TextInsertionService: ObservableObject {
             await pause()
         }
         // This deadline only abandons verification. It must never trigger a clipboard restore.
-        setStatus("I couldn’t verify the paste. Check the text before trying again. You can restore the previous clipboard.",
+        setStatus("I couldn’t verify the paste. Check the text and clipboard before trying again or restoring the previous clipboard.",
                   outcome: .unverified, detail: "verify:timeout")
     }
 
@@ -472,7 +476,7 @@ final class TextInsertionService: ObservableObject {
             finishVerifiedPaste(restoring: snapshot, ownedCount: ownedCount)
         case .unconfirmed:
             // The same outcome as a check that runs out: the clipboard keeps the transcript and recovery stays.
-            setStatus("The field changed before I could verify the paste. Check the text before trying again. You can restore the previous clipboard.",
+            setStatus("The field changed before I could verify the paste. Check the text and clipboard before trying again or restoring the previous clipboard.",
                       outcome: .unverified, detail: "verify:\(reason):read")
         case .targetChanged:
             setStatus(focusChanged, outcome: .failure(.insertionTargetChanged),
@@ -688,8 +692,14 @@ final class TextInsertionService: ObservableObject {
         return true
     }
 
-    private func registerPasteHotkey() {
+    private func registerPasteHotkey(resuming: Bool = false) {
         guard registerShortcuts, !shortcutsSuspended, pasteHotkey == nil else { return }
+        let unchangedFailure = resuming && shortcutFailure == .pasteShortcutUnavailable
+        func fail(_ message: String) {
+            guard !unchangedFailure else { return }
+            shortcutFailure = .pasteShortcutUnavailable
+            setStatus(message, outcome: .failure(.pasteShortcutUnavailable))
+        }
         var event = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         let callback: EventHandlerUPP = { _, event, context in
             guard let event, let context else { return OSStatus(eventNotHandledErr) }
@@ -710,13 +720,17 @@ final class TextInsertionService: ObservableObject {
         }
         if carbonHandler == nil {
             let handlerResult = InstallEventHandler(GetApplicationEventTarget(), callback, 1, &event, Unmanaged.passUnretained(self).toOpaque(), &carbonHandler)
-            guard handlerResult == noErr else { shortcutFailure = .hotkeyUnavailable; setStatus("Paste-last shortcut unavailable (\(handlerResult))", outcome: .failure(.hotkeyUnavailable)); return }
+            guard handlerResult == noErr else { fail("Paste-last shortcut unavailable (\(handlerResult))"); return }
         }
-        guard let keyCode = KeyboardLayout.pasteKeyCode() else { shortcutFailure = .hotkeyUnavailable; setStatus("Paste-last shortcut could not resolve V in this layout", outcome: .failure(.hotkeyUnavailable)); return }
+        guard let keyCode = KeyboardLayout.pasteKeyCode() else { fail("Paste-last shortcut could not resolve V in this layout"); return }
         let result = RegisterEventHotKey(UInt32(keyCode), UInt32(cmdKey | optionKey | shiftKey), EventHotKeyID(signature: 0x474F4250, id: 1),
                                          GetApplicationEventTarget(), OptionBits(kEventHotKeyExclusive), &pasteHotkey)
-        shortcutFailure = result == noErr ? nil : .hotkeyUnavailable
-        if result != noErr { setStatus("Paste-last shortcut is already in use; use the menu item", outcome: .failure(.hotkeyUnavailable)) }
+        if result == noErr {
+            if shortcutFailure != nil { shortcutFailure = nil }
+            if outcome == .failure(.pasteShortcutUnavailable) { setStatus("Ready to insert your dictation", outcome: .idle) }
+        } else {
+            fail("Paste-last shortcut is already in use; use the menu item")
+        }
     }
 
     /// `detail`: which step ended a failed or unconfirmed insertion and why, for the development log; fixed words and

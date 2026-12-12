@@ -135,10 +135,20 @@ struct FocusedText: @unchecked Sendable {
 
     @MainActor func stillSelects(_ text: String) async -> Bool {
         guard AXIsProcessTrusted(), !SecureInput.guards(pid), !Task.isCancelled,
-              await matchesSelection(text), !Task.isCancelled, !SecureInput.guards(pid) else { return false }
-        // A background editor can keep its window and selection. Ask about live
-        // focus last, after all reads from that editor have completed.
-        return isStillFocused()
+              await matchesSelection(text), !Task.isCancelled, !SecureInput.guards(pid),
+              isStillFocused(), let selection, liveSelectionRange() == selection,
+              !Task.isCancelled, !SecureInput.guards(pid) else { return false }
+        return NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+    }
+
+    /// Reads only the live selection range, for a final range check immediately after `isStillFocused()`.
+    func liveSelectionRange() -> NSRange? {
+        var raw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &raw) == .success,
+              let raw, CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+        let ax = unsafeDowncast(raw, to: AXValue.self)
+        var range = CFRange()
+        return AXValueGetValue(ax, .cfRange, &range) ? NSRange(location: range.location, length: range.length) : nil
     }
 
     @concurrent private func matchesSelection(_ text: String) async -> Bool {
