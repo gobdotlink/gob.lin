@@ -64,6 +64,37 @@ final class HistorySyncTests {
         return store
     }
 
+    @Test func screenContextStaysLocalAndLeavesWithItsDictation() async throws {
+        var cloud = Cloud()
+        let mac = try await makeStore(), phone = try await makeStore()
+        var settings = RewriteSettings(enabled: true, model: "fixture")
+        settings.usesScreenContext = true
+        settings.keepsScreenContext = true
+        let context = DictationContext(application: "Mail", windowTitle: "Private title", nearbyText: "Private message")
+        let screen = try #require(HistoryScreenContext(context, settings: settings, delivery: .sent))
+        let entry = try await mac.insert(HistoryEntry(rawText: "Hello", finalText: "Hello.", createdAt: start), screenContext: screen)
+        try await cloud.send(mac)
+        let body = String(decoding: try #require(cloud.records[entry.id]?.body), as: UTF8.self)
+        #expect(!body.contains("Private") && !body.contains("nearby_text"))
+        try await cloud.fetch(phone)
+        #expect(try await phone.screenContext(for: entry.id) == nil)
+        try await phone.setStarred(true, id: entry.id)
+        try await cloud.send(phone)
+        try await cloud.fetch(mac)
+        let trim = HistoryRetention(maximumUnstarredCount: 0)
+        #expect(try await mac.applyRetention(trim) == 0)
+        #expect(try await mac.screenContext(for: entry.id)?.replay(for: settings) == context)
+        try await mac.setStarred(false, id: entry.id)
+        try await cloud.send(mac)
+        #expect(try await mac.applyRetention(trim) == 1)
+        #expect(try await mac.screenContext(for: entry.id) == nil)
+        try await cloud.fetch(mac)
+        #expect(try await mac.screenContext(for: entry.id) == nil)
+        let another = try await mac.insert(HistoryEntry(rawText: "Bye", finalText: "Bye."), screenContext: screen)
+        try await mac.delete(id: another.id)
+        #expect(try await mac.screenContext(for: another.id) == nil)
+    }
+
     @Test func historyCountsIncludeUnnamedEntriesAndSortApplicationsByUse() async throws {
         let store = try await makeStore(syncing: false)
         #expect(try await store.counts() == HistoryCounts())

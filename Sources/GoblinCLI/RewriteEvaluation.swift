@@ -7,7 +7,7 @@ import GoblinCore
 enum RewriteEvaluation {
     static let usage = """
         Usage: goblin rewrite-eval <dictionary-eval.jsonl> (--glossary <terms.txt> | --no-glossary)
-          [--source raw|text] [--concurrency 4]
+          [--source raw|text] [--concurrency 4] [--context <contexts.json>]
         """
 
     static func run(_ arguments: [String]) async throws {
@@ -18,8 +18,8 @@ enum RewriteEvaluation {
         while index < arguments.count {
             let option = arguments[index]
             if option == "--no-glossary" { flags.insert(option); index += 1; continue }
-            guard ["--glossary", "--source", "--concurrency"].contains(option),
-                  values[option] == nil, index + 1 < arguments.count else { throw CommandError.usage(usage) }
+            guard ["--glossary", "--source", "--concurrency", "--context"].contains(option),
+                  values[option] == nil, index + 1 < arguments.count, !arguments[index + 1].hasPrefix("--") else { throw CommandError.usage(usage) }
             values[option] = arguments[index + 1]
             index += 2
         }
@@ -41,6 +41,12 @@ enum RewriteEvaluation {
         let records = try jsonLines(URL(fileURLWithPath: source))
         let clips = records.filter { $0["recordType"] as? String == "clip" }
         guard !clips.isEmpty else { throw CommandError.usage("No clip records in \(source)") }
+        let contexts = try configuration.contexts(at: values["--context"])
+        let clipContexts = clips.map { ($0["id"] as? String).flatMap { contexts[$0] } }
+        let contextCount = clipContexts.count { $0 != nil }
+        guard contexts.isEmpty || contextCount > 0 else { throw CommandError.usage("No context IDs match the input clips.") }
+        // Equal transcripts can belong to different windows. Only share results in a context-free run.
+        let deduplicate = configuration.rewrite.temperature == 0 && contexts.isEmpty
 
         let sourceConfiguration = records.first { $0["recordType"] as? String == "configuration" } ?? [:]
         try write(["recordType": "configuration", "source": URL(fileURLWithPath: source).lastPathComponent,
@@ -54,19 +60,16 @@ enum RewriteEvaluation {
                    "promptSHA256": sha256(Data((configuration.customPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? RewritePrompt.instructions(cleanup: configuration.rewrite.cleanup,
                        formatting: configuration.rewrite.formatting, tone: configuration.tone)).utf8)),
                    "formatsTone": configuration.formatsTone,
-                   "deduplicated": configuration.rewrite.temperature == 0, "goblinVersion": GoblinMetadata.version])
+                   "deduplicated": deduplicate, "clipsWithContext": contextCount, "goblinVersion": GoblinMetadata.version])
 
         struct Job: Sendable { let order: Int; let input: String }
         let jobs = clips.enumerated().map { order, clip in
             Job(order: order, input: (useRaw ? clip["rawText"] : clip["text"]) as? String ?? "")
         }
 
-        // Identical requests at temperature 0 are sent once; repeated transcripts reuse the first result.
-        // Any other temperature samples every clip separately.
         let processor = TranscriptPostprocessor()
         let settings = configuration
-        let deterministic = settings.rewrite.temperature == 0
-        let requestKey = { (job: Job) in deterministic ? job.input : "\(job.order)" }
+        let requestKey = { (job: Job) in deduplicate ? job.input : "\(job.order)" }
         let unique = Dictionary(jobs.map { (requestKey($0), $0) }, uniquingKeysWith: { first, _ in first })
         var results: [String: (result: TranscriptProcessingResult, attempts: Int)] = [:]
         let limit = values["--concurrency"].flatMap(Int.init) ?? 4
@@ -77,9 +80,7 @@ enum RewriteEvaluation {
                 group.addTask {
                     var attempt = 1
                     while true {
-                        let result = await processor.process(job.input, dictionaryEntries: settings.entries, tone: settings.tone,
-                            rewriteSettings: settings.rewrite, apiKey: settings.apiKey, customPrompt: settings.customPrompt,
-                            formatsTone: settings.formatsTone)
+                        let result = await settings.process(job.input, using: processor, context: clipContexts[job.order])
                         // Rate limits and timeouts are retried; the app would show the raw text instead.
                         guard result.warning != nil, attempt < 4 else { return (key, result, attempt) }
                         try await Task.sleep(for: .seconds(Double(attempt) * 2))
@@ -98,6 +99,7 @@ enum RewriteEvaluation {
             let (result, attempts) = results[requestKey(job)]!
             var record = clip
             record.removeValue(forKey: "rawWords")
+            record["hasScreenContext"] = clipContexts[job.order] != nil
             record["preRewriteText"] = job.input
             record["text"] = result.finalText
             record["rewriteMilliseconds"] = result.timings.rewriteMilliseconds

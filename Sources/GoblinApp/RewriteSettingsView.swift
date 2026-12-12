@@ -70,6 +70,16 @@ struct RewriteSettingsView: View {
                     Text("Nearby text is what's around the cursor, such as the messages above it. It helps spell names and fit what's already there.")
                     Text("Text in password fields and password managers is never sent.")
                 }
+                Toggle(isOn: Binding(get: { settings.keepsScreenContext }, set: { on in
+                    update { $0.keepsScreenContext = on }
+                })) {
+                    Text("Keep screen context in History")
+                    Text("Saves the window title and nearby text on this Mac for each dictation.").rowDetail()
+                    Text("Rewrite and Re-transcribe can send that context to the same provider again. It stays out of iCloud.")
+                    Text("Turning this off stops saving and reusing context. Delete a dictation to remove its saved context.")
+                }
+                .disabled(!settings.usesScreenContext)
+                .padding(.leading, 16)
             }
             if let setupProblem {
                 StatusRow(.waiting, Text(setupProblem)) { Button("Set Up…") { editingProvider = true } }

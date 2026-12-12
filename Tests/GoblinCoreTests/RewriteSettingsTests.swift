@@ -30,6 +30,25 @@ struct RewriteSettingsTests {
         #expect(!settings.usesScreenContext)
     }
 
+    @Test func keepingScreenContextNeedsSeparateConsentAtTheSameAddress() throws {
+        var settings = RewriteSettings(enabled: true)
+        settings.selectProvider(.local)
+        settings.keepsScreenContext = true
+        settings.usesScreenContext = true
+        #expect(!settings.keepsScreenContext)
+        settings.keepsScreenContext = true
+        settings = try JSONDecoder().decode(RewriteSettings.self, from: JSONEncoder().encode(settings))
+        #expect(settings.keepsScreenContext)
+        settings.baseURL = "https://other.example/v1"
+        #expect(!settings.keepsScreenContext)
+        settings.usesScreenContext = true
+        #expect(!settings.keepsScreenContext)
+        settings.keepsScreenContext = true
+        settings.usesScreenContext = false
+        settings.usesScreenContext = true
+        #expect(!settings.keepsScreenContext)
+    }
+
     @Test func openAIConsentAndSpeedSurviveTheMoveToTheResponsesAPI() throws {
         // Consent and a typed speed saved for Chat Completions, while another provider was selected.
         let saved = #"{"enabled":true,"baseURL":"https://api.groq.com/openai/v1","model":"openai/gpt-oss-20b","cleanup":"light","provider":"groq","screenContextEndpoint":"https://api.openai.com/v1/chat/completions","providerConfigurations":{"openAI":{"baseURL":"https://api.openai.com/v1","model":"gpt-6-luna","reasoning":"off","temperature":0,"extraRequestJSON":"{\"service_tier\": \"priority\", \"max_tokens\": 512}"}}}"#

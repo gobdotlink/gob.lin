@@ -181,6 +181,8 @@ private struct GoblinCommands {
         }
         var recorded = false
         var historyDirectory: URL?
+        var contextPath: String?
+        var savedContext = false
         var options = CLIProcessingOptions()
         var index = 1
         while index < arguments.count {
@@ -188,6 +190,14 @@ private struct GoblinCommands {
             case "--recorded":
                 guard !recorded else { throw CommandError.usage("--recorded was supplied twice") }
                 recorded = true; index += 1
+            case "--context":
+                guard source != "history", contextPath == nil, index + 1 < arguments.count, !arguments[index + 1].hasPrefix("--") else {
+                    throw CommandError.usage("--context requires directory replay and one JSON file path.")
+                }
+                contextPath = arguments[index + 1]; options.enabled = true; index += 2
+            case "--saved-context":
+                guard source == "history", !savedContext else { throw CommandError.usage("Use --saved-context once with replay history.") }
+                savedContext = true; index += 1
             case "--history-dir":
                 guard source == "history", historyDirectory == nil, index + 1 < arguments.count, !arguments[index + 1].hasPrefix("--") else {
                     throw CommandError.usage("--history-dir requires history and a directory path")
@@ -197,6 +207,7 @@ private struct GoblinCommands {
                 guard try options.consume(arguments, index: &index) else { throw CommandError.usage("Unknown replay option: \(arguments[index])") }
             }
         }
+        guard !savedContext || options.allowRewrite else { throw CommandError.usage("--saved-context requires --rewrite.") }
         if !recorded, pipeline == nil { throw RecordedAudioError.engineNotConfigured }
         if !recorded {
             options.enabled = true
@@ -204,6 +215,9 @@ private struct GoblinCommands {
         }
         let configuration = try options.enabled ? CLIProcessingConfiguration(options: options) : nil
         if source == "history" {
+            if savedContext, configuration?.rewrite.keepsScreenContext != true {
+                throw CommandError.usage("Turn on “Keep screen context in History” for this provider before using --saved-context.")
+            }
             let store = try HistoryStore(directory: historyDirectory)
             var offset = 0
             while true {
@@ -219,7 +233,11 @@ private struct GoblinCommands {
                         }
                         record = try await transcribedRecord(file, id: entry.id.uuidString)
                     }
-                    try FileHandle.standardOutput.write(contentsOf: try EvaluationJSONL.encode(await processedRecord(record, configuration: configuration)))
+                    var context: DictationContext?
+                    if savedContext, let configuration {
+                        context = try await store.screenContext(for: entry.id)?.replay(for: configuration.rewrite)
+                    }
+                    try await emit(record, configuration: configuration, context: context)
                 }
                 if entries.count < 200 { break }
                 offset += entries.count
@@ -228,38 +246,47 @@ private struct GoblinCommands {
             let directory = URL(fileURLWithPath: source, isDirectory: true)
             let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles])
                 .filter { (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+            let contexts = try configuration?.contexts(at: contextPath) ?? [:]
+            func checkIDs(_ ids: [String]) throws {
+                guard contexts.isEmpty || ids.contains(where: { contexts[$0] != nil }) else {
+                    throw CommandError.usage("No context IDs match the input clips.")
+                }
+            }
             if recorded {
                 let records = try files.filter { $0.pathExtension.lowercased() == "jsonl" }.flatMap(EvaluationJSONL.read)
                 guard !records.isEmpty else { throw CommandError.usage("No recorded-transcript JSONL files found in this directory.") }
                 try Evaluator.validate(records)
+                try checkIDs(records.map(\.id))
                 for record in records {
                     var exported = record
                     exported.source = "recorded_transcript"
-                    try FileHandle.standardOutput.write(contentsOf: try EvaluationJSONL.encode(await processedRecord(exported, configuration: configuration)))
+                    try await emit(exported, configuration: configuration, context: contexts[record.id])
                 }
             } else {
                 let extensions = Set(["wav", "aiff", "aif", "m4a", "mp3", "caf", "flac"])
                 let audioFiles = files.filter { extensions.contains($0.pathExtension.lowercased()) }
                 guard !audioFiles.isEmpty else { throw CommandError.usage("No audio recordings found in this directory.") }
+                try checkIDs(audioFiles.map(\.lastPathComponent))
                 for file in audioFiles {
                     let record = try await transcribedRecord(file, id: file.lastPathComponent)
-                    try FileHandle.standardOutput.write(contentsOf: try EvaluationJSONL.encode(await processedRecord(record, configuration: configuration)))
+                    try await emit(record, configuration: configuration, context: contexts[record.id])
                 }
             }
         }
     }
 
-    private func processedRecord(_ record: EvaluationRecord, configuration: CLIProcessingConfiguration?) async -> EvaluationRecord {
-        guard let configuration else { return record }
-        let result = await configuration.process(record.rawText, using: processor)
+    private func emit(_ record: EvaluationRecord, configuration: CLIProcessingConfiguration?, context: DictationContext?) async throws {
         var processed = record
-        processed.finalText = result.finalText
-        processed.postprocessingError = result.warning?.message
-        var timings = record.source == "recorded_transcript" ? DictationTimings() : record.timings ?? DictationTimings()
-        timings.rewriteMilliseconds = result.timings.rewriteMilliseconds
-        processed.timings = timings
-        if record.source == "recorded_transcript" { processed.source = "recorded_postprocessing" }
-        return processed
+        if let configuration {
+            let result = await configuration.process(record.rawText, using: processor, context: context)
+            processed.finalText = result.finalText
+            processed.postprocessingError = result.warning?.message
+            var timings = record.source == "recorded_transcript" ? DictationTimings() : record.timings ?? DictationTimings()
+            timings.rewriteMilliseconds = result.timings.rewriteMilliseconds
+            processed.timings = timings
+            if record.source == "recorded_transcript" { processed.source = "recorded_postprocessing" }
+        }
+        try FileHandle.standardOutput.write(contentsOf: EvaluationJSONL.encode(processed))
     }
 
     private func transcribedRecord(_ file: URL, id: String) async throws -> EvaluationRecord {
@@ -312,6 +339,7 @@ private struct GoblinCommands {
       goblin replay <directory | history> --recorded JSONL from existing transcripts
       goblin live-replay <audio-file>... [--speed <x>] [--texts]  Live path at key-up vs whole-recording recognition
       goblin replay history --recorded --history-dir <path>
+      goblin replay history --rewrite [--saved-context]  Reuse context kept for the same provider
       goblin eval <A.jsonl> <B.jsonl> [--json]        ID-aligned evaluation report
       goblin --version | --self-check | --help
       goblin models                               Catalog IDs, sizes, languages and capabilities
@@ -325,7 +353,7 @@ private struct GoblinCommands {
         [--keyterm-boost 2] [--pad-ms 500] [--moonshine-dir <path>] [--download]
       goblin rewrite-eval <dictionary-eval.jsonl> --glossary <terms> | --no-glossary
                                                    Saved AI cleanup over those results; sends transcripts to the provider
-        [--source raw|text] [--concurrency 4]
+        [--source raw|text] [--concurrency 4] [--context <contexts.json>]
       goblin mcp [--root <dir>]                   Meetings MCP server on stdio, as GoblinApp mcp runs it
       goblin meetings list | show <id> [--markdown]  Meetings as JSON (or a Markdown note) [--root <dir>]
       goblin meetings process <folder> [--preset offline|fast32|fast128]
@@ -348,6 +376,9 @@ private struct GoblinCommands {
     Transcribe/replay also send preferred spellings to models with customVocabulary support (Whisper's prompt;
     whole terms fit most specific first, up to 32, within the token budget; transcribe reports dictionaryUsage).
     --rewrite additionally opts into your enabled provider and reads its saved key.
+    Directory replay and rewrite-eval accept --context <contexts.json>, keyed by clip ID.
+    Example: {"clip.wav":{"app":"Mail","text_before_cursor":"Hi ","nearby_text":"From Jo"}}
+    With AI cleanup this sends context to the provider and requires “Send text near the cursor”.
     Ground truth, jargon, and ordinary-word annotations are needed for accuracy metrics.
     """
 }

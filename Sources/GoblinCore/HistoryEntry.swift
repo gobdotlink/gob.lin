@@ -1,4 +1,43 @@
+import CryptoKit
 import Foundation
+
+/// Local to this Mac. Only the field names and delivery status are kept unless the person also chose to save the text.
+/// Separate from HistoryEntry because its entire JSON, including keys older builds don't know, syncs to iCloud.
+public struct HistoryScreenContext: Codable, Sendable, Equatable {
+    public enum Delivery: String, Codable, Sendable {
+        case local, attempted, sent
+    }
+
+    public let fields: [DictationContext.Field]
+    public let delivery: Delivery
+    public let provider: String?
+    private let saved: [String: String]?
+    private let endpoint: Data?
+
+    public init?(_ context: DictationContext?, settings: RewriteSettings, delivery: Delivery = .local) {
+        guard let values = context?.promptFields, !values.isEmpty else { return nil }
+        fields = DictationContext.Field.allCases.filter { values[$0.rawValue] != nil }
+        self.delivery = delivery
+        provider = delivery == .local ? nil : settings.provider.title
+        endpoint = delivery == .sent ? Self.recipient(settings) : nil
+        saved = endpoint == nil ? nil : values
+    }
+
+    public var isSaved: Bool { saved != nil }
+    public func value(for field: DictationContext.Field) -> String? { saved?[field.rawValue] }
+
+    /// Consent for another provider or a new custom server never carries an earlier dictation's context there.
+    public func replay(for settings: RewriteSettings) -> DictationContext? {
+        guard let saved, let endpoint, endpoint == Self.recipient(settings) else { return nil }
+        return DictationContext(promptFields: saved)
+    }
+
+    private static func recipient(_ settings: RewriteSettings) -> Data? {
+        guard settings.enabled, settings.cleanup != .none, settings.keepsScreenContext,
+              let url = try? settings.endpoint() else { return nil }
+        return Data(SHA256.hash(data: Data(url.absoluteString.utf8)))
+    }
+}
 
 public struct DictationTimings: Codable, Sendable, Equatable {
     public var captureMilliseconds: Double

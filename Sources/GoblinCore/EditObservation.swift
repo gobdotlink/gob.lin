@@ -35,8 +35,8 @@ public enum EditObservation {
     }
 
     /// Locate the inserted span in `current` and measure its drift.
-    /// `prefix`/`suffix` are the expected value's text before/after the span. `restored` is a full stop typed in the same
-    /// insertion at the end of `prefix`: an undo takes it away with the dictation, which is the dictation deleted.
+    /// `restored` is a space or full stop typed at the end of `prefix` in the same insertion. Undo takes it
+    /// away with the dictation, which counts as the dictation being deleted.
     public static func evaluate(prefix: String, inserted: String, suffix: String, current: String, restored: String = "") -> Sample {
         guard current.count <= maximumFieldCharacters else { return .tooLong }
         if current == prefix + inserted + suffix { return .region(text: inserted, distance: 0) }

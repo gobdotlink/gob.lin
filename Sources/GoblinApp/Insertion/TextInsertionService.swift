@@ -117,8 +117,6 @@ final class TextInsertionService: ObservableObject {
         lastAnchor = nil
         inserting = nil
         defer { busy = false }
-        let dictated = InsertionPolicy.text(transcript, trailingSpace: trailingSpace)
-        var text = dictated
         if !automatic, NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() {
             guard let previousApplication, !previousApplication.isTerminated else {
                 setStatus("Focus the app you want to paste into first", outcome: .failure(.insertionTargetChanged)); return
@@ -173,7 +171,7 @@ final class TextInsertionService: ObservableObject {
         }
         if let originalTarget, !target.applicationFallback, let selection = originalTarget.selection,
            let before = originalTarget.value, target.value == before, target.selection != selection {
-            guard InsertionPolicy.expectedValue(before: before, selectedRange: selection, inserted: text) != nil,
+            guard InsertionPolicy.expectedValue(before: before, selectedRange: selection, inserted: transcript) != nil,
                   isSafe(target, background: background, quirks: quirks) else { readyToPaste(); return }
             var range = CFRange(location: selection.location, length: selection.length)
             guard let value = AXValueCreate(.cfRange, &range),
@@ -185,16 +183,18 @@ final class TextInsertionService: ObservableObject {
                   isSafe(refreshed, background: background, quirks: quirks) else { readyToPaste(); return }
             target = refreshed
         }
-        // Checked against the field as it is now: if anything was typed after that take, or the cursor moved, nothing
-        // goes before this one, and text already in the field is never changed.
-        var lead = 0
-        if previous != nil, !valueInsertion, !target.applicationFallback,
-           DictationContext(application: nil, windowTitle: nil, fieldText: target.value, selection: target.selection)
-               .following(previous, in: target.pid).restoresFullStop {
-            let fullStop = InsertionPolicy.restoredFullStop(before: transcript, trailingSpace: trailingSpace)
-            text = fullStop + dictated
-            lead = (fullStop as NSString).length
+        // Join at the actual replacement range, after any earlier queued take and cursor restoration. An empty
+        // web editor's placeholder line break disappears on paste, so it cannot supply the trailing space.
+        var context: DictationContext?
+        if !valueInsertion, !target.applicationFallback, !quirks.remoteDesktop, !quirks.credentialManager,
+           !(quirks.emptyEditorLineBreak && target.value == "\n" && target.selection == NSRange(location: 0, length: 0)) {
+            context = DictationContext(application: nil, windowTitle: nil, fieldText: target.value, selection: target.selection)
         }
+        let dictated = InsertionPolicy.text(transcript, trailingSpace: trailingSpace, before: context?.textAfter.first)
+        let prefix = InsertionPolicy.prefix(after: context?.textBefore.last, before: transcript,
+                                            restoringFullStop: context?.following(previous, in: target.pid).restoresFullStop == true)
+        let text = prefix + dictated
+        let lead = prefix.utf16.count
         inserting = (target.pid, dictated)
         let expected = valueInsertion ? text : target.value.flatMap { before in
             target.selection.flatMap { InsertionPolicy.expectedValue(before: before, selectedRange: $0, inserted: text,
@@ -564,7 +564,7 @@ final class TextInsertionService: ObservableObject {
 
     /// The watcher anchor for a verified insertion: the target element plus the
     /// expected value split around the inserted span (UTF-16, like the AX ranges).
-    /// A restored full stop `lead` units long at the start of `text` counts with the text before the span.
+    /// A leading space or restored full stop `lead` units long counts with the text before the span.
     private func anchor(target: FocusedText, expected: String, selection: NSRange, text: String, lead: Int,
                         quirks: AppInsertionQuirks) -> InsertionAnchor? {
         guard watchEdits, !quirks.credentialManager, !quirks.remoteDesktop,

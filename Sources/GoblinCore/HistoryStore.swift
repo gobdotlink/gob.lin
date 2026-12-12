@@ -84,7 +84,7 @@ public actor HistoryStore {
 
     /// Copy the original capture before trimming; the caller keeps it until this succeeds.
     @discardableResult
-    public func insert(_ entry: HistoryEntry, untrimmedAudioURL: URL? = nil) throws -> HistoryEntry {
+    public func insert(_ entry: HistoryEntry, untrimmedAudioURL: URL? = nil, screenContext: HistoryScreenContext? = nil) throws -> HistoryEntry {
         var saved = entry
         saved.audioFilename = nil
         saved.device = saved.device ?? deviceID
@@ -103,10 +103,16 @@ public actor HistoryStore {
         }
         do {
             let metadata = String(decoding: try JSONEncoder().encode(saved), as: UTF8.self)
-            try database.run("INSERT INTO entries (id, created_at, raw_text, final_text, app_name, starred, audio_filename, metadata) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                             [.text(saved.id.uuidString), .number(saved.createdAt.timeIntervalSince1970),
-                              .text(saved.rawText), .text(saved.finalText), .text(saved.targetApplicationName ?? ""),
-                              .number(saved.starred ? 1 : 0), saved.audioFilename.map(SQLValue.text) ?? .null, .text(metadata)])
+            try database.transaction {
+                try database.run("INSERT INTO entries (id, created_at, raw_text, final_text, app_name, starred, audio_filename, metadata) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                                 [.text(saved.id.uuidString), .number(saved.createdAt.timeIntervalSince1970),
+                                  .text(saved.rawText), .text(saved.finalText), .text(saved.targetApplicationName ?? ""),
+                                  .number(saved.starred ? 1 : 0), saved.audioFilename.map(SQLValue.text) ?? .null, .text(metadata)])
+                if let screenContext {
+                    let json = String(decoding: try JSONEncoder().encode(screenContext), as: UTF8.self)
+                    try database.run("INSERT INTO screen_context (id, context) VALUES (?, ?)", [.text(saved.id.uuidString), .text(json)])
+                }
+            }
             // Counted for the Hoard as it's saved, so nothing that removes it later can take it back. A failure here
             // never fails the save: the next count picks it up.
             try? database.transaction { try countForHoardQuietly() }
@@ -181,6 +187,12 @@ public actor HistoryStore {
             throw HistoryError.entryNotFound
         }
         return try decode(row[0])
+    }
+
+    /// Read the screen context only for the dictation being inspected or replayed.
+    public func screenContext(for id: UUID) throws -> HistoryScreenContext? {
+        guard let json = try database.query("SELECT context FROM screen_context WHERE id = ?", [.text(id.uuidString)]).first?[0] else { return nil }
+        return try JSONDecoder().decode(HistoryScreenContext.self, from: Data(json.utf8))
     }
 
     /// A single read snapshot of retained entries, independent of History search and pagination.
@@ -815,6 +827,9 @@ private final class HistoryDatabase {
                 // Added tables leave user_version at 1, so older builds still open History and ignore them.
                 try run("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)")
                 try run("CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL)")
+                // Keep screen text out of synced metadata. The trigger also runs when an older build trims History.
+                try run("CREATE TABLE IF NOT EXISTS screen_context (id TEXT PRIMARY KEY NOT NULL, context TEXT NOT NULL)")
+                try run("CREATE TRIGGER IF NOT EXISTS forget_context AFTER DELETE ON entries BEGIN DELETE FROM screen_context WHERE id = OLD.id; END")
                 // What iCloud holds of each dictation: its record's system fields (base64), when iCloud first saved it,
                 // the changes it hasn't confirmed, and a count of local changes so one made mid-upload isn't lost.
                 try run("CREATE TABLE IF NOT EXISTS sync (id TEXT PRIMARY KEY NOT NULL, server TEXT, created REAL, pending INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0)")

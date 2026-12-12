@@ -1,19 +1,25 @@
 import Foundation
 
 public enum InsertionPolicy {
-    public static func text(_ transcript: String, trailingSpace: Bool) -> String {
+    private static let closingPunctuation = ".,;:!?…)]}”’»"
+
+    /// A restored full stop belongs to the previous take. Like a full stop already in the field, it takes a space
+    /// before the next word even when adding a space at the *end* of a take is off.
+    public static func prefix(after previous: Character?, before transcript: String, restoringFullStop: Bool = false) -> String {
+        let prefix = restoringFullStop ? "." : ""
+        guard let last = prefix.last ?? previous, last.isLetter || last.isNumber || closingPunctuation.contains(last),
+              let first = transcript.first, !first.isWhitespace, !closingPunctuation.contains(first) else { return prefix }
+        return prefix + " "
+    }
+
+    public static func text(_ transcript: String, trailingSpace: Bool, before next: Character? = nil) -> String {
         guard trailingSpace, let last = transcript.last, !last.isWhitespace else { return transcript }
+        if let next, next.isWhitespace || closingPunctuation.contains(next) || next == "\"" || next == "'" { return transcript }
         return transcript + " "
     }
 
-    /// What goes before a take that restores the previous take's full stop (`TranscriptProcessingResult.restoresFullStop`):
-    /// the full stop, then the space the trailing space would have put there, unless the take brings its own.
-    public static func restoredFullStop(before transcript: String, trailingSpace: Bool) -> String {
-        trailingSpace && transcript.first?.isWhitespace != true ? ". " : "."
-    }
-
-    /// `expected` split around the take typed at `location` (UTF-16): `inserted` began with a `lead` units long restored
-    /// full stop, which counts with the text before, so a later edit is measured against what was dictated.
+    /// `expected` split around the take typed at `location` (UTF-16). A leading space or restored full stop
+    /// `lead` units long counts with the text before, so a later edit is measured against what was dictated.
     public static func span(of inserted: String, at location: Int, lead: Int = 0,
                             in expected: String) -> (prefix: String, dictated: String, suffix: String)? {
         let value = expected as NSString, text = inserted as NSString

@@ -33,10 +33,10 @@ public enum ToneFormatter {
         formatted(input, tone: tone, protectedTerms: protectedTerms, continuesSentence: continuesSentence).text
     }
 
-    /// `format`'s text, and whether it removed the text's final full stop. That full stop ended a finished sentence, so
-    /// the next take typed straight after it starts a new one; see `DictationContext.followsFinishedTake`.
+    /// The text and whether the tone removed a finished sentence's full stop. A take that leads into existing
+    /// text is still mid-sentence, so its full stop must never be restored by the next take.
     public static func formatted(_ input: String, tone: DictationTone, protectedTerms: [String] = [],
-                                 continuesSentence: Bool = false) -> (text: String, removedFullStop: Bool) {
+                                 continuesSentence: Bool = false, continuesAfterCursor: Bool = false) -> (text: String, removedFullStop: Bool) {
         guard !input.isEmpty else { return (input, false) }
         var text = input
         var protected = protectedRanges(in: text, terms: protectedTerms)
@@ -77,16 +77,17 @@ public enum ToneFormatter {
         var ending = last
         while ending > text.startIndex, #")"'”’]}"#.contains(text[ending]) { ending = text.index(before: ending) }
         let endingRange = NSRange(ending...ending, in: text)
-        let endingProtection = tone == .formal ? protectedRanges(in: text, terms: [], technicalOnly: true) : protected
+        let needsFullStop = tone == .formal && !continuesAfterCursor
+        let endingProtection = needsFullStop ? protectedRanges(in: text, terms: [], technicalOnly: true) : protected
         let protectedEnd = endingProtection.contains { NSIntersectionRange($0, endingRange).length > 0 }
-        if tone == .formal {
+        if needsFullStop {
             // List items carry no full stop, so the last one gets none either.
             if !protectedEnd, !endsInListItem(text), !".!?:;".contains(text[ending]), text[ending].isLetter || text[ending].isNumber {
                 text.insert(".", at: text.index(after: last))
             }
         } else if text[ending] == ".", !protectedEnd {
             let before = ending > text.startIndex ? text[text.index(before: ending)] : nil
-            if before != "." { text.remove(at: ending); return (text, true) }
+            if before != "." { text.remove(at: ending); return (text, !continuesAfterCursor) }
         }
         return (text, false)
     }

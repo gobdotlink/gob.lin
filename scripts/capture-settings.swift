@@ -442,6 +442,12 @@ struct SettingsCapture {
 
     @MainActor private static func seedHistory(_ history: HistoryModel) async throws {
         let now = Date()
+        var settings = RewriteSettings(enabled: true, model: "example-model")
+        settings.usesScreenContext = true
+        settings.keepsScreenContext = true
+        let mail = DictationContext(application: "Mail", windowTitle: "Re: Design review",
+                                    fieldText: "Hi Maya, ", selection: NSRange(location: 9, length: 0), nearbyText: "Can we meet this week?")
+        let screenContext = HistoryScreenContext(mail, settings: settings, delivery: .sent)
         let entries: [(String, String, String, String, Double, Double, Bool, String?)] = [
             ("Mail", "com.apple.mail", "um so can we push the design review to thursday like i want the overlay sorted before anyone sees it and uh and the menu still needs a pass on the copy",
              "Can we push the design review to Thursday? I want the overlay sorted before anyone sees it, and the menu still needs a pass on the copy.", 9, 60, true, nil),
@@ -458,7 +464,7 @@ struct SettingsCapture {
                                      createdAt: now.addingTimeInterval(-age), audioDuration: duration, model: "parakeet-tdt-v3",
                                      latencies: DictationTimings(captureMilliseconds: duration * 1000, asrMilliseconds: 142, rewriteMilliseconds: raw != final ? 386 : 0, insertionMilliseconds: 9),
                                      starred: starred, processingWarning: warning)
-            guard await history.record(entry) else { throw CaptureError.seed }
+            guard await history.record(entry, screenContext: name == "Mail" ? screenContext : nil) else { throw CaptureError.seed }
         }
     }
 

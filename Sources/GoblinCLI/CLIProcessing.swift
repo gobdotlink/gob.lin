@@ -72,9 +72,27 @@ struct CLIProcessingConfiguration: Sendable {
         } else { rewrite.enabled = false }
     }
 
-    func process(_ raw: String, using processor: TranscriptPostprocessor) async -> TranscriptProcessingResult {
+    func process(_ raw: String, using processor: TranscriptPostprocessor, context: DictationContext? = nil) async -> TranscriptProcessingResult {
         await processor.process(raw, dictionaryEntries: entries, tone: tone, rewriteSettings: rewrite, apiKey: apiKey,
-                                customPrompt: customPrompt, formatsTone: formatsTone)
+                                context: context, customPrompt: customPrompt, formatsTone: formatsTone)
+    }
+
+    /// Keep screen text in a separate input file. Neither replay nor rewrite-eval copies it into its output.
+    func contexts(at path: String?) throws -> [String: DictationContext] {
+        guard let path else { return [:] }
+        guard !rewrite.enabled || rewrite.usesScreenContext else {
+            throw CommandError.usage("Turn on “Send text near the cursor” for this provider before using --context with AI cleanup.")
+        }
+        let data = try Data(contentsOf: URL(fileURLWithPath: path))
+        guard let clips = try? JSONDecoder().decode([String: [String: String]].self, from: data), !clips.isEmpty else {
+            throw CommandError.usage("--context requires a JSON object mapping clip IDs to screen context objects.")
+        }
+        return try clips.mapValues { fields in
+            guard let context = DictationContext(promptFields: fields) else {
+                throw CommandError.usage("Invalid screen context. Use app, window_title, text_before_cursor, selected_text, text_after_cursor or nearby_text.")
+            }
+            return context
+        }
     }
 
     private static func loadKey(for settings: RewriteSettings, defaults: UserDefaults) throws -> String {

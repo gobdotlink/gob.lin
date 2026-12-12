@@ -11,7 +11,7 @@ struct InsertionAnchor {
     var prefix: String
     var inserted: String
     var suffix: String
-    /// A full stop typed with the dictation at the end of `prefix`; see `EditObservation.evaluate`.
+    /// A leading space or restored full stop typed with the dictation at the end of `prefix`; see `EditObservation.evaluate`.
     var restored = ""
     var normalizesEmptyLineBreak = false
 }
