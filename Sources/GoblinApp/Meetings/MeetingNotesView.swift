@@ -79,7 +79,7 @@ struct MeetingNotesSection: View {
             onName(name)
             return .handled
         })
-        .task { if model.tools.isEmpty { model.refresh() } }
+        .task { await model.ready() }
     }
 
     private var writingLine: String {

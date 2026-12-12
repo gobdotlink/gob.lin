@@ -291,9 +291,9 @@ final class MeetingNotesModel: ObservableObject {
                 if let self { self.rescanNeeded = false } else { return }
                 let (found, lists) = await probe()
                 guard let self else { return }
-                self.tools = found
-                self.models = lists
                 if !self.rescanNeeded {
+                    self.tools = found
+                    self.models = lists
                     self.scanning = false
                     self.scan = nil
                     return
@@ -311,7 +311,7 @@ final class MeetingNotesModel: ObservableObject {
 
     /// Waits for a scan, starting one when nothing was ever found.
     func ready() async {
-        if tools.isEmpty { refresh() }
+        if tools.isEmpty, scan == nil { refresh() }
         while let active = scan { await active.value }
     }
 
@@ -349,8 +349,17 @@ final class MeetingNotesModel: ObservableObject {
             active[meetingID] = nil
         }
         await ready()
-        guard stillWanted() else { return false }
+        return await performWrite(meetingID, override: override, consent: consent, isManual: true, stillWanted: stillWanted)
+    }
+
+    /// Runs a write whose `meetingID` is already reserved in `writing` by its caller.
+    private func performWrite(_ meetingID: String, override: NotesSettings?, consent: Bool, isManual: Bool,
+                              stillWanted: @escaping @MainActor @Sendable () -> Bool) async -> Bool {
         guard let settings = override ?? settings else {
+            guard stillWanted() else {
+                if isManual { failures[meetingID] = nil; failedRequests[meetingID] = nil }
+                return false
+            }
             failures[meetingID] = recordingEnabled() ? "There's no notes model to write with. Choose one in Settings › Meeting Recording."
                 : "There's no notes model to write with. Turn on Record meetings in Settings › Meeting Recording to choose one."
             failedRequests[meetingID] = nil
@@ -361,6 +370,13 @@ final class MeetingNotesModel: ObservableObject {
                 : MeetingNotesError.signedOut(settings.tool)).localizedDescription
             // Try Again, once the tool is back, asks for this same template and ask.
             failedRequests[meetingID] = settings
+            return false
+        }
+        guard stillWanted() else {
+            if isManual {
+                failures[meetingID] = nil
+                failedRequests[meetingID] = nil
+            }
             return false
         }
         if consent { consented = true }
@@ -396,18 +412,22 @@ final class MeetingNotesModel: ObservableObject {
     /// on. Returns whether it wrote any.
     /// `allowed` is the caller's own say, asked again after finding the tools: Meetings still on, not quitting.
     func afterProcessing(_ meetingID: String, allowed: @escaping @MainActor @Sendable () -> Bool = { true }) async -> Bool {
-        guard wanted(allowed) else { return false }
+        guard wanted(allowed), !writing.contains(meetingID) else { return false }
+        writing.insert(meetingID)
+        defer {
+            writing.remove(meetingID)
+            active[meetingID] = nil
+        }
         await ready()
         // Finding the tools takes a moment, in which notes or Meetings may have been turned off; so does starting the
         // tool, so the runner asks once more right before the transcript goes.
         guard wanted(allowed), let chosen = settings else { return false }
         // The tool and model it's sent to must still be the chosen ones when it goes, or Settings would have named
         // another destination meanwhile.
-        await write(meetingID, override: chosen, consent: false, stillWanted: { [weak self] in
+        return await performWrite(meetingID, override: chosen, consent: false, isManual: false, stillWanted: { [weak self] in
             guard let self, self.wanted(allowed), let now = self.settings else { return false }
             return now.tool == chosen.tool && now.model == chosen.model
         })
-        return failures[meetingID] == nil
     }
 
     /// The person said yes once, wants notes after each call, has a model chosen, and the caller still agrees.
