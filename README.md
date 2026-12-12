@@ -54,7 +54,7 @@ If a System Settings toggle is on but gob.lin reports a permission unavailable,
 open **Settings → Privacy & Data → Open Setup…** to check which access is
 missing. Return to gob.lin from System Settings to refresh the status and
 retry an unavailable shortcut.
-If the talk key still fails, choose **Check Again**. Some permission changes
+Access refreshes automatically. If a talk key startup error offers **Check Again**, choose it. Some permission changes
 require quitting and reopening the same signed bundle. A shortcut-tap
 failure alone is not evidence of a stale Accessibility grant. See
 [permissions and recovery](docs/permissions.md) before changing any grants.

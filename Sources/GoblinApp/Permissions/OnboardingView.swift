@@ -11,6 +11,7 @@ struct OnboardingView: View {
     @State private var step: Step
     @State private var waitingFor: PermissionModel.Permission?
     @State private var celebrate = false
+    @State private var showingFailure = false
     private let repair: Bool
     private let previewState: SpeechModelState?
 
@@ -30,7 +31,13 @@ struct OnboardingView: View {
         _speech = ObservedObject(wrappedValue: model.speechModels)
     }
 
-    private var modelState: SpeechModelState { previewState ?? speech.state }
+    private var modelState: SpeechModelState {
+        if let previewState { return previewState }
+        if speech.state != .ready, speech.state != .cancelling, let progress = speech.selectionProgress {
+            return .preparing(progress)
+        }
+        return speech.state
+    }
     private var accessReady: Bool { permissions.snapshot.ready && permissions.tapFailure == nil }
     private var shortcutName: String { hotkeys.shortcut == .fn ? "fn" : hotkeys.shortcut.title }
     private var take: String? {
@@ -49,7 +56,13 @@ struct OnboardingView: View {
             }
             switch step {
             case .permissions: permissionsStep
-            case .firstTake: firstTakeStep
+            case .firstTake:
+                if hotkeys.recording != nil && practice.state != .listening {
+                    headline("Dictation is still recording.", Text("Finish your current dictation or press Escape to cancel it before you practice."))
+                    footer("Your usual dictation settings still apply.") {
+                        Button("Close") { permissions.closeOnboarding() }
+                    }
+                } else { firstTakeStep }
             case .hired: hiredStep
             }
         }
@@ -150,17 +163,27 @@ struct OnboardingView: View {
         case .preparing(let progress):
             VStack(spacing: 6) {
                 let downloading = progress.phase == .downloading
-                let size = ByteCountFormatter.string(fromByteCount: speech.selectedModel.downloadBytes, countStyle: .decimal)
+                let model = speech.pendingModel ?? speech.selectedModel
+                let size = ByteCountFormatter.string(fromByteCount: model.downloadBytes, countStyle: .decimal)
+                let download = progress.component == "Speech detection" ? "Downloading speech detection…" : "Downloading \(model.name) (\(size))…"
                 let fraction = downloading ? progress.fractionCompleted : nil
-                StatusRow(.waiting, Text(downloading ? "Downloading speech recognition for this Mac (\(size))…" : "Getting speech recognition ready…")) {
+                StatusRow(.waiting, Text(downloading ? download : "Getting speech recognition ready…")) {
                     if let fraction { Text(fraction, format: .percent.precision(.fractionLength(0))).monospacedDigit() }
-                    Button("Cancel") { speech.cancelPreparation() }.disabled(speech.activeSessionCount > 0)
+                    Button("Cancel") { speech.cancelPreparation() }.disabled(speech.pendingModel == nil && speech.activeSessionCount > 0)
                 }
                 ProgressView(value: fraction).progressViewStyle(.linear).tint(GoblinBrand.moss)
                     .accessibilityLabel("Preparing speech recognition")
             }
-        case .failed:
-            StatusRow(.problem, Text("I couldn’t prepare speech recognition. Check your connection and free space.")) {
+        case .failed(let message):
+            StatusRow(.problem, Text("I couldn’t load speech recognition.")) {
+                Button("Details…") { showingFailure = true }
+                    .popover(isPresented: $showingFailure) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(message).textSelection(.enabled)
+                            Text("For damaged files, open Advanced → Speech Models → Details and choose Download Again.")
+                                .foregroundStyle(.secondary)
+                        }.padding().frame(width: 320)
+                    }
                 Button("Retry") { speech.retry() }.disabled(!speech.canChangeModel)
             }
         case .cancelled, .unloaded, .notPrepared:
@@ -247,7 +270,7 @@ struct OnboardingView: View {
                 }
             }.padding(.top, 12)
             HStack(spacing: 10) {
-                ShortcutRecorder(service: hotkeys, showsCurrent: false)
+                ShortcutRecorder(service: hotkeys, showsCurrent: modelState != .ready && hotkeys.shortcut.keys.count > 2)
                     .disabled(practice.state.busy)
                 Spacer()
                 Group {

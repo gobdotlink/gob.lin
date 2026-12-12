@@ -102,7 +102,7 @@ struct MeetingNotesSection: View {
                     Text("No notes for this one yet.").font(.row.weight(.semibold))
                     Text(model.consented
                          ? "Pick a template below, or tell me what you want, and I'll write them from the transcript."
-                         : "I can write notes with \(model.describe(settings)). The transcript goes to \(settings.tool.company).")
+                         : MeetingNotesModel.sharingDescription(to: settings.tool.company))
                         .font(.status).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 8)
@@ -392,7 +392,7 @@ struct MeetingAskBar<Strip: View>: View {
                 field
             }
             if let settings = model.settings, !model.consented, canWrite {
-                Text("Writing notes sends the transcript to \(settings.tool.company).").font(.meta).foregroundStyle(.secondary)
+                Text(MeetingNotesModel.sharingDescription(to: settings.tool.company)).font(.meta).foregroundStyle(.secondary)
             }
         }
         .animation(.easeOut(duration: 0.14), value: focused)

@@ -245,7 +245,7 @@ final class AppModel: ObservableObject {
         permissions.onSetupExit = { [weak self] in self?.cancelPracticeRecording() }
         permissions.onboardingContent = { [weak self] in
             guard let self else { return AnyView(EmptyView()) }
-            return AnyView(OnboardingView(model: self, repair: self.defaults.bool(forKey: "setup.permissionsGranted")))
+            return AnyView(OnboardingView(model: self, repair: self.defaults.bool(forKey: "setup.permissionsGranted") || self.lastMicrophoneUID != nil))
         }
         hotkeys.onAction = { [weak self] action in self?.handleHotkey(action) }
         insertion.lastTranscript = { [weak self] in self?.lastTranscript }
@@ -940,7 +940,7 @@ final class AppModel: ObservableObject {
                 self.diagnostics.developmentLog.record(.transcriptReady, area: .application, operation: active.session.id)
                 try session.checkCancellation()
                 if let practice = session.practice {
-                    practice.finish(raw)
+                    practice.finish(raw, interrupted: session.historyOnly)
                     if let id = session.overlayID { self.overlay.hide(session: id) }
                     return
                 }
@@ -973,8 +973,8 @@ final class AppModel: ObservableObject {
             if let release = await active.releaseCleanup?.value { release.cancel() }
             await active.textTask?.value
             _ = try? await active.readiness.value
-            if let directory = active.session.practiceDirectory {
-                try? FileManager.default.removeItem(at: directory)
+            if active.session.practice != nil {
+                active.session.discardPracticeAudio()
             } else if active.session.cancelled, !active.session.audioOwnedByHistory, let audio = active.audio {
                 try? FileManager.default.removeItem(at: audio.fileURL)
             }
@@ -1094,6 +1094,11 @@ final class AppModel: ObservableObject {
 
     /// Where gob.lin runs from doesn't change while it runs.
     static let runsFromDiskImage = UpdateInstaller.runsFromDiskImage()
+
+    /// A stalled input can hold up the capture drain past the quit deadline.
+    func discardPendingPracticeAudio() {
+        for active in liveSessions.values { active.session.discardPracticeAudio() }
+    }
 
     func shutdown() async {
         guard !shuttingDown else { return }

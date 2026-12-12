@@ -6,14 +6,7 @@ binary_directory=$(swift build --build-system native --show-bin-path)
 preview='.build/settings-capture/gob.lin Settings Capture.app'
 mkdir -p "$preview/Contents/MacOS" "$preview/Contents/Resources"
 objects="$binary_directory/settings-capture-objects.txt"
-python3 - "$binary_directory" "$objects" <<'PY'
-from pathlib import Path
-import sys
-root = Path(sys.argv[1])
-objects = (root / 'GoblinApp.product/Objects.LinkFileList').read_text().splitlines()
-Path(sys.argv[2]).write_text('\n'.join('"' + p + '"' for p in objects if not p.endswith('/GoblinApp.build/GoblinApp.swift.o')) + '\n')
-PY
-# Use the built app’s SwiftUI views and substitute only the entry point.
+python3 scripts/checks/app-objects.py "$binary_directory" > "$objects"
 swiftc -parse-as-library -swift-version 6 -target arm64-apple-macosx26.0 \
     -I "$binary_directory/Modules" -I Sources/CSQLite \
     -I .build/checkouts/FluidAudio/Sources/MachTaskSelfWrapper/include \

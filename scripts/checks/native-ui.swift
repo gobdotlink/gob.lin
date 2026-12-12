@@ -515,9 +515,9 @@ final class Driver: NSObject, NSApplicationDelegate {
         try? await Task.sleep(for: .milliseconds(300))
         check("More menu opens again", await openMore())
         await choose("Permissions")
-        let setup = await until(3) { window("MenuBarExtra") == nil && NSApp.windows.contains { $0.isVisible && $0.title == "Welcome to gob.lin" } }
+        let setup = await until(3) { window("MenuBarExtra") == nil && model.permissions.onboardingIsKey }
         check("More ▸ Permissions… opens setup", setup != nil)
-        NSApp.windows.first { $0.title == "Welcome to gob.lin" }?.performClose(nil)
+        model.permissions.closeOnboarding()
         try? await Task.sleep(for: .milliseconds(300))
 
         // Right-click on the menu-bar icon: closes the popover and opens the shared status menu.

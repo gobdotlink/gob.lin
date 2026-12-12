@@ -4,7 +4,7 @@ import GoblinCore
 
 @main
 struct DictationSessionCheck {
-    @MainActor static func main() async {
+    @MainActor static func main() async throws {
         let practice = DictationPractice()
         precondition(!practice.accepts(.handsFree), "Practice must never start hands-free")
         guard case .hint = practice.state else { preconditionFailure("Explain how to hold the talk key") }
@@ -15,10 +15,21 @@ struct DictationSessionCheck {
         guard case .hint = practice.state else { preconditionFailure("An empty take must not finish setup") }
         practice.finish("  One two three.  ")
         precondition(practice.state == .result("One two three."))
+        practice.finish("Interrupted", interrupted: true)
+        guard case .hint = practice.state else { preconditionFailure("Interrupted practice cannot succeed") }
         let session = DictationSession(destination: .currentField, practice: practice)
         let context = await session.currentContext()
         precondition(session.target == nil && session.originalText == nil && context == nil)
         precondition(session.practiceDirectory != nil && session.practiceDirectory != DictationSession(target: nil, practice: practice).practiceDirectory)
+        guard let directory = session.practiceDirectory else { preconditionFailure("Missing practice directory") }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let file = directory.appendingPathComponent("partial.wav")
+        try Data([0]).write(to: file)
+        let writer = try FileHandle(forWritingTo: file)
+        session.discardPracticeAudio()
+        precondition(!FileManager.default.fileExists(atPath: directory.path))
+        try writer.close()
+        session.discardPracticeAudio()
         let queue = DictationProcessingQueue()
         let first = DictationSession(target: nil)
         precondition(first.practiceDirectory == nil)

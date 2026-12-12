@@ -141,7 +141,7 @@ struct SettingsView: View {
             if section == .writing { InsertionPreferences(insertion: model.insertion) }
         case .history, .insights, .hoard, .meetings: EmptyView()
         case .privacy: PrivacySettingsView(model: model)
-        case .meetingRecording: MeetingRecordingSettingsView(meetings: model.meetings, syncs: model.meetingsSync.isOn,
+        case .meetingRecording: MeetingRecordingSettingsView(meetings: model.meetings,
                                                              openPeople: { model.settingsSelection = .people })
         case .people:
             PeopleSettingsView(meetings: model.meetings, syncs: model.meetingsSync.isOn, openMeeting: { id in
@@ -203,7 +203,9 @@ private struct SettingsSidebar: View {
             }
             .padding(.horizontal, 10).padding(.top, 4)
         }
-        .arrowKeySelection(pages, selection: Binding(get: { section.sidebarItem }, set: { model.settingsSelection = $0 }))
+        .arrowKeySelection(pages, selection: Binding(get: { section.sidebarItem }, set: { page in
+            if let page, page != section.sidebarItem { model.settingsSelection = page }
+        }))
         .task(id: meetings.meetings) { await countNeedsNames() }
         .onReceive(NotificationCenter.default.publisher(for: .meetingsEdited)) { _ in Task { await countNeedsNames() } }
         .onChange(of: pages) { _, pages in
@@ -440,10 +442,7 @@ private struct PrivacySettingsView: View {
                 Button("AI Cleanup…") { model.settingsSelection = .cleanup }
             } label: {
                 Text("Dictation text")
-                Text(!settings.enabled ? "AI cleanup is off. Speech recognition runs on this Mac."
-                     : settings.provider.runsOnDevice ? "I clean up text on this Mac."
-                     : settings.usesScreenContext ? "I send dictation, app, window title and nearby text to \(settings.provider.title) for cleanup."
-                     : "I send dictation text to \(settings.provider.title) for cleanup.").rowDetail()
+                Text(settings.enabled ? settings.cleanupDisclosure : "AI cleanup is off. Speech recognition runs on this Mac.").rowDetail()
             }
             if profiles.sortsApps {
                 LabeledContent {
@@ -491,6 +490,7 @@ private struct PrivacySettingsView: View {
     }
 
     private func sortingSummary(_ profiles: CleanupProfiles) -> String {
+        guard profiles.profiles.count > 1 else { return "Sorting is paused until you add another profile." }
         guard let sorter = model.profileRouter.sorter(profiles)?.sorter else {
             return "Sorting is on, but no sorting model is available."
         }
@@ -501,10 +501,16 @@ private struct PrivacySettingsView: View {
 
     private var meetingSummary: String {
         guard meetings.enabled else { return "Recording is off on this Mac." }
-        var parts = ["Unstarred audio lasts one week."]
+        var parts = ["I remove unstarred audio at the next cleanup after one week."]
         if meetings.rememberVoices { parts.append(meetingsSync.isOn ? "Named voiceprints sync to iCloud." : "Voiceprints stay on this Mac.") }
-        if notes.afterEachCall && notes.consented, let settings = notes.settings {
-            parts.append(meetings.keepsScreensNow ? "Transcripts and shared screens go to \(settings.tool.company) for notes." : "Transcripts go to \(settings.tool.company) for notes.")
+        if notes.afterEachCall {
+            if notes.consented, let recipient = notes.notesRecipient {
+                let detail = notes.settings.map { notes.choice == .automatic ? " (currently \($0.tool.company))" : "" }
+                    ?? " when a model is available"
+                parts.append("Automatic notes send \(MeetingNotesModel.notesInputs) to \(recipient)\(detail).")
+            } else {
+                parts.append("Automatic notes are paused.")
+            }
         }
         return parts.joined(separator: " ")
     }

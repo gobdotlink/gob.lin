@@ -125,8 +125,8 @@ final class MeetingNotesModel: ObservableObject {
         get { defaults.object(forKey: Self.automaticKey) as? Bool ?? consented }
         set {
             objectWillChange.send()
-            defaults.set(newValue, forKey: Self.automaticKey)
             if newValue { consented = true }
+            defaults.set(newValue, forKey: Self.automaticKey)
         }
     }
 
@@ -135,13 +135,39 @@ final class MeetingNotesModel: ObservableObject {
         get { defaults.bool(forKey: Self.consentKey) }
         set {
             objectWillChange.send()
-            // A first manual request must not enable future automatic uploads. Retain the implicit
-            // preference for users who had already consented before this switch was saved.
-            if newValue, !consented, defaults.object(forKey: Self.automaticKey) == nil {
+            // Older builds could save an automatic preference without consent. A first
+            // manual request or model choice authorizes no future uploads on its own.
+            if newValue, !consented {
                 defaults.set(false, forKey: Self.automaticKey)
             }
             defaults.set(newValue, forKey: Self.consentKey)
         }
+    }
+
+    /// Best Available can choose another tool the next time discovery runs.
+    var notesRecipient: String? {
+        switch choice {
+        case .automatic: "OpenAI or Anthropic"
+        case .model(let tool, _): tool.company
+        case .none: nil
+        }
+    }
+
+    static let notesInputs = "transcripts, typed notes, saved screen images and extracted text"
+
+    static func sharingDescription(to recipient: String) -> String {
+        "Writing notes sends \(notesInputs) to \(recipient)."
+    }
+
+    var automaticNotesDetail: String {
+        guard let notesRecipient else {
+            return afterEachCall ? "Paused while Notes model is None." : "Choose a notes model first."
+        }
+        if afterEachCall && !consented {
+            return "Paused. Switch off and back on to allow automatic notes. " + Self.sharingDescription(to: notesRecipient)
+        }
+        let availability = settings == nil ? " when a model is available" : ""
+        return "If enabled, I send \(Self.notesInputs) to \(notesRecipient)\(availability)."
     }
 
     var allTemplates: [NotesTemplate] { NotesTemplate.builtIns + customTemplates }

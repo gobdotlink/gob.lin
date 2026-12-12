@@ -178,7 +178,7 @@ struct CleanupProviderSheet: View {
                     }
                 }
                 if !listedModels.isEmpty {
-                    Section("From \(modelSourceName)") {
+                    Section("From \(settings.cleanupRecipient)") {
                         // Router lists run to hundreds of vendor/model ids, so long lists nest by vendor.
                         if listedModels.count > 40 {
                             ForEach(vendorMenus, id: \.vendor) { group in
@@ -195,7 +195,7 @@ struct CleanupProviderSheet: View {
             }
             .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
             .accessibilityLabel("Choose Model")
-            .help("Suggested models, then the models \(modelSourceName) offers this key")
+            .help("Suggested models, then the models \(settings.cleanupRecipient) offers this key")
             .disabled(settings.provider.models.isEmpty && listedModels.isEmpty)
         }
     }
@@ -250,11 +250,6 @@ struct CleanupProviderSheet: View {
 
     private var modelHost: String? { try? settings.endpoint().host() }
 
-    /// Local and Custom go by their host, so the sentence names something real.
-    private var modelSourceName: String {
-        settings.provider == .local || settings.provider == .custom ? modelHost ?? "the server" : settings.provider.title
-    }
-
     private var modelSuggestions: [RewriteModelOption] {
         let typed = settings.model.trimmingCharacters(in: .whitespaces)
         guard !typed.isEmpty else { return [] }
@@ -271,7 +266,7 @@ struct CleanupProviderSheet: View {
     }
 
     @ViewBuilder private var modelStatus: some View {
-        let name = modelSourceName
+        let name = settings.cleanupRecipient
         let tryAgain = Button("Try Again") { refreshes += 1 }
         // The list's own row carries Refresh, so the Model field stays one control. Every state of the
         // row offers Refresh or Try Again: nothing else re-asks without a change to the provider or key.

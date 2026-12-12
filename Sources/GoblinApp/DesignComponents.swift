@@ -367,6 +367,7 @@ struct PlateSection<Content: View>: View {
 /// one short sentence someone needs to decide. Unmarked lines are background and wait behind an ⓘ.
 private struct RowTitle: View {
     let label: AnyView
+    var switchLabel = false
 
     var body: some View {
         Group(subviews: label) { lines in
@@ -374,10 +375,12 @@ private struct RowTitle: View {
             let notes = rest.filter { !$0.containerValues.rowDetail }
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
-                    if let title = lines.first { title }
+                    if let title = lines.first { title.accessibilityHidden(switchLabel) }
                     if !notes.isEmpty { InfoButton { ForEach(notes) { $0 } } }
                 }
-                ForEach(rest.filter { $0.containerValues.rowDetail }) { $0.font(.meta).foregroundStyle(.secondary) }
+                ForEach(rest.filter { $0.containerValues.rowDetail }) {
+                    $0.font(.meta).foregroundStyle(.secondary).accessibilityHidden(switchLabel)
+                }
             }
             .fixedSize(horizontal: false, vertical: true)
         }
@@ -402,11 +405,19 @@ struct PlateLabeledContentStyle: LabeledContentStyle {
 struct PlateToggleStyle: ToggleStyle {
     func makeBody(configuration: Configuration) -> some View {
         HStack(spacing: 12) {
-            RowTitle(label: AnyView(configuration.label))
+            // The native switch owns the title and detail. More information stays available as its own action.
+            RowTitle(label: AnyView(configuration.label), switchLabel: true)
             Spacer(minLength: 12)
-            Toggle(isOn: configuration.$isOn) { configuration.label }
-                .toggleStyle(.switch).labelsHidden().tint(GoblinBrand.moss)
+            Toggle(isOn: configuration.$isOn) {
+                Group(subviews: AnyView(configuration.label)) { lines in
+                    if let title = lines.first { title }
+                    ForEach(lines.dropFirst().filter { $0.containerValues.rowDetail }) { $0 }
+                }
+            }
+            .toggleStyle(.switch).labelsHidden().tint(GoblinBrand.moss)
+            .accessibilitySortPriority(1)
         }
+        .accessibilityElement(children: .contain)
     }
 }
 

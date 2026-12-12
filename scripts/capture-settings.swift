@@ -51,19 +51,21 @@ struct SettingsCapture {
         let sampleMeetings = try SampleMeetings.write(in: directory.appendingPathComponent("Meetings", isDirectory: true))
         // Notes were said yes to once, so the weekly sync has them; the design crit shows what writing them looks like.
         defaults.set(true, forKey: MeetingNotesModel.consentKey)
-        let model = AppModel(dataDirectory: directory, defaults: defaults, servicesEnabled: false,
-            diagnosticEnvironment: DiagnosticEnvironment(microphonePermission: .notRequested,
+        let diagnostics = DiagnosticEnvironment(microphonePermission: .notRequested,
                 accessibilityPermission: .denied, inputMonitoringPermission: .denied,
-                microphoneNames: ["Preview microphone"], defaultMicrophoneName: "Preview microphone"))
+                microphoneNames: ["Preview microphone"], defaultMicrophoneName: "Preview microphone")
+        let model = AppModel(dataDirectory: directory, defaults: defaults, servicesEnabled: false, diagnosticEnvironment: diagnostics)
         precondition(model.overlay.position == .top, "Saved overlay position must apply before Settings or Preview opens")
         model.meetings.notes.usePreview(tools: SampleMeetings.notesTools, models: SampleMeetings.notesModels)
         model.meetings.aiApps.usePreview([.claudeCode: .connected, .codex: .notConnected, .claudeDesktop: .notInstalled])
         let emptyDirectory = directory.appendingPathComponent("empty", isDirectory: true)
-        let empty = AppModel(dataDirectory: emptyDirectory, defaults: defaults, servicesEnabled: false)
+        let empty = AppModel(dataDirectory: emptyDirectory, defaults: defaults, servicesEnabled: false, diagnosticEnvironment: diagnostics)
         let lifecycle = GoblinApplicationDelegate()
         lifecycle.model = model
         app.delegate = lifecycle
         let destination = URL(fileURLWithPath: CommandLine.arguments.dropFirst().first ?? "docs/screenshots", isDirectory: true)
+        let only = CommandLine.arguments.dropFirst(2).first { !$0.hasPrefix("--") }
+        let compactSize = CommandLine.arguments.contains("--compact") ? NSSize(width: 970, height: 620) : nil
         var captureFailed = false
         let capture = Task { @MainActor in
             do {
@@ -85,17 +87,9 @@ struct SettingsCapture {
                         styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
                     last = window
                     window.isReleasedWhenClosed = false
-                    if CommandLine.arguments.contains("--high-contrast") {
-                        window.appearance = NSAppearance(named: dark ? .accessibilityHighContrastDarkAqua : .accessibilityHighContrastAqua)
-                    } else { window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua) }
                     window.title = "gob.lin — \(name)"
                     window.setContentSize(size)
-                    if CommandLine.arguments.contains("--reduce-motion") {
-                        // SwiftUI's writable preview override affects only this synthetic window.
-                        window.contentView = NSHostingView(rootView: view.environment(\._accessibilityReduceMotion, true).allowsHitTesting(false))
-                    } else {
-                        window.contentView = NSHostingView(rootView: view.allowsHitTesting(false))
-                    }
+                    install(view, in: window, dark: dark)
                     window.park()
                     window.orderBack(nil)
                     window.becomeMain()
@@ -106,11 +100,10 @@ struct SettingsCapture {
                     try snapshot(window, to: destination.appendingPathComponent("design-\(name).png"))
                     print("Captured \(name)")
                 }
-                let only = CommandLine.arguments.dropFirst(2).first { !$0.hasPrefix("--") }
                 func wanted(_ group: String) -> Bool { only == nil || only == group }
 
                 if wanted("settings") {
-                    let size = CommandLine.arguments.contains("--compact") ? NSSize(width: 970, height: 620) : NSSize(width: 1040, height: 1080)
+                    let size = compactSize ?? NSSize(width: 1040, height: 1080)
                     for page in SettingsSection.allCases where page != .meetings {
                         model.settingsSelection = page
                         if page == .diagnostics { model.diagnostics.report(.modelUnavailable) }
@@ -131,7 +124,7 @@ struct SettingsCapture {
                         model.cleanupProfileFocus = profile
                         for dark in [false, true] {
                             try await shoot("settings-cleanup-\(profile)\(dark ? "-dark" : "")", SettingsView(model: model, speechModels: model.speechModels),
-                                            size: NSSize(width: 1040, height: 2200), dark: dark)
+                                            size: compactSize ?? NSSize(width: 1040, height: 2200), dark: dark)
                         }
                     }
                     model.cleanupProfileFocus = nil
@@ -145,7 +138,7 @@ struct SettingsCapture {
                     defaults.set(true, forKey: MeetingsController.enabledKey)
                     defaults.set(true, forKey: MeetingsController.setupFinishedKey)
                     empty.settingsSelection = .dictionary
-                    try await shoot("settings-dictionary-empty-dark", SettingsView(model: empty, speechModels: empty.speechModels), size: NSSize(width: 1040, height: 1080), dark: true)
+                    try await shoot("settings-dictionary-empty-dark", SettingsView(model: empty, speechModels: empty.speechModels), size: compactSize ?? NSSize(width: 1040, height: 1080), dark: true)
                     model.diagnostics.resolve(.model)
                     let provider = CleanupProviderSheet(settings: RewriteSettingsStore.load(defaults: defaults), defaults: defaults,
                                                         inspectCredentials: false, turnOn: false, onSave: { _ in }, onFailure: { _ in })
@@ -178,7 +171,7 @@ struct SettingsCapture {
                         model.meetingsSync.preview(status)
                         for dark in [false, true] {
                             try await shoot("settings-icloud-\(name)\(dark ? "-dark" : "")", SettingsView(model: model, speechModels: model.speechModels),
-                                            size: NSSize(width: 1040, height: 1080), dark: dark)
+                                            size: compactSize ?? NSSize(width: 1040, height: 1080), dark: dark)
                         }
                     }
                 }
@@ -362,7 +355,7 @@ struct SettingsCapture {
                 if wanted("meetings") || only == "meetings-empty" {
                     for dark in [false, true] {
                         empty.settingsSelection = .meetings
-                        try await shoot("meetings-empty" + (dark ? "-dark" : ""), SettingsView(model: empty), size: NSSize(width: 1100, height: 720),
+                        try await shoot("meetings-empty" + (dark ? "-dark" : ""), SettingsView(model: empty), size: compactSize ?? NSSize(width: 1100, height: 720),
                                         dark: dark, settle: .milliseconds(1_000))
                     }
                 }
@@ -429,7 +422,7 @@ struct SettingsCapture {
                     empty.meetingsSync.preview(.syncing)
                     empty.settingsSelection = .meetings
                     for dark in [false, true] {
-                        try await shoot("meetings-empty-syncing" + (dark ? "-dark" : ""), SettingsView(model: empty), size: NSSize(width: 1100, height: 720),
+                        try await shoot("meetings-empty-syncing" + (dark ? "-dark" : ""), SettingsView(model: empty), size: compactSize ?? NSSize(width: 1100, height: 720),
                                         dark: dark, settle: .milliseconds(1_000))
                     }
                     defaults.set(false, forKey: MeetingsController.enabledKey)
@@ -464,7 +457,7 @@ struct SettingsCapture {
             }
         }
         // Run-loop delivery lets the real delegate's MainActor shutdown finish during terminateLater.
-        let timeout = Timer(timeInterval: 180, repeats: false) { _ in
+        let timeout = Timer(timeInterval: only == nil ? 360 : 180, repeats: false) { _ in
             MainActor.assumeIsolated {
                 UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
                 try? FileManager.default.removeItem(at: directory)
@@ -690,7 +683,7 @@ struct SettingsCapture {
             let window = SidekickCaptureWindow(contentRect: NSRect(origin: .zero, size: size))
             // The real window is kept out of screen captures; this one has to be captured.
             window.sharingType = .readOnly
-            window.contentView = NSHostingView(rootView: SidekickView(meetings: meetings, model: sidekick).allowsHitTesting(false))
+            install(SidekickView(meetings: meetings, model: sidekick), in: window, dark: true)
             window.park()
             window.orderBack(nil)
             try await Task.sleep(for: .milliseconds(700))
@@ -803,6 +796,17 @@ struct SettingsCapture {
         view.needsLayout = true
         view.needsDisplay = true
         for child in view.subviews { invalidateTree(child) }
+    }
+
+    @MainActor private static func install(_ view: some View, in window: NSWindow, dark: Bool) {
+        if CommandLine.arguments.contains("--high-contrast") {
+            window.appearance = NSAppearance(named: dark ? .accessibilityHighContrastDarkAqua : .accessibilityHighContrastAqua)
+        } else { window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua) }
+        if CommandLine.arguments.contains("--reduce-motion") {
+            window.contentView = NSHostingView(rootView: view.environment(\._accessibilityReduceMotion, true).allowsHitTesting(false))
+        } else {
+            window.contentView = NSHostingView(rootView: view.allowsHitTesting(false))
+        }
     }
 
     @MainActor private static func snapshot(_ window: NSWindow, to file: URL) throws {

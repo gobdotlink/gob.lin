@@ -300,7 +300,7 @@ struct DictionarySettingsView: View {
             } else if !service.selectedModel.capabilities.customVocabulary {
                 StatusRow(.ready, Text("With \(service.selectedModel.name), I apply “Sounds Like” matches after dictation."))
             } else if current.terms.isEmpty {
-                StatusRow(.ready, Text("\(service.selectedModel.name) uses your terms as you speak."))
+                StatusRow(.ready, Text("\(service.selectedModel.name) can use live spelling hints. I apply project terms after dictation."))
             } else if let usage {
                 StatusRow(usage.excluded.isEmpty ? .ready : .waiting,
                           Text("I send \(usage.included.count) of \(current.terms.count) terms\(scoped ? " used in every app" : "") to \(service.selectedModel.name).")

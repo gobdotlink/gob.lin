@@ -600,7 +600,6 @@ final class MeetingsController: ObservableObject {
     func resetNeverAsk() {
         for bundle in neverAsk { appPolicies[bundle] = nil }
         savePolicies()
-        defaults.removeObject(forKey: Self.neverAskKey)
     }
 
     func policy(for bundleID: String) -> AppPolicy { appPolicies[bundleID] ?? .ask }
@@ -620,6 +619,7 @@ final class MeetingsController: ObservableObject {
 
     private func savePolicies() {
         defaults.set(appPolicies.mapValues(\.rawValue), forKey: Self.appPoliciesKey)
+        defaults.removeObject(forKey: Self.neverAskKey)
         neverAsk = appPolicies.filter { $0.value == .never }.map(\.key).sorted()
     }
 

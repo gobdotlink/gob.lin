@@ -3,6 +3,23 @@ import GoblinCore
 import SwiftUI
 import UniformTypeIdentifiers
 
+extension RewriteSettings {
+    var cleanupRecipient: String {
+        guard !provider.hasFixedAddress else { return provider.title }
+        return (try? endpoint().host()) ?? "the configured server"
+    }
+
+    var cleanupDisclosure: String {
+        if provider.runsOnDevice {
+            return enabled ? "Cleanup runs on this Mac with \(cleanupRecipient)." : "If enabled, \(cleanupRecipient) cleans up your text on this Mac."
+        }
+        let content = usesScreenContext
+            ? "dictation, dictionary spellings, instructions, app name, window title and nearby text"
+            : "dictation, dictionary spellings and instructions"
+        return enabled ? "\(cleanupRecipient) receives \(content)." : "If enabled, \(cleanupRecipient) receives \(content)."
+    }
+}
+
 /// The switch, sorting and every profile setting apply as soon as they change; the provider is edited in a sheet and
 /// applies on Save.
 struct RewriteSettingsView: View {
@@ -27,6 +44,7 @@ struct RewriteSettingsView: View {
     @State private var testMeta: String?
     @State private var testFailure: String?
     @State private var typeSafeKey = ""
+    @State private var sortingKey = ""
     @State private var deleting: CleanupProfile?
     @State private var choosingApp = false
     @State private var showsPrompt = false
@@ -102,9 +120,9 @@ struct RewriteSettingsView: View {
                 providerSection
                 if settings.enabled {
                     profileSection(profiles, profile)
-                    if profile.customPrompt == nil { level(profile) }
+                    if profile.prompt == nil { level(profile) }
                     if isOn(profile) { tryIt(profile) }
-                    if profile.customPrompt == nil && profile.cleanup != .none { formatting(profile) }
+                    if profile.prompt == nil && profile.cleanup != .none { formatting(profile) }
                     prompt(profile)
                 }
             }
@@ -163,37 +181,29 @@ struct RewriteSettingsView: View {
             LabeledContent {
                 Button(settings.enabled ? "Edit…" : "Configure Provider…") { editingProvider = true }
             } label: {
-                Text(settings.provider.title)
+                Text(settings.cleanupRecipient)
                 Text(providerSummary).rowDetail()
             }
-            if settings.enabled, !settings.provider.runsOnDevice {
+            if !settings.provider.runsOnDevice && (settings.enabled || settings.usesScreenContext) {
                 Toggle(isOn: Binding(get: { settings.usesScreenContext }, set: { on in
                     update { $0.usesScreenContext = on }
                 })) {
                     Text("Send text near the cursor")
-                    Text("Sends the app, window title and nearby text to \(settings.provider.title) with each take.").rowDetail()
+                    Text("When cleanup runs, \(settings.cleanupRecipient) receives the app, window title and nearby text.").rowDetail()
                     Text("Nearby text is what's around the cursor, such as the messages above it. It helps spell names and fit what's already there.")
                     Text("Text in password fields and password managers is never sent.")
                 }
             }
-            if settings.enabled, let setupProblem {
-                StatusRow(.waiting, Text(setupProblem)) { Button("Set Up…") { editingProvider = true } }
-            }
+            if let setupProblem { StatusRow(.waiting, Text(setupProblem)) }
         } header: { Text("Provider") }
     }
 
     /// Where cleanup's text goes, and app names too while a cloud model sorts them.
     private func cleanupStatus(_ profiles: CleanupProfiles) -> Text {
-        let provider = settings.provider.title
-        var summary: String
-        if settings.provider.runsOnDevice {
-            summary = settings.enabled ? "Cleanup runs on this Mac with \(provider)." : "If enabled, \(provider) cleans up your text on this Mac."
-        } else {
-            let content = settings.usesScreenContext ? "dictation, app name, window title and nearby text" : "dictation text"
-            summary = settings.enabled ? "\(provider) receives your \(content) for cleanup." : "If enabled, \(provider) receives your \(content)."
-        }
-        if profiles.sortsApps, let sorter = resolvedSorter(profiles), sorter != .appleIntelligence {
-            summary += " App names go to \(sorter.title) for sorting."
+        var summary = settings.cleanupDisclosure
+        if profiles.sortsApps, profiles.profiles.count > 1, let sorter = resolvedSorter(profiles), sorter != .appleIntelligence {
+            let data = profiles.sortsBrowserTabs ? "App names and browser titles" : "App names"
+            summary += " \(data) go to \(sorter.title) for sorting."
         }
         return Text(summary)
     }
@@ -205,8 +215,9 @@ struct RewriteSettingsView: View {
         Section {
             Toggle(isOn: profileBinding(\.sortsApps)) {
                 Text("Sort new apps")
-                Text("Uses \(sorter?.title ?? "a decision model") to choose a profile the first time you dictate in an app.").rowDetail()
-                Text("What goes: the app's name and bundle ID, and your profiles' names and When to use lines. Never what you say or what's on screen.")
+                Text(sortingDetail(profiles, sorter: sorter)).rowDetail()
+                Text("The sorter uses the app name and ID, profile names and descriptions, and browser window titles if you turn on tab sorting. It never receives your dictation.")
+                Text("Automatic can switch from Apple Intelligence to a cloud service when you add a key.")
                 Text("When it's sure, the app stays in that profile. When it's unsure, I use its pick once and ask you. Apps it can't place use Everywhere until you choose.")
             }
             if profiles.sortsApps {
@@ -249,17 +260,51 @@ struct RewriteSettingsView: View {
                         Text("Saved in gob.lin preferences.").rowDetail()
                     }
                 }
-                if let sorter {
+                if sorter == nil, (profiles.sorter == .openAI || profiles.sorter == .openRouter),
+                   let account = profiles.sorter.keyAccount {
+                    LabeledContent {
+                        HStack {
+                            SecureField("Paste a key", text: $sortingKey)
+                                .frame(width: 180)
+                                .onSubmit { saveSortingKey(account) }
+                            Button("Save") { saveSortingKey(account) }
+                                .disabled(sortingKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    } label: {
+                        Text("\(profiles.sorter.title) API key")
+                        Text("Also used if you choose this service for cleanup.").rowDetail()
+                    }
+                    .disabled(!inspectCredentials)
+                    .onChange(of: profiles.sorter) { sortingKey = "" }
+                    .onDisappear { sortingKey = "" }
+                }
+                if profiles.profiles.count == 1 {
+                    StatusRow(.off, Text("Add another profile to start sorting."))
+                } else if let sorter {
                     StatusRow(.ready, sorter == .openRouter
                               ? Text("Sorting with \(Text(ProfileSorter.openRouterTitle(profiles.openRouterModel)).fontWeight(.semibold)) through OpenRouter.")
                               : Text("Sorting with \(Text(sorter.title).fontWeight(.semibold))."))
                 } else {
-                    StatusRow(.waiting, Text(sorterProblem(profiles.sorter))) {
-                        Button("Configure Provider…") { editingProvider = true }
-                    }
+                    StatusRow(.waiting, Text(sorterProblem(profiles.sorter)))
                 }
             }
         } header: { Text("Sorting") }
+    }
+
+    private func sortingDetail(_ profiles: CleanupProfiles, sorter: ProfileSorter?) -> String {
+        let data = profiles.sortsBrowserTabs ? "app names and browser window titles" : "app names"
+        if profiles.profiles.count == 1 { return "Sorting \(data) needs another profile." }
+        let name = sorter?.title ?? (profiles.sorter == .automatic ? "A decision model" : profiles.sorter.title)
+        return "\(name) uses \(data) to choose a profile."
+    }
+
+    private func saveSortingKey(_ account: String) {
+        let key = sortingKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard inspectCredentials, !key.isEmpty, profiles.sorter.keyAccount == account else { return }
+        RewriteKeyStore.save(key, account: account, defaults: defaults)
+        sortingKey = ""
+        refreshKeyStatus()
+        onSaved()
     }
 
     private func sorterDetail(_ sorter: ProfileSorter?) -> String {
@@ -276,8 +321,8 @@ struct RewriteSettingsView: View {
         switch chosen {
         case .appleIntelligence: OnDeviceCleanup.availability.problem ?? "Apple Intelligence is unavailable right now."
         case .typeSafe: "Add a TypeSafe key to sort apps."
-        case .openAI, .openRouter: "Save an \(chosen.title) key in the provider sheet to sort apps."
-        case .automatic: "I need an OpenAI or OpenRouter key, or Apple Intelligence, to sort apps."
+        case .openAI, .openRouter: "Save an \(chosen.title) key to sort apps."
+        case .automatic: "Choose a service under Decides with to add a key, or use Apple Intelligence when available."
         }
     }
 
@@ -503,7 +548,7 @@ struct RewriteSettingsView: View {
                 .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: Radius.row, style: .continuous).strokeBorder(.primary.opacity(0.12), lineWidth: 0.5))
                 HStack(spacing: 10) {
-                    Text(testMeta ?? (settings.provider.runsOnDevice ? "Tests this sample on this Mac." : "Sends the sample and instructions to \(settings.provider.title)."))
+                    Text(testMeta ?? (settings.provider.runsOnDevice ? "Tests this sample on this Mac." : "Sends the sample and instructions to \(settings.cleanupRecipient)."))
                         .font(.status).foregroundStyle(.secondary).monospacedDigit()
                     Spacer()
                     Button(testing ? "Testing…" : testOutput == nil ? "Run Test" : "Run Again") { testCleanup(profile) }
@@ -555,7 +600,6 @@ struct RewriteSettingsView: View {
         if settings.provider.runsOnDevice { return OnDeviceCleanup.availability.problem ?? "On-device · no key needed" }
         let model = settings.model.trimmingCharacters(in: .whitespacesAndNewlines)
         var parts = [model.isEmpty ? "No model" : model]
-        if !settings.provider.hasFixedAddress, let host = try? settings.endpoint().host() { parts.append(host) }
         if settings.provider.offersServiceTiers, let tier = settings.serviceTier { parts.append(tier.title) }
         if keySaved { parts.append("key saved") }
         return parts.joined(separator: " · ")
@@ -653,7 +697,7 @@ struct RewriteSettingsView: View {
                 testMeta = "\(profile.summary) · \(snapshot.model) · \(Int(milliseconds.rounded())) ms"
             } catch {
                 guard !Task.isCancelled else { return }
-                testFailure = "\(snapshot.provider.title) didn't answer the test: \(error.localizedDescription)"
+                testFailure = "\(snapshot.cleanupRecipient) didn't answer the test: \(error.localizedDescription)"
             }
         }
     }

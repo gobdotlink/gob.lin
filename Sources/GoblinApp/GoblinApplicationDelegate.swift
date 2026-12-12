@@ -107,6 +107,8 @@ final class GoblinApplicationDelegate: NSObject, NSApplicationDelegate {
         }
         Task { @MainActor in
             try? await Task.sleep(for: .seconds(5))
+            guard !replied else { return }
+            model.discardPendingPracticeAudio()
             reply()
         }
         return .terminateLater

@@ -26,7 +26,11 @@ final class DictationPractice: ObservableObject {
         return true
     }
 
-    func finish(_ transcript: String) {
+    func finish(_ transcript: String, interrupted: Bool = false) {
+        guard !interrupted else {
+            state = .hint("Practice was interrupted. Hold the key and try again.")
+            return
+        }
         let text = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         state = text.isEmpty ? .hint("I didn’t hear any words. Hold the key and try again.") : .result(text)
     }
@@ -37,6 +41,11 @@ final class DictationSession {
     let practice: DictationPractice?
     /// Separate from recoverable dictations. Also removes partial files when capture fails.
     let practiceDirectory: URL?
+
+    func discardPracticeAudio() {
+        guard let practiceDirectory else { return }
+        try? FileManager.default.removeItem(at: practiceDirectory)
+    }
 
     let id = UUID()
     let createdAt = Date()

@@ -2,6 +2,7 @@ import AVFoundation
 import Combine
 import GoblinCore
 import GoblinMeetings
+import GoblinEngines
 @testable import GoblinApp
 
 @main
@@ -111,6 +112,8 @@ struct PermissionChecks {
         let switches = SystemAudioAccess.SetupChoices()
         precondition(!switches.writeNotes && !switches.rememberVoices)
         precondition(!notes.afterEachCall && !notes.consented)
+        defaults.set(true, forKey: MeetingNotesModel.automaticKey)
+        precondition(notes.afterEachCall && !notes.consented)
         notes.consented = true
         precondition(!notes.afterEachCall, "manual consent must not enable automatic notes")
         notes.consented = false
@@ -120,10 +123,25 @@ struct PermissionChecks {
         precondition(notes.consented && notes.afterEachCall && notes.choice == .automatic)
         let reloaded = MeetingNotesModel(defaults: defaults, store: store, discovers: false, vocabulary: { [] })
         precondition(reloaded.afterEachCall && reloaded.consented)
+        reloaded.choice = .none
+        precondition(reloaded.afterEachCall && reloaded.notesRecipient == nil)
         reloaded.afterEachCall = false
+        reloaded.choice = .automatic
         precondition(!notes.afterEachCall)
         defaults.removeObject(forKey: MeetingNotesModel.automaticKey)
         precondition(notes.consented && notes.afterEachCall, "preserve legacy consent")
-        print("Meeting setup and notes consent checks passed.")
+        defaults.set(true, forKey: MeetingsController.rememberVoicesKey)
+        defaults.set(["com.apple.Safari"], forKey: MeetingsController.neverAskKey)
+        func controller() -> MeetingsController {
+            MeetingsController(defaults: defaults, servicesEnabled: false, speechModels: SpeechModelService(defaults: defaults),
+                               gate: SpeechPriorityGate(), root: URL(fileURLWithPath: ".context").appendingPathComponent(suite))
+        }
+        let meetings = controller()
+        precondition(meetings.initialSetupChoices.rememberVoices && !meetings.enabled)
+        let browsers = MeetingsController.callAppRows.first { $0.bundleIDs.contains("com.apple.Safari") }!
+        precondition(meetings.policy(for: browsers) == nil && meetings.policy(for: "com.apple.Safari") == .never)
+        meetings.setPolicy(.ask, for: browsers)
+        precondition(controller().policy(for: browsers) == .ask, "An inherited Never must not return after relaunch")
+        print("Meeting setup, recording rules and notes consent checks passed.")
     }
 }

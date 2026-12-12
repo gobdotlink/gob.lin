@@ -386,7 +386,7 @@ private struct PopoverCleanup: View {
             } label: {
                 HStack(spacing: 10) {
                     Text("Cleanup").fixedSize()
-                    settingValue(on ? "\(profile.prompt == nil ? profile.cleanup.title : "Custom") · \(settings.provider.title)" : "Off")
+                    settingValue(on ? "\(profile.prompt == nil ? profile.cleanup.title : "Custom") · \(settings.cleanupRecipient)" : "Off")
                 }
                 .padding(.trailing, PopoverModule.bleed).frame(maxHeight: .infinity)
                 .contentShape(Rectangle())
