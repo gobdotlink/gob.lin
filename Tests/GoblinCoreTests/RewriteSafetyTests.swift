@@ -454,4 +454,22 @@ struct RewriteSafetyTests {
         automatic.extraRequestJSON = #"{"reasoning_effort":"none","temperature":0.4}"#
         #expect(try automatic.requestParameters(automaticEffort: nil)["temperature"] as? Double == 0.4)
     }
+
+    @Test func adoptingAnUnfinishedFinalTranscriptDropsTheDraftPeriod() async throws {
+        let reply = #"{"choices":[{"finish_reason":"stop","message":{"content":"and I think"}}]}"#
+        let middle = try #require(DictationContext(promptFields: ["text_before_cursor": "We should talk", "text_after_cursor": " about it"]))
+        let end = try #require(DictationContext(promptFields: ["text_before_cursor": "We should talk about it"]))
+        let processor = TranscriptPostprocessor(rewriteClient: client())
+        RewriteStubState.shared.prepare([StubReply(status: 200, body: reply)])
+        let draftedAtMiddle = await processor.process("And I think.", dictionaryEntries: [], tone: .casual,
+                                                      rewriteSettings: settings, apiKey: "fixture-key", context: middle)
+        let moved = draftedAtMiddle.withFinalTranscript("And I think").fitting(end)
+        #expect(!moved.removedFullStop && moved.polished && moved.screenContext == draftedAtMiddle.screenContext)
+        RewriteStubState.shared.prepare([StubReply(status: 200, body: reply)])
+        let draftedAtEnd = await processor.process("And I think.", dictionaryEntries: [], tone: .casual,
+                                                   rewriteSettings: settings, apiKey: "fixture-key", context: end)
+        #expect(draftedAtEnd.removedFullStop)
+        let adoptedAtEnd = draftedAtEnd.withFinalTranscript("And I think")
+        #expect(!adoptedAtEnd.removedFullStop && !adoptedAtEnd.fitting(end).removedFullStop)
+    }
 }

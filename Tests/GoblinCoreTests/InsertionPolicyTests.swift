@@ -92,6 +92,10 @@ private func pasted(_ before: String, _ observed: String, _ inserted: String) ->
     }
     let possessive = try #require(DictationContext(promptFields: ["selected_text": "Jo", "text_after_cursor": "'s"]))
     #expect(InsertionPolicy.text("Lee", trailingSpace: true, context: possessive) == "Lee")
+    let numbered = try #require(DictationContext(promptFields: ["selected_text": "GPT-4", "text_after_cursor": "'s release"]))
+    #expect(InsertionPolicy.text("GPT-5", trailingSpace: true, context: numbered) == "GPT-5")
+    let numberedCurly = try #require(DictationContext(promptFields: ["text_before_cursor": "GPT-4’", "selected_text": "s"]))
+    #expect(InsertionPolicy.prefix(in: numberedCurly, before: "s") == "")
 }
 
 @Test func undoOfAReplacementCannotBecomeASyncedCorrection() throws {
@@ -103,6 +107,8 @@ private func pasted(_ before: String, _ observed: String, _ inserted: String) ->
     #expect(sample(before) == .deleted)
     #expect(sample(after) == .region(text: "none", distance: 0))
     #expect(sample("Phone: one") == .region(text: "one", distance: 1))
+    let name = try #require(EditObservation.Replacement(before: "O’Brian", expected: "O’Brien", inserted: "Brien"))
+    #expect(EditObservation.evaluate(prefix: "O’", inserted: "Brien", suffix: "", current: "O’Brian", replacement: name) == .deleted)
     #expect(EditObservation.Replacement(before: nil, expected: after, inserted: " none") == nil)
     #expect(EditObservation.Replacement(before: after, expected: after, inserted: " none") == nil)
 }

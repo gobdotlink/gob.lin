@@ -419,8 +419,9 @@ final class TextInsertionService: ObservableObject {
                                            forwardedMatch: forwarded != nil) {
         case .forwarded:
             if let forwarded {
-                anchorLanded(forwarded.landed, in: forwarded.value, field: forwarded.field,
-                             forwarded: !CFEqual(forwarded.field.element, target.element), text: text, lead: lead, quirks: quirks)
+                let sameElement = CFEqual(forwarded.field.element, target.element)
+                anchorLanded(forwarded.landed, in: forwarded.value, field: sameElement ? target : forwarded.field,
+                             forwarded: !sameElement, text: text, lead: lead, quirks: quirks)
             }
             finishVerifiedPaste(restoring: snapshot, ownedCount: ownedCount)
         case .unconfirmed:

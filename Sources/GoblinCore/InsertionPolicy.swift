@@ -3,13 +3,13 @@ import Foundation
 public enum InsertionPolicy {
     private static let closingPunctuation = ".,;:!?…)]}”’»"
 
-    /// Straight quotes can open or close speech. A single quote joining letters is an apostrophe.
+    /// Straight quotes can open or close speech. A single quote joining word characters is an apostrophe.
     public static func text(_ transcript: String, trailingSpace: Bool, context: DictationContext?) -> String {
         let after = context?.textAfter ?? ""
         if let quote = after.first, quote == "\"" || quote == "'",
            let next = after.dropFirst().first, !next.isWhitespace, !closingPunctuation.contains(next) {
             let left = context?.selectedText.last ?? context?.textBefore.last
-            if quote != "'" || left?.isLetter != true || !next.isLetter {
+            if quote != "'" || !(left?.isLetter == true || left?.isNumber == true) || !next.isLetter {
                 return text(transcript, trailingSpace: trailingSpace)
             }
         }
@@ -18,7 +18,7 @@ public enum InsertionPolicy {
 
     public static func prefix(in context: DictationContext?, before transcript: String, restoringFullStop: Bool = false) -> String {
         if !restoringFullStop, let context, context.textBefore.last == "’",
-           context.textBefore.dropLast().last?.isLetter == true,
+           let beforeQuote = context.textBefore.dropLast().last, beforeQuote.isLetter || beforeQuote.isNumber,
            (context.selectedText.first ?? context.textAfter.first)?.isLetter == true,
            transcript.first?.isLetter == true { return "" }
         return prefix(after: context?.textBefore.last, before: transcript, restoringFullStop: restoringFullStop)

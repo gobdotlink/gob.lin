@@ -73,13 +73,20 @@ enum RewriteEvaluation {
             Job(order: order, input: (useRaw ? clip["rawText"] : clip["text"]) as? String ?? "")
         }
 
+        struct Outcome: Sendable {
+            let finalText: String
+            let systemPromptDigest: Data?
+            let rewriteMilliseconds: Double
+            let warningMessage: String?
+            let attempts: Int
+        }
         let processor = TranscriptPostprocessor()
         let settings = configuration
         let requestKey = { (job: Job) in deduplicate ? job.input : "\(job.order)" }
         let unique = Dictionary(jobs.map { (requestKey($0), $0) }, uniquingKeysWith: { first, _ in first })
-        var results: [String: (result: TranscriptProcessingResult, attempts: Int)] = [:]
+        var results: [String: Outcome] = [:]
         let limit = values["--concurrency"].flatMap(Int.init) ?? 4
-        try await withThrowingTaskGroup(of: (String, TranscriptProcessingResult, Int).self) { group in
+        try await withThrowingTaskGroup(of: (String, Outcome).self) { group in
             var pending = unique.sorted { $0.value.order < $1.value.order }.makeIterator()
             func enqueue() {
                 guard let (key, job) = pending.next() else { return }
@@ -88,30 +95,34 @@ enum RewriteEvaluation {
                     while true {
                         let result = try await settings.process(job.input, using: processor, context: clipContexts[job.order])
                         // Rate limits and timeouts are retried; the app would show the raw text instead.
-                        guard result.warning != nil, attempt < 4 else { return (key, result, attempt) }
+                        guard result.warning != nil, attempt < 4 else {
+                            return (key, Outcome(finalText: result.finalText, systemPromptDigest: result.systemPromptDigest,
+                                                 rewriteMilliseconds: result.timings.rewriteMilliseconds,
+                                                 warningMessage: result.warning?.message, attempts: attempt))
+                        }
                         try await Task.sleep(for: .seconds(Double(attempt) * 2))
                         attempt += 1
                     }
                 }
             }
             for _ in 0..<limit { enqueue() }
-            while let (key, result, attempts) = try await group.next() {
-                results[key] = (result, attempts)
+            while let (key, outcome) = try await group.next() {
+                results[key] = outcome
                 enqueue()
             }
         }
 
         for (clip, job) in zip(clips, jobs) {
-            let (result, attempts) = results[requestKey(job)]!
+            let outcome = results[requestKey(job)]!
             var record = clip
             record.removeValue(forKey: "rawWords")
             record["hasScreenContext"] = clipContexts[job.order] != nil
-            record["systemPromptSHA256"] = result.systemPromptDigest.map { $0.map { String(format: "%02x", $0) }.joined() }
+            record["systemPromptSHA256"] = outcome.systemPromptDigest.map { $0.map { String(format: "%02x", $0) }.joined() }
             record["preRewriteText"] = job.input
-            record["text"] = result.finalText
-            record["rewriteMilliseconds"] = result.timings.rewriteMilliseconds
-            record["rewriteAttempts"] = attempts
-            record["rewriteFailure"] = result.warning?.message ?? NSNull()
+            record["text"] = outcome.finalText
+            record["rewriteMilliseconds"] = outcome.rewriteMilliseconds
+            record["rewriteAttempts"] = outcome.attempts
+            record["rewriteFailure"] = outcome.warningMessage ?? NSNull()
             try write(record)
         }
     }

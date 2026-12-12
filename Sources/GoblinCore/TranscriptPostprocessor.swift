@@ -8,6 +8,16 @@ public struct TranscriptProcessingResult: Sendable {
     public func withFinalTranscript(_ text: String) -> Self {
         var copy = self
         copy.rawText = text
+        if var pass = copy.tonePass, pass.said != nil, pass.said != text {
+            pass.said = text
+            let cached = (pass.continues, pass.followed)
+            pass.continues = nil
+            pass.followed = nil
+            copy.tonePass = pass
+            if let continues = cached.0, let followed = cached.1 {
+                copy.applyTonePass(continues: continues, followed: followed)
+            }
+        }
         return copy
     }
 
@@ -21,15 +31,20 @@ public struct TranscriptProcessingResult: Sendable {
         copy.restoresFullStop = context.map { $0.restoresFullStop && !$0.joinsPreviousTake(output) } ?? false
         // The common case at paste time is the same sentence. Avoid a second pass over the dictionary.
         if tonePass.continues == continues, tonePass.followed == followed { return copy }
-        copy.tonePass?.continues = continues
-        copy.tonePass?.followed = followed
-        let formatted = ToneFormatter.formatted(output, tone: tone, protectedTerms: tonePass.preferred,
+        copy.applyTonePass(continues: continues, followed: followed)
+        return copy
+    }
+
+    private mutating func applyTonePass(continues: Bool, followed: Bool) {
+        guard let tonePass else { return }
+        self.tonePass?.continues = continues
+        self.tonePass?.followed = followed
+        let formatted = ToneFormatter.formatted(tonePass.output, tone: tone, protectedTerms: tonePass.preferred,
                                                 continuesSentence: continues, continuesAfterCursor: followed)
-        copy.finalText = formatted.text
-        copy.removedFullStop = formatted.removedFullStop || (!followed && tonePass.said.map {
+        finalText = formatted.text
+        removedFullStop = formatted.removedFullStop || (!followed && tonePass.said.map {
             ToneFormatter.leftOutFullStop(said: $0, typed: formatted.text, tone: tone)
         } == true)
-        return copy
     }
 
     public private(set) var finalText: String
@@ -66,7 +81,7 @@ public struct TranscriptProcessingResult: Sendable {
 fileprivate struct TonePass: Sendable {
     let output: String
     let preferred: [String]
-    let said: String?
+    var said: String?
     var continues: Bool?
     var followed: Bool?
 }
