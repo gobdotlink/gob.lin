@@ -196,6 +196,7 @@ final class HotkeyService: ObservableObject {
             return
         }
         guard value.isValid else { lastFailure = .hotkeyUnavailable; status = "Choose a supported shortcut"; return }
+        setOtherShortcutsSuspended(true)
         stop()
         shortcut = value
         checkCommandLayout()

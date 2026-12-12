@@ -172,6 +172,7 @@ final class AppModel: ObservableObject {
             Task { @MainActor in
                 guard let self, !self.shuttingDown else { return }
                 switch outcome {
+                case .failure(.pasteShortcutUnavailable): break
                 case .failure(let failure): self.showFailure(failure)
                 case .success, .unverified, .readyToPaste, .replacedWithClipboardRecovery: self.diagnostics.resolve(.insertion)
                 case .idle, .pending: break
@@ -873,9 +874,9 @@ final class AppModel: ObservableObject {
         if let captureID = active.captureID, !active.session.cancelled {
             let live = active.live, capture = self.capture, frames = active.frameTask
             let closing = Task.detached { () async throws -> CapturedAudio in
-                let audio = try await capture.stop(sessionID: captureID)
+                async let stopped = capture.stop(sessionID: captureID)
                 await live.stopPreview()
-                return audio
+                return try await stopped
             }
             active.captureStop = closing
             // Capture's terminal event ends the frame stream, so the transcriber has every frame once its consumer returns.

@@ -12,11 +12,15 @@ private final class RewriteStubState: @unchecked Sendable {
     static let shared = RewriteStubState()
     private let lock = NSLock()
     private var replies: [StubReply] = []
+    private var responder: (@Sendable (URLRequest) -> StubReply)?
     private var requests: [URLRequest] = []
 
-    func prepare(_ replies: [StubReply]) { lock.withLock { self.replies = replies; requests = [] } }
+    func prepare(_ replies: [StubReply]) { lock.withLock { self.replies = replies; responder = nil; requests = [] } }
+    func prepare(_ responder: @escaping @Sendable (URLRequest) -> StubReply) {
+        lock.withLock { replies = []; self.responder = responder; requests = [] }
+    }
     func received() -> [URLRequest] { lock.withLock { requests } }
-    func next(_ request: URLRequest) -> StubReply {
+    func next(_ request: URLRequest) -> (captured: URLRequest, reply: StubReply?, responder: (@Sendable (URLRequest) -> StubReply)?) {
         var captured = request
         if captured.httpBody == nil, let stream = request.httpBodyStream {
             stream.open()
@@ -32,7 +36,9 @@ private final class RewriteStubState: @unchecked Sendable {
         }
         return lock.withLock {
             requests.append(captured)
-            return replies.isEmpty ? StubReply(status: 500, body: "{}") : replies.removeFirst()
+            if let responder { return (captured, nil, responder) }
+            let reply = replies.isEmpty ? StubReply(status: 500, body: "{}") : replies.removeFirst()
+            return (captured, reply, nil)
         }
     }
 }
@@ -43,8 +49,8 @@ private final class RewriteStubProtocol: URLProtocol, @unchecked Sendable {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
-        let reply = RewriteStubState.shared.next(request)
-        DispatchQueue.global().asyncAfter(deadline: .now() + reply.delay) { [weak self] in
+        let route = RewriteStubState.shared.next(request)
+        let deliver: @Sendable (StubReply) -> Void = { [weak self] reply in
             guard let self else { return }
             self.lock.withLock {
                 guard !self.stopped else { return }
@@ -53,6 +59,15 @@ private final class RewriteStubProtocol: URLProtocol, @unchecked Sendable {
                 self.client?.urlProtocol(self, didLoad: Data(reply.body.utf8))
                 self.client?.urlProtocolDidFinishLoading(self)
             }
+        }
+        if let responder = route.responder {
+            DispatchQueue.global().async {
+                let reply = responder(route.captured)
+                if reply.delay > 0 { DispatchQueue.global().asyncAfter(deadline: .now() + reply.delay) { deliver(reply) } }
+                else { deliver(reply) }
+            }
+        } else if let reply = route.reply {
+            DispatchQueue.global().asyncAfter(deadline: .now() + reply.delay) { deliver(reply) }
         }
     }
     override func stopLoading() { lock.withLock { stopped = true } }
@@ -487,25 +502,46 @@ struct RewriteSafetyTests {
 
     @Test func overlappingCleanupsShareMergedEffortRejections() async throws {
         let reject = #"{"error":{"message":"Unsupported reasoning_effort","param":"reasoning_effort"}}"#
-        // Order: slow starts with none (delayed 0.08s), fast rejects none + low and succeeds at nil;
-        // when slow's none rejection arrives, it must skip low and go straight to nil.
-        RewriteStubState.shared.prepare([
-            StubReply(status: 400, body: reject, delay: 0.08),
-            StubReply(status: 400, body: reject),
-            StubReply(status: 400, body: reject),
-            StubReply(status: 200, body: success),
-            StubReply(status: 200, body: success),
-        ])
+        let ok = success
+        let firstStarted = DispatchSemaphore(value: 0)
+        let secondReachedNil = DispatchSemaphore(value: 0)
+        // Hold the first request's initial rejection until the second request has rejected
+        // both none and low and reached omitted effort; the first must then skip low.
+        RewriteStubState.shared.prepare { request in
+            let data = request.httpBody ?? Data()
+            let text = String(decoding: data, as: UTF8.self)
+            let body = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+            let effort = body["reasoning_effort"] as? String
+            if text.contains("First pause") {
+                if effort == "none" {
+                    firstStarted.signal()
+                    _ = secondReachedNil.wait(timeout: .now() + 10)
+                    return StubReply(status: 400, body: reject)
+                }
+                return StubReply(status: 200, body: ok)
+            }
+            if effort == "none" {
+                _ = firstStarted.wait(timeout: .now() + 10)
+                return StubReply(status: 400, body: reject)
+            }
+            if effort == "low" { return StubReply(status: 400, body: reject) }
+            secondReachedNil.signal()
+            return StubReply(status: 200, body: ok)
+        }
         let shared = client()
         async let slow = shared.rewrite("First pause", settings: settings, apiKey: "fixture-key")
-        try await Task.sleep(for: .milliseconds(15))
         async let fast = shared.rewrite("Release text", settings: settings, apiKey: "fixture-key")
         let (first, second) = await (slow, fast)
         #expect(first.failure == nil && second.failure == nil)
-        let efforts = try RewriteStubState.shared.received().map {
+        let received = RewriteStubState.shared.received()
+        let efforts = try received.map {
+            (try JSONSerialization.jsonObject(with: $0.httpBody!) as? [String: Any])?["reasoning_effort"] as? String
+        }
+        let firstEfforts = try received.filter { String(decoding: $0.httpBody ?? Data(), as: UTF8.self).contains("First pause") }.map {
             (try JSONSerialization.jsonObject(with: $0.httpBody!) as? [String: Any])?["reasoning_effort"] as? String
         }
         #expect(efforts.count == 5)
         #expect(efforts.filter { $0 == "low" }.count == 1)
+        #expect(firstEfforts == ["none", nil])
     }
 }
