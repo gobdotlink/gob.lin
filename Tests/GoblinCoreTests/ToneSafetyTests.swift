@@ -38,6 +38,8 @@ import Testing
     // Trailed off, an ellipsis, a question, still ending in punctuation, or Formal: not a full stop left out.
     #expect(!ToneFormatter.leftOutFullStop(said: "and I think", typed: "And I think", tone: .casual))
     #expect(!ToneFormatter.leftOutFullStop(said: "and then...", typed: "And then", tone: .casual))
+    #expect(!ToneFormatter.leftOutFullStop(said: "Run git add .", typed: "Run git add", tone: .casual))
+    #expect(!ToneFormatter.leftOutFullStop(said: ".", typed: "dot", tone: .casual))
     #expect(!ToneFormatter.leftOutFullStop(said: "Is that right?", typed: "Is that right", tone: .casual))
     #expect(!ToneFormatter.leftOutFullStop(said: "Make that change.", typed: "Make that change!", tone: .casual))
     #expect(!ToneFormatter.leftOutFullStop(said: "Make that change.", typed: "Make that change", tone: .formal))

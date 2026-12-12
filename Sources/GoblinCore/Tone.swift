@@ -33,10 +33,10 @@ public enum ToneFormatter {
         formatted(input, tone: tone, protectedTerms: protectedTerms, continuesSentence: continuesSentence).text
     }
 
-    /// `format`'s text, and whether it removed the text's final full stop. That full stop ended a finished sentence, so
-    /// the next take typed straight after it starts a new one; see `DictationContext.followsFinishedTake`.
+    /// The text and whether the tone removed a finished sentence's full stop. A take that leads into existing
+    /// text is still mid-sentence, so its full stop must never be restored by the next take.
     public static func formatted(_ input: String, tone: DictationTone, protectedTerms: [String] = [],
-                                 continuesSentence: Bool = false) -> (text: String, removedFullStop: Bool) {
+                                 continuesSentence: Bool = false, continuesAfterCursor: Bool = false) -> (text: String, removedFullStop: Bool) {
         guard !input.isEmpty else { return (input, false) }
         var text = input
         var protected = protectedRanges(in: text, terms: protectedTerms)
@@ -77,16 +77,21 @@ public enum ToneFormatter {
         var ending = last
         while ending > text.startIndex, #")"'”’]}"#.contains(text[ending]) { ending = text.index(before: ending) }
         let endingRange = NSRange(ending...ending, in: text)
-        let endingProtection = tone == .formal ? protectedRanges(in: text, terms: [], technicalOnly: true) : protected
+        let lineBreak = text[text.index(after: last)...].contains(where: \.isNewline)
+        let needsFullStop = tone == .formal && (!continuesAfterCursor || lineBreak)
+        let endingProtection = needsFullStop ? protectedRanges(in: text, terms: [], technicalOnly: true) : protected
         let protectedEnd = endingProtection.contains { NSIntersectionRange($0, endingRange).length > 0 }
-        if tone == .formal {
+        if needsFullStop {
             // List items carry no full stop, so the last one gets none either.
             if !protectedEnd, !endsInListItem(text), !".!?:;".contains(text[ending]), text[ending].isLetter || text[ending].isNumber {
                 text.insert(".", at: text.index(after: last))
             }
         } else if text[ending] == ".", !protectedEnd {
             let before = ending > text.startIndex ? text[text.index(before: ending)] : nil
-            if before != "." { text.remove(at: ending); return (text, true) }
+            if let before, !before.isWhitespace, before != "." {
+                text.remove(at: ending)
+                return (text, !continuesAfterCursor)
+            }
         }
         return (text, false)
     }
@@ -109,7 +114,8 @@ public enum ToneFormatter {
     /// `formatted` removed the full stop or cleanup, told to write that tone, had left it out already. The recognizer
     /// ends a finished sentence with one and a take that trails off without, so what was said decides, not who typed it.
     public static func leftOutFullStop(said: String, typed: String, tone: DictationTone) -> Bool {
-        guard tone != .formal, let spoken = lastSpoken(said), spoken.character == ".", spoken.before != ".",
+        guard tone != .formal, let spoken = lastSpoken(said), spoken.character == ".",
+              let before = spoken.before, !before.isWhitespace, before != ".",
               let shown = lastSpoken(typed) else { return false }
         return shown.character.isLetter || shown.character.isNumber
     }
@@ -122,7 +128,7 @@ public enum ToneFormatter {
     private static func protectedRanges(in text: String, terms: [String], technicalOnly: Bool = false) -> [NSRange] {
         // Keep fenced/inline code, URLs, emails, acronyms, camelCase, and supplied names verbatim.
         var pattern = #"```[\s\S]*?(?:```|$)|`[^`\n]*(?:`|$)|(?i:https?://|www\.)[^\s]+|[\w.+-]+@[\w.-]+\.[\p{L}]{2,}"#
-        if !technicalOnly { pattern += #"|\b[\p{Lu}]{2,}[\p{L}\p{N}]*\b|\b[\p{Ll}]+[\p{Lu}][\p{L}\p{N}]*\b|\b(?:\p{L}\.){2,}"# }
+        if !technicalOnly { pattern += #"|\b[\p{Lu}]{2,}[\p{L}\p{N}]*\b|\b[\p{Ll}]+[\p{Lu}][\p{L}\p{N}]*\b|\b(?:(?:\p{Lu}\p{Ll}|\p{L})\.){2,}"# }
         let regex = try! NSRegularExpression(pattern: pattern)
         var ranges = regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).map(\.range)
         for term in terms where !technicalOnly && !term.isEmpty {

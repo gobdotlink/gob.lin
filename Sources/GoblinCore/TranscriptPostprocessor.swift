@@ -1,19 +1,64 @@
 import Foundation
 
 public struct TranscriptProcessingResult: Sendable {
-    public let rawText: String
-    public let finalText: String
+    public private(set) var rawText: String
+    public fileprivate(set) var systemPromptDigest: Data?
+    fileprivate var tonePass: TonePass?
+
+    public func withFinalTranscript(_ text: String) -> Self {
+        var copy = self
+        copy.rawText = text
+        if var pass = copy.tonePass, pass.said != nil, pass.said != text {
+            pass.said = text
+            copy.tonePass = pass
+            if let followed = pass.followed {
+                copy.removedFullStop = pass.formatterRemovedFullStop || (!followed && ToneFormatter.leftOutFullStop(
+                    said: text, typed: copy.finalText, tone: tone))
+            }
+        }
+        return copy
+    }
+
+    /// Reuse the provider output if the destination changed during Cleanup.
+    public func fitting(_ context: DictationContext?) -> Self {
+        guard let tonePass else { return self }
+        var copy = self
+        let output = tonePass.output
+        let continues = context.map { $0.continuesSentence || $0.joinsPreviousTake(output) } ?? false
+        let followed = context?.continuesAfterCursor == true
+        copy.restoresFullStop = context.map { $0.restoresFullStop && !$0.joinsPreviousTake(output) } ?? false
+        // The common case at paste time is the same sentence. Avoid a second pass over the dictionary.
+        if tonePass.continues == continues, tonePass.followed == followed { return copy }
+        copy.applyTonePass(continues: continues, followed: followed)
+        return copy
+    }
+
+    private mutating func applyTonePass(continues: Bool, followed: Bool) {
+        guard let tonePass else { return }
+        let formatted = ToneFormatter.formatted(tonePass.output, tone: tone, protectedTerms: tonePass.preferred,
+                                                continuesSentence: continues, continuesAfterCursor: followed)
+        self.tonePass?.continues = continues
+        self.tonePass?.followed = followed
+        self.tonePass?.formatterRemovedFullStop = formatted.removedFullStop
+        finalText = formatted.text
+        removedFullStop = formatted.removedFullStop || (!followed && tonePass.said.map {
+            ToneFormatter.leftOutFullStop(said: $0, typed: formatted.text, tone: tone)
+        } == true)
+    }
+
+    public private(set) var finalText: String
     public let tone: DictationTone
     public let polished: Bool
     public let warning: DiagnosticFailure?
-    public let timings: DictationTimings
+    public fileprivate(set) var timings: DictationTimings
+    public let screenContext: HistoryScreenContext?
     /// The take ended a finished sentence whose full stop isn't in `finalText`: the tone removed it here, or cleanup,
     /// told to write that tone, left it out.
-    public let removedFullStop: Bool
+    public private(set) var removedFullStop: Bool
     /// `finalText` starts the sentence after gob.lin's previous take, which lost its full stop to the tone and still ends
     /// the field: insertion types that full stop back first. It is never part of `finalText`, so History, the last
     /// transcript and the edit watch keep what was dictated.
-    public let restoresFullStop: Bool
+    public private(set) var restoresFullStop: Bool
 
     /// A successful cleanup can remove every hesitation sound without producing
     /// an insertion. Keep this distinct from missing ASR output or a failed rewrite.
@@ -24,11 +69,21 @@ public struct TranscriptProcessingResult: Sendable {
 
     public init(rawText: String, finalText: String, tone: DictationTone, polished: Bool,
                 warning: DiagnosticFailure? = nil, timings: DictationTimings = DictationTimings(),
-                removedFullStop: Bool = false, restoresFullStop: Bool = false) {
+                removedFullStop: Bool = false, restoresFullStop: Bool = false, screenContext: HistoryScreenContext? = nil) {
         self.rawText = rawText; self.finalText = finalText; self.tone = tone
         self.polished = polished; self.warning = warning; self.timings = timings
         self.removedFullStop = removedFullStop; self.restoresFullStop = restoresFullStop
+        self.screenContext = screenContext
     }
+}
+
+fileprivate struct TonePass: Sendable {
+    let output: String
+    let preferred: [String]
+    var said: String?
+    var continues: Bool?
+    var followed: Bool?
+    var formatterRemovedFullStop = false
 }
 
 /// How the draft transcript a cleanup started from compares with the final transcript.
@@ -38,10 +93,14 @@ public enum DraftTranscriptMatch: Sendable, Equatable {
     public init(draft: String, final: String) {
         let draftWords = draft.split(whereSeparator: \.isWhitespace), finalWords = final.split(whereSeparator: \.isWhitespace)
         if draftWords == finalWords { self = .same; return }
-        // Only sentence punctuation at a word's edges, which cleanup sets itself; signs and symbols change meaning
-        // ("-5", "$50", "50%", "C++").
+        // Only sentence punctuation at a word's edges, which cleanup sets itself; signs, symbols and standalone
+        // literal dots change meaning ("-5", "$50", "50%", "C++", "git add .").
         let plain = { (words: [Substring]) in
-            words.map { $0.lowercased().trimmingCharacters(in: Self.sentencePunctuation) }.filter { !$0.isEmpty }
+            words.compactMap { word -> String? in
+                if word == "." { return "." }
+                let trimmed = word.lowercased().trimmingCharacters(in: Self.sentencePunctuation)
+                return trimmed.isEmpty ? nil : trimmed
+            }
         }
         self = plain(draftWords) == plain(finalWords) ? .sameIgnoringCaseAndPunctuation : .different
     }
@@ -66,7 +125,7 @@ public enum DraftTranscriptMatch: Sendable, Equatable {
     public func providerFallback(_ result: TranscriptProcessingResult, final: String) -> TranscriptProcessingResult? {
         guard self != .different, let warning = result.warning, Self.isProviderFailure(warning) else { return nil }
         return TranscriptProcessingResult(rawText: final, finalText: final, tone: result.tone, polished: false, warning: warning,
-                                          timings: result.timings)
+                                          timings: result.timings, screenContext: result.screenContext)
     }
 
     private static func isProviderFailure(_ warning: DiagnosticFailure) -> Bool {
@@ -91,47 +150,47 @@ public actor TranscriptPostprocessor {
     /// without the tone's own pass.
     public func process(_ rawText: String, dictionaryEntries: [DictionaryEntry], tone: DictationTone,
                         rewriteSettings: RewriteSettings, apiKey: String = "", context: DictationContext? = nil,
-                        customPrompt: String? = nil, formatsTone: Bool = true) async -> TranscriptProcessingResult {
+                        customPrompt: String? = nil, formatsTone: Bool = true,
+                        allowsContext: (@Sendable () -> Bool)? = nil) async -> TranscriptProcessingResult {
         let start = ContinuousClock.now
+        var digest: Data?
+        var delivery = HistoryScreenContext.Delivery.local
+        func result(_ final: String, polished: Bool = false, warning: DiagnosticFailure? = nil,
+                    pass: TonePass? = nil, restoresFullStop: Bool = false) -> TranscriptProcessingResult {
+            var processed = TranscriptProcessingResult(rawText: rawText, finalText: final, tone: tone, polished: polished, warning: warning,
+                restoresFullStop: restoresFullStop,
+                screenContext: HistoryScreenContext(context, settings: rewriteSettings, delivery: delivery))
+            processed.systemPromptDigest = digest
+            processed.tonePass = pass
+            processed = processed.fitting(context)
+            let elapsed = start.duration(to: .now).components
+            processed.timings.rewriteMilliseconds = Double(elapsed.seconds) * 1000 + Double(elapsed.attoseconds) / 1e15
+            return processed
+        }
         let entries: [DictionaryEntry]
         do { entries = try DictionaryRepository.validated(dictionaryEntries) }
-        catch { return result(rawText, final: rawText, tone: tone, polished: false, warning: .dictionaryUnavailable, start: start) }
+        catch { return result(rawText, warning: .dictionaryUnavailable) }
         let corrected = DictionaryCorrector.correct(rawText, entries: entries, allowFuzzy: false).text
         let preferred = entries.map(\.spelling)
-        // After gob.lin's own finished take a dictation starts a sentence, unless it opens with a joining word.
-        func continues(_ text: String) -> Bool { context.map { $0.continuesSentence || $0.joinsPreviousTake(text) } ?? false }
         func restores(_ text: String) -> Bool { context.map { $0.restoresFullStop && !$0.joinsPreviousTake(text) } ?? false }
         if rewriteSettings.enabled && rewriteSettings.cleanup != .none {
             // Callers pass the active terms most important first; the prompt gets the same limit as recognition.
             let rewritten = await rewriteClient.rewrite(corrected, settings: rewriteSettings, apiKey: apiKey, tone: tone,
                                                         preferredSpellings: Array(preferred.prefix(DictionaryScope.activeLimit)), context: context,
-                                                        customPrompt: customPrompt)
+                                                        customPrompt: customPrompt, allowsContext: allowsContext)
+            digest = rewritten.systemPromptDigest
+            delivery = rewritten.contextDelivery
             if let failure = rewritten.failure {
                 // A failed rewrite must recover the original ASR output, before dictionary or tone edits.
-                return result(rawText, final: rawText, tone: tone, polished: false, warning: .rewrite(failure), start: start)
+                return result(rawText, warning: .rewrite(failure))
             }
-            // Cleanup may lower a first word to fit the previous take; outside `continues` this pass gives it its capital back.
+            // Cleanup may lower a first word to fit the previous take. The tone pass gives a new sentence its capital back.
             let output = rewritten.outputText
             guard formatsTone else {
-                return result(rawText, final: output, tone: tone, polished: rewritten.wasRewritten, warning: nil, start: start,
-                              restoresFullStop: restores(output))
+                return result(output, polished: rewritten.wasRewritten, restoresFullStop: restores(output))
             }
-            let formatted = ToneFormatter.formatted(output, tone: tone, protectedTerms: preferred, continuesSentence: continues(output))
-            // Cleanup is told the tone too, so it usually leaves a casual take's full stop out itself.
-            let finished = formatted.removedFullStop || ToneFormatter.leftOutFullStop(said: corrected, typed: formatted.text, tone: tone)
-            return result(rawText, final: formatted.text, tone: tone, polished: rewritten.wasRewritten, warning: nil, start: start,
-                          removedFullStop: finished, restoresFullStop: restores(output))
+            return result(output, polished: rewritten.wasRewritten, pass: TonePass(output: output, preferred: preferred, said: corrected))
         }
-        let formatted = ToneFormatter.formatted(corrected, tone: tone, protectedTerms: preferred, continuesSentence: continues(corrected))
-        return result(rawText, final: formatted.text, tone: tone, polished: false, warning: nil, start: start,
-                      removedFullStop: formatted.removedFullStop, restoresFullStop: restores(corrected))
-    }
-
-    private func result(_ raw: String, final: String, tone: DictationTone, polished: Bool, warning: DiagnosticFailure?,
-                        start: ContinuousClock.Instant, removedFullStop: Bool = false, restoresFullStop: Bool = false) -> TranscriptProcessingResult {
-        let elapsed = start.duration(to: .now).components
-        return TranscriptProcessingResult(rawText: raw, finalText: final, tone: tone, polished: polished, warning: warning,
-            timings: DictationTimings(rewriteMilliseconds: Double(elapsed.seconds) * 1000 + Double(elapsed.attoseconds) / 1e15),
-            removedFullStop: removedFullStop, restoresFullStop: restoresFullStop)
+        return result(corrected, pass: TonePass(output: corrected, preferred: preferred, said: nil))
     }
 }

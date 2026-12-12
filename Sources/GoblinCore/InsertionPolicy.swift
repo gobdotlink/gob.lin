@@ -1,19 +1,66 @@
 import Foundation
 
 public enum InsertionPolicy {
-    public static func text(_ transcript: String, trailingSpace: Bool) -> String {
+    /// Accessibility ranges are UTF-16 offsets. A missing range or an offset inside a composed
+    /// character can't safely identify text to send to a model.
+    public static func selectedText(in value: String?, range: NSRange?) -> String? {
+        guard let value, let range, range.location >= 0, range.length > 0,
+              range.location <= value.utf16.count, range.length <= value.utf16.count - range.location,
+              let indices = Range(range, in: value),
+              indices.lowerBound.samePosition(in: value) != nil, indices.upperBound.samePosition(in: value) != nil else { return nil }
+        return String(value[indices])
+    }
+
+    /// Re-select only a verified replacement whose caret is still at the end of the paste.
+    public static func replacementRange(_ replacement: String, at location: Int, expected: String,
+                                        observed: String?, caret: NSRange?) -> NSRange? {
+        guard let observed, expected.utf16.elementsEqual(observed.utf16) else { return nil }
+        let range = NSRange(location: location, length: replacement.utf16.count)
+        guard selectedText(in: observed, range: range)?.utf16.elementsEqual(replacement.utf16) == true,
+              caret == NSRange(location: NSMaxRange(range), length: 0) else { return nil }
+        return range
+    }
+
+    private static let closingPunctuation = ".,;:!?…)]}”’»"
+
+    /// Straight quotes can open or close speech. A single quote joining word characters is an apostrophe.
+    public static func text(_ transcript: String, trailingSpace: Bool, context: DictationContext?) -> String {
+        let after = context?.textAfter ?? ""
+        if let quote = after.first, quote == "\"" || quote == "'",
+           let next = after.dropFirst().first, !next.isWhitespace, !closingPunctuation.contains(next) {
+            let left = context?.selectedText.last ?? context?.textBefore.last
+            if quote != "'" || !(left?.isLetter == true || left?.isNumber == true) || !next.isLetter {
+                return text(transcript, trailingSpace: trailingSpace)
+            }
+        }
+        return text(transcript, trailingSpace: trailingSpace, before: after.first)
+    }
+
+    public static func prefix(in context: DictationContext?, before transcript: String, restoringFullStop: Bool = false) -> String {
+        if !restoringFullStop, let context, context.textBefore.last == "’",
+           let beforeQuote = context.textBefore.dropLast().last, beforeQuote.isLetter || beforeQuote.isNumber,
+           (context.selectedText.first ?? context.textAfter.first)?.isLetter == true,
+           transcript.first?.isLetter == true { return "" }
+        return prefix(after: context?.textBefore.last, before: transcript, restoringFullStop: restoringFullStop)
+    }
+
+    /// A restored full stop belongs to the previous take. Like a full stop already in the field, it takes a space
+    /// before the next word even when adding a space at the *end* of a take is off.
+    public static func prefix(after previous: Character?, before transcript: String, restoringFullStop: Bool = false) -> String {
+        let prefix = restoringFullStop ? "." : ""
+        guard let last = prefix.last ?? previous, last.isLetter || last.isNumber || closingPunctuation.contains(last),
+              let first = transcript.first, !first.isWhitespace, !closingPunctuation.contains(first) else { return prefix }
+        return prefix + " "
+    }
+
+    public static func text(_ transcript: String, trailingSpace: Bool, before next: Character? = nil) -> String {
         guard trailingSpace, let last = transcript.last, !last.isWhitespace else { return transcript }
+        if let next, next.isWhitespace || closingPunctuation.contains(next) || next == "\"" || next == "'" { return transcript }
         return transcript + " "
     }
 
-    /// What goes before a take that restores the previous take's full stop (`TranscriptProcessingResult.restoresFullStop`):
-    /// the full stop, then the space the trailing space would have put there, unless the take brings its own.
-    public static func restoredFullStop(before transcript: String, trailingSpace: Bool) -> String {
-        trailingSpace && transcript.first?.isWhitespace != true ? ". " : "."
-    }
-
-    /// `expected` split around the take typed at `location` (UTF-16): `inserted` began with a `lead` units long restored
-    /// full stop, which counts with the text before, so a later edit is measured against what was dictated.
+    /// `expected` split around the take typed at `location` (UTF-16). A leading space or restored full stop
+    /// `lead` units long counts with the text before, so a later edit is measured against what was dictated.
     public static func span(of inserted: String, at location: Int, lead: Int = 0,
                             in expected: String) -> (prefix: String, dictated: String, suffix: String)? {
         let value = expected as NSString, text = inserted as NSString
@@ -36,9 +83,13 @@ public enum InsertionPolicy {
 
     public static func mayRestoreClipboard(providerRead: Bool, targetPID: Int32, focusedPID: Int32,
                                            before: String?, expected: String?, observed: String?, inserted: String,
-                                           ownedChangeCount: Int, currentChangeCount: Int) -> Bool {
+                                           ownedChangeCount: Int, currentChangeCount: Int, replacingSelection: Bool = false) -> Bool {
         guard providerRead, targetPID == focusedPID, ownedChangeCount == currentChangeCount,
-              let before, let expected, before != expected, let observed else { return false }
+              let before, let expected, let observed else { return false }
+        if replacingSelection {
+            return !before.utf16.elementsEqual(expected.utf16) && observed.utf16.elementsEqual(expected.utf16)
+        }
+        guard before != expected else { return false }
         return observed == expected || landedPaste(before: before, observed: observed, inserted: inserted) != nil
     }
 

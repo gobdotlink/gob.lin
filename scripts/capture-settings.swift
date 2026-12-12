@@ -102,6 +102,45 @@ struct SettingsCapture {
                 }
                 func wanted(_ group: String) -> Bool { only == nil || only == group }
 
+                if only == "command" {
+                    model.settingsSelection = .general
+                    for dark in [false, true] {
+                        try await shoot("settings-command-setup" + (dark ? "-dark" : ""), SettingsView(model: model, speechModels: model.speechModels),
+                                        size: NSSize(width: 970, height: 720), dark: dark)
+                    }
+                    var cleanup = RewriteSettingsStore.load(defaults: defaults)
+                    cleanup.selectProvider(.cerebras)
+                    cleanup.enabled = true
+                    try RewriteSettingsStore.save(cleanup, defaults: defaults)
+                    for dark in [false, true] {
+                        try await shoot("settings-command-off" + (dark ? "-dark" : ""), SettingsView(model: model, speechModels: model.speechModels),
+                                        size: NSSize(width: 970, height: 620), dark: dark)
+                    }
+                    model.hotkeys.setCommandShortcut(.optionSpace)
+                    for dark in [false, true] {
+                        let suffix = dark ? "-dark" : ""
+                        try await shoot("settings-command" + suffix, SettingsView(model: model, speechModels: model.speechModels),
+                                        size: NSSize(width: 970, height: 620), dark: dark)
+                        for (name, overlay) in overlayPhases() where name.hasPrefix("command-") {
+                            try await shoot("overlay-" + name + suffix, ZStack { AppBackdrop(); DictationOverlay(model: overlay) },
+                                            size: DictationOverlay.panelSize, dark: dark)
+                        }
+                    }
+                    model.hotkeys.setShortcut(.optionSpace)
+                    for dark in [false, true] {
+                        try await shoot("onboarding-command-conflict" + (dark ? "-dark" : ""), OnboardingView(model: model, startAt: .firstTake),
+                                        size: NSSize(width: 660, height: 516), dark: dark)
+                    }
+                    cleanup.selectProvider(.local)
+                    cleanup.baseURL = "https://models.example.com/v1"
+                    try RewriteSettingsStore.save(cleanup, defaults: defaults)
+                    model.hotkeys.setCommandShortcut(HotkeyShortcut(modifierKeys: [62, 61]))
+                    model.hotkeys.setCommandShortcut(.fn)
+                    for dark in [false, true] {
+                        try await shoot("settings-command-conflict" + (dark ? "-dark" : ""), SettingsView(model: model, speechModels: model.speechModels),
+                                        size: NSSize(width: 970, height: 620), dark: dark)
+                    }
+                }
                 if wanted("settings") {
                     let size = compactSize ?? NSSize(width: 1040, height: 1080)
                     for page in SettingsSection.allCases where page != .meetings {
@@ -475,6 +514,12 @@ struct SettingsCapture {
 
     @MainActor private static func seedHistory(_ history: HistoryModel) async throws {
         let now = Date()
+        var settings = RewriteSettings(enabled: true, model: "example-model")
+        settings.usesScreenContext = true
+        settings.keepsScreenContext = true
+        let mail = DictationContext(application: "Mail", windowTitle: "Re: Design review",
+                                    fieldText: "Hi Maya, ", selection: NSRange(location: 9, length: 0), nearbyText: "Can we meet this week?")
+        let screenContext = HistoryScreenContext(mail, settings: settings, delivery: .sent)
         let entries: [(String, String, String, String, Double, Double, Bool, String?)] = [
             ("Mail", "com.apple.mail", "um so can we push the design review to thursday like i want the overlay sorted before anyone sees it and uh and the menu still needs a pass on the copy",
              "Can we push the design review to Thursday? I want the overlay sorted before anyone sees it, and the menu still needs a pass on the copy.", 9, 60, true, nil),
@@ -491,7 +536,7 @@ struct SettingsCapture {
                                      createdAt: now.addingTimeInterval(-age), audioDuration: duration, model: "parakeet-tdt-v3",
                                      latencies: DictationTimings(captureMilliseconds: duration * 1000, asrMilliseconds: 142, rewriteMilliseconds: raw != final ? 386 : 0, insertionMilliseconds: 9),
                                      starred: starred, processingWarning: warning)
-            guard await history.record(entry) else { throw CaptureError.seed }
+            guard await history.record(entry, screenContext: name == "Mail" ? screenContext : nil) else { throw CaptureError.seed }
         }
     }
 
@@ -750,6 +795,10 @@ struct SettingsCapture {
         let long = "so the build goes out tonight. Keep the onboarding, it's what people see first, and we'll move export to next week, because the copy pass on the menu still needs a day"
         return [
             ("arming", make(.arming)),
+            ("command-prompt", make(.listening) { $0.commandMode = true }),
+            ("command-listening", make(.listening, committed: "Insert a poem", tentative: " between every word") { $0.commandMode = true }),
+            ("command-applying", make(.polishing, committed: "Insert a poem between every word.") { $0.commandMode = true; $0.cleanupLabel = "Cerebras" }),
+            ("command-replaced", make(.inserted(OverlayResult(application: "Notes", words: 28, seconds: 0.9))) { $0.commandMode = true; $0.commandSent = true }),
             ("listening", make(.listening, committed: words, tentative: " see first")),
             ("listening-long", make(.listening, committed: long, tentative: " or two")),
             ("listening-dark", make(.listening, committed: words, tentative: " see first")),

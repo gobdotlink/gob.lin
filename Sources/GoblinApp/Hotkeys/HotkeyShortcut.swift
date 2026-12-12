@@ -47,6 +47,49 @@ struct HotkeyShortcut: Hashable, Sendable {
     static let rightOption = HotkeyShortcut(modifierKeys: [61])
     static let optionSpace = HotkeyShortcut(keyCode: 49, modifiers: CGEventFlags.maskAlternate.rawValue, keyLabel: "Space")
 
+    /// A modifier-only binding fires before a longer combination containing it. Key labels can
+    /// change with the keyboard layout, so compare the keys themselves.
+    func conflicts(with other: Self) -> Bool {
+        if let keyCode, let otherCode = other.keyCode {
+            return keyCode == otherCode && modifiers == other.modifiers
+        }
+        return starts(other) || other.starts(self)
+    }
+
+    private func starts(_ longer: Self) -> Bool {
+        keyCode == nil && modifiers & longer.modifiers == modifiers &&
+            (longer.keyCode != nil || sides == 0 || longer.sides == 0 || sides & longer.sides == sides)
+    }
+
+    /// An edit must leave the host app's editing shortcuts available, especially Undo.
+    /// Resolve letters with Command held because some layouts switch keys for shortcuts.
+    func commandConflict(with talkKey: Self, keyFor: (String, UInt32) -> UInt16?) -> String? {
+        guard isValid else { return "Choose a different shortcut." }
+        if conflicts(with: talkKey) { return "Choose a shortcut that doesn’t overlap the talk key." }
+        guard let keyCode else { return nil }
+        let flags = CGEventFlags(rawValue: modifiers)
+        func matches(_ letter: String) -> Bool {
+            let layoutFlags = flags.contains(.maskCommand) ? UInt32(cmdKey >> 8) : 0
+            guard let code = keyFor(letter, layoutFlags) else { return keyLabel.lowercased() == letter }
+            return keyCode == code
+        }
+        if keyCode == 53 { return "Esc cancels a command. Choose another shortcut." }
+        if flags == .maskCommand {
+            for (letter, action) in [("z", "Undo"), ("v", "Paste"), ("x", "Cut"), ("c", "Copy"), ("a", "Select All")] where matches(letter) {
+                return "⌘\(letter.uppercased()) is for \(action). Choose another shortcut."
+            }
+        }
+        if flags == [.maskShift, .maskCommand], matches("z") {
+            return "⇧⌘Z is for Redo. Choose another shortcut."
+        }
+        // Meetings registers the ANSI key when the layout can't produce its letter.
+        if (flags == [.maskAlternate, .maskShift, .maskCommand] && matches("v"))
+            || (flags == [.maskControl, .maskAlternate] && (keyCode == (keyFor("m", 0) ?? 46) || keyCode == (keyFor("r", 0) ?? 15))) {
+            return "I already use that shortcut. Choose another."
+        }
+        return nil
+    }
+
     var isValid: Bool {
         guard !keyLabel.isEmpty, modifiers & ~Self.relevantFlags.rawValue == 0, sides & ~Self.sideFlags == 0 else { return false }
         if let keyCode { return sides == 0 && !Self.modifierKeys.contains { $0.code == keyCode } }
@@ -126,15 +169,55 @@ struct HotkeyShortcut: Hashable, Sendable {
 
     /// What a modifier-key event means for a modifier-only shortcut: the last of its keys going down presses it,
     /// any of them coming up releases it, and an extra modifier while held is a chord.
-    func modifierChange(code: UInt16, flags: UInt64, held: Bool) -> ModifierChange? {
-        let generic = flags & Self.relevantFlags.rawValue, device = flags & Self.sideFlags
-        // Events without any side bits (some remappers) can only match by the shared flag.
-        let sides = device == 0 ? 0 : sides
+    func modifierChange(code: UInt16, flags: UInt64, held: Bool, heldCodes: Set<UInt16>? = nil) -> ModifierChange? {
+        let generic = flags & Self.relevantFlags.rawValue
+        let rawDevice = flags & Self.sideFlags
+        let device: UInt64
+        if rawDevice != 0 {
+            device = rawDevice
+        } else if let heldCodes {
+            device = Self.modifierKeys.filter { heldCodes.contains($0.code) }.reduce(UInt64(0)) { $0 | $1.side }
+        } else {
+            // Without tracked keys or device-side bits, only the changing physical key provides side evidence.
+            let changed = Self.modifierKeys.first { $0.code == code && generic & $0.flag != 0 }
+            device = changed?.side ?? 0
+        }
         let required = generic & modifiers == modifiers && device & sides == sides
         let extra = generic & ~modifiers != 0 || (sides != 0 && device & ~sides != 0)
         if held { return !required ? .release : extra ? .chord : nil }
         let ownKey = Self.modifierKeys.contains { $0.code == code && modifiers & $0.flag != 0 && (sides == 0 || $0.side == 0 || sides & $0.side != 0) }
         return required && !extra && ownKey ? .press : nil
+    }
+}
+
+/// Tracks held physical modifier key codes so side-specific shortcuts stay accurate
+/// when a remapper omits device-side bits from `flagsChanged` events.
+struct ModifierTracker: Sendable {
+    private(set) var held: Set<UInt16> = []
+
+    mutating func reset() { held.removeAll() }
+
+    mutating func update(code: UInt16, flags: UInt64) {
+        let generic = flags & HotkeyShortcut.relevantFlags.rawValue
+        let device = flags & HotkeyShortcut.sideFlags
+        if device != 0 {
+            held = Set(HotkeyShortcut.modifierKeys.compactMap { key in
+                if key.side != 0 { return device & key.side != 0 ? key.code : nil }
+                return generic & key.flag != 0 ? key.code : nil
+            })
+            return
+        }
+        held = held.filter { tracked in
+            HotkeyShortcut.modifierKeys.first(where: { $0.code == tracked }).map { generic & $0.flag != 0 } ?? false
+        }
+        guard let key = HotkeyShortcut.modifierKeys.first(where: { $0.code == code }) else { return }
+        guard generic & key.flag != 0 else { held.remove(code); return }
+        let siblingHeld = HotkeyShortcut.modifierKeys.contains { $0.flag == key.flag && $0.code != code && held.contains($0.code) }
+        if held.contains(code) {
+            if siblingHeld { held.remove(code) }
+        } else {
+            held.insert(code)
+        }
     }
 }
 

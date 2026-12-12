@@ -17,6 +17,8 @@ struct DraftTranscriptMatchTests {
         #expect(DraftTranscriptMatch(draft: "pay $50", final: "pay 50%") == .different)
         #expect(DraftTranscriptMatch(draft: "write C++", final: "write C") == .different)
         #expect(DraftTranscriptMatch(draft: "it was -5", final: "it was 5") == .different)
+        #expect(DraftTranscriptMatch(draft: "Run git add", final: "Run git add .") == .different)
+        #expect(DraftTranscriptMatch(draft: "Run git add .", final: "run git add .") == .sameIgnoringCaseAndPunctuation)
         #expect(DraftTranscriptMatch(draft: "“Ship it,” she said", final: "ship it she said!") == .sameIgnoringCaseAndPunctuation)
     }
 

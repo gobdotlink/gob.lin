@@ -140,7 +140,7 @@ final class MeetingHotkey {
     }
 
     private func matches(_ key: Key) -> Bool {
-        !key.isRepeat && MeetingShortcut.matches(keyCode: key.code, charactersIgnoringModifiers: key.characters,
+        isRegistered && !key.isRepeat && MeetingShortcut.matches(keyCode: key.code, charactersIgnoringModifiers: key.characters,
                                                  modifierFlags: key.flags, letter: shortcut.letter, letterKeyCode: keyCode)
     }
 
@@ -157,6 +157,7 @@ final class MeetingHotkey {
                 let owner = Unmanaged<MeetingHotkey>.fromOpaque(context).takeUnretainedValue()
                 return MainActor.assumeIsolated {
                     guard id.id == owner.shortcut.id else { return OSStatus(eventNotHandledErr) }
+                    guard owner.isRegistered else { return noErr }
                     owner.logger.info("\(owner.shortcut.name, privacy: .public) shortcut pressed")
                     owner.onPress()
                     return noErr

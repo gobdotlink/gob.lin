@@ -53,8 +53,12 @@ struct CLIProcessingConfiguration: Sendable {
     var customPrompt: String?
     var formatsTone = true
 
+    private static func preferences() -> UserDefaults {
+        UserDefaults(suiteName: GoblinMetadata.bundleIdentifier) ?? .standard
+    }
+
     init(options: CLIProcessingOptions) throws {
-        let defaults = UserDefaults(suiteName: GoblinMetadata.bundleIdentifier) ?? .standard
+        let defaults = Self.preferences()
         entries = try (options.dictionaryURL.map(DictionaryRepository.init(url:)) ?? .applicationDefault).load()
             .active(in: DictionaryScope(application: options.application, project: options.project))
         let everywhere = CleanupProfileStore.load(defaults: defaults).everywhere
@@ -72,9 +76,38 @@ struct CLIProcessingConfiguration: Sendable {
         } else { rewrite.enabled = false }
     }
 
-    func process(_ raw: String, using processor: TranscriptPostprocessor) async -> TranscriptProcessingResult {
-        await processor.process(raw, dictionaryEntries: entries, tone: tone, rewriteSettings: rewrite, apiKey: apiKey,
-                                customPrompt: customPrompt, formatsTone: formatsTone)
+    func process(_ raw: String, using processor: TranscriptPostprocessor, context: DictationContext? = nil,
+                 saved: Bool = false) async throws -> TranscriptProcessingResult {
+        @Sendable func allowed() -> Bool {
+            guard rewrite.enabled, context != nil else { return true }
+            let defaults = Self.preferences()
+            let current = CleanupProfileStore.load(defaults: defaults).everywhere.applied(to: RewriteSettingsStore.load(defaults: defaults))
+            return current.cleanup != .none && current.authorizesContext(for: rewrite, saved: saved)
+        }
+        let revoked = CommandError.usage("Screen context permission changed. Stopping this batch.")
+        guard allowed() else { throw revoked }
+        let result = await processor.process(raw, dictionaryEntries: entries, tone: tone, rewriteSettings: rewrite, apiKey: apiKey,
+                                             context: context, customPrompt: customPrompt, formatsTone: formatsTone, allowsContext: allowed)
+        if result.warning != nil, !allowed() { throw revoked }
+        return result
+    }
+
+    /// Keep screen text in a separate input file. Neither replay nor rewrite-eval copies it into its output.
+    func contexts(at path: String?) throws -> [String: DictationContext] {
+        guard let path else { return [:] }
+        guard !rewrite.enabled || rewrite.usesScreenContext else {
+            throw CommandError.usage("Turn on “Send text near the cursor” for this provider before using --context with AI cleanup.")
+        }
+        let data = try Data(contentsOf: URL(fileURLWithPath: path))
+        guard let clips = try? JSONDecoder().decode([String: [String: String]].self, from: data), !clips.isEmpty else {
+            throw CommandError.usage("--context requires a JSON object mapping clip IDs to screen context objects.")
+        }
+        return try clips.mapValues { fields in
+            guard let context = DictationContext(promptFields: fields) else {
+                throw CommandError.usage("Invalid screen context. Use app, window_title, text_before_cursor, selected_text, text_after_cursor or nearby_text.")
+            }
+            return context
+        }
     }
 
     private static func loadKey(for settings: RewriteSettings, defaults: UserDefaults) throws -> String {
