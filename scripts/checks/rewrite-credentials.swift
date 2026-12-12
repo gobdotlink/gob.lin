@@ -45,10 +45,12 @@ struct RewriteCredentialChecks {
         try credentials.prepare(for: settings)
         require(reads.last == (try settings.endpoint()) && reads.count == 2, "Prepare a changed provider before use")
 
+        let commandRevision = credentials.revision
         storedKey = "replacement-key"
         credentials.reset()
         try credentials.prepare(for: settings)
         require(try credentials.key(for: settings) == storedKey, "Saving a replacement must invalidate the old key")
+        require(credentials.revision != commandRevision, "A command captured with the old key can't be submitted with its replacement")
         storedKey = ""
         credentials.reset()
         try credentials.prepare(for: settings)

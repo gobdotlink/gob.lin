@@ -13,6 +13,12 @@ final class DictationSession {
     let target: NSRunningApplication?
     let originalText: FocusedText?
     let destination: DictationDestination
+    /// Non-nil only for a command. A selection is never redirected to a newly chosen provider.
+    struct CommandSettings: Equatable {
+        let cleanup: RewriteSettings
+        let credentialRevision: UUID
+    }
+    let commandSettings: CommandSettings?
     /// Selects app-scoped dictionary terms for the whole dictation, including later History reprocessing.
     /// "" matches no app, so dictating from gob.lin itself uses only terms for every app.
     var dictionaryScope: String { target?.bundleIdentifier ?? "" }
@@ -63,7 +69,8 @@ final class DictationSession {
     private(set) var cancelled = false
 
     init(target: NSRunningApplication? = NSWorkspace.shared.frontmostApplication,
-         destination: DictationDestination = .originalField) {
+         destination: DictationDestination = .originalField, commandSettings: CommandSettings? = nil) {
+        self.commandSettings = commandSettings
         self.destination = destination
         self.target = target?.processIdentifier == getpid() ? nil : target
         let focused = self.target == nil || destination == .currentField ? nil : FocusedText.capture(timeout: 0.05)

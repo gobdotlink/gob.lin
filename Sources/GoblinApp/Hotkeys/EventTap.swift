@@ -2,15 +2,21 @@ import AppKit
 import ApplicationServices
 
 final class HotkeyEventTap: @unchecked Sendable {
-    enum Input: Sendable { case press, release, chord, escape, reset }
+    enum Input: Sendable, Equatable {
+        case press, commandPress, release, commandRelease, chord, commandChord, escape, reset
+    }
     enum StartFailure: String, Error, Sendable { case creationFailed, runLoopSourceFailed }
     private let lock = NSLock()
     private var runLoop: CFRunLoop?
     private var port: CFMachPort?
     private var stopped = false
-    private var shortcut: HotkeyShortcut
-    private var held = false
-    private var recording = false
+    private let shortcut: HotkeyShortcut
+    private var command: HotkeyShortcut?
+    private var held: HotkeyShortcut?
+    private var modifiers = ModifierTracker()
+    private var capturesEscape = false
+    private var pendingCommand: UUID?
+    private var cancelledCommand: UUID?
     private var suspended = false
     private var keyedFallback = false
     private let input: @Sendable (Input) -> Void
@@ -29,13 +35,23 @@ final class HotkeyEventTap: @unchecked Sendable {
         thread.start()
     }
 
-    func configure(recording: Bool, suspended: Bool, keyedFallback: Bool) {
+    func configure(command: HotkeyShortcut?, capturesEscape: Bool, suspended: Bool, keyedFallback: Bool, pendingCommand: UUID? = nil) {
         lock.lock()
-        if suspended || suspended != self.suspended || keyedFallback != self.keyedFallback { held = false }
-        self.recording = recording
+        if suspended || suspended != self.suspended || keyedFallback != self.keyedFallback {
+            held = nil
+            modifiers.reset()
+        }
+        self.command = command
+        self.capturesEscape = capturesEscape
+        self.pendingCommand = pendingCommand
         self.suspended = suspended
         self.keyedFallback = keyedFallback
         lock.unlock()
+    }
+
+    /// Escape reaches this thread even while the editor is blocking a final focus query.
+    func permitsCommand(_ id: UUID) -> Bool {
+        lock.withLock { !stopped && pendingCommand == id && cancelledCommand != id }
     }
 
     func stop() {
@@ -82,7 +98,9 @@ final class HotkeyEventTap: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            held = false
+            held = nil
+            modifiers.reset()
+            cancelledCommand = pendingCommand
             input(.reset)
             // Never query CGEventTapIsEnabled: re-enable from the callback only.
             if !stopped, let port { CGEvent.tapEnable(tap: port, enable: true) }
@@ -91,30 +109,56 @@ final class HotkeyEventTap: @unchecked Sendable {
         guard !stopped, !suspended else { return Unmanaged.passUnretained(event) }
         if event.getIntegerValueField(.eventSourceUserData) == 0x474F424C { return Unmanaged.passUnretained(event) }
         let code = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
-        // The talk key goes first, so a deliberately chosen Esc starts and stops dictation instead of cancelling it.
-        if code == shortcut.keyCode, !keyedFallback {
-            if type == .keyDown, shortcut.matchesKey(code, flags: event.flags.rawValue) {
-                if !held, event.getIntegerValueField(.keyboardEventAutorepeat) == 0 { held = true; input(.press) }
-                return nil
-            }
-            if type == .keyUp, held { held = false; input(.release); return nil }
-        }
-        if code == 53, recording {
-            if type == .keyDown { input(.escape) }
+        // One key owns the press through release, even if the modifiers come up first.
+        if type == .keyUp, let held, held.keyCode == code {
+            self.held = nil
+            input(held == shortcut ? .release : .commandRelease)
             return nil
         }
-        if shortcut.keyCode != nil { return Unmanaged.passUnretained(event) }
-        if type == .flagsChanged {
-            switch shortcut.modifierChange(code: code, flags: event.flags.rawValue, held: held) {
-            case .press: held = true; input(.press)
-            case .release: held = false; input(.release)
-            case .chord: input(.chord)
-            case nil: break
+        if code == 53, capturesEscape {
+            if type == .keyDown {
+                cancelledCommand = pendingCommand
+                input(.escape)
             }
-            // Modifier events keep flowing so unrelated combinations keep their native behavior.
-            return Unmanaged.passUnretained(event)
+            return nil
         }
-        if type == .keyDown, held { input(.chord) }
+        if type == .keyDown, !keyedFallback {
+            if held?.keyCode == code { return nil }
+            if held == nil {
+                let flags = event.flags.rawValue
+                let match = shortcut.matchesKey(code, flags: flags) ? shortcut : command.flatMap { $0.matchesKey(code, flags: flags) ? $0 : nil }
+                if let match {
+                    if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+                        held = match
+                        input(match == shortcut ? .press : .commandPress)
+                    }
+                    return nil
+                }
+            }
+        }
+        if type == .flagsChanged {
+            let flags = event.flags.rawValue
+            modifiers.update(code: code, flags: flags)
+            if let held, held.keyCode == nil {
+                switch held.modifierChange(code: code, flags: flags, held: true, heldCodes: modifiers.held) {
+                case .release: self.held = nil; input(held == shortcut ? .release : .commandRelease)
+                case .chord: input(held == shortcut ? .chord : .commandChord)
+                default: break
+                }
+            } else if held == nil, !keyedFallback {
+                func pressed(_ key: HotkeyShortcut) -> Bool {
+                    key.keyCode == nil && key.modifierChange(code: code, flags: flags, held: false, heldCodes: modifiers.held) == .press
+                }
+                let talk = pressed(shortcut), edit = command.map(pressed) ?? false
+                // If the last modifier alone can't disambiguate two chords, never guess dictation.
+                if talk != edit {
+                    held = talk ? shortcut : command
+                    input(talk ? .press : .commandPress)
+                }
+            }
+        } else if type == .keyDown, let held, held.keyCode == nil {
+            input(held == shortcut ? .chord : .commandChord)
+        }
         return Unmanaged.passUnretained(event)
     }
 }

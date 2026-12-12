@@ -448,6 +448,34 @@ public enum RewritePrompt {
     }
 }
 
+/// Automatic chooses the lowest supported effort. Explicit choices never change on retry.
+struct RewriteEffort {
+    private let provider: RewriteProvider
+    private let canRetry: Bool
+    private(set) var rejected: Set<String>
+
+    init(_ settings: RewriteSettings, rejected: Set<String> = []) {
+        provider = settings.provider
+        canRetry = settings.reasoning == .automatic && ![.openRouter, .vercel, .zai].contains(provider)
+        self.rejected = rejected
+    }
+
+    var value: String? { canRetry ? ["none", "low"].first { !rejected.contains($0) } : "none" }
+
+    mutating func retry(status: Int, data: Data) -> Bool {
+        guard canRetry, let value, status == 400 || status == 422,
+              let (param, original) = RewriteClient.providerError(data) else { return false }
+        let message = original.lowercased()
+        // Anthropic names the rejected field, e.g. "thinking.type.disabled" or "output_config.effort".
+        // The Responses API nests it: "reasoning.effort".
+        guard param == "reasoning_effort" || param == "reasoning.effort" || message.contains("reasoning_effort")
+            || message.contains("reasoning.effort") || message.contains("reasoning effort")
+            || provider == .anthropic && (message.contains("thinking") || message.contains("effort")) else { return false }
+        rejected.insert(value)
+        return true
+    }
+}
+
 public actor RewriteClient {
     public static let hardTimeout: TimeInterval = 4
     private let session: URLSession
@@ -528,15 +556,12 @@ public actor RewriteClient {
                                                       preferredSpellings: preferredSpellings, context: context, customPrompt: customPrompt)
             _ = try settings.extraRequestParameters()
             let scope = EffortScope(endpoint: endpoint, model: settings.model)
-            // Only Automatic can relax a rejected setting. Explicit Off/effort choices are never changed.
-            let canRetryEffort = settings.reasoning == .automatic && ![.openRouter, .vercel, .zai].contains(settings.provider)
             let deadline = ContinuousClock.now.advanced(by: .seconds(timeout))
-            var effort = canRetryEffort ? nextEffort(for: scope) : "none"
-            let anthropic = settings.provider == .anthropic
+            var effort = RewriteEffort(settings, rejected: rejectedEfforts[scope, default: []])
             let responses = settings.provider.offersServiceTiers
             while true {
                 try Task.checkCancellation()
-                var body = try settings.requestParameters(automaticEffort: effort)
+                var body = try settings.requestParameters(automaticEffort: effort.value)
                 settings.provider.place(messages, in: &body)
                 let remaining = ContinuousClock.now.duration(to: deadline).components
                 guard remaining.seconds >= 0, remaining.attoseconds >= 0 else { throw RewriteFailure.timeout }
@@ -548,10 +573,9 @@ public actor RewriteClient {
                 // The POST itself also warmed this connection for the next take.
                 lastConnectionUse = (endpoint, .now)
                 if !(200..<300).contains(response.statusCode) {
-                    if canRetryEffort, let currentEffort = effort, [400, 422].contains(response.statusCode),
-                       rejectsReasoningEffort(data, anthropic: anthropic) {
-                        rejectedEfforts[scope, default: []].insert(currentEffort)
-                        effort = nextEffort(for: scope)
+                    if effort.retry(status: response.statusCode, data: data) {
+                        rejectedEfforts[scope, default: []].formUnion(effort.rejected)
+                        effort = RewriteEffort(settings, rejected: rejectedEfforts[scope, default: []])
                         continue
                     }
                     // A chosen speed is never quietly dropped: it costs more, so say which one was turned down.
@@ -589,11 +613,6 @@ public actor RewriteClient {
         }
     }
 
-    private func nextEffort(for scope: EffortScope) -> String? {
-        let rejected = rejectedEfforts[scope, default: []]
-        return ["none", "low"].first { !rejected.contains($0) }
-    }
-
     /// The failure for an HTTP error. With the provider's own reason when it gives one: it names the refused value, so
     /// no per-model rules are needed.
     static func failure(status: Int, _ data: Data) -> RewriteFailure {
@@ -608,16 +627,6 @@ public actor RewriteClient {
         }
         guard let error = try? JSONDecoder().decode(ErrorResponse.self, from: data).error else { return nil }
         return (error.param, error.message?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
-    }
-
-    private func rejectsReasoningEffort(_ data: Data, anthropic: Bool) -> Bool {
-        guard let (param, original) = Self.providerError(data) else { return false }
-        let message = original.lowercased()
-        // Anthropic names the rejected field, e.g. "thinking.type.disabled" or "output_config.effort".
-        // The Responses API nests it: "reasoning.effort".
-        return param == "reasoning_effort" || param == "reasoning.effort" || message.contains("reasoning_effort")
-            || message.contains("reasoning.effort") || message.contains("reasoning effort")
-            || anthropic && (message.contains("thinking") || message.contains("effort"))
     }
 
     private func fetch(_ request: URLRequest, deadline: ContinuousClock.Instant) async throws -> (Data, URLResponse) {

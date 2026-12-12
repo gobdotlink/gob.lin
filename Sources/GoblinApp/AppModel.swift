@@ -63,6 +63,8 @@ final class AppModel: ObservableObject {
     private let captureDirectory: URL?
     private let feedback: FeedbackSounds?
     private var activeCapture: ActiveDictation?
+    /// Selection at command key-down, discarded if the hold becomes a chord or tap.
+    private var commandAtKeyDown: DictationSession?
     private var liveSessions: [UUID: ActiveDictation] = [:]
     private var captureDrainTask: Task<Void, Never>?
     private var shuttingDown = false
@@ -149,10 +151,10 @@ final class AppModel: ObservableObject {
                 if secure, !self.hotkeys.shortcut.worksUnderSecureInput { self.showFailure(.secureInputEnabled) }
             }
         }.store(in: &subscriptions)
-        hotkeys.$lastFailure.combineLatest(insertion.$shortcutFailure).sink { [weak self] hotkeyFailure, pasteFailure in
+        hotkeys.$lastFailure.combineLatest(insertion.$shortcutFailure).map { $0 ?? $1 }.removeDuplicates().sink { [weak self] failure in
             Task { @MainActor in
                 guard let self, !self.shuttingDown else { return }
-                if let failure = hotkeyFailure ?? pasteFailure { self.showFailure(failure) }
+                if let failure { self.showFailure(failure) }
                 else { self.diagnostics.resolve(.hotkeys) }
             }
         }.store(in: &subscriptions)
@@ -165,11 +167,13 @@ final class AppModel: ObservableObject {
             }
         }.store(in: &subscriptions)
         insertion.$outcome.sink { [weak self] outcome in
+            // Command Mode reports its own errors. Dictation recovery would point at unrelated History.
+            guard self?.insertion.replacingSelection != true else { return }
             Task { @MainActor in
                 guard let self, !self.shuttingDown else { return }
                 switch outcome {
                 case .failure(let failure): self.showFailure(failure)
-                case .success, .unverified, .readyToPaste: self.diagnostics.resolve(.insertion)
+                case .success, .unverified, .readyToPaste, .replacedWithClipboardRecovery: self.diagnostics.resolve(.insertion)
                 case .idle, .pending: break
                 }
             }
@@ -244,6 +248,11 @@ final class AppModel: ObservableObject {
         } : nil
         permissions.onboardingContent = { [weak self] in self.map { AnyView(OnboardingView(model: $0)) } ?? AnyView(EmptyView()) }
         hotkeys.onAction = { [weak self] action in self?.handleHotkey(action) }
+        hotkeys.onShortcutsSuspendedChange = { [weak self] suspended in
+            guard let self, !self.shuttingDown else { return }
+            self.insertion.shortcutsSuspended = suspended
+            self.meetingSurfaces?.shortcutsSuspended = suspended
+        }
         insertion.lastTranscript = { [weak self] in self?.lastTranscript }
         insertion.onPasteRequested = { [weak self] in self?.pasteLastTranscript() }
         history.onRecorded = { [weak self] entry in
@@ -288,7 +297,11 @@ final class AppModel: ObservableObject {
     func pasteLastTranscript() {
         guard !shuttingDown else { return }
         guard let text = lastTranscript, !text.isEmpty else { showFailure(.noTranscriptAvailable); return }
-        guard insertionTask == nil else { showFailure(.insertionNotAcknowledged); return }
+        if insertion.replacingSelection {
+            overlay.showCompletion(.error(OverlayNotice(message: "I skipped Paste Last Dictation while finishing a command.")), session: UUID())
+            return
+        }
+        guard insertionTask == nil, !insertion.busy else { showFailure(.insertionNotAcknowledged); return }
         finishEditObservation()
         insertionTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -319,6 +332,7 @@ final class AppModel: ObservableObject {
         guard configuration != appliedConfiguration else { return }
         // Profile edits land here too, a keystroke at a time; only a change to cleanup itself warms the model again.
         let cleanupChanged = configuration.rewriteSettings != appliedConfiguration?.rewriteSettings
+        if cleanupChanged { hotkeys.pendingCommand?.cancel() }
         appliedConfiguration = configuration
         overlay.position = OverlayPosition(rawValue: defaults.string(forKey: "overlayPosition") ?? "") ?? .bottom
         let settings = RewriteSettingsStore.load(defaults: defaults)
@@ -364,6 +378,7 @@ final class AppModel: ObservableObject {
 
     func reloadRewriteCredentials() {
         rewriteCredentials.reset()
+        hotkeys.pendingCommand?.cancel()
         appliedConfiguration = nil
         refreshConfiguration()
     }
@@ -467,7 +482,7 @@ final class AppModel: ObservableObject {
     /// of the app it started in, when that's settled already, isn't None. Text typed into the current field may land
     /// anywhere, so it always may.
     private func mayClean(_ session: DictationSession, _ settings: RewriteSettings) -> Bool {
-        guard servicesEnabled, settings.enabled else { return false }
+        guard session.commandSettings == nil, servicesEnabled, settings.enabled else { return false }
         guard session.destination == .originalField else { return true }
         let profiles = profileRouter.profiles
         guard let known = profiles.placedProfile(for: session.target?.bundleIdentifier) ?? (profiles.sortsApps ? nil : profiles.everywhere) else {
@@ -499,7 +514,9 @@ final class AppModel: ObservableObject {
     func handleHotkey(_ action: HotkeyStateMachine.Action) {
         guard !shuttingDown else { return }
         switch action {
-        case .beginRecording:
+        case .beginRecording(let mode):
+            defer { commandAtKeyDown = nil }
+            hotkeys.pendingCommand?.cancel()
             diagnostics.developmentLog.record(.hotkeyBegin, area: .hotkeys, operation: UUID())
             let failure: DiagnosticFailure?
             if permissions.snapshot.microphone != .authorized { failure = .microphonePermissionMissing }
@@ -509,6 +526,7 @@ final class AppModel: ObservableObject {
             else if !servicesEnabled { failure = .modelUnavailable }
             else { failure = nil }
             if let failure { hotkeys.cancelRecording(); showFailure(failure) }
+            else if mode == .command { beginCommand() }
             else { beginDictation() }
         case .finishRecording:
             diagnostics.developmentLog.record(.hotkeyFinish, area: .hotkeys)
@@ -517,17 +535,19 @@ final class AppModel: ObservableObject {
         case .cancelRecording:
             diagnostics.developmentLog.record(.hotkeyCancel, area: .hotkeys)
             if let active = activeCapture {
-                if hotkeys.isSuspending { suspendDictation(active) }
+                if hotkeys.isSuspending && active.session.commandSettings == nil { suspendDictation(active) }
                 else { cancelDictation(active) }
             } else {
                 // A take refused at the threshold never started: the microphone its key-down opened closes.
                 keyDownAt = nil
                 endPreparation()
             }
-        case .prepareRecording:
+        case .prepareRecording, .prepareCommand:
             keyDownAt = Date()
-            prepareDictation()
+            prepareDictation(command: action == .prepareCommand)
+            if action == .prepareCommand { commandAtKeyDown = captureCommand() }
         case .abandonPreparation:
+            commandAtKeyDown = nil
             keyDownAt = nil
             endPreparation()
         }
@@ -535,20 +555,22 @@ final class AppModel: ObservableObject {
 
     /// Key-down, before tap or hold is known. Both end in a take, so the cleanup provider's connection and the
     /// microphone open now; the overlay, sounds, media and the session itself still wait for `beginRecording`.
-    private func prepareDictation() {
+    private func prepareDictation(command: Bool) {
         guard servicesEnabled, activeCapture == nil else { return }
-        let cleanup = RewriteSettingsStore.load(defaults: defaults)
-        Task { [processor] in await processor.prewarm(cleanup) }
+        if !command {
+            let cleanup = RewriteSettingsStore.load(defaults: defaults)
+            Task { [processor] in await processor.prewarm(cleanup) }
+        }
         // Without the grants the take is refused, and opening would only blink the microphone indicator. The same while
         // Secure Input is on, when the take is usually refused at a password field: it opens the microphone itself if not.
         guard permissions.snapshot.microphone == .authorized, permissions.snapshot.accessibility, !hotkeys.secureInput else { return }
         let ranking = microphones.ranking
         // In order with warm-mode changes on the capture thread: opening a device can block. An input warm mode or a
         // preview holds is left alone, and a take that begins first opens the microphone itself, as it always has.
-        warmTask = Task { [previous = warmTask, capture] in
+        warmTask = Task { @CaptureActor [previous = warmTask, capture] in
             await previous?.value
             // A microphone that won't open is the take's to report, when it tries.
-            try? await capture.prepareForTake(ranking: ranking)
+            try? capture.prepareForTake(ranking: ranking)
         }
     }
 
@@ -561,11 +583,17 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Recording right now: the menu-bar icon's right-click menu offers to cancel.
-    var isRecording: Bool { activeCapture != nil }
+    /// A menu can stay open across release or even the start of the next take.
+    var cancellableTake: (id: UUID, command: Bool)? {
+        if let session = activeCapture?.session { return (session.id, session.commandSettings != nil) }
+        if let pending = hotkeys.pendingCommand { return (pending.id, true) }
+        return nil
+    }
 
-    /// The same as the overlay's close button.
-    func cancelRecording() { if let activeCapture { cancelDictation(activeCapture) } }
+    func cancelTake(_ id: UUID) {
+        if let activeCapture, activeCapture.session.id == id { cancelDictation(activeCapture) }
+        else if let pending = hotkeys.pendingCommand, pending.id == id { pending.cancel() }
+    }
 
     /// Skip in onboarding: drops a take started with a gob.lin window in front, never one meant for another app.
     func cancelPracticeRecording() { if let activeCapture, activeCapture.session.target == nil { cancelDictation(activeCapture) } }
@@ -574,6 +602,47 @@ final class AppModel: ObservableObject {
     private func secureTarget() -> Bool {
         guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return true }
         return SecureInput.guards(pid) || FocusedText.capture(timeout: 0.1)?.secure == true
+    }
+
+    private func captureCommand() -> DictationSession? {
+        let settings = RewriteSettingsStore.load(defaults: defaults)
+        guard servicesEnabled, settings.enabled, permissions.snapshot.accessibility,
+              let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid(),
+              !SecureInput.guards(app.processIdentifier) else { return nil }
+        let quirks = AppInsertionQuirks.forBundle(app.bundleIdentifier ?? "", at: app.bundleURL)
+        guard !quirks.credentialManager, !quirks.remoteDesktop else { return nil }
+        if quirks.requestsAccessibilityTree { _ = FocusedText.requestAccessibilityTree(pid: app.processIdentifier) }
+        return DictationSession(target: app, commandSettings: .init(cleanup: settings, credentialRevision: rewriteCredentials.revision))
+    }
+
+    /// Settings and the shortcut check the same prepared credential without prompting.
+    func commandCleanupProblem(_ settings: RewriteSettings) -> String? {
+        guard settings.enabled else { return "Turn on AI cleanup to use Command Mode." }
+        guard let key = try? rewriteCredentials.key(for: settings) else { return "Check your provider in Cleanup settings." }
+        return cleanupSetupProblem(settings, hasKey: !key.isEmpty)
+    }
+
+    private func beginCommand() {
+        func refuse(_ message: String) {
+            hotkeys.cancelRecording()
+            overlay.showCompletion(.error(OverlayNotice(message: message)), session: UUID())
+        }
+        let settings = RewriteSettingsStore.load(defaults: defaults)
+        if let problem = commandCleanupProblem(settings) {
+            refuse(problem)
+            return
+        }
+        if let command = commandAtKeyDown?.commandSettings,
+           command.cleanup != settings || command.credentialRevision != rewriteCredentials.revision {
+            refuse("Cleanup settings changed, so I left the selection alone.")
+            return
+        }
+        guard let session = commandAtKeyDown, let field = session.originalText, field.commandSelection != nil else {
+            refuse("I couldn’t read a selection. Select text in an editable field and try again.")
+            return
+        }
+        finishEditObservation()
+        startCapture(session, cleanup: settings)
     }
 
     private func beginDictation() {
@@ -603,6 +672,10 @@ final class AppModel: ObservableObject {
             let pid = target.processIdentifier, bundle = target.bundleIdentifier
             session.projectDetection = Task { [projectDetector] in await projectDetector.detect(pid: pid, bundleIdentifier: bundle) }
         }
+        startCapture(session, cleanup: cleanup)
+    }
+
+    private func startCapture(_ session: DictationSession, cleanup: RewriteSettings) {
         let lease: SpeechModelLease
         do { lease = try speechModels.beginSession(vocabulary: dictionary.entries.vocabulary(in: DictionaryScope(application: session.dictionaryScope))) }
         catch { hotkeys.cancelRecording(); showFailure(.modelUnavailable); return }
@@ -617,7 +690,7 @@ final class AppModel: ObservableObject {
         dictationSessions[session.id] = session
         liveSessions[session.id] = active
         activeCapture = active
-        session.overlayID = overlay.begin { [weak self, weak active] in
+        session.overlayID = overlay.begin(commandMode: session.commandSettings != nil) { [weak self, weak active] in
             guard let active else { return }
             self?.cancelDictation(active)
         }
@@ -683,6 +756,7 @@ final class AppModel: ObservableObject {
                 }
                 active.captureID = try await self.capture.start(ranking: self.microphones.ranking,
                     directory: self.captureDirectory, feedback: self.feedback, feedbackSessionID: session.id, onEvent: active.onEvent)
+                active.captureReadyAt = .now
                 active.eventTask = Task { @MainActor [weak self] in
                     for await event in active.events { await self?.consume(event, for: active) }
                 }
@@ -743,6 +817,13 @@ final class AppModel: ObservableObject {
 
     private func suspendDictation(_ active: ActiveDictation) {
         guard !shuttingDown else { return }
+        if active.session.commandSettings != nil {
+            let failure = active.failure.map(Self.diagnostic) ?? .microphoneCaptureFailed
+            cancelDictation(active)
+            diagnostics.report(failure, operation: active.session.id)
+            overlay.showCompletion(.error(OverlayNotice(failure)), session: UUID())
+            return
+        }
         active.session.historyOnly = true
         finishDictation(active, counted: false)
     }
@@ -750,10 +831,21 @@ final class AppModel: ObservableObject {
     private func finishDictation(_ active: ActiveDictation, counted: Bool) {
         guard !active.stopping else { return }
         active.stopping = true
+        active.countedForProcessing = counted
+        // Startup can be waiting for the preceding take's media helper. The key
+        // was already up even if capture opened during the repeat grace period.
+        if active.session.commandSettings != nil {
+            guard let ready = active.captureReadyAt, let released = hotkeys.commandReleasedAt, ready <= released else {
+                cancelDictation(active)
+                endPreparation()
+                overlay.showCompletion(.error(OverlayNotice(message: "I wasn’t ready. Hold the shortcut until I’m listening.")), session: UUID())
+                return
+            }
+            active.commandReleasedAt = released
+        }
         // Key-up: what a meeting's mic hears from here on is no longer the dictation.
         meetings.dictationCaptureEnded(active.session.id)
         active.sounds?.cancelStart(sessionID: active.session.id)
-        active.countedForProcessing = counted
         if activeCapture === active {
             activeCapture = nil
             if !counted { hotkeys.cancelRecording() }
@@ -763,6 +855,12 @@ final class AppModel: ObservableObject {
         // People stop talking before they let go, so it usually has the final transcript's words; see `completeDictation`.
         let settings = RewriteSettingsStore.load(defaults: defaults)
         let session = active.session
+        if session.commandSettings != nil {
+            hotkeys.pendingCommand = (session.id, { [weak self, weak active] in
+                guard let active else { return }
+                self?.cancelDictation(active)
+            })
+        }
         let speculates = mayClean(session, settings)
         active.releaseCleanup = Task { @MainActor [weak self] in
             guard speculates, let text = await active.live.releaseText(), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -775,8 +873,9 @@ final class AppModel: ObservableObject {
         if let captureID = active.captureID, !active.session.cancelled {
             let live = active.live, capture = self.capture, frames = active.frameTask
             let closing = Task.detached { () async throws -> CapturedAudio in
+                let audio = try await capture.stop(sessionID: captureID)
                 await live.stopPreview()
-                return try await capture.stop(sessionID: captureID)
+                return audio
             }
             active.captureStop = closing
             // Capture's terminal event ends the frame stream, so the transcriber has every frame once its consumer returns.
@@ -843,6 +942,19 @@ final class AppModel: ObservableObject {
                 let audio = try await stop.value
                 await active.frameTask?.value
                 try active.session.checkCancellation()
+                if active.session.commandSettings != nil {
+                    let allowed = active.commandReleasedAt.flatMap { released in
+                        audio.cutoffAt.map { Self.commandCutoffAllowed(released: released, cutoff: $0, bufferMilliseconds: audio.stopTiming?.buffer) }
+                    } ?? false
+                    guard allowed else {
+                        active.finalTranscript?.cancel()
+                        active.discardCommandAudio()
+                        if let id = active.session.overlayID {
+                            self.overlay.showCompletion(.error(OverlayNotice(message: "I couldn’t stop listening in time, so I kept your text.")), session: id)
+                        }
+                        return
+                    }
+                }
                 // AI cleanup starts before the final transcript: at the last pause while the key was held, at key-up
                 // for anything said since, then from the window's draft if the recording itself is recognized. A
                 // draft's cleanup is kept only when the final transcript has the same words; see `completeDictation`.
@@ -872,9 +984,9 @@ final class AppModel: ObservableObject {
                 if let release {
                     if drafts.contains(where: { DraftTranscriptMatch(draft: $0.text, final: release.text) == .same }) { release.cancel() }
                     else { drafts.append(release) }
-                } else { startDraftCleanup(await active.live.speculativeText()) }
+                } else if speculates { startDraftCleanup(await active.live.speculativeText()) }
                 // The clipboard is saved while the text is prepared, so pasting only rereads it if it changed.
-                self.insertion.prepareClipboard()
+                if session.commandSettings == nil { self.insertion.prepareClipboard() }
                 let ending: LiveEnding
                 if let final = active.finalTranscript {
                     ending = try await withTaskCancellationHandler { try await final.value } onCancel: { final.cancel() }
@@ -900,6 +1012,10 @@ final class AppModel: ObservableObject {
                     timings.asrMilliseconds += run.timings.asrMilliseconds
                 }
                 self.diagnostics.developmentLog.record(.transcriptReady, area: .application, operation: active.session.id)
+                if let command = session.commandSettings {
+                    await self.completeCommand(raw, command: command, session: session, captureMilliseconds: active.captureMilliseconds)
+                    return
+                }
                 try await self.completeDictation(raw, model: active.lease.modelID, audioURL: audio.fileURL,
                     duration: audio.duration, timings: timings, session: active.session, drafts: drafts)
             } catch is CancellationError {
@@ -913,6 +1029,7 @@ final class AppModel: ObservableObject {
             await active.cancelTask?.value
             await active.startTask?.value
             _ = try? await active.stopTask?.value
+            active.discardCommandAudio()
             active.finishEvents()
             await active.frameTask?.value
             await active.eventTask?.value
@@ -925,7 +1042,9 @@ final class AppModel: ObservableObject {
             if let release = await active.releaseCleanup?.value { release.cancel() }
             await active.textTask?.value
             _ = try? await active.readiness.value
-            if active.session.cancelled, !active.session.audioOwnedByHistory, let audio = active.audio {
+            if active.session.commandSettings != nil {
+                self.hotkeys.commandFinished(active.session.id)
+            } else if active.session.cancelled, !active.session.audioOwnedByHistory, let audio = active.audio {
                 try? FileManager.default.removeItem(at: audio.fileURL)
             }
             self.speechModels.endSession(active.lease)
@@ -942,6 +1061,7 @@ final class AppModel: ObservableObject {
         // Cancelling closes the take's mic now; what a meeting hears after it is the meeting's, even while the take
         // still waits for a loading model before it ends.
         meetings.dictationCaptureEnded(active.session.id)
+        hotkeys.commandFinished(active.session.id)
         processingQueue.cancel(active.session)
         active.startTask?.cancel()
         // A close already under way is settled by the capture service's cancel below; its transcript isn't needed.
@@ -955,6 +1075,14 @@ final class AppModel: ObservableObject {
             if let self, let captureID = active.captureID, await self.capture.activeSessionID == captureID {
                 do { try await self.capture.cancel(sessionID: captureID) }
                 catch { self.diagnostics.report(.microphoneCaptureFailed, operation: active.session.id) }
+            }
+            if active.session.commandSettings != nil {
+                if let closing = active.captureStop {
+                    do { active.audio = try await closing.value }
+                    catch let failure as AudioCaptureFailure { active.failure = failure }
+                    catch {}
+                }
+                active.discardCommandAudio()
             }
             await active.audioReduction?.finish()
             active.finishEvents()
@@ -970,10 +1098,13 @@ final class AppModel: ObservableObject {
         diagnostics.report(failure, operation: active.session.id,
                            captureFailure: active.failure.map { [$0.kind.rawValue, $0.site].compactMap(\.self).joined(separator: " at ") })
         if let overlayID = active.session.overlayID {
-            overlay.update(.error(OverlayNotice(failure)), session: overlayID)
+            let notice = active.session.commandSettings != nil && failure == .transcriptionFailed
+                ? OverlayNotice(message: "I couldn’t make out the command. I kept your text.")
+                : OverlayNotice(failure)
+            overlay.update(.error(notice), session: overlayID)
             overlay.hide(after: 4, session: overlayID)
         }
-        guard let url = active.audio?.fileURL ?? active.failure?.recoveryURL,
+        guard active.session.commandSettings == nil, let url = active.audio?.fileURL ?? active.failure?.recoveryURL,
               FileManager.default.isReadableFile(atPath: url.path) else { return }
         let session = active.session
         // Retranscribing from History should still use project terms detected while recording.
@@ -1068,6 +1199,84 @@ final class AppModel: ObservableObject {
         subscriptions.removeAll()
         rewriteCredentials.reset()
         diagnostics.developmentLog.record(.appStopped, area: .application)
+    }
+
+    /// Repeat-pair grace (15 ms) plus one input buffer (at least the capture pipeline's 120 ms ceiling).
+    static func commandCutoffAllowed(released: ContinuousClock.Instant, cutoff: ContinuousClock.Instant, bufferMilliseconds: Double?) -> Bool {
+        let buffer = max(120, bufferMilliseconds ?? 120)
+        let limit = Duration.milliseconds(15 + Int(buffer.rounded(.up)))
+        return cutoff >= released && released.duration(to: cutoff) <= limit
+    }
+
+    /// Commands only use the final transcript and never enter History, Paste Last Dictation or the edit watcher.
+    private func completeCommand(_ raw: String, command: DictationSession.CommandSettings, session: DictationSession, captureMilliseconds: Double) async {
+        guard let id = session.overlayID, !session.cancelled else { return }
+        let settings = command.cleanup
+        func settingsUnchanged() -> Bool {
+            rewriteCredentials.revision == command.credentialRevision && RewriteSettingsStore.load(defaults: defaults) == settings
+        }
+        func refuse(_ message: String) {
+            guard !session.cancelled else { return }
+            overlay.showCompletion(.error(OverlayNotice(message: message)), session: id)
+        }
+        guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            refuse("I didn’t hear a command. Hold the shortcut and say what to change.")
+            return
+        }
+        let moved = "The selection changed, so I left it alone."
+        guard let field = session.originalText, session.target?.isTerminated == false,
+              let selection = InsertionPolicy.selectedText(in: field.value, range: field.selection),
+              await field.stillSelects(selection) else { refuse(moved); return }
+        let changed = "Cleanup settings changed, so I left the selection alone."
+        guard hotkeys.permitsCommand(session.id), !Task.isCancelled else { return }
+        guard settingsUnchanged(),
+              let key = try? rewriteCredentials.key(for: settings) else { refuse(changed); return }
+        if overlay.owns(id) {
+            overlay.model.cleanupLabel = settings.providerDisplayName
+            overlay.update(.polishing, committed: raw, tentative: "", session: id)
+        }
+        let replacement: String
+        do {
+            replacement = try await VoiceCommand.apply(raw, to: selection, settings: settings, apiKey: key)
+        } catch {
+            guard !Task.isCancelled else { return }
+            if error as? RewriteFailure == .timeout { refuse("The command took too long, so I kept your text.") }
+            else { refuse("I couldn’t apply that command with \(settings.providerDisplayName). I kept your text.") }
+            return
+        }
+        guard !session.cancelled, !Task.isCancelled else { return }
+        guard settingsUnchanged() else { refuse(changed); return }
+        guard insertionTask == nil, !insertion.busy else { refuse("I’m still pasting, so I kept your text."); return }
+        finishEditObservation()
+        var sent = false
+        let outcome = await insertion.replaceSelection(selection, in: field, with: replacement, whileAllowed: {
+            self.rewriteCredentials.revision == command.credentialRevision && self.hotkeys.permitsCommand(session.id)
+        }) { [weak self] in
+            // The editor owns the edit now. Let clipboard verification finish even if the next take starts.
+            guard let self else { return }
+            sent = true
+            self.hotkeys.commandFinished(session.id)
+            if self.overlay.owns(id) { self.overlay.model.commandSent = true }
+        }
+        insertions += 1
+        guard !session.cancelled else { return }
+        switch outcome {
+        case .success:
+            let seconds = (Self.milliseconds(since: session.captureStarted) - captureMilliseconds) / 1000
+            let result = OverlayResult(application: session.target?.localizedName,
+                                       words: replacement.split(whereSeparator: \.isWhitespace).count, seconds: max(0, seconds))
+            overlay.update(.inserted(result), session: id)
+            overlay.hide(after: 0.6, session: id)
+        case .replacedWithClipboardRecovery:
+            refuse(overlay.owns(id)
+                ? "I replaced the selection. Choose Restore Previous Clipboard in the menu bar to get your clipboard back."
+                : "I replaced the selection, but couldn’t restore your clipboard automatically.")
+        case .failure(.insertionClipboardBusy) where !sent:
+            refuse("I couldn’t use the clipboard. I left your selection alone.")
+        case .failure(.insertionTargetChanged) where !sent: refuse(settingsUnchanged() ? moved : changed)
+        case .failure where !sent: refuse("I couldn’t paste the edit. I left your selection alone.")
+        default: refuse("I couldn’t confirm the edit. Check the text before trying again.")
+        }
     }
 
     private func completeDictation(_ raw: String, model: String, audioURL: URL,

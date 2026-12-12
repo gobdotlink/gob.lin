@@ -13,7 +13,7 @@ public enum DiagnosticArea: String, CaseIterable, Sendable {
 /// Only typed, static messages enter diagnostics; never pass an error's localizedDescription here.
 public enum DiagnosticFailure: Equatable, Sendable {
     case microphonePermissionMissing, microphoneUnavailable, microphoneCaptureFailed, microphoneMuted
-    case requiredPermissionsMissing, hotkeyUnavailable, secureInputEnabled
+    case requiredPermissionsMissing, hotkeyUnavailable, pasteShortcutUnavailable, secureInputEnabled
     case modelUnavailable, modelLoadFailed, transcriptionFailed, silenceTrimmingFailed
     case rewriteConfiguration, rewriteTimeout, rewriteTransport, rewriteHTTPStatus(Int), rewriteInvalidResponse
     case insertionPermissionMissing, insertionTargetChanged, insertionClipboardBusy, insertionNotAcknowledged, insertionFailed, noTranscriptAvailable
@@ -23,7 +23,7 @@ public enum DiagnosticFailure: Equatable, Sendable {
         switch self {
         case .microphonePermissionMissing, .microphoneUnavailable, .microphoneCaptureFailed, .microphoneMuted: .microphone
         case .requiredPermissionsMissing: .permissions
-        case .hotkeyUnavailable: .hotkeys
+        case .hotkeyUnavailable, .pasteShortcutUnavailable: .hotkeys
         case .secureInputEnabled: .secureInput
         case .modelUnavailable, .modelLoadFailed, .transcriptionFailed: .model
         case .silenceTrimmingFailed: .trimming
@@ -44,6 +44,7 @@ public enum DiagnosticFailure: Equatable, Sendable {
         case .microphoneMuted: "The microphone delivered only silence. Check its mute and input volume, then try again."
         case .requiredPermissionsMissing: "Accessibility access is missing. Complete Permissions & onboarding."
         case .hotkeyUnavailable: "The dictation shortcut is unavailable. Check shortcut settings and permissions."
+        case .pasteShortcutUnavailable: "The Paste Last Dictation shortcut is unavailable. Use the menu bar item instead."
         case .secureInputEnabled: "Secure Input is enabled. Modifier-only shortcuts are paused, and protected fields cannot receive dictation."
         case .modelUnavailable: "The speech model is unavailable. Check Model settings and retry preparation."
         case .modelLoadFailed: "The speech model could not load. Check engine setup and try again."

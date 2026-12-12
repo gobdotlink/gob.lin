@@ -1,6 +1,13 @@
 import GoblinCore
 import SwiftUI
 
+extension RewriteSettings {
+    /// Both Local and Custom accept remote addresses.
+    var providerDisplayName: String {
+        provider.hasFixedAddress ? provider.title : (try? endpoint().host()) ?? "your server"
+    }
+}
+
 /// Service, address, model, reasoning, speed and key, edited together and applied on Save.
 struct CleanupProviderSheet: View {
     @Environment(\.dismiss) private var dismiss
@@ -251,9 +258,7 @@ struct CleanupProviderSheet: View {
     private var modelHost: String? { try? settings.endpoint().host() }
 
     /// Local and Custom go by their host, so the sentence names something real.
-    private var modelSourceName: String {
-        settings.provider == .local || settings.provider == .custom ? modelHost ?? "the server" : settings.provider.title
-    }
+    private var modelSourceName: String { settings.providerDisplayName }
 
     private var modelSuggestions: [RewriteModelOption] {
         let typed = settings.model.trimmingCharacters(in: .whitespaces)

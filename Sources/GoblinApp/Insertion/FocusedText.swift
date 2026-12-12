@@ -13,7 +13,8 @@ struct NearbyText: @unchecked Sendable {
     let milliseconds: Double
 }
 
-struct FocusedText {
+/// A value snapshot. The AX elements are immutable handles, as in NearbyText.
+struct FocusedText: @unchecked Sendable {
     let pid: pid_t
     let element: AXUIElement
     let value: String?
@@ -120,6 +121,43 @@ struct FocusedText {
                           milliseconds: Double(elapsed.seconds) * 1000 + Double(elapsed.attoseconds) / 1e15)
     }
 
+    /// Only editable fields with a verifiable range can be command targets. When the app
+    /// exposes the selected string too, make sure its offsets refer to the same text.
+    var commandSelection: String? {
+        guard !secure, !applicationFallback, !SecureInput.guards(pid),
+              let text = InsertionPolicy.selectedText(in: value, range: selection),
+              supportsDirectInsertion || supportsValueInsertion || Self.attribute(element, "AXEditable") as? Bool == true
+        else { return nil }
+        if let selected = Self.attribute(element, kAXSelectedTextAttribute) as? String,
+           !selected.utf16.elementsEqual(text.utf16) { return nil }
+        return text
+    }
+
+    @MainActor func stillSelects(_ text: String) async -> Bool {
+        guard AXIsProcessTrusted(), !SecureInput.guards(pid), !Task.isCancelled,
+              await matchesSelection(text), !Task.isCancelled, !SecureInput.guards(pid),
+              isStillFocused(), let selection, liveSelectionRange() == selection,
+              !Task.isCancelled, !SecureInput.guards(pid) else { return false }
+        return NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+    }
+
+    /// Reads only the live selection range, for a final range check immediately after `isStillFocused()`.
+    func liveSelectionRange() -> NSRange? {
+        var raw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &raw) == .success,
+              let raw, CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+        let ax = unsafeDowncast(raw, to: AXValue.self)
+        var range = CFRange()
+        return AXValueGetValue(ax, .cfRange, &range) ? NSRange(location: range.location, length: range.length) : nil
+    }
+
+    @concurrent private func matchesSelection(_ text: String) async -> Bool {
+        let now = Self.read(pid: pid, element: element)
+        guard hasSameContext(as: now), selection == now.selection, let value, let observed = now.value,
+              value.utf16.elementsEqual(observed.utf16), now.commandSelection?.utf16.elementsEqual(text.utf16) == true else { return false }
+        return window == nil || hasLiveWindow
+    }
+
     var supportsDirectInsertion: Bool {
         canSetTextAttribute(kAXSelectedTextAttribute)
     }
@@ -207,7 +245,7 @@ struct FocusedText {
         // No value: nothing has focus.
         if result == .noValue { return .elsewhere }
         guard result == .success, let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return .unreadable }
-        return CFEqual(raw, element) ? .here : .elsewhere
+        return CFEqual(raw, element) && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid ? .here : .elsewhere
     }
 }
 

@@ -166,3 +166,44 @@ private func pasted(_ before: String, _ observed: String, _ inserted: String) ->
     // Punctuation at the edge doesn't need a boundary.
     #expect(InsertionPolicy.forwardedPaste(of: "ok. ", in: "fine,ok.")?.text == "ok.")
 }
+
+@Test func commandUsesOnlyAValidNonemptyUTF16Selection() {
+    let value = "🌙 a b\nend"
+    let range = NSRange(location: 3, length: 4)
+    #expect(InsertionPolicy.selectedText(in: value, range: range) == "a b\n")
+    #expect(InsertionPolicy.expectedValue(before: value, selectedRange: range, inserted: "ab") == "🌙 abend")
+    for bad in [nil, NSRange(location: 1, length: 2), NSRange(location: 0, length: 0),
+                NSRange(location: NSNotFound, length: 1), NSRange(location: 3, length: Int.max)] {
+        #expect(InsertionPolicy.selectedText(in: value, range: bad) == nil)
+    }
+    #expect(InsertionPolicy.selectedText(in: nil, range: range) == nil)
+}
+
+@Test func commandRecoveryRequiresTheExactEditAndClipboardHandoff() {
+    func verifies(_ before: String, _ expected: String, _ observed: String, _ inserted: String,
+                  read: Bool = true, count: Int = 3) -> Bool {
+        InsertionPolicy.mayRestoreClipboard(providerRead: read, targetPID: 7, focusedPID: 7,
+            before: before, expected: expected, observed: observed, inserted: inserted,
+            ownedChangeCount: 3, currentChangeCount: count, replacingSelection: true)
+    }
+    #expect(verifies("ONE two", "One two", "One two", "One "))
+    #expect(!verifies("ONE two", "One two", "Onetwo", "One "))
+    #expect(!verifies("x x", "a x", "x a", "a"))
+    #expect(!verifies("x x", "a x", "a x", "a", read: false))
+    #expect(!verifies("x x", "a x", "a x", "a", count: 4))
+    #expect(verifies("e\u{301}", "é", "é", "é"))
+    #expect(!verifies("e\u{301}", "é", "e\u{301}", "é"))
+}
+
+@Test func commandReselectsOnlyTheVerifiedReplacementBeforeTheCaretMoves() {
+    let expected = "Keep 🧌 together"
+    func range(_ observed: String?, _ caret: NSRange) -> NSRange? {
+        InsertionPolicy.replacementRange("🧌", at: 5, expected: expected, observed: observed, caret: caret)
+    }
+    let end = NSRange(location: 7, length: 0)
+    #expect(range(expected, end) == NSRange(location: 5, length: 2))
+    #expect(range("Keep 🧌 together!", end) == nil)
+    #expect(range(expected, NSRange(location: 0, length: 0)) == nil)
+    #expect(range(expected, NSRange(location: 7, length: 1)) == nil)
+    #expect(range(nil, end) == nil)
+}

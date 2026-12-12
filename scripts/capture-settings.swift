@@ -101,6 +101,45 @@ struct SettingsCapture {
                 let only = CommandLine.arguments.dropFirst(2).first { !$0.hasPrefix("--") }
                 func wanted(_ group: String) -> Bool { only == nil || only == group }
 
+                if only == "command" {
+                    model.settingsSelection = .general
+                    for dark in [false, true] {
+                        try await shoot("settings-command-setup" + (dark ? "-dark" : ""), SettingsView(model: model, speechModels: model.speechModels),
+                                        size: NSSize(width: 970, height: 720), dark: dark)
+                    }
+                    var cleanup = RewriteSettingsStore.load(defaults: defaults)
+                    cleanup.selectProvider(.cerebras)
+                    cleanup.enabled = true
+                    try RewriteSettingsStore.save(cleanup, defaults: defaults)
+                    for dark in [false, true] {
+                        try await shoot("settings-command-off" + (dark ? "-dark" : ""), SettingsView(model: model, speechModels: model.speechModels),
+                                        size: NSSize(width: 970, height: 620), dark: dark)
+                    }
+                    model.hotkeys.setCommandShortcut(.optionSpace)
+                    for dark in [false, true] {
+                        let suffix = dark ? "-dark" : ""
+                        try await shoot("settings-command" + suffix, SettingsView(model: model, speechModels: model.speechModels),
+                                        size: NSSize(width: 970, height: 620), dark: dark)
+                        for (name, overlay) in overlayPhases() where name.hasPrefix("command-") {
+                            try await shoot("overlay-" + name + suffix, ZStack { AppBackdrop(); DictationOverlay(model: overlay) },
+                                            size: DictationOverlay.panelSize, dark: dark)
+                        }
+                    }
+                    model.hotkeys.setShortcut(.optionSpace)
+                    for dark in [false, true] {
+                        try await shoot("onboarding-command-conflict" + (dark ? "-dark" : ""), OnboardingView(model: model, startAt: .talkKey),
+                                        size: NSSize(width: 660, height: 516), dark: dark)
+                    }
+                    cleanup.selectProvider(.local)
+                    cleanup.baseURL = "https://models.example.com/v1"
+                    try RewriteSettingsStore.save(cleanup, defaults: defaults)
+                    model.hotkeys.setCommandShortcut(HotkeyShortcut(modifierKeys: [62, 61]))
+                    model.hotkeys.setCommandShortcut(.fn)
+                    for dark in [false, true] {
+                        try await shoot("settings-command-conflict" + (dark ? "-dark" : ""), SettingsView(model: model, speechModels: model.speechModels),
+                                        size: NSSize(width: 970, height: 620), dark: dark)
+                    }
+                }
                 if wanted("settings") {
                     for page in SettingsSection.allCases where page != .meetings {
                         model.settingsSelection = page
@@ -717,6 +756,10 @@ struct SettingsCapture {
         let long = "so the build goes out tonight. Keep the onboarding, it's what people see first, and we'll move export to next week, because the copy pass on the menu still needs a day"
         return [
             ("arming", make(.arming)),
+            ("command-prompt", make(.listening) { $0.commandMode = true }),
+            ("command-listening", make(.listening, committed: "Insert a poem", tentative: " between every word") { $0.commandMode = true }),
+            ("command-applying", make(.polishing, committed: "Insert a poem between every word.") { $0.commandMode = true; $0.cleanupLabel = "Cerebras" }),
+            ("command-replaced", make(.inserted(OverlayResult(application: "Notes", words: 28, seconds: 0.9))) { $0.commandMode = true; $0.commandSent = true }),
             ("listening", make(.listening, committed: words, tentative: " see first")),
             ("listening-long", make(.listening, committed: long, tentative: " or two")),
             ("listening-dark", make(.listening, committed: words, tentative: " see first")),

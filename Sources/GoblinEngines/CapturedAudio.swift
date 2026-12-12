@@ -13,6 +13,8 @@ public struct CapturedAudio: Sendable {
     public let preRollSampleCount: Int
     /// Where stopping went, for the development log.
     public var stopTiming: CaptureStopTiming?
+    /// When capture established its audio cutoff, for checking command release latency.
+    public var cutoffAt: ContinuousClock.Instant?
     public var duration: TimeInterval { Double(sampleCount) / 16_000 }
 }
 

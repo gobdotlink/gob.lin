@@ -100,7 +100,27 @@ public enum OnDeviceCleanup {
         #endif
     }
 
+    static func command(instructions: String, payload: String) async throws -> String {
+        #if canImport(FoundationModels)
+        do {
+            let session = LanguageModelSession(model: model, instructions: instructions)
+            return try await session.respond(to: payload, generating: CommandResult.self,
+                                             options: GenerationOptions(sampling: .greedy)).content.replacement
+        } catch let error as LanguageModelSession.GenerationError {
+            throw failure(for: error)
+        }
+        #else
+        throw RewriteFailure.configuration(OnDeviceCleanupAvailability.notInThisBuild.problem!)
+        #endif
+    }
+
     #if canImport(FoundationModels)
+    @Generable
+    struct CommandResult {
+        @Guide(description: "The entire replacement for the selected text, exactly as requested")
+        var replacement: String
+    }
+
     /// The cleanup model instance. Permissive transformations let dictated
     /// swearing and sensitive wording through to be cleaned, not censored.
     private static var model: SystemLanguageModel {
