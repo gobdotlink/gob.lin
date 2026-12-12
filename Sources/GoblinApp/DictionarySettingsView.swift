@@ -298,9 +298,9 @@ struct DictionarySettingsView: View {
             if !model.available {
                 StatusRow(.problem, Text("I couldn't load your dictionary."))
             } else if !service.selectedModel.capabilities.customVocabulary {
-                StatusRow(.off, Text("\(service.selectedModel.name) doesn't support a native dictionary. I don't send terms during recognition."))
+                StatusRow(.ready, Text("With \(service.selectedModel.name), I apply “Sounds Like” matches after dictation."))
             } else if current.terms.isEmpty {
-                StatusRow(.ready, Text("\(service.selectedModel.name) supports a native dictionary. I'll send the terms you add automatically."))
+                StatusRow(.ready, Text("\(service.selectedModel.name) can use live spelling hints. I use project terms for corrections. When AI cleanup is enabled for a dictation, it can use them during a pause."))
             } else if let usage {
                 StatusRow(usage.excluded.isEmpty ? .ready : .waiting,
                           Text("I send \(usage.included.count) of \(current.terms.count) terms\(scoped ? " used in every app" : "") to \(service.selectedModel.name).")
@@ -308,7 +308,7 @@ struct DictionarySettingsView: View {
                     Text("\(usage.tokenCount)/\(usage.tokenLimit) tokens").monospacedDigit()
                 }
             } else if !current.installed {
-                StatusRow(.waiting, Text("Prepare \(service.selectedModel.name) in Model settings so I can check which terms fit."))
+                StatusRow(.waiting, Text("Prepare \(service.selectedModel.name) in Advanced so I can check which terms fit."))
             } else if let error = previewError, error.request == current {
                 StatusRow(.problem, Text("I couldn't check the dictionary limit: \(error.message)"))
             } else {

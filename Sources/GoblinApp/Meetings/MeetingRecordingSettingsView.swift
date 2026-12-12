@@ -3,69 +3,14 @@ import GoblinMeetings
 import SwiftUI
 import UserNotifications
 
-/// The switch for Meetings, wherever it appears (General and Meeting Recording). Turning it on the first
-/// time runs the setup sheet; after that it flips straight away.
-struct MeetingsSwitch: View {
-    @ObservedObject var meetings: MeetingsController
-    @Binding var showingSetup: Bool
-
-    var body: some View {
-        Toggle(isOn: Binding(get: { meetings.enabled }, set: { on in
-            if on, !meetings.setupFinished { showingSetup = true } else { meetings.setEnabled(on) }
-        })) {
-            Text("Record meetings")
-            Text("Asks before recording a call, and transcribes it on this Mac.").rowDetail()
-            Text("Turning it on asks for System Audio Recording and Notifications. Meetings then shows up in the sidebar under History. Nothing loads while it's off.")
-        }
-    }
-}
-
-/// The Meetings group on General: the switch, and once it's on, a way to its settings page.
-struct MeetingsGeneralSection: View {
-    let model: AppModel
-    @ObservedObject private var meetings: MeetingsController
-    /// The setup sheet while it's up, as the switches it starts from: the last run's when that quit partway through.
-    /// The sheet is handed them as its item, since one presented by a flag can be built before they are set.
-    @State private var setup: SystemAudioAccess.SetupChoices?
-
-    init(model: AppModel) {
-        self.model = model
-        _meetings = ObservedObject(wrappedValue: model.meetings)
-    }
-
-    var body: some View {
-        Section {
-            MeetingsSwitch(meetings: meetings, showingSetup: Binding(get: { setup != nil }, set: { setup = $0 ? .init() : nil }))
-            if meetings.enabled {
-                StatusRow(.ready, Text("On. Meetings sits under History.")) {
-                    Button("Meeting Recording…") { model.settingsSelection = .meetingRecording }
-                }
-            } else if let failure = meetings.voiceCleanupFailure {
-                // Meeting Recording is hidden while Meetings is off, so voiceprints left behind are reported here.
-                StatusRow(.problem, Text("I couldn't delete every voiceprint. \(failure)")) {
-                    Button("Try Again") { Task { await meetings.forgetVoices() } }
-                }
-            }
-        } header: { CapsHeader("Meetings") }
-        .sheet(item: $setup) { choices in MeetingsSetupSheet(meetings: meetings, choices: choices) { setup = nil } }
-        // gob.lin quit partway through setup, to let macOS apply System Audio Recording: pick up where that left off,
-        // with the switches as they were.
-        .onAppear {
-            if let choices = SystemAudioAccess.shared.takeResumeSetup(), !meetings.enabled, !meetings.setupFinished { setup = choices }
-        }
-    }
-}
-
 /// Settings → Meeting Recording: the switch, what happens when a call starts, and what's kept.
 struct MeetingRecordingSettingsView: View {
     @ObservedObject var meetings: MeetingsController
-    /// Sync Meetings is on, so People's voiceprints are in iCloud too.
-    var syncs = false
     /// Shows the People page.
     var openPeople: () -> Void = {}
     @ObservedObject private var systemAudio = SystemAudioAccess.shared
     @ObservedObject private var screenRecording = ScreenRecordingAccess.shared
-    @State private var showingSetup = false
+    @State private var setup: SystemAudioAccess.SetupChoices?
     @State private var confirmingForget = false
     @State private var audioBytes: Int?
     @State private var screenBytes = 0
@@ -73,34 +18,73 @@ struct MeetingRecordingSettingsView: View {
 
     var body: some View {
         Section {
-            MeetingsSwitch(meetings: meetings, showingSetup: $showingSetup)
-            statusRow
-        }
-        .sheet(isPresented: $showingSetup) { MeetingsSetupSheet(meetings: meetings) { showingSetup = false } }
-        Section {
-            ForEach(MeetingsController.callAppRows) { row in
-                LabeledContent {
-                    Picker(row.name, selection: Binding(get: { meetings.policy(for: row) }, set: { meetings.setPolicy($0, for: row) })) {
-                        ForEach(MeetingsController.CallPolicy.allCases) { Text($0.title).tag($0) }
-                    }
-                    .pickerStyle(.menu).labelsHidden().fixedSize()
-                } label: {
-                    HStack(spacing: 8) {
-                        AppIcon(bundleIdentifier: row.iconBundleID, size: 18)
-                        Text(row.name)
-                    }
-                    if let detail = row.detail { Text(detail).rowDetail() }
+            Toggle(isOn: Binding(get: { meetings.enabled }, set: { on in
+                if on, !meetings.setupFinished { setup = meetings.initialSetupChoices }
+                else { meetings.setEnabled(on) }
+            })) {
+                Text("Record meetings")
+                Text(meetings.setupFinished ? "Detect calls and transcribe recordings on this Mac."
+                     : "Set up System Audio Recording and Notifications. I'll ask before recording calls.").rowDetail()
+            }
+            if meetings.enabled { statusRow }
+            if !meetings.enabled, let failure = meetings.voiceCleanupFailure {
+                StatusRow(.problem, Text("I couldn't delete every voiceprint. \(failure)")) {
+                    Button("Try Again") { Task { await meetings.forgetVoices() } }
                 }
             }
+        }
+        .sheet(item: $setup) { choices in
+            MeetingsSetupSheet(meetings: meetings, choices: choices) { setup = nil }
+        }
+        .onAppear {
+            if let choices = SystemAudioAccess.shared.takeResumeSetup(), !meetings.enabled, !meetings.setupFinished { setup = choices }
+        }
+        if meetings.enabled || meetings.setupFinished {
+            Section {
+                DisclosureGroup {
+                    ForEach(MeetingsController.callAppRows) { row in
+                        LabeledContent {
+                            Picker(row.name, selection: Binding(get: { meetings.policy(for: row) }, set: { choice in
+                                if let choice { meetings.setPolicy(choice, for: row) }
+                            })) {
+                                if meetings.policy(for: row) == nil {
+                                    Text("Mixed").tag(MeetingsController.CallPolicy?.none).disabled(true)
+                                }
+                                ForEach(MeetingsController.CallPolicy.allCases) { Text($0.title).tag(Optional($0)) }
+                            }
+                            .pickerStyle(.menu).labelsHidden().fixedSize()
+                        } label: {
+                            HStack(spacing: 8) {
+                                AppIcon(bundleIdentifier: row.iconBundleID, size: 18)
+                                Text(row.name)
+                            }
+                            if meetings.policy(for: row) == nil {
+                                Text("Choosing a rule replaces the different rules in this group.").rowDetail()
+                            } else if let detail = row.detail { Text(detail).rowDetail() }
+                        }
+                        .frame(minHeight: 32)
+                    }
+                } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Recording by app")
+                        Text(meetings.recordingPolicySummary).font(.status).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            } header: { CapsHeader("When a call starts") } footer: {
+                Text("Ask shows a prompt. Always records without asking. Choose Never to ignore calls in that app.")
+            }
+        }
+        if meetings.enabled { recordingOptions }
+    }
+
+    @ViewBuilder private var recordingOptions: some View {
+        Section {
             Toggle(isOn: Binding(get: { meetings.showSidekick }, set: { meetings.showSidekick = $0 })) {
                 Text("Show Sidekick")
                 Text("Live captions in a small panel while a call records.").rowDetail()
                 Text("It stays out of the overlay's corner.")
             }
-        } header: { CapsHeader("When a call starts") } footer: {
-            Text("Ask puts a question in the corner when the app picks up your mic. Always records without asking. Never stays quiet for that app.")
-        }
-        .disabled(!meetings.enabled)
+        } header: { CapsHeader("During a call") }
         Section {
             // On only with Screen Recording allowed; turned on without it, the rows below walk through System Settings,
             // and clicking it again then turns it off, so it never switches itself on later.
@@ -122,7 +106,6 @@ struct MeetingRecordingSettingsView: View {
         } header: { CapsHeader("Shared screens") } footer: {
             Text("Screens stay with the meeting, like its notes, until you delete it. Turning this on needs Screen Recording, which you turn on for gob.lin in System Settings.")
         }
-        .disabled(!meetings.enabled)
         Section {
             LabeledContent {
                 Button("Record Conversation") { meetings.startConversation() }.disabled(!meetings.canStart)
@@ -132,20 +115,14 @@ struct MeetingRecordingSettingsView: View {
                 Text("I split the voices afterwards and call them Speaker 1, Speaker 2 and so on, until you name them.")
             }
         } header: { CapsHeader("In the room") }
-        .disabled(!meetings.enabled)
         Section {
             Toggle(isOn: Binding(get: { meetings.rememberVoices }, set: { on in
                 if on { meetings.setRememberVoices(true) } else { confirmingForget = true }
             })) {
                 Text("Remember voices")
-                Text("Keeps voiceprints on this Mac so I can name people next time.").rowDetail()
-                Text("I make a voiceprint of each voice you name, in calls and in the room, and name that person when I hear them again. Close calls are offered in Who's this? instead. "
-                     + (syncs ? "Sync Meetings keeps People's voiceprints in your iCloud too. Turning this off forgets the ones on this Mac; the copies in iCloud and on your other devices stay."
-                        : "Voiceprints stay on this Mac while Sync Meetings is off. Turning this off forgets the ones on this Mac; any that Sync Meetings sent before stay in iCloud and on your other devices."))
+                Text(MeetingCopy.rememberVoices).rowDetail()
+                Text("Local voiceprints can stay on this Mac after meeting audio is deleted. People stores voiceprints for your voice, speakers you name, and automatically identified speakers. Turning this off forgets every voiceprint on this Mac. Existing copies in iCloud and on other devices stay.")
             }
-            // On the row, not the section: a section's modifiers reach its small-caps header too.
-            // Only turning voices on and off waits for Meetings; deleting what's left never does.
-            .disabled(!meetings.enabled)
             .confirmationDialog("Forget every voice?", isPresented: $confirmingForget) {
                 Button("Turn Off and Forget", role: .destructive) { meetings.setRememberVoices(false) }
                 Button("Cancel", role: .cancel) {}
@@ -156,20 +133,17 @@ struct MeetingRecordingSettingsView: View {
                 StatusRow(.problem, Text("I couldn't learn from every meeting. \(failure)")) {
                     Button("Try Again") { meetings.learnFromRecordedMeetings() }
                 }
-                .disabled(!meetings.enabled)
             } else if meetings.rememberVoices {
                 StatusRow(meetings.learningVoices ? .waiting : .ready, Text(speakersLine)) {
                     Button("People…", action: openPeople)
                 }
-                .disabled(!meetings.enabled)
             } else if let failure = meetings.voiceCleanupFailure {
                 StatusRow(.problem, Text("I couldn't delete every voiceprint. \(failure)")) {
                     Button("Try Again") { Task { await meetings.forgetVoices() } }
                 }
             }
         } header: { CapsHeader("Speakers") }
-        MeetingNotesSettingsSection(model: meetings.notes, keepsScreens: meetings.keepScreens)
-            .disabled(!meetings.enabled)
+        MeetingNotesSettingsSection(model: meetings.notes)
         AIAppsSettingsSection(model: meetings.aiApps)
         Section {
             LabeledContent {
@@ -178,12 +152,6 @@ struct MeetingRecordingSettingsView: View {
                 Text("Keep audio")
                 Text("Transcripts, names and marks stay after the audio goes.").rowDetail()
                 Text("Starred meetings keep their audio.")
-            }
-            LabeledContent {
-                Button("Choose…") {}.disabled(true)
-            } label: {
-                Text("Export folder")
-                Text("Coming later: one Markdown file per meeting.").rowDetail()
             }
             StatusRow(.ready, Text(storageLine)) {
                 Button("Show in Finder") {
@@ -276,14 +244,12 @@ struct MeetingRecordingSettingsView: View {
     }
 
     @ViewBuilder private var statusRow: some View {
-        if !meetings.enabled {
-            StatusRow(.off, Text("Off. Nothing loads until you turn it on."))
-        } else if systemAudio.status == .denied {
+        if systemAudio.status == .denied {
             StatusRow(.waiting, Text("**System Audio Recording is off,** so I can only hear your side.")) {
                 Button("Open System Settings") { systemAudio.openSettings() }
             }
         } else if meetings.notificationStatus == .denied {
-            StatusRow(.waiting, Text("Notifications are off, so I can only ask in the corner.")) {
+            StatusRow(.waiting, Text("Notifications are off. Recording prompts still appear in the corner.")) {
                 Button("Open Notifications") { meetings.openNotificationSettings() }
             }
         } else {
@@ -293,7 +259,7 @@ struct MeetingRecordingSettingsView: View {
                 StatusRow(.waiting, Text(meetings.processingDownloads ? meetings.processingLine : "Sorting out who said what in \(title)…"))
             case .failed(let message): StatusRow(.problem, Text(message))
             default:
-                StatusRow(.ready, Text("Ready. I'll ask when a call starts.")) {
+                StatusRow(.ready, Text("Ready to detect calls.")) {
                     if let last = meetings.meetings.first {
                         Text("Last: \(last.title), \(last.startedAt.formatted(.relative(presentation: .named)))").lineLimit(1)
                     }
@@ -309,7 +275,7 @@ struct MeetingsSetupSheet: View {
     @ObservedObject private var notes: MeetingNotesModel
     @ObservedObject private var systemAudio = SystemAudioAccess.shared
     let close: () -> Void
-    /// On unless switched off here: turning Meetings on with them on is the person's yes to both.
+    @State private var confirmingForget = false
     @State private var choices: SystemAudioAccess.SetupChoices
     /// Set by previews and captures; otherwise the controller's reading.
     private let previewNotifications: UNAuthorizationStatus?
@@ -386,14 +352,15 @@ struct MeetingsSetupSheet: View {
                     Toggle(isOn: $choices.writeNotes) {
                         Text("Write notes after each call")
                         // Shown, not behind the ⓘ: it says where the transcript goes, which is what this yes is for.
-                        Text(notesLine).rowDetail()
+                        Text(notes.setupNotesDetail).rowDetail()
                     }
                     .toggleStyle(PlateToggleStyle())
+                    .disabled(notes.choice == .none && !choices.writeNotes)
                     .padding(.horizontal, 10).padding(.vertical, 8)
                     Hairline().padding(.horizontal, 10)
                     Toggle(isOn: $choices.rememberVoices) {
                         Text("Remember voices")
-                        Text("Keeps voiceprints of each call's voices and your own on this Mac, to name people next time.").rowDetail()
+                        Text(MeetingCopy.rememberVoices).rowDetail()
                     }
                     .toggleStyle(PlateToggleStyle())
                     .padding(.horizontal, 10).padding(.vertical, 8)
@@ -414,13 +381,14 @@ struct MeetingsSetupSheet: View {
                 Spacer()
                 Button("Cancel", action: close).keyboardShortcut(.cancelAction)
                 Button("Turn On") {
-                    meetings.setupFinished = true
-                    // Leaving notes on here is the yes to sending transcripts to the notes model.
-                    notes.afterEachCall = choices.writeNotes
-                    if choices.writeNotes { notes.consented = true }
-                    meetings.setEnabled(true)
-                    if choices.rememberVoices { meetings.setRememberVoices(true) }
-                    close()
+                    if meetings.rememberVoices && !choices.rememberVoices { confirmingForget = true }
+                    else { finishSetup() }
+                }
+                .confirmationDialog("Turn on recording and forget every voice?", isPresented: $confirmingForget) {
+                    Button("Turn On and Forget Voices", role: .destructive) { finishSetup() }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("I’ll delete the voiceprints on this Mac. Names in past meetings and copies in iCloud and on other devices stay.")
                 }
                 .prominent().keyboardShortcut(.defaultAction)
                 // Without System Audio Recording I'd only hear one side; if TCC can't be read, don't block.
@@ -435,11 +403,12 @@ struct MeetingsSetupSheet: View {
         .task {
             await meetings.refreshNotificationStatus()
             systemAudio.refresh()
-            if notes.tools.isEmpty, !notes.scanning { notes.refresh() }
+            notes.refresh()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             systemAudio.cameForward()
             if systemAudio.status == .granted { waitingForSystemAudio = false }
+            notes.refresh()
             Task { await meetings.refreshNotificationStatus() }
         }
         // A quit from here saves the switches for the sheet the next launch opens.
@@ -467,13 +436,14 @@ struct MeetingsSetupSheet: View {
         asking = Task { await systemAudio.request() }
     }
 
-    /// What the notes switch means: the model and who gets the transcript, or that a tool still needs setting up.
-    private var notesLine: String {
-        if let settings = notes.settings {
-            return "With \(notes.describe(settings)), which sends the transcript to \(settings.tool.company)."
-        }
-        if notes.scanning { return "Looking for Codex or Claude Code on this Mac. They send the transcript to OpenAI or Anthropic." }
-        return "Needs Codex or Claude Code, which send the transcript to OpenAI or Anthropic."
+    /// Apply the choices only after any requested deletion has been confirmed.
+    private func finishSetup() {
+        if !choices.rememberVoices { meetings.setRememberVoices(false) }
+        meetings.setupFinished = true
+        notes.afterEachCall = choices.writeNotes
+        meetings.setEnabled(true)
+        if choices.rememberVoices { meetings.setRememberVoices(true) }
+        close()
     }
 
     private var allowed: some View {

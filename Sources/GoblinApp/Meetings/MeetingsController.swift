@@ -367,7 +367,10 @@ final class MeetingsController: ObservableObject {
         let people = library.people
         // Names in People read right in every transcript, even meetings they weren't matched in.
         MeetingVocabulary.peopleNames = { rememberVoices.value ? people.people().map(\.name) : [] }
-        MeetingDetector.removeLog(unless: defaults.bool(forKey: MeetingStorage.debugLogKey))
+        if servicesEnabled {
+            MeetingDetector.removeLog(at: root.deletingLastPathComponent().appendingPathComponent("detection.jsonl"),
+                                      unless: defaults.bool(forKey: MeetingStorage.debugLogKey))
+        }
         var policies = (defaults.dictionary(forKey: Self.appPoliciesKey) as? [String: String] ?? [:])
             .compactMapValues(AppPolicy.init(rawValue:))
         for bundle in defaults.stringArray(forKey: Self.neverAskKey) ?? [] where policies[bundle] == nil { policies[bundle] = .never }
@@ -600,7 +603,6 @@ final class MeetingsController: ObservableObject {
     func resetNeverAsk() {
         for bundle in neverAsk { appPolicies[bundle] = nil }
         savePolicies()
-        defaults.removeObject(forKey: Self.neverAskKey)
     }
 
     func policy(for bundleID: String) -> AppPolicy { appPolicies[bundleID] ?? .ask }
@@ -620,6 +622,7 @@ final class MeetingsController: ObservableObject {
 
     private func savePolicies() {
         defaults.set(appPolicies.mapValues(\.rawValue), forKey: Self.appPoliciesKey)
+        defaults.removeObject(forKey: Self.neverAskKey)
         neverAsk = appPolicies.filter { $0.value == .never }.map(\.key).sorted()
     }
 

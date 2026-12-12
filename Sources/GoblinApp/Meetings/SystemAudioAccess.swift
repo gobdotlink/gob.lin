@@ -7,10 +7,10 @@ import GoblinMeetings
 @MainActor final class SystemAudioAccess: ObservableObject {
     enum Status { case granted, denied, unknown }
 
-    /// The setup sheet's two switches, both on until the person says otherwise.
+    /// The setup sheet's two switches, both opt-in on a fresh setup.
     struct SetupChoices: Hashable, Identifiable {
-        var writeNotes = true
-        var rememberVoices = true
+        var writeNotes = false
+        var rememberVoices = false
         var id: Self { self }
     }
 

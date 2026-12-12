@@ -141,7 +141,7 @@ struct HistoryView: View {
     private var retentionFooter: some View {
         Button { showingRetention = true } label: {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(retentionSummary).font(.meta).foregroundStyle(.secondary)
+                Text(history.retentionSummary).font(.meta).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
                 Text("Change…").font(.meta).foregroundStyle(GoblinBrand.moss)
@@ -151,16 +151,8 @@ struct HistoryView: View {
         }
         .buttonStyle(.plain)
         .help("Change history retention. Starred dictations are always kept.")
-        .accessibilityLabel("History retention: \(retentionSummary). Change retention")
+        .accessibilityLabel("History retention: \(history.retentionSummary). Change retention")
         .overlay(alignment: .top) { Divider() }
-    }
-
-    private var retentionSummary: String {
-        let policy = history.retention
-        var limits: [String] = []
-        if let count = policy.maximumUnstarredCount { limits.append("Keep \(count.formatted()) unstarred") }
-        if let days = policy.maximumAgeDays { limits.append("Delete after \(days.formatted()) \(days == 1 ? "day" : "days")") }
-        return limits.isEmpty ? "Keeping all dictations" : limits.joined(separator: " · ")
     }
 
     // MARK: Entries
@@ -563,5 +555,15 @@ struct AppIcon: View {
         let image = NSWorkspace.shared.icon(forFile: url.path)
         Self.cache[bundleIdentifier] = image
         return image
+    }
+}
+
+extension HistoryModel {
+    var retentionSummary: String {
+        let policy = retention
+        var limits: [String] = []
+        if let count = policy.maximumUnstarredCount { limits.append("Keep \(count.formatted()) unstarred") }
+        if let days = policy.maximumAgeDays { limits.append("Delete after \(days.formatted()) \(days == 1 ? "day" : "days")") }
+        return limits.isEmpty ? "Keeping all dictations" : limits.joined(separator: " · ")
     }
 }

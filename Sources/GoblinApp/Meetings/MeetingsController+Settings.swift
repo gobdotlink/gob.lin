@@ -26,6 +26,28 @@ extension MeetingsController {
                                     detail: "Chrome, Safari, Arc and others, when the tab looks like a meeting.")]
     }
 
+    /// Settings and the empty library show the same rules, including automatic recording.
+    var recordingPolicySummary: String {
+        let rows = Self.callAppRows
+        let automatic = rows.filter { policy(for: $0) == .always }
+        let ignored = rows.filter { policy(for: $0) == .never }
+        let mixed = rows.filter { policy(for: $0) == nil }
+        if automatic.isEmpty && ignored.isEmpty && mixed.isEmpty { return "Ask before recording every call." }
+        var rules = [String]()
+        if !automatic.isEmpty { rules.append("Record automatically in \(automatic.map(\.name).formatted(.list(type: .and))).") }
+        if !ignored.isEmpty { rules.append("Never record in \(ignored.map(\.name).formatted(.list(type: .and))).") }
+        for row in mixed {
+            let records = row.bundleIDs.contains { policy(for: $0) == .always }
+            rules.append("Mixed rules for \(row.name)." + (records ? " Some apps record automatically." : ""))
+        }
+        if rows.contains(where: { policy(for: $0) == .ask }) { rules.append("Ask in other apps.") }
+        return rules.joined(separator: " ")
+    }
+
+    var initialSetupChoices: SystemAudioAccess.SetupChoices {
+        .init(writeNotes: notes.consented && notes.afterEachCall, rememberVoices: rememberVoices)
+    }
+
     var setupFinished: Bool {
         get { defaults.bool(forKey: Self.setupFinishedKey) }
         set { objectWillChange.send(); defaults.set(newValue, forKey: Self.setupFinishedKey) }
@@ -93,8 +115,11 @@ extension MeetingsController {
         set { objectWillChange.send(); defaults.set(newValue, forKey: Self.includeOwnSharesKey) }
     }
 
-    /// A row's policy: its first bundle's, since Settings always sets a row's bundles together.
-    func policy(for row: CallAppRow) -> CallPolicy { policy(for: row.bundleIDs[0]) }
+    /// An individual app can have its own rule from an earlier setup or a declined offer.
+    func policy(for row: CallAppRow) -> CallPolicy? {
+        let first = policy(for: row.bundleIDs[0])
+        return row.bundleIDs.dropFirst().allSatisfy { policy(for: $0) == first } ? first : nil
+    }
 
     func setPolicy(_ policy: CallPolicy, for row: CallAppRow) {
         objectWillChange.send()

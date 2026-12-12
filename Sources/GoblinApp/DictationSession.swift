@@ -1,12 +1,52 @@
 import AppKit
 import GoblinCore
+import Combine
 
 enum DictationDestination: String {
     case currentField, originalField
 }
 
+/// Owned by one practice screen. A take keeps its original destination even after the window closes.
+@MainActor
+final class DictationPractice: ObservableObject {
+    enum State: Equatable {
+        case idle, listening, transcribing, hint(String), result(String)
+
+        var busy: Bool { self == .listening || self == .transcribing }
+    }
+
+    @Published var state: State = .idle
+
+    func accepts(_ mode: HotkeyStateMachine.Recording) -> Bool {
+        guard !state.busy else { return false }
+        guard mode == .hold else {
+            state = .hint("Hold the key while you speak. A tap won’t start practice.")
+            return false
+        }
+        return true
+    }
+
+    func finish(_ transcript: String, interrupted: Bool = false) {
+        guard !interrupted else {
+            state = .hint("Practice was interrupted. Hold the key and try again.")
+            return
+        }
+        let text = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        state = text.isEmpty ? .hint("I didn’t hear any words. Hold the key and try again.") : .result(text)
+    }
+}
+
 @MainActor
 final class DictationSession {
+    let practice: DictationPractice?
+    /// Separate from recoverable dictations. Also removes partial files when capture fails.
+    let practiceDirectory: URL?
+
+    func discardPracticeAudio() {
+        guard let practiceDirectory else { return }
+        try? FileManager.default.removeItem(at: practiceDirectory)
+    }
+
     let id = UUID()
     let createdAt = Date()
     let captureStarted = ContinuousClock.now
@@ -63,9 +103,12 @@ final class DictationSession {
     private(set) var cancelled = false
 
     init(target: NSRunningApplication? = NSWorkspace.shared.frontmostApplication,
-         destination: DictationDestination = .originalField) {
+         destination: DictationDestination = .originalField, practice: DictationPractice? = nil) {
+        self.practice = practice
+        practiceDirectory = practice == nil ? nil : FileManager.default.temporaryDirectory
+            .appendingPathComponent("gob.lin-practice-" + id.uuidString, isDirectory: true)
         self.destination = destination
-        self.target = target?.processIdentifier == getpid() ? nil : target
+        self.target = practice != nil || target?.processIdentifier == getpid() ? nil : target
         let focused = self.target == nil || destination == .currentField ? nil : FocusedText.capture(timeout: 0.05)
         originalText = focused?.pid == self.target?.processIdentifier ? focused : nil
     }
@@ -74,6 +117,7 @@ final class DictationSession {
     /// in since this one started counts. Nearby text joins it only when it was read around that same field.
     /// It stays on this Mac unless cleanup is allowed to send it.
     func currentContext() async -> DictationContext? {
+        guard practice == nil else { return nil }
         if let reading = nearbyReading { nearby = await Self.value(of: reading, within: .milliseconds(150)) }
         contextField = landingField()
         guard let field = contextField else { return nil }

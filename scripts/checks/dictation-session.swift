@@ -1,11 +1,39 @@
 import AppKit
+import GoblinCore
+@testable import GoblinApp
 
 @main
 struct DictationSessionCheck {
-    @MainActor static func main() async {
+    @MainActor static func main() async throws {
+        let practice = DictationPractice()
+        precondition(!practice.accepts(.handsFree), "Practice must never start hands-free")
+        guard case .hint = practice.state else { preconditionFailure("Explain how to hold the talk key") }
+        precondition(practice.accepts(.hold))
+        practice.state = .listening
+        precondition(!practice.accepts(.hold) && !practice.accepts(.handsFree) && practice.state == .listening)
+        practice.finish(" \n")
+        guard case .hint = practice.state else { preconditionFailure("An empty take must not finish setup") }
+        practice.finish("  One two three.  ")
+        precondition(practice.state == .result("One two three."))
+        practice.finish("Interrupted", interrupted: true)
+        guard case .hint = practice.state else { preconditionFailure("Interrupted practice cannot succeed") }
+        let session = DictationSession(destination: .currentField, practice: practice)
+        let context = await session.currentContext()
+        precondition(session.target == nil && session.originalText == nil && context == nil)
+        precondition(session.practiceDirectory != nil && session.practiceDirectory != DictationSession(target: nil, practice: practice).practiceDirectory)
+        guard let directory = session.practiceDirectory else { preconditionFailure("Missing practice directory") }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let file = directory.appendingPathComponent("partial.wav")
+        try Data([0]).write(to: file)
+        let writer = try FileHandle(forWritingTo: file)
+        session.discardPracticeAudio()
+        precondition(!FileManager.default.fileExists(atPath: directory.path))
+        try writer.close()
+        session.discardPracticeAudio()
         let queue = DictationProcessingQueue()
         let first = DictationSession(target: nil)
-        let cancelled = DictationSession(target: nil)
+        precondition(first.practiceDirectory == nil)
+        let cancelled = session
         let third = DictationSession(target: nil)
         var events: [Int] = []
         var completions = 0
@@ -30,6 +58,6 @@ struct DictationSessionCheck {
         queue.enqueue(DictationSession(target: nil), operation: { events.append(-2) }, completed: { completions += 1 })
         await queue.shutdown()
         precondition(!events.contains(-2) && queue.isEmpty && completions == 4)
-        print("Session queue: ordered output, cancellation, completion accounting and shutdown passed.")
+        print("Practice isolation, tap handling, empty takes, ordered output, cancellation, completion accounting and shutdown passed.")
     }
 }

@@ -122,14 +122,72 @@ final class MeetingNotesModel: ObservableObject {
     }
 
     var afterEachCall: Bool {
-        get { defaults.object(forKey: Self.automaticKey) as? Bool ?? true }
-        set { objectWillChange.send(); defaults.set(newValue, forKey: Self.automaticKey) }
+        get { defaults.object(forKey: Self.automaticKey) as? Bool ?? consented }
+        set {
+            objectWillChange.send()
+            if newValue { consented = true }
+            defaults.set(newValue, forKey: Self.automaticKey)
+        }
     }
 
     /// The person has said yes to sending transcripts to a notes model.
     var consented: Bool {
         get { defaults.bool(forKey: Self.consentKey) }
-        set { objectWillChange.send(); defaults.set(newValue, forKey: Self.consentKey) }
+        set {
+            objectWillChange.send()
+            // Older builds could save an automatic preference without consent. A first
+            // manual request or model choice authorizes no future uploads on its own.
+            if newValue, !consented {
+                defaults.set(false, forKey: Self.automaticKey)
+            }
+            defaults.set(newValue, forKey: Self.consentKey)
+        }
+    }
+
+    /// Best Available can choose another tool the next time discovery runs.
+    var notesRecipient: String? {
+        switch choice {
+        case .automatic: "OpenAI or Anthropic"
+        case .model(let tool, _): tool.company
+        case .none: nil
+        }
+    }
+
+    static let notesInputs = "transcripts, typed notes, saved screen images and extracted text"
+
+    static func sharingDescription(to recipient: String) -> String {
+        "Writing notes sends \(notesInputs) to \(recipient)."
+    }
+
+    /// Setup stages its own choice before the model picker is available.
+    var setupNotesDetail: String {
+        guard let notesRecipient else { return "Choose a notes model in Meeting Recording after setup." }
+        let sharing = Self.sharingDescription(to: notesRecipient)
+        let selected: NotesTool? = if case .model(let tool, _) = choice { tool } else { nil }
+        let required = selected?.title ?? "Codex or Claude Code"
+        if scanning || (discovers && tools.isEmpty) { return "\(sharing) Looking for \(required)…" }
+        if let settings { return "\(sharing) Currently using \(describe(settings))." }
+        if let tool = unlistedTool, selected == nil || selected == tool {
+            return "\(sharing) I couldn’t load the models for \(tool.title). Check again in Meeting Recording."
+        }
+        let candidates = selected.map { [$0] } ?? NotesTool.allCases
+        let signedOut = candidates.filter { if case .signedOut = tools[$0] { true } else { false } }
+        if !signedOut.isEmpty {
+            let names = signedOut.map(\.title).joined(separator: " or ")
+            return "\(sharing) Sign in to \(names) to write notes."
+        }
+        return "\(sharing) Install \(required) and sign in to write notes."
+    }
+
+    var automaticNotesDetail: String {
+        guard let notesRecipient else {
+            return afterEachCall ? "Paused while Notes model is None." : "Choose a notes model first."
+        }
+        if afterEachCall && !consented {
+            return "Paused. Switch off and back on to allow automatic notes. " + Self.sharingDescription(to: notesRecipient)
+        }
+        let availability = settings == nil ? " when a model is available" : ""
+        return "If enabled, I send \(Self.notesInputs) to \(notesRecipient)\(availability)."
     }
 
     var allTemplates: [NotesTemplate] { NotesTemplate.builtIns + customTemplates }
@@ -268,7 +326,7 @@ final class MeetingNotesModel: ObservableObject {
         guard !writing.contains(meetingID) else { return false }
         guard let settings = override ?? settings else {
             failures[meetingID] = recordingEnabled() ? "There's no notes model to write with. Choose one in Settings › Meeting Recording."
-                : "There's no notes model to write with. Turn on Meetings in General to choose one."
+                : "There's no notes model to write with. Turn on Record meetings in Settings › Meeting Recording to choose one."
             failedRequests[meetingID] = nil
             return false
         }

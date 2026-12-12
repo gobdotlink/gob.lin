@@ -382,11 +382,11 @@ private struct PopoverCleanup: View {
                 .pickerStyle(.inline)
                 .disabled(profile.prompt != nil)
                 Divider()
-                Button("Cleanup Settings…") { dismiss.then { model.openProfile(profile.id) } }
+                Button("AI Cleanup…") { dismiss.then { model.openProfile(profile.id, page: .cleanup) } }
             } label: {
                 HStack(spacing: 10) {
                     Text("Cleanup").fixedSize()
-                    settingValue(on ? "\(profile.prompt == nil ? profile.cleanup.title : "Custom") · \(settings.provider.title)" : "Off")
+                    settingValue(on ? "\(profile.prompt == nil ? profile.cleanup.title : "Custom") · \(settings.cleanupRecipient)" : "Off")
                 }
                 .padding(.trailing, PopoverModule.bleed).frame(maxHeight: .infinity)
                 .contentShape(Rectangle())

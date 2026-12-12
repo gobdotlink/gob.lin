@@ -6,12 +6,40 @@ import ServiceManagement
 import SwiftUI
 
 enum SettingsSection: String, CaseIterable, Identifiable {
-    case insights = "Insights", hoard = "Hoard", history = "History", meetings = "Meetings", people = "People"
-    case general = "General", audio = "Audio", model = "Model", dictionary = "Dictionary"
-    case cleanup = "Cleanup", meetingRecording = "Meeting Recording", overlay = "Overlay", diagnostics = "Diagnostics", about = "About"
+    case history = "History", dictionary = "Dictionary", meetings = "Meetings", people = "People"
+    case insights = "Insights", hoard = "Hoard"
+    case general = "General", audio = "Audio", writing = "Writing", meetingRecording = "Meeting Recording"
+    case privacy = "Privacy & Data", advanced = "Advanced"
+    case profiles = "App Profiles", cleanup = "AI Cleanup", diagnostics = "Diagnostics", about = "About"
     var id: String { rawValue }
-    /// Pages that show only while Meetings is on. Meetings and People show while Sync Meetings is on too.
-    var needsMeetings: Bool { self == .meetings || self == .people || self == .meetingRecording }
+    var sidebarItem: Self {
+        switch self {
+        case .profiles, .cleanup: .writing
+        case .diagnostics, .about: .advanced
+        default: self
+        }
+    }
+
+    static func sidebar(showMeetings: Bool) -> [Self] {
+        allCases.filter { $0.sidebarItem == $0 && (showMeetings || ($0 != .meetings && $0 != .people)) }
+    }
+
+    var tabs: [Self] {
+        switch sidebarItem {
+        case .writing: [.writing, .profiles, .cleanup]
+        case .advanced: [.advanced, .diagnostics, .about]
+        default: []
+        }
+    }
+
+    var tabTitle: String {
+        switch self {
+        case .writing: "Dictation"
+        case .advanced: "Speech Models"
+        default: rawValue
+        }
+    }
+
     /// Pages that draw their own toolbar title (a list beside a detail).
     var ownsToolbar: Bool { self == .history || self == .meetings }
     var symbol: String {
@@ -20,11 +48,11 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .hoard: "trophy"
         case .general: "gearshape"
         case .audio: "mic"
-        case .model: "cpu"
+        case .advanced: "slider.horizontal.3"
         case .dictionary: "character.book.closed"
-        case .cleanup: "wand.and.stars"
+        case .writing, .cleanup, .profiles: "textformat"
         case .history: "clock"
-        case .overlay: "rectangle.bottomhalf.inset.filled"
+        case .privacy: "hand.raised"
         case .meetings: "person.2.wave.2"
         case .people: "person.crop.circle"
         case .meetingRecording: "headphones"
@@ -62,19 +90,29 @@ struct SettingsView: View {
                 // The Hoard is a gallery, not a form: its shelves take the whole width, so a wider window fits more on each.
                 case .hoard: HoardView(hoard: model.hoard, meetings: model.meetings, eyes: eyes)
                 default:
-                    Form { sectionContents }
-                        .formStyle(PlateFormStyle(maxWidth: section == .dictionary ? 920 : 760))
+                    VStack(spacing: 8) {
+                        if !section.tabs.isEmpty {
+                            Picker(section.sidebarItem.rawValue, selection: Binding(get: { section }, set: { model.settingsSelection = $0 })) {
+                                ForEach(section.tabs) { Text($0.tabTitle).tag($0) }
+                            }
+                            .labelsHidden().pickerStyle(.segmented).tint(GoblinBrand.moss)
+                            .frame(maxWidth: 440).padding(.vertical, 6)
+                        }
+                        Form { sectionContents }
+                            .formStyle(PlateFormStyle(maxWidth: section == .dictionary ? 920 : 760))
+                            .id(section.id)
+                    }
                 }
             }
                 // The Cleanup page opens on the profile asked for, even when it's already showing.
-                .id(section == .cleanup ? section.rawValue + model.cleanupProfileRequest.uuidString : section.rawValue)
+                .id(section.sidebarItem == .writing ? model.cleanupProfileRequest.uuidString : section.sidebarItem.id)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .contentShape(.rect)
                 .onContinuousHover(coordinateSpace: .global, perform: eyes.follow)
                 .caseBackground()
-                .navigationTitle(section.rawValue)
+                .navigationTitle(section.sidebarItem.rawValue)
                 .toolbar(removing: .title)
-                .toolbar { if !section.ownsToolbar { ToolbarTitle(title: section.rawValue) } }
+                .toolbar { if !section.ownsToolbar { ToolbarTitle(title: section.sidebarItem.rawValue) } }
                 .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         }
         // With the toolbar background hidden, scrolled rows would show through the title; the hard
@@ -89,17 +127,21 @@ struct SettingsView: View {
         switch section {
         case .general: GeneralSettingsView(model: model)
         case .audio: AudioSettingsView(permissions: model.permissions, preview: model.audioPreview, microphones: model.microphones)
-        case .model:
+        case .advanced:
             if let speechModels { ModelSettingsView(service: speechModels) }
             else { Section { Text("The speech model service is not connected.").foregroundStyle(.secondary) } }
         case .dictionary: DictionarySettingsView(model: model.dictionary, service: speechModels ?? model.speechModels, defaults: model.defaults)
-        case .cleanup: RewriteSettingsView(defaults: model.defaults, inspectCredentials: model.servicesEnabled,
-                                           profile: model.cleanupProfileFocus ?? CleanupProfile.everywhereID,
-                                           onSaved: { model.reloadRewriteCredentials(); model.diagnostics.resolve(.settings) },
-                                           onFailure: { model.showFailure($0) })
+        case .writing, .profiles, .cleanup:
+            if section == .writing { DictationLanguageSection(service: model.speechModels) }
+            RewriteSettingsView(page: section, defaults: model.defaults, inspectCredentials: model.servicesEnabled,
+                                profile: model.cleanupProfileFocus ?? CleanupProfile.everywhereID,
+                                onSelect: { model.cleanupProfileFocus = $0 },
+                                onSaved: { model.reloadRewriteCredentials(); model.diagnostics.resolve(.settings) },
+                                onFailure: { model.showFailure($0) })
+            if section == .writing { InsertionPreferences(insertion: model.insertion) }
         case .history, .insights, .hoard, .meetings: EmptyView()
-        case .overlay: OverlaySettingsView(overlay: model.overlay)
-        case .meetingRecording: MeetingRecordingSettingsView(meetings: model.meetings, syncs: model.meetingsSync.isOn,
+        case .privacy: PrivacySettingsView(model: model)
+        case .meetingRecording: MeetingRecordingSettingsView(meetings: model.meetings,
                                                              openPeople: { model.settingsSelection = .people })
         case .people:
             PeopleSettingsView(meetings: model.meetings, syncs: model.meetingsSync.isOn, openMeeting: { id in
@@ -112,9 +154,7 @@ struct SettingsView: View {
     }
 }
 
-/// The page list. Meetings, People and Meeting Recording show while Meetings is on. Meetings and People also show
-/// while Sync Meetings is on, so meetings recorded on another device can be read on a Mac that records none.
-/// Meetings counts the meetings that still need names.
+/// Reading meetings is available with either recording or sync. Setup stays reachable on every Mac.
 private struct SettingsSidebar: View {
     @ObservedObject var model: AppModel
     @ObservedObject private var meetings: MeetingsController
@@ -132,15 +172,19 @@ private struct SettingsSidebar: View {
     }
 
     private var pages: [SettingsSection] {
-        SettingsSection.allCases.filter { !$0.needsMeetings || meetings.enabled || (meetingsSync.isOn && $0 != .meetingRecording) }
+        SettingsSection.sidebar(showMeetings: meetings.enabled || meetingsSync.isOn)
     }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 1) {
                 ForEach(pages) { item in
-                    if item == .general { Divider().padding(.vertical, 10).padding(.horizontal, 6) }
-                    SidebarRow(title: item.rawValue, selected: item == section, action: { model.settingsSelection = item }) {
+                    if item == .history || item == .general {
+                        CapsHeader(item == .history ? "Library" : "Settings")
+                            .padding(.horizontal, 10).padding(.top, item == .history ? 4 : 16).padding(.bottom, 4)
+                            .accessibilityAddTraits(.isHeader)
+                    }
+                    SidebarRow(title: item.rawValue, selected: item == section.sidebarItem, action: { model.settingsSelection = item }) {
                         Image(systemName: item.symbol)
                     } trailing: {
                         if item == .meetings, needsNames > 0 {
@@ -159,11 +203,13 @@ private struct SettingsSidebar: View {
             }
             .padding(.horizontal, 10).padding(.top, 4)
         }
-        .arrowKeySelection(pages, selection: $model.settingsSelection)
+        .arrowKeySelection(pages, selection: Binding(get: { section.sidebarItem }, set: { page in
+            if let page, page != section.sidebarItem { model.settingsSelection = page }
+        }))
         .task(id: meetings.meetings) { await countNeedsNames() }
         .onReceive(NotificationCenter.default.publisher(for: .meetingsEdited)) { _ in Task { await countNeedsNames() } }
         .onChange(of: pages) { _, pages in
-            if !pages.contains(section) { model.settingsSelection = .general }
+            if !pages.contains(section.sidebarItem) { model.settingsSelection = .meetingRecording }
             Task { await countNeedsNames() }
         }
     }
@@ -205,14 +251,8 @@ private struct StatusFooter: View {
 private struct GeneralSettingsView: View {
     let model: AppModel
     @ObservedObject private var hotkeys: HotkeyService
-    @ObservedObject private var insertion: TextInsertionService
     @ObservedObject private var permissions: PermissionModel
-    @ObservedObject private var dictionary: DictionaryModel
-    @ObservedObject private var historySync: HistorySyncModel
-    @ObservedObject private var meetingsSync: MeetingsSyncModel
     @AppStorage("feedbackSoundsEnabled") private var sounds = true
-    @AppStorage("audio.pauseMediaWhileDictating") private var pauseMedia = false
-    @AppStorage("audio.muteWhileDictating") private var muteAudio = false
     /// The last status read, so a reopened page shows it straight away.
     @MainActor private static var loginStatus: SMAppService.Status?
     @State private var loginStatus = GeneralSettingsView.loginStatus
@@ -221,11 +261,7 @@ private struct GeneralSettingsView: View {
     init(model: AppModel) {
         self.model = model
         _hotkeys = ObservedObject(wrappedValue: model.hotkeys)
-        _insertion = ObservedObject(wrappedValue: model.insertion)
         _permissions = ObservedObject(wrappedValue: model.permissions)
-        _dictionary = ObservedObject(wrappedValue: model.dictionary)
-        _historySync = ObservedObject(wrappedValue: model.historySync)
-        _meetingsSync = ObservedObject(wrappedValue: model.meetingsSync)
     }
 
     var body: some View {
@@ -257,7 +293,11 @@ private struct GeneralSettingsView: View {
             LabeledContent("Cancel a take") {
                 if hotkeys.shortcut.keyCode == 53 { Text("× on the overlay").foregroundStyle(.secondary) } else { KeyCap("esc") }
             }
-            StatusRow(keyLight, Text(keyStatus))
+            StatusRow(keyLight, Text(keyStatus)) {
+                if !permissions.snapshot.ready || permissions.tapFailure != nil {
+                    Button("Open Setup…") { permissions.showOnboarding() }
+                }
+            }
         } header: { CapsHeader("Talk key") }
         Section {
             Toggle("Open at login", isOn: Binding(get: { loginStatus == .enabled }, set: { value in
@@ -278,16 +318,147 @@ private struct GeneralSettingsView: View {
                 Text("Click sounds")
                 Text("A tick when the mic starts listening, and another when it stops.").rowDetail()
             }
+        } header: { CapsHeader("Behaviour") }
+        .onAppear { refreshLoginStatus() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refreshLoginStatus() }
+        OverlaySettingsView(overlay: model.overlay)
+    }
+
+    private var keyLight: LightState {
+        if hotkeys.secureInput || hotkeys.status == "Waiting for permissions" { return .waiting }
+        if hotkeys.status.hasPrefix("Shortcut unavailable") || hotkeys.status.hasPrefix("Choose") { return .problem }
+        return .ready
+    }
+
+    private var keyStatus: String {
+        guard hotkeys.shortcut == .fn, keyLight == .ready else { return hotkeys.status + "." }
+        return hotkeys.status + ". Set the Globe key to Do Nothing in Keyboard settings, so I hear it first."
+    }
+
+    private func refreshLoginStatus(error: Error? = nil) {
+        Task {
+            // A round trip to the service manager: off the main thread, so Settings opens without waiting.
+            let status = await Task.detached { SMAppService.mainApp.status }.value
+            Self.loginStatus = status
+            loginStatus = status
+            loginError = status == .requiresApproval ? "Allow gob.lin in Login Items to finish turning this on." : error?.localizedDescription
+        }
+    }
+}
+
+private struct InsertionPreferences: View {
+    @ObservedObject var insertion: TextInsertionService
+
+    var body: some View {
+        Section {
+            LabeledContent {
+                Picker("Insert dictation into", selection: $insertion.destination) {
+                    Text("Current text field").tag(DictationDestination.currentField)
+                    Text("Where I started").tag(DictationDestination.originalField)
+                }
+                .pickerStyle(.menu).labelsHidden().fixedSize()
+            } label: {
+                Text("Insert dictation into")
+                Text(insertion.destination == .currentField ? "Wherever your cursor is when the text is ready."
+                                                            : "Where you started, even if you switch apps.").rowDetail()
+                if insertion.destination == .originalField { Text("If it can't land there, the text stays ready to paste.") }
+            }
             Toggle(isOn: $insertion.trailingSpace) {
                 Text("Add a space after each take")
                 Text("So the next take doesn't run into this one.")
             }
+            LabeledContent { KeyCombo(label: "⌥⇧⌘V") } label: {
+                Text("Paste last dictation again")
+                Text("Click into a text field, then press the shortcut.")
+            }
+            StatusRow(insertionLight, Text(insertion.status))
+            if insertion.hasRecoveryClipboard {
+                StatusRow(.waiting, Text("Your last dictation is on the clipboard.")) {
+                    Button("Restore Previous Clipboard") { insertion.restorePreviousClipboard() }.disabled(insertion.busy)
+                }
+            }
+        } header: { CapsHeader("Typing it in") }
+    }
+
+    private var insertionLight: LightState {
+        if case .failure = insertion.outcome { return .waiting }
+        return .ready
+    }
+
+}
+
+private struct PrivacySettingsView: View {
+    let model: AppModel
+    @ObservedObject private var insertion: TextInsertionService
+    @ObservedObject private var permissions: PermissionModel
+    @ObservedObject private var dictionary: DictionaryModel
+    @AppStorage(RewriteSettingsStore.preferenceKey) private var savedSettings = Data()
+    @AppStorage(CleanupProfiles.preferenceKey) private var savedProfiles = Data()
+    @ObservedObject private var historySync: HistorySyncModel
+    @ObservedObject private var meetingsSync: MeetingsSyncModel
+    @ObservedObject private var history: HistoryModel
+    @ObservedObject private var meetings: MeetingsController
+    @ObservedObject private var notes: MeetingNotesModel
+    @State private var showingRetention = false
+
+    init(model: AppModel) {
+        self.model = model
+        _insertion = ObservedObject(wrappedValue: model.insertion)
+        _permissions = ObservedObject(wrappedValue: model.permissions)
+        _dictionary = ObservedObject(wrappedValue: model.dictionary)
+        _historySync = ObservedObject(wrappedValue: model.historySync)
+        _meetingsSync = ObservedObject(wrappedValue: model.meetingsSync)
+        _history = ObservedObject(wrappedValue: model.history)
+        _meetings = ObservedObject(wrappedValue: model.meetings)
+        _notes = ObservedObject(wrappedValue: model.meetings.notes)
+    }
+
+    var body: some View {
+        Section {
+            StatusRow(permissions.snapshot.ready ? .ready : .waiting,
+                      Text(permissions.snapshot.ready ? "Microphone and Accessibility are on." : "Dictation needs Microphone and Accessibility.")) {
+                Button("Open Setup…") { permissions.showOnboarding() }
+            }
+        } header: { CapsHeader("Permissions") }
+        Section {
+            LabeledContent {
+                Button("Change…") { showingRetention = true }
+                    .accessibilityLabel("Change dictation retention")
+            } label: {
+                Text("Dictations and audio")
+                Text(history.retentionSummary).rowDetail()
+            }
             Toggle(isOn: $insertion.watchEdits) {
                 Text("Watch edits after paste")
-                Text("Shows what you changed in History.").rowDetail()
+                Text("Saves corrections you make within 30 seconds in History.").rowDetail()
                 Text("I watch for 30 seconds. Password fields and password managers are never watched.")
             }
-        } header: { CapsHeader("Behaviour") }
+        } header: { CapsHeader("History") }
+        .sheet(isPresented: $showingRetention) { HistoryRetentionView(model: history) }
+        Section {
+            let settings = (try? JSONDecoder().decode(RewriteSettings.self, from: savedSettings)) ?? RewriteSettingsStore.load(defaults: model.defaults)
+            let profiles = (try? JSONDecoder().decode(CleanupProfiles.self, from: savedProfiles)) ?? model.profileRouter.profiles
+            LabeledContent {
+                Button("AI Cleanup…") { model.settingsSelection = .cleanup }
+            } label: {
+                Text("Dictation text")
+                Text(settings.enabled ? settings.cleanupDisclosure : "AI cleanup is off. Speech recognition runs on this Mac.").rowDetail()
+            }
+            if profiles.sortsApps {
+                LabeledContent {
+                    Button("App Profiles…") { model.settingsSelection = .profiles }
+                } label: {
+                    Text("Automatic app sorting")
+                    Text(sortingSummary(profiles)).rowDetail()
+                }
+            }
+            LabeledContent {
+                Button("Meeting Recording…") { model.settingsSelection = .meetingRecording }
+            } label: {
+                Text("Meetings")
+                Text(meetingSummary).rowDetail()
+            }
+        } header: { CapsHeader("Processing and sharing") }
         if dictionary.canSync || historySync.isAvailable || meetingsSync.isAvailable {
             Section {
                 if dictionary.canSync {
@@ -309,60 +480,40 @@ private struct GeneralSettingsView: View {
                 if meetingsSync.isAvailable {
                     Toggle(isOn: Binding(get: { meetingsSync.isOn }, set: { on in Task { await meetingsSync.setOn(on) } })) {
                         Text("Sync Meetings")
-                        Text("Your meetings' transcripts, notes and named voices, in your own iCloud. Recordings stay here.").rowDetail()
-                        Text("Deleting a meeting deletes it on every device. Shared screens stay on the Mac that kept them, and voices sync only while Remember voices is on. Turning this off leaves the copy in iCloud.")
+                        Text("Sync transcripts, notes and People voiceprints (yours, named, and automatically identified) to iCloud. Recordings stay here.").rowDetail()
+                        Text("Deleting a meeting deletes it on every device. Shared screens and unidentified speakers' local voiceprints stay on the Mac that kept them; People voiceprints sync only while Remember voices is on. Turning this off leaves the copy in iCloud.")
                     }
                     meetingsSyncStatus
                 }
             } header: { CapsHeader("iCloud") }
         }
-        Section {
-            Toggle(isOn: $pauseMedia) {
-                Text("Pause current media")
-                Text("Pauses what's playing, then resumes it.").rowDetail()
-                Text("Only the player macOS controls is paused; others keep playing. It stays paused if you changed playback meanwhile.")
-            }
-            Toggle(isOn: $muteAudio) {
-                Text("Mute audio")
-                Text("Silences the sound; music and videos keep running.").rowDetail()
-                Text("Sound comes back when you finish. Anything already muted stays muted.")
-            }
-        } header: { CapsHeader("Reduce audio while dictating") } footer: {
-            Text("Use either, or both. Some external audio devices can't be muted.")
-        }
-        Section {
-            LabeledContent {
-                Picker("Insert dictation into", selection: $insertion.destination) {
-                    Text("Current text field").tag(DictationDestination.currentField)
-                    Text("Where I started").tag(DictationDestination.originalField)
-                }
-                .pickerStyle(.menu).labelsHidden().fixedSize()
-            } label: {
-                Text("Insert dictation into")
-                Text(insertion.destination == .currentField ? "Wherever your cursor is when the text is ready."
-                                                            : "Where you started, even if you switch apps.").rowDetail()
-                if insertion.destination == .originalField { Text("If it can't land there, the text stays ready to paste.") }
-            }
-            LabeledContent { KeyCombo(label: "⌥⇧⌘V") } label: {
-                Text("Paste last dictation again")
-                Text("Click into a text field, then press the shortcut.")
-            }
-            StatusRow(insertionLight, Text(insertion.status))
-            if insertion.hasRecoveryClipboard {
-                StatusRow(.waiting, Text("Your last dictation is on the clipboard.")) {
-                    Button("Restore Previous Clipboard") { insertion.restorePreviousClipboard() }.disabled(insertion.busy)
-                }
-            }
-            StatusRow(permissions.snapshot.ready ? .ready : .waiting,
-                      Text("**Permissions** · Microphone, Accessibility")) {
-                Button("Open Setup…") { permissions.showOnboarding() }
-            }
-        } header: { CapsHeader("Typing it in") }
-        .onAppear { refreshLoginStatus() }
-        MeetingsGeneralSection(model: model)
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refreshLoginStatus() }
     }
 
+    private func sortingSummary(_ profiles: CleanupProfiles) -> String {
+        guard profiles.profiles.count > 1 else { return "Sorting is paused until you add another profile." }
+        guard let sorter = model.profileRouter.sorter(profiles)?.sorter else {
+            return "Sorting is on, but no sorting model is available."
+        }
+        if sorter == .appleIntelligence { return "Apple Intelligence sorts apps on this Mac." }
+        let titles = profiles.sortsBrowserTabs ? " and browser window titles" : ""
+        return "\(sorter.title) receives app names, app IDs, profile descriptions\(titles)."
+    }
+
+    private var meetingSummary: String {
+        guard meetings.enabled else { return "Recording is off on this Mac." }
+        var parts = ["I remove unstarred audio at the next cleanup after one week."]
+        if meetings.rememberVoices { parts.append(meetingsSync.isOn ? "Voiceprints in People, including yours, sync to iCloud." : "Voiceprints stay on this Mac.") }
+        if notes.afterEachCall {
+            if notes.consented, let recipient = notes.notesRecipient {
+                let detail = notes.settings.map { notes.choice == .automatic ? " (currently \($0.tool.company))" : "" }
+                    ?? " when a model is available"
+                parts.append("Automatic notes send \(MeetingNotesModel.notesInputs) to \(recipient)\(detail).")
+            } else {
+                parts.append("Automatic notes are paused.")
+            }
+        }
+        return parts.joined(separator: " ")
+    }
 
     @ViewBuilder private var historySyncStatus: some View {
         switch historySync.status {
@@ -419,31 +570,6 @@ private struct GeneralSettingsView: View {
         }
     }
 
-    private var keyLight: LightState {
-        if hotkeys.secureInput || hotkeys.status == "Waiting for permissions" { return .waiting }
-        if hotkeys.status.hasPrefix("Shortcut unavailable") || hotkeys.status.hasPrefix("Choose") { return .problem }
-        return .ready
-    }
-
-    private var keyStatus: String {
-        guard hotkeys.shortcut == .fn, keyLight == .ready else { return hotkeys.status + "." }
-        return hotkeys.status + ". Set the Globe key to Do Nothing in Keyboard settings, so I hear it first."
-    }
-
-    private var insertionLight: LightState {
-        if case .failure = insertion.outcome { return .waiting }
-        return .ready
-    }
-
-    private func refreshLoginStatus(error: Error? = nil) {
-        Task {
-            // A round trip to the service manager: off the main thread, so Settings opens without waiting.
-            let status = await Task.detached { SMAppService.mainApp.status }.value
-            Self.loginStatus = status
-            loginStatus = status
-            loginError = status == .requiresApproval ? "Allow gob.lin in Login Items to finish turning this on." : error?.localizedDescription
-        }
-    }
 }
 
 private struct AboutSettingsView: View {

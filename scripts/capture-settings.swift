@@ -2,6 +2,7 @@ import AppKit
 import GoblinCore
 import GoblinEngines
 import GoblinMeetings
+@testable import GoblinApp
 import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
@@ -50,19 +51,21 @@ struct SettingsCapture {
         let sampleMeetings = try SampleMeetings.write(in: directory.appendingPathComponent("Meetings", isDirectory: true))
         // Notes were said yes to once, so the weekly sync has them; the design crit shows what writing them looks like.
         defaults.set(true, forKey: MeetingNotesModel.consentKey)
-        let model = AppModel(dataDirectory: directory, defaults: defaults, servicesEnabled: false,
-            diagnosticEnvironment: DiagnosticEnvironment(microphonePermission: .notRequested,
+        let diagnostics = DiagnosticEnvironment(microphonePermission: .notRequested,
                 accessibilityPermission: .denied, inputMonitoringPermission: .denied,
-                microphoneNames: ["Preview microphone"], defaultMicrophoneName: "Preview microphone"))
+                microphoneNames: ["Preview microphone"], defaultMicrophoneName: "Preview microphone")
+        let model = AppModel(dataDirectory: directory, defaults: defaults, servicesEnabled: false, diagnosticEnvironment: diagnostics)
         precondition(model.overlay.position == .top, "Saved overlay position must apply before Settings or Preview opens")
         model.meetings.notes.usePreview(tools: SampleMeetings.notesTools, models: SampleMeetings.notesModels)
         model.meetings.aiApps.usePreview([.claudeCode: .connected, .codex: .notConnected, .claudeDesktop: .notInstalled])
         let emptyDirectory = directory.appendingPathComponent("empty", isDirectory: true)
-        let empty = AppModel(dataDirectory: emptyDirectory, defaults: defaults, servicesEnabled: false)
+        let empty = AppModel(dataDirectory: emptyDirectory, defaults: defaults, servicesEnabled: false, diagnosticEnvironment: diagnostics)
         let lifecycle = GoblinApplicationDelegate()
         lifecycle.model = model
         app.delegate = lifecycle
         let destination = URL(fileURLWithPath: CommandLine.arguments.dropFirst().first ?? "docs/screenshots", isDirectory: true)
+        let only = CommandLine.arguments.dropFirst(2).first { !$0.hasPrefix("--") }
+        let compactSize = CommandLine.arguments.contains("--compact") ? NSSize(width: 970, height: 620) : nil
         var captureFailed = false
         let capture = Task { @MainActor in
             do {
@@ -84,10 +87,9 @@ struct SettingsCapture {
                         styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
                     last = window
                     window.isReleasedWhenClosed = false
-                    window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
                     window.title = "gob.lin — \(name)"
                     window.setContentSize(size)
-                    window.contentView = NSHostingView(rootView: view.allowsHitTesting(false))
+                    install(view, in: window, dark: dark)
                     window.park()
                     window.orderBack(nil)
                     window.becomeMain()
@@ -98,32 +100,45 @@ struct SettingsCapture {
                     try snapshot(window, to: destination.appendingPathComponent("design-\(name).png"))
                     print("Captured \(name)")
                 }
-                let only = CommandLine.arguments.dropFirst(2).first { !$0.hasPrefix("--") }
                 func wanted(_ group: String) -> Bool { only == nil || only == group }
 
                 if wanted("settings") {
+                    let size = compactSize ?? NSSize(width: 1040, height: 1080)
                     for page in SettingsSection.allCases where page != .meetings {
                         model.settingsSelection = page
                         if page == .diagnostics { model.diagnostics.report(.modelUnavailable) }
-                        try await shoot("settings-\(page.rawValue.lowercased().replacingOccurrences(of: " ", with: "-"))", SettingsView(model: model, speechModels: model.speechModels), size: NSSize(width: 1040, height: 1080))
+                        try await shoot("settings-\(page.rawValue.lowercased().replacingOccurrences(of: " ", with: "-"))", SettingsView(model: model, speechModels: model.speechModels), size: size)
                     }
                     // Every page in dark too: DESIGN.md asks for both appearances of whatever a change touches.
                     for page in SettingsSection.allCases where page != .history && page != .insights && page != .meetings {
                         model.settingsSelection = page
-                        try await shoot("settings-\(page.rawValue.lowercased().replacingOccurrences(of: " ", with: "-"))-dark", SettingsView(model: model, speechModels: model.speechModels), size: NSSize(width: 1040, height: 1080), dark: true)
+                        try await shoot("settings-\(page.rawValue.lowercased().replacingOccurrences(of: " ", with: "-"))-dark", SettingsView(model: model, speechModels: model.speechModels), size: size, dark: true)
                     }
                     // A starter profile, and one with its own prompt.
+                    let original = RewriteSettingsStore.load(defaults: defaults)
+                    var enabled = original
+                    enabled.enabled = true
+                    try RewriteSettingsStore.save(enabled, defaults: defaults)
                     model.settingsSelection = .cleanup
                     for profile in ["code", "tweets"] {
                         model.cleanupProfileFocus = profile
                         for dark in [false, true] {
                             try await shoot("settings-cleanup-\(profile)\(dark ? "-dark" : "")", SettingsView(model: model, speechModels: model.speechModels),
-                                            size: NSSize(width: 1040, height: 2200), dark: dark)
+                                            size: compactSize ?? NSSize(width: 1040, height: 2200), dark: dark)
                         }
                     }
                     model.cleanupProfileFocus = nil
+                    try RewriteSettingsStore.save(original, defaults: defaults)
+                    defaults.set(false, forKey: MeetingsController.enabledKey)
+                    defaults.set(false, forKey: MeetingsController.setupFinishedKey)
+                    model.settingsSelection = .meetingRecording
+                    for dark in [false, true] {
+                        try await shoot("settings-recording-off" + (dark ? "-dark" : ""), SettingsView(model: model), size: size, dark: dark)
+                    }
+                    defaults.set(true, forKey: MeetingsController.enabledKey)
+                    defaults.set(true, forKey: MeetingsController.setupFinishedKey)
                     empty.settingsSelection = .dictionary
-                    try await shoot("settings-dictionary-empty-dark", SettingsView(model: empty, speechModels: empty.speechModels), size: NSSize(width: 1040, height: 1080), dark: true)
+                    try await shoot("settings-dictionary-empty-dark", SettingsView(model: empty, speechModels: empty.speechModels), size: compactSize ?? NSSize(width: 1040, height: 1080), dark: true)
                     model.diagnostics.resolve(.model)
                     let provider = CleanupProviderSheet(settings: RewriteSettingsStore.load(defaults: defaults), defaults: defaults,
                                                         inspectCredentials: false, turnOn: false, onSave: { _ in }, onFailure: { _ in })
@@ -146,8 +161,8 @@ struct SettingsCapture {
                     }
                 }
                 if wanted("icloud") {
-                    // General's iCloud group with its switches, once for each sync status.
-                    model.settingsSelection = .general
+                    // Privacy's iCloud group with its switches, once for each sync status.
+                    model.settingsSelection = .privacy
                     model.dictionary.canSync = true
                     let statuses: [(String, HistorySyncStatus)] = [("syncing", .syncing), ("waiting", .waitingForAccount), ("full", .iCloudFull),
                                                                    ("update", .needsUpdate), ("purged", .purged), ("account", .differentAccount), ("off", .off)]
@@ -155,8 +170,10 @@ struct SettingsCapture {
                         model.historySync.preview(status)
                         model.meetingsSync.preview(status)
                         for dark in [false, true] {
-                            try await shoot("settings-icloud-\(name)\(dark ? "-dark" : "")", SettingsView(model: model, speechModels: model.speechModels),
-                                            size: NSSize(width: 1040, height: 1080), dark: dark)
+                            let privacy = SettingsView(model: model, speechModels: model.speechModels)
+                                .defaultScrollAnchor(compactSize == nil ? nil : .bottom, for: .initialOffset)
+                            try await shoot("settings-icloud-\(name)\(dark ? "-dark" : "")", privacy,
+                                            size: compactSize ?? NSSize(width: 1040, height: 1080), dark: dark)
                         }
                     }
                 }
@@ -335,11 +352,12 @@ struct SettingsCapture {
                         try await shoot("meeting-recording-permission-off" + (dark ? "-dark" : ""), SettingsView(model: model, speechModels: model.speechModels),
                                         size: NSSize(width: 1040, height: 560), dark: dark)
                         SystemAudioAccess.shared.override = .granted
-                        model.settingsSelection = .general
-                        try await shoot("meetings-general" + (dark ? "-dark" : ""), SettingsView(model: model, speechModels: model.speechModels),
-                                        size: NSSize(width: 1040, height: 1260), dark: dark)
+                    }
+                }
+                if wanted("meetings") || only == "meetings-empty" {
+                    for dark in [false, true] {
                         empty.settingsSelection = .meetings
-                        try await shoot("meetings-empty" + (dark ? "-dark" : ""), SettingsView(model: empty), size: NSSize(width: 1100, height: 720),
+                        try await shoot("meetings-empty" + (dark ? "-dark" : ""), SettingsView(model: empty), size: compactSize ?? NSSize(width: 1100, height: 720),
                                         dark: dark, settle: .milliseconds(1_000))
                     }
                 }
@@ -362,17 +380,32 @@ struct SettingsCapture {
                     model.diagnostics.resolve(.rewrite)
                 }
                 if wanted("onboarding") {
-                    for step in OnboardingView.Step.allCases {
-                        try await shoot("onboarding-\(step.rawValue + 1)", OnboardingView(model: model, startAt: step), size: NSSize(width: 660, height: 516))
+                    let size = NSSize(width: 660, height: 516)
+                    let sample = "The goblin types faster than I do."
+                    let long = Array(repeating: sample, count: 12).joined(separator: " ")
+                    let downloading = SpeechModelState.preparing(.init(phase: .downloading, fractionCompleted: 0.45))
+                    // Advance grants once. Resetting them between appearances simulates a revocation.
+                    for dark in [false, true] {
+                        let suffix = dark ? "-dark" : ""
+                        try await shoot("onboarding-1" + suffix, OnboardingView(model: model, previewState: downloading), size: size, dark: dark)
+                        try await shoot("onboarding-repair" + suffix, OnboardingView(model: model, repair: true), size: size, dark: dark)
                     }
-                    // A long first take must not push the closing buttons out of the fixed-size window.
-                    let long = (result: OverlayResult(application: nil, words: 100, seconds: 0.41),
-                                text: Array(repeating: "The goblin types faster than I do, and it never stops to check.", count: 8).joined(separator: " "))
-                    for step in [OnboardingView.Step.firstTake, .hired] {
-                        try await shoot("onboarding-\(step.rawValue + 1)-long", OnboardingView(model: model, startAt: step, take: long), size: NSSize(width: 660, height: 516))
+                    empty.permissions.updateSnapshot(.init(microphone: .authorized, accessibility: false, inputMonitoring: false))
+                    for dark in [false, true] {
+                        let suffix = dark ? "-dark" : ""
+                        try await shoot("onboarding-accessibility" + suffix, OnboardingView(model: empty, previewState: .cancelled), size: size, dark: dark)
                     }
-                    for step in OnboardingView.Step.allCases {
-                        try await shoot("onboarding-\(step.rawValue + 1)-dark", OnboardingView(model: model, startAt: step), size: NSSize(width: 660, height: 516), dark: true)
+                    empty.permissions.updateSnapshot(.init(microphone: .authorized, accessibility: true, inputMonitoring: false))
+                    for dark in [false, true] {
+                        let suffix = dark ? "-dark" : ""
+                        try await shoot("onboarding-ready" + suffix, OnboardingView(model: empty, previewState: .ready), size: size, dark: dark)
+                        for step in [OnboardingView.Step.firstTake, .hired] {
+                            let view = OnboardingView(model: empty, startAt: step, take: step == .hired ? sample : nil, previewState: .ready)
+                            try await shoot("onboarding-\(step.rawValue + 1)" + suffix, view, size: size, dark: dark)
+                            try await shoot("onboarding-\(step.rawValue + 1)-long" + suffix,
+                                            OnboardingView(model: empty, startAt: step, take: long, previewState: .ready), size: size, dark: dark)
+                        }
+                        try await shoot("onboarding-failed" + suffix, OnboardingView(model: empty, startAt: .firstTake, previewState: .failed("Offline")), size: size, dark: dark)
                     }
                 }
                 if wanted("meetings") {
@@ -391,7 +424,7 @@ struct SettingsCapture {
                     empty.meetingsSync.preview(.syncing)
                     empty.settingsSelection = .meetings
                     for dark in [false, true] {
-                        try await shoot("meetings-empty-syncing" + (dark ? "-dark" : ""), SettingsView(model: empty), size: NSSize(width: 1100, height: 720),
+                        try await shoot("meetings-empty-syncing" + (dark ? "-dark" : ""), SettingsView(model: empty), size: compactSize ?? NSSize(width: 1100, height: 720),
                                         dark: dark, settle: .milliseconds(1_000))
                     }
                     defaults.set(false, forKey: MeetingsController.enabledKey)
@@ -426,7 +459,7 @@ struct SettingsCapture {
             }
         }
         // Run-loop delivery lets the real delegate's MainActor shutdown finish during terminateLater.
-        let timeout = Timer(timeInterval: 180, repeats: false) { _ in
+        let timeout = Timer(timeInterval: only == nil ? 360 : 180, repeats: false) { _ in
             MainActor.assumeIsolated {
                 UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
                 try? FileManager.default.removeItem(at: directory)
@@ -652,7 +685,7 @@ struct SettingsCapture {
             let window = SidekickCaptureWindow(contentRect: NSRect(origin: .zero, size: size))
             // The real window is kept out of screen captures; this one has to be captured.
             window.sharingType = .readOnly
-            window.contentView = NSHostingView(rootView: SidekickView(meetings: meetings, model: sidekick).allowsHitTesting(false))
+            install(SidekickView(meetings: meetings, model: sidekick), in: window, dark: true)
             window.park()
             window.orderBack(nil)
             try await Task.sleep(for: .milliseconds(700))
@@ -765,6 +798,17 @@ struct SettingsCapture {
         view.needsLayout = true
         view.needsDisplay = true
         for child in view.subviews { invalidateTree(child) }
+    }
+
+    @MainActor private static func install(_ view: some View, in window: NSWindow, dark: Bool) {
+        if CommandLine.arguments.contains("--high-contrast") {
+            window.appearance = NSAppearance(named: dark ? .accessibilityHighContrastDarkAqua : .accessibilityHighContrastAqua)
+        } else { window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua) }
+        if CommandLine.arguments.contains("--reduce-motion") {
+            window.contentView = NSHostingView(rootView: view.environment(\._accessibilityReduceMotion, true).allowsHitTesting(false))
+        } else {
+            window.contentView = NSHostingView(rootView: view.allowsHitTesting(false))
+        }
     }
 
     @MainActor private static func snapshot(_ window: NSWindow, to file: URL) throws {

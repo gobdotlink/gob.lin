@@ -6,8 +6,6 @@ import SwiftUI
 /// template and style, whether notes come after each call, and what's on this Mac.
 struct MeetingNotesSettingsSection: View {
     @ObservedObject var model: MeetingNotesModel
-    /// Keep shared screens is on, so screens go to the notes model with the transcript.
-    var keepsScreens = false
     @State private var editingTemplates = false
 
     var body: some View {
@@ -78,9 +76,9 @@ struct MeetingNotesSettingsSection: View {
             }
             Toggle(isOn: Binding(get: { model.afterEachCall }, set: { model.afterEachCall = $0 })) {
                 Text("Write notes after each call")
-                Text("Starts once the transcript is ready. Otherwise, Write Notes on a meeting.").rowDetail()
+                Text(model.automaticNotesDetail).rowDetail()
             }
-            .disabled(model.choice == .none)
+            .disabled(model.choice == .none && !model.afterEachCall)
             statusRow
         } header: { CapsHeader("Notes") }
         .task { model.refresh() }
@@ -89,17 +87,14 @@ struct MeetingNotesSettingsSection: View {
         .sheet(isPresented: $editingTemplates) { NotesTemplatesSheet(model: model) { editingTemplates = false } }
     }
 
-    /// What leaves the Mac, in one line.
     private var modelLine: String {
-        let what = keepsScreens ? "Transcripts and shared screens" : "Transcripts"
-        if model.choice == .none { return "Off. \(what) stay on this Mac." }
+        if model.choice == .none { return "Off. No notes model receives your meetings." }
         guard let settings = model.settings else {
             if model.scanning { return "Looking for Codex and Claude Code…" }
             if let tool = model.unlistedTool { return "\(tool.title) is signed in, but I couldn't get its models. Check Again below." }
             return "Needs Codex or Claude Code, installed and signed in."
         }
-        let prefix = model.choice == .automatic ? "\(model.describe(settings)). " : ""
-        return prefix + "\(what) go to \(settings.tool.company)."
+        return "Currently using \(model.describe(settings)) through \(settings.tool.company)."
     }
 
     @ViewBuilder private var statusRow: some View {

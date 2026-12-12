@@ -7,7 +7,7 @@ import Security
 import os
 
 @MainActor
-final class PermissionModel: ObservableObject {
+final class PermissionModel: NSObject, ObservableObject, NSWindowDelegate {
     enum Permission: String { case microphone, accessibility }
 
     struct Snapshot: Equatable {
@@ -52,6 +52,8 @@ final class PermissionModel: ObservableObject {
     private var observers: [NSObjectProtocol] = []
     private var activationObserver: NSObjectProtocol?
     private var onboarding: NSWindowController?
+    var onboardingIsKey: Bool { onboarding?.window?.isKeyWindow == true }
+    var onSetupExit: (() -> Void)?
     private var awaitingSettingsReturn = false
     private let monitorSystem: Bool
     private weak var diagnostics: DiagnosticsModel?
@@ -60,6 +62,7 @@ final class PermissionModel: ObservableObject {
         self.diagnostics = diagnostics
         self.monitorSystem = monitorSystem
         self.snapshot = snapshot ?? Self.readSnapshot()
+        super.init()
         guard monitorSystem else { return }
         Self.logDiagnostic("launch_identity", fields: Self.launchIdentity)
         for (permission, status) in self.snapshot.diagnosticFields {
@@ -174,7 +177,8 @@ final class PermissionModel: ObservableObject {
         if onboarding == nil {
             guard let content = onboardingContent?() else { return }
             let window = NSWindow(contentViewController: NSHostingController(rootView: content))
-            window.title = "Welcome to gob.lin"
+            window.title = "Set Up gob.lin"
+            window.delegate = self
             window.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
             window.titlebarAppearsTransparent = true
             window.titleVisibility = .hidden
@@ -187,6 +191,16 @@ final class PermissionModel: ObservableObject {
         onboarding?.showWindow(nil)
         onboarding?.window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        onSetupExit?()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        onSetupExit?()
+        awaitingSettingsReturn = false
+        onboarding = nil
     }
 
     func closeOnboarding() { onboarding?.close() }

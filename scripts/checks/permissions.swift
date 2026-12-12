@@ -1,10 +1,13 @@
 import AVFoundation
 import Combine
 import GoblinCore
+import GoblinMeetings
+import GoblinEngines
+@testable import GoblinApp
 
 @main
 struct PermissionChecks {
-    @MainActor static func main() {
+    @MainActor static func main() throws {
         for microphone in [AVAuthorizationStatus.notDetermined, .denied, .restricted, .authorized] {
             for accessibility in [false, true] {
                 for inputMonitoring in [false, true] {
@@ -95,7 +98,68 @@ struct PermissionChecks {
         model.reportTapFailure(.creationFailed)
         precondition(!model.snapshot.accessibility && model.tapFailure == .creationFailed)
         model.stop()
+        try checkMeetingConsent()
         print("Permission recovery probes passed (synthetic status only; no TCC, UI, or microphone access).")
         print("Permission checks passed: 16 readiness combinations, Accessibility warning recovery, microphone and Secure Input warnings, informational listen access.")
+    }
+
+    @MainActor private static func checkMeetingConsent() throws {
+        let suite = "app.goblin.setup-test." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let directory = URL(fileURLWithPath: ".context").appendingPathComponent(suite, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        MeetingStorage.root = directory.appendingPathComponent("Meetings", isDirectory: true)
+        let log = directory.appendingPathComponent("detection.jsonl")
+        try Data("retained".utf8).write(to: log)
+        let store = MeetingStore(root: MeetingStorage.root)
+        let notes = MeetingNotesModel(defaults: defaults, store: store, discovers: false, vocabulary: { [] })
+        let switches = SystemAudioAccess.SetupChoices()
+        precondition(!switches.writeNotes && !switches.rememberVoices)
+        precondition(!notes.afterEachCall && !notes.consented)
+        defaults.set(true, forKey: MeetingNotesModel.automaticKey)
+        precondition(notes.afterEachCall && !notes.consented)
+        notes.consented = true
+        precondition(!notes.afterEachCall, "manual consent must not enable automatic notes")
+        notes.consented = false
+        notes.afterEachCall = switches.writeNotes
+        precondition(!notes.consented)
+        notes.afterEachCall = true
+        precondition(notes.consented && notes.afterEachCall && notes.choice == .automatic)
+        let reloaded = MeetingNotesModel(defaults: defaults, store: store, discovers: false, vocabulary: { [] })
+        precondition(reloaded.afterEachCall && reloaded.consented)
+        reloaded.choice = .none
+        precondition(reloaded.afterEachCall && reloaded.notesRecipient == nil)
+        precondition(reloaded.setupNotesDetail.contains("Choose a notes model"))
+        reloaded.afterEachCall = false
+        reloaded.choice = .automatic
+        precondition(!notes.afterEachCall)
+        let codex = NotesToolInstall(tool: .codex, executable: URL(fileURLWithPath: "/usr/bin/true"),
+                                     version: "1.0", signedIn: false, signIn: nil)
+        notes.usePreview(tools: [.codex: .notInstalled, .claudeCode: .notInstalled], models: [:])
+        precondition(notes.setupNotesDetail.contains("OpenAI or Anthropic") && notes.setupNotesDetail.contains("Install Codex or Claude Code"))
+        notes.usePreview(tools: [.codex: .signedOut(codex), .claudeCode: .notInstalled], models: [:])
+        precondition(notes.setupNotesDetail.contains("OpenAI or Anthropic") && notes.setupNotesDetail.contains("Sign in to Codex"))
+        notes.usePreview(tools: [.codex: .ready(codex)],
+                         models: [.codex: [NotesModelOption(id: "gpt-5", title: "GPT-5", efforts: [], defaultEffort: nil)]])
+        precondition(notes.setupNotesDetail.contains("OpenAI or Anthropic") && notes.setupNotesDetail.contains("GPT-5 through Codex"))
+        defaults.removeObject(forKey: MeetingNotesModel.automaticKey)
+        precondition(notes.consented && notes.afterEachCall, "preserve legacy consent")
+        defaults.set(true, forKey: MeetingsController.rememberVoicesKey)
+        defaults.set(["com.apple.Safari"], forKey: MeetingsController.neverAskKey)
+        func controller() -> MeetingsController {
+            MeetingsController(defaults: defaults, servicesEnabled: false, speechModels: SpeechModelService(defaults: defaults),
+                               gate: SpeechPriorityGate())
+        }
+        let meetings = controller()
+        precondition(meetings.initialSetupChoices.rememberVoices && !meetings.enabled)
+        let browsers = MeetingsController.callAppRows.first { $0.bundleIDs.contains("com.apple.Safari") }!
+        precondition(meetings.policy(for: browsers) == nil && meetings.policy(for: "com.apple.Safari") == .never)
+        meetings.setPolicy(.ask, for: browsers)
+        precondition(controller().policy(for: browsers) == .ask, "An inherited Never must not return after relaunch")
+        let retained = try Data(contentsOf: log)
+        precondition(retained == Data("retained".utf8), "A controller without services must leave the detection log alone")
+        print("Meeting setup, recording rules and notes consent checks passed.")
     }
 }

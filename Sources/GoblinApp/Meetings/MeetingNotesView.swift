@@ -102,7 +102,7 @@ struct MeetingNotesSection: View {
                     Text("No notes for this one yet.").font(.row.weight(.semibold))
                     Text(model.consented
                          ? "Pick a template below, or tell me what you want, and I'll write them from the transcript."
-                         : "I can write notes with \(model.describe(settings)). The transcript goes to \(settings.tool.company).")
+                         : MeetingNotesModel.sharingDescription(to: settings.tool.company))
                         .font(.status).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 8)
@@ -114,10 +114,10 @@ struct MeetingNotesSection: View {
             placeholder("Looking for Codex and Claude Code on this Mac…")
         } else if model.choice == .none {
             placeholder(model.recordingEnabled() ? "Notes are off. Choose a notes model in Settings › Meeting Recording to get them."
-                        : "Notes are off. Turn on Meetings in General to choose a notes model.")
+                        : "Notes are off. Turn on Record meetings in Settings › Meeting Recording to choose a notes model.")
         } else if let tool = model.unlistedTool {
             placeholder("\(tool.title) is signed in, but I couldn't get its models. "
-                        + (model.recordingEnabled() ? "Check Again in Settings › Meeting Recording." : "Turn on Meetings in General to check again."))
+                        + (model.recordingEnabled() ? "Check Again in Settings › Meeting Recording." : "Turn on Record meetings in Settings › Meeting Recording to check again."))
         } else {
             placeholder("Install Codex or Claude Code and sign in, and I'll write notes here: a summary, decisions and action items.")
         }
@@ -392,7 +392,7 @@ struct MeetingAskBar<Strip: View>: View {
                 field
             }
             if let settings = model.settings, !model.consented, canWrite {
-                Text("Writing notes sends the transcript to \(settings.tool.company).").font(.meta).foregroundStyle(.secondary)
+                Text(MeetingNotesModel.sharingDescription(to: settings.tool.company)).font(.meta).foregroundStyle(.secondary)
             }
         }
         .animation(.easeOut(duration: 0.14), value: focused)

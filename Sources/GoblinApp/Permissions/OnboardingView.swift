@@ -1,87 +1,110 @@
 import GoblinCore
 import SwiftUI
 
-/// First run: permissions, the talk key, a first take, then "You're hired." Also the place
-/// gob.lin sends people back to when a permission goes missing.
+/// First run and permission repair share the access checks. Only a successful local take reaches the finale.
 struct OnboardingView: View {
     @ObservedObject var model: AppModel
     @ObservedObject private var permissions: PermissionModel
     @ObservedObject private var hotkeys: HotkeyService
-    @State private var step: Step = .permissions
+    @ObservedObject private var speech: SpeechModelService
+    @StateObject private var practice: DictationPractice
+    @State private var step: Step
     @State private var waitingFor: PermissionModel.Permission?
-    @State private var keyChecked = false
-    @State private var take: (result: OverlayResult, text: String)?
     @State private var celebrate = false
+    @State private var showingFailure = false
+    private let repair: Bool
+    private let previewState: SpeechModelState?
 
-    enum Step: Int, CaseIterable { case permissions, talkKey, firstTake, hired }
+    enum Step: Int, CaseIterable { case permissions, firstTake, hired }
 
-    /// `take` seeds a first take, so previews and captures can show the steps that follow one.
-    init(model: AppModel, startAt step: Step = .permissions, take: (result: OverlayResult, text: String)? = nil) {
+    init(model: AppModel, repair: Bool = false, startAt step: Step = .permissions,
+         take: String? = nil, previewState: SpeechModelState? = nil) {
         self.model = model
+        self.repair = repair
+        self.previewState = previewState
         _step = State(initialValue: step)
-        _take = State(initialValue: take)
+        let practice = DictationPractice()
+        if let take { practice.finish(take) }
+        _practice = StateObject(wrappedValue: practice)
         _permissions = ObservedObject(wrappedValue: model.permissions)
         _hotkeys = ObservedObject(wrappedValue: model.hotkeys)
+        _speech = ObservedObject(wrappedValue: model.speechModels)
+    }
+
+    private var modelState: SpeechModelState {
+        if let previewState { return previewState }
+        if speech.state != .ready, speech.state != .cancelling, let progress = speech.selectionProgress {
+            return .preparing(progress)
+        }
+        return speech.state
+    }
+    private var accessReady: Bool { permissions.snapshot.ready && permissions.tapFailure == nil }
+    private var shortcutName: String { hotkeys.shortcut == .fn ? "fn" : hotkeys.shortcut.title }
+    private var take: String? {
+        if case .result(let text) = practice.state { return text }
+        return nil
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if step != .hired { steps }
+            if step != .hired && (!repair || step == .firstTake) {
+                HStack(spacing: 10) {
+                    stepLabel("Set up", .permissions)
+                    Rectangle().fill(.quaternary).frame(width: 36, height: 1)
+                    stepLabel("Try dictation", .firstTake)
+                }.font(.status)
+            }
             switch step {
             case .permissions: permissionsStep
-            case .talkKey: talkKeyStep
-            case .firstTake: firstTakeStep
+            case .firstTake:
+                if hotkeys.recording != nil && practice.state != .listening {
+                    headline("Dictation is still recording.", hotkeys.shortcut.keyCode == 53
+                             ? Text("Finish your dictation or choose Cancel Dictation below before you practice.")
+                             : Text("Finish your dictation, press Escape, or choose Cancel Dictation below before you practice."))
+                    footer("Your usual dictation settings still apply.") {
+                        Button("Cancel Dictation") { model.cancelRecording() }
+                        Button("Close") { permissions.closeOnboarding() }
+                    }
+                } else { firstTakeStep }
             case .hired: hiredStep
             }
         }
-        // The mockup's 548 pt window measures 54 pt from its top edge; the 32 pt title bar is above this.
         .padding(.top, step == .hired ? 8 : 22).padding(.horizontal, 44).padding(.bottom, 26)
-        .frame(width: 660, height: 548 - 32, alignment: .topLeading)
+        .frame(width: 660, height: 516, alignment: .topLeading)
         .caseBackground()
-        .onChange(of: step, initial: true) { _, step in listen(on: step) }
-        .onChange(of: hotkeys.recording) { _, recording in if recording != nil, step == .talkKey { keyChecked = true } }
-        // A grant that goes missing brings this window back, whatever step it was left on, the finale included.
-        .onChange(of: permissions.snapshot.ready) { _, ready in if ready { waitingFor = nil } else { step = .permissions } }
-        .onDisappear { model.onboardingTake = nil }
+        .onChange(of: step, initial: true) { _, step in
+            if step == .firstTake { model.practice = practice }
+            else { leavePractice() }
+        }
+        .onChange(of: accessReady) { _, ready in
+            if ready { waitingFor = nil }
+            else { step = .permissions; practice.state = .idle }
+        }
+        .onDisappear { leavePractice() }
     }
 
-    /// The talk-key and first-take steps catch dictations made with this window in front.
-    private func listen(on step: Step) {
-        guard step == .talkKey || step == .firstTake else { model.onboardingTake = nil; return }
-        model.onboardingTake = { result, text in
-            keyChecked = true
-            if self.step == .firstTake { take = (result, text) }
-        }
-    }
-
-    // MARK: Steps bar
-
-    private var steps: some View {
-        HStack(spacing: 10) {
-            stepLabel("Permissions", .permissions)
-            Rectangle().fill(.quaternary).frame(width: 36, height: 1)
-            stepLabel("Talk key", .talkKey)
-            Rectangle().fill(.quaternary).frame(width: 36, height: 1)
-            stepLabel("First take", .firstTake)
-        }
-        .font(.status)
+    private func leavePractice() {
+        guard model.practice === practice else { return }
+        model.cancelPracticeRecording()
+        model.practice = nil
     }
 
     private func stepLabel(_ title: String, _ value: Step) -> some View {
         HStack(spacing: 7) {
-            StatusLight(state: value.rawValue < step.rawValue || (value == .permissions && permissions.snapshot.ready) ? .ready
-                        : value == step ? .waiting : .off)
+            StatusLight(state: value == .permissions && accessReady ? .ready : value == step ? .waiting : .off)
             Text(title).fontWeight(value == step ? .semibold : .regular).foregroundStyle(value == step ? .primary : .secondary)
         }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(value == step ? .isSelected : [])
     }
 
     private func headline(_ title: String, _ subtitle: Text) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(.hero).tracking(-0.4)
-            subtitle.font(.row).foregroundStyle(.secondary).frame(maxWidth: 420, alignment: .leading)
+            Text(title).font(.hero).tracking(-0.4).accessibilityAddTraits(.isHeader)
+            subtitle.font(.row).foregroundStyle(.secondary).frame(maxWidth: 410, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.top, 26)
+        .padding(.top, 24)
     }
 
     private func footer<Buttons: View>(_ note: String, @ViewBuilder buttons: () -> Buttons) -> some View {
@@ -93,42 +116,103 @@ struct OnboardingView: View {
         .frame(maxHeight: .infinity, alignment: .bottom)
     }
 
-    // MARK: 1 · Permissions
-
     private var permissionsStep: some View {
         VStack(alignment: .leading, spacing: 0) {
-            headline(permissions.snapshot.ready ? "You're all set." : "Two switches, then you can talk.",
-                     Text("macOS asks for each one. I only listen while you hold the talk key."))
+            if repair {
+                headline(accessReady ? "Permissions are on." : "Check your permissions.",
+                         Text("I need the microphone to hear you and Accessibility to type in other apps."))
+            } else {
+                headline("You talk. I type.", Text("Dictate in any app. Your voice becomes text on this Mac."))
+            }
             Plate(padding: 4) {
                 VStack(spacing: 0) {
-                    permissionRow(.microphone, symbol: "mic", title: "Microphone", detail: "Hears you only while the talk key is down.")
-                    // Beside the tinted current row, the rule would run into its corner.
+                    permissionRow(.microphone, symbol: "mic", title: "Microphone", detail: "Lets me hear your dictation.")
                     if currentPermission == nil { Hairline().padding(.leading, 110).padding(.trailing, 12) }
-                    permissionRow(.accessibility, symbol: "accessibility", title: "Accessibility", detail: "Puts your words wherever the cursor is, and notices the talk key.")
+                    permissionRow(.accessibility, symbol: "accessibility", title: "Accessibility", detail: "Lets me hear the talk key and type at your cursor.")
                 }
             }
             .overlay(alignment: .topTrailing) {
                 PeekingGoblin(sprite: .shut, scale: 2)
-                    .alignmentGuide(.top) { $0[.bottom] }
-                    .padding(.trailing, 20)
+                    .alignmentGuide(.top) { $0[.bottom] }.padding(.trailing, 20)
             }
-            .padding(.top, 74)
-            if let failure = permissions.tapFailure {
-                StatusRow(.waiting, Text(failure == .runLoopSourceFailed
-                    ? "The talk key couldn't start. Quit and reopen gob.lin."
-                    : permissions.snapshot.accessibility ? "macOS says Accessibility is on, but the talk key still couldn't start. Try Check Again, then reopen gob.lin."
-                    : "Accessibility is still off for this copy of gob.lin."))
-                    .padding(.top, 12)
+            .padding(.top, 64)
+            if permissions.tapFailure != nil {
+                StatusRow(.waiting, Text("I couldn’t start the talk key. Check again or reopen gob.lin.")) {
+                    Button("Check Again") { permissions.checkAgain() }
+                }.padding(.top, 12)
+            } else if permissions.lastRevoked != nil {
+                StatusRow(.waiting, Text("A permission was turned off, so I stopped listening.")).padding(.top, 12)
             }
-            if permissions.lastRevoked != nil {
-                StatusRow(.waiting, Text("A permission was turned off, so I stopped listening safely.")).padding(.top, 12)
+            if !repair { preparation.padding(.top, 14) }
+            footer(repair ? "Your other settings stay the same."
+                   : accessReady ? "Next, try your talk key with a practice sentence." : "macOS asks for each permission separately.") {
+                if !accessReady {
+                    Button("Later") { permissions.closeOnboarding() }.keyboardShortcut(.cancelAction)
+                } else if repair {
+                    Button("Try Dictation") { step = .firstTake }
+                    Button("Done") { permissions.closeOnboarding() }.prominent().keyboardShortcut(.defaultAction)
+                } else {
+                    Button("Continue") {
+                        model.defaults.set(true, forKey: "setup.permissionsGranted")
+                        step = .firstTake
+                    }.prominent().keyboardShortcut(.defaultAction)
+                }
             }
-            footer("Lights flip on as you allow each one.") {
-                // The failure row above asks for Check Again even when both grants are on.
-                if !permissions.snapshot.ready || permissions.tapFailure == .creationFailed { Button("Check Again") { permissions.checkAgain() } }
-                Button("Later") { permissions.closeOnboarding() }
-                Button("Continue") { step = .talkKey }.prominent().disabled(!permissions.snapshot.ready)
+        }
+    }
+
+    private func recoveryStatus(_ message: String) -> Text {
+        guard let fallback = speech.switchFallback else { return Text(message) }
+        switch fallback {
+        case .failed(let modelID):
+            if let failed = speech.models.first(where: { $0.id == modelID }) {
+                return Text("Couldn’t switch to \(failed.name). \(speech.selectedModel.name) is still selected. See \(failed.name)’s Details in Advanced → Speech Models.")
             }
+            return Text("Couldn’t switch models. \(speech.selectedModel.name) is still selected. Check Details in Advanced → Speech Models.")
+        case .cancelled:
+            return Text("Switch cancelled. \(speech.selectedModel.name) is still selected. Choose another model anytime in Advanced → Speech Models.")
+        }
+    }
+
+    @ViewBuilder private var preparation: some View {
+        let selected = speech.selectedModel.name
+        switch modelState {
+        case .preparing(let progress):
+            VStack(spacing: 6) {
+                let downloading = progress.phase == .downloading
+                let model = speech.pendingModel ?? speech.selectedModel
+                let size = ByteCountFormatter.string(fromByteCount: model.downloadBytes, countStyle: .decimal)
+                let download = progress.component == "Speech detection" ? "Downloading speech detection…" : "Downloading \(model.name) (\(size))…"
+                let fraction = downloading ? progress.fractionCompleted : nil
+                StatusRow(.waiting, Text(downloading ? download : "Getting speech recognition ready…")) {
+                    if let fraction { Text(fraction, format: .percent.precision(.fractionLength(0))).monospacedDigit() }
+                    Button("Cancel") { speech.cancelPreparation() }.disabled(speech.pendingModel == nil && speech.activeSessionCount > 0)
+                }
+                ProgressView(value: fraction).progressViewStyle(.linear).tint(GoblinBrand.moss)
+                    .accessibilityLabel("Preparing speech recognition")
+            }
+        case .failed(let message):
+            StatusRow(.problem, recoveryStatus("I couldn’t load \(selected).")) {
+                Button("Details…") { showingFailure = true }
+                    .popover(isPresented: $showingFailure) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("I couldn’t load \(selected).").font(.headline)
+                            Text(message).textSelection(.enabled)
+                            Text("For damaged files, open Advanced → Speech Models → Details and choose Download Again.")
+                                .foregroundStyle(.secondary)
+                        }.padding().frame(width: 320)
+                    }
+                Button("Retry \(selected)") { speech.retry() }.disabled(!speech.canChangeModel)
+            }
+        case .cancelled, .unloaded, .notPrepared:
+            StatusRow(.waiting, recoveryStatus("Load \(selected) to start practicing.")) {
+                Button(modelState == .cancelled ? "Resume \(selected)" : "Load \(selected)") { speech.retry() }
+                    .disabled(!speech.canChangeModel)
+            }
+        case .ready:
+            StatusRow(.ready, Text("Speech recognition is ready on this Mac."))
+        case .unloading, .cancelling, .stopped:
+            StatusRow(.waiting, Text("Stopping speech recognition…"))
         }
     }
 
@@ -144,7 +228,7 @@ struct OnboardingView: View {
         return HStack(spacing: 12) {
             VStack(spacing: 5) {
                 StatusLight(state: light)
-                Text(granted ? "ON" : waiting ? "WAIT" : "OFF").font(.system(size: 9, weight: .semibold)).tracking(0.7).foregroundStyle(.secondary)
+                Text(granted ? "ON" : waiting ? "WAIT" : "OFF").font(.system(size: 10, weight: .semibold)).tracking(0.7).foregroundStyle(.secondary)
             }
             .frame(width: 40)
             Image(systemName: symbol).font(.system(size: 15)).foregroundStyle(.secondary)
@@ -153,97 +237,78 @@ struct OnboardingView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.row.weight(.semibold))
                 Text(detail).font(.status).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                if waiting {
-                    Text("Waiting for System Settings. Flip gob.lin on, then come back. I'll notice.")
-                        .font(.status).foregroundStyle(GoblinBrand.candle).padding(.top, 4)
+                if waiting && !(permission == .microphone && permissions.snapshot.microphone == .notDetermined) {
+                    Text("Turn on gob.lin in System Settings, then come back.")
+                        .font(.status).foregroundStyle(GoblinBrand.candleText).padding(.top, 4)
                 }
             }
             Spacer(minLength: 8)
             if granted {
                 Label("Allowed", systemImage: "checkmark").font(.status.weight(.medium)).foregroundStyle(GoblinBrand.mossText)
-            } else {
-                let label = permission == .microphone && permissions.snapshot.microphone == .notDetermined ? "Allow…" : "Open Settings"
-                let button = Button(label) { waitingFor = permission; permissions.request(permission) }
+            } else if current {
+                let label = permission == .microphone && permissions.snapshot.microphone == .notDetermined ? "Continue…" : "Open System Settings"
+                Button(label) { waitingFor = permission; permissions.request(permission) }
                     .accessibilityLabel("\(label) for \(title)")
-                if current { button.prominent() } else { button.buttonStyle(.bordered) }
+                    .prominent().keyboardShortcut(.defaultAction)
             }
         }
         .padding(.vertical, 11).padding(.leading, 8).padding(.trailing, 12)
         .background(current ? AnyShapeStyle(GoblinBrand.selection) : AnyShapeStyle(.clear), in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
     }
-
-    // MARK: 2 · Talk key
-
-    private var talkKeyStep: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            headline("Pick your talk key.", Text("Hold it to talk, let go to type. Tap it to keep listening hands-free."))
-            Plate {
-                VStack(alignment: .leading, spacing: 14) {
-                    let stacked = hotkeys.shortcut.keys.count > 2
-                    if stacked { TalkKeyCaps(shortcut: hotkeys.shortcut, light: keyChecked ? .ready : .off) }
-                    HStack(spacing: 16) {
-                        if !stacked { TalkKeyCaps(shortcut: hotkeys.shortcut, light: keyChecked ? .ready : .off) }
-                        Text(hotkeys.shortcut.title).font(.cardTitle)
-                        Spacer()
-                        ShortcutRecorder(service: hotkeys, showsCurrent: false)
-                    }
-                    Picker("Quick picks", selection: Binding(get: { hotkeys.shortcut }, set: { hotkeys.setShortcut($0); keyChecked = false })) {
-                        Text("fn / Globe").tag(HotkeyShortcut.fn)
-                        Text("Right ⌥").tag(HotkeyShortcut.rightOption)
-                        Text("⌥ Space").tag(HotkeyShortcut.optionSpace)
-                    }
-                    .pickerStyle(.segmented).fixedSize().tint(GoblinBrand.moss)
-                    Divider()
-                    StatusRow(keyChecked ? .ready : .off, Text(keyChecked ? "Got it. That's your talk key." : "Press it now to check it works."))
-                }
-            }
-            .padding(.top, 28)
-            if hotkeys.shortcut == .fn {
-                Text("If the Globe key opens emoji, set it to Do Nothing in System Settings › Keyboard.")
-                    .font(.status).foregroundStyle(.secondary).padding(.top, 12)
-            }
-            footer("You can change this any time in Settings.") {
-                Button("Back") { step = .permissions }
-                Button("Continue") { step = .firstTake }.prominent()
-            }
-        }
-    }
-
-    // MARK: 3 · First take
-
-    private var shortcutName: String { hotkeys.shortcut == .fn ? "fn" : hotkeys.shortcut.title }
 
     private var firstTakeStep: some View {
         VStack(alignment: .leading, spacing: 0) {
-            headline("Say something.", Text("Hold \(Text(shortcutName).fontWeight(.semibold)), read this out loud, then let go."))
-            Text("“The goblin types faster than I do.”").font(.reading.weight(.medium)).padding(.top, 26)
+            if modelState == .ready {
+                headline("Try dictation.", Text("Hold \(Text(shortcutName).fontWeight(.semibold)), read the sentence aloud, then let go."))
+            } else {
+                headline("Try dictation.", Text("You can practice once speech recognition is ready."))
+            }
+            HStack(spacing: 16) {
+                if hotkeys.shortcut.keys.count <= 2 {
+                    TalkKeyCaps(shortcut: hotkeys.shortcut, light: practice.state == .listening || take != nil ? .ready : .off)
+                }
+                Text("“The goblin types faster than I do.”").font(.reading.weight(.medium))
+            }.padding(.top, 20)
             takeField
                 .overlay(alignment: .topTrailing) {
-                    PeekingGoblin(sprite: .cackle, scale: 1).alignmentGuide(.top) { $0[.bottom] }.padding(.trailing, 40)
+                    PeekingGoblin(sprite: take == nil ? .shut : .cackle, scale: 1)
+                        .alignmentGuide(.top) { $0[.bottom] }.padding(.trailing, 40)
                 }
-                .padding(.top, 84)
-            if let take {
-                Label {
-                    Text("**Nailed it.** \(take.result.words.formatted()) \(take.result.words == 1 ? "word" : "words") in \(take.result.seconds.formatted(.number.precision(.fractionLength(2)))) s.")
-                } icon: { Image(systemName: "checkmark.circle.fill").foregroundStyle(GoblinBrand.mossText) }
-                .font(.status).foregroundStyle(.secondary).monospacedDigit().padding(.top, 10)
-            }
-            footer("Try it as many times as you like.") {
-                Button("Back") { step = .talkKey }
-                // No take, no burst: the finale opens settled and shows the talk-key line instead of a timing.
-                // A practice recording still running is dropped, as the overlay's close button would.
-                if take == nil { Button("Skip") { model.cancelPracticeRecording(); step = .hired } }
-                Button("Continue") { step = .hired; celebrate = true }.prominent().disabled(take == nil)
-            }
+                .padding(.top, 56)
+            Group {
+                if modelState != .ready { preparation }
+                else {
+                    switch practice.state {
+                    case .idle: StatusRow(.off, Text("This practice stays out of History. I discard the audio."))
+                    case .listening: StatusRow(.ready, Text("Listening. Let go when you’re done."))
+                    case .transcribing: StatusRow(.waiting, Text("Turning your words into text…"))
+                    case .hint(let hint): StatusRow(.waiting, Text(hint))
+                    case .result: StatusRow(.ready, Text("Got it. Try again if you like, or continue."))
+                    }
+                }
+            }.padding(.top, 12)
+            HStack(spacing: 10) {
+                ShortcutRecorder(service: hotkeys, showsCurrent: modelState != .ready && hotkeys.shortcut.keys.count > 2)
+                    .disabled(practice.state.busy)
+                Spacer()
+                Group {
+                    if take != nil {
+                        Button("Continue") { step = .hired; celebrate = true }.prominent().keyboardShortcut(.defaultAction)
+                    } else {
+                        Button("Skip Practice") { leavePractice(); permissions.closeOnboarding() }
+                    }
+                }.closingActions().disabled(hotkeys.recorderActive)
+            }.frame(maxHeight: .infinity, alignment: .bottom)
         }
+        .onChange(of: hotkeys.shortcut) { _, _ in practice.state = .idle }
     }
 
     private var takeField: some View {
-        Text(take?.text ?? "Your words land here.")
+        Text(take ?? "Your words land here.")
             .font(.reading).lineSpacing(3)
-            .foregroundStyle(take == nil ? .tertiary : .primary)
-            .textSelection(.enabled)
+            .foregroundStyle(take == nil ? .secondary : .primary)
+            .textSelection(.enabled).lineLimit(3)
             .frame(maxWidth: .infinity, minHeight: 60, alignment: .topLeading)
             .padding(.horizontal, 16).padding(.vertical, 14)
             .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: Radius.plate, style: .continuous))
@@ -252,24 +317,17 @@ struct OnboardingView: View {
             .background(RoundedRectangle(cornerRadius: Radius.plate + 4, style: .continuous).fill(GoblinBrand.moss.opacity(take == nil ? 0 : 0.12)).padding(-4))
     }
 
-    // MARK: 4 · You're hired
-
     private var hiredStep: some View {
         VStack(spacing: 0) {
           // One centred column, centred in the space above the buttons.
           VStack(spacing: 0) {
             Celebration(active: celebrate)
-            Text("You're hired.").font(.hero).tracking(-0.4).padding(.top, 18)
-            Group {
-                if let take {
-                    Text("Your first words took \(Text("\(take.result.seconds.formatted(.number.precision(.fractionLength(2)))) s").fontWeight(.semibold)) from release to text\(cleanupOn ? "." : ", and nothing left this Mac.")")
-                } else {
-                    Text("From now on, hold \(shortcutName) in any app and talk.")
-                }
-            }
-            .font(.row).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.top, 8)
-            // Three lines at most, so a long first take leaves room for the hint and the bottom row.
-            if take != nil { takeField.lineLimit(3).frame(width: 440).padding(.top, 20) }
+            Text("You're hired.").font(.hero).tracking(-0.4).padding(.top, 18).accessibilityAddTraits(.isHeader)
+            Text("In a text field, hold \(shortcutName) to talk or tap once to start and again to stop.")
+                .font(.row).multilineTextAlignment(.center).padding(.top, 8)
+            takeField.frame(width: 440).padding(.top, 16)
+            Text("Practice isn’t saved. Future dictations and audio go to History.")
+                .font(.status).foregroundStyle(.secondary).padding(.top, 8)
             HStack(spacing: 12) {
                 HStack(spacing: 12) {
                     Image(nsImage: GoblinBrand.menuImage(.idle)).padding(.horizontal, 4).frame(height: 22)
@@ -293,17 +351,12 @@ struct OnboardingView: View {
                     .padding(.horizontal, 10).frame(height: 28)
                     .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
                 Spacer()
-                Button("Open Settings") { permissions.closeOnboarding(); model.openSettings(.general) }
-                Button("Done") { permissions.closeOnboarding() }.prominent()
+                Button("Privacy & Data…") { permissions.closeOnboarding(); model.openSettings(.privacy) }
+                Button("Done") { permissions.closeOnboarding() }.prominent().keyboardShortcut(.defaultAction)
             }
             .closingActions()
         }
         .frame(maxWidth: .infinity)
-    }
-
-    private var cleanupOn: Bool {
-        let settings = RewriteSettingsStore.load(defaults: model.defaults)
-        return settings.enabled
     }
 }
 
