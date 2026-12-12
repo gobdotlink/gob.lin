@@ -74,6 +74,20 @@ struct FocusedText {
                            applicationFallback: false, role: role, window: window, document: document, identity: identity)
     }
 
+    /// Check the editor's own range coordinates before indexing a value containing inline objects.
+    var rangeMatchesValue: Bool {
+        guard let value, let selection,
+              let count = Self.attribute(element, kAXNumberOfCharactersAttribute) as? NSNumber,
+              count.intValue == value.utf16.count, selection.location > 0, selection.location < count.intValue else { return false }
+        let left = max(0, selection.location - 8)
+        var range = CFRange(location: left, length: min(count.intValue, selection.location + 8) - left)
+        var raw: CFTypeRef?
+        guard let parameter = AXValueCreate(.cfRange, &range),
+              AXUIElementCopyParameterizedAttributeValue(element, kAXStringForRangeParameterizedAttribute as CFString,
+                                                         parameter, &raw) == .success, let slice = raw as? String else { return false }
+        return slice == (value as NSString).substring(with: NSRange(location: left, length: range.length))
+    }
+
     /// The app, window title and text around the cursor, for cleanup, with `nearby` text when it was read from this
     /// field. Never for password fields.
     func dictationContext(application: String?, nearby: NearbyText? = nil) -> DictationContext? {

@@ -59,6 +59,20 @@ with tempfile.TemporaryDirectory(prefix="goblin-cli-smoke-") as temporary:
     assert by_id["jargon"]["finalText"] == "Run Dev review after commit."
     assert by_id["ordinary"]["finalText"] == "I like it at home."
     assert all(record["timings"]["asrMilliseconds"] == 0 for record in processed)
+    # Use the same clips with and without context. Input screen text must stay out of the report.
+    contexts = scratch / "contexts.json"
+    contexts.write_text(json.dumps({"jargon": {"text_before_cursor": "Private draft ", "text_after_cursor": ", please"}}))
+    replay_args = ("replay", records_directory, "--recorded", "--dictionary", dictionary, "--tone", "formal", "--context", contexts)
+    joined = run(*replay_args).stdout
+    assert "Private draft" not in joined and "please" not in joined
+    assert {row["id"]: row["finalText"] for row in map(json.loads, joined.splitlines())} == {
+        "jargon": "run Dev review after commit", "ordinary": "I like it at home."
+    }
+    contexts.write_text(json.dumps({"unknown": {"app": "Mail"}}))
+    assert "No context IDs match" in run(*replay_args, status=2).stderr
+    contexts.write_text(json.dumps({"jargon": {"unexpected": "Private draft"}}))
+    assert "Invalid screen context" in run(*replay_args, status=2).stderr
+    assert "requires --rewrite" in run("replay", "history", "--recorded", "--saved-context", status=2).stderr
     (records_directory / "duplicate.jsonl").write_bytes((fixtures / "A.jsonl").read_bytes())
     assert run("replay", records_directory, "--recorded", status=1).stdout == ""
 

@@ -1,4 +1,57 @@
+import CryptoKit
 import Foundation
+
+/// Local to this Mac. Only the field names and delivery status are kept unless the person also chose to save the text.
+/// Separate from HistoryEntry because its entire JSON, including keys older builds don't know, syncs to iCloud.
+public struct HistoryScreenContext: Codable, Sendable, Equatable {
+    public enum Delivery: String, Codable, Sendable {
+        case local, attempted, sent
+    }
+
+    public let fields: [DictationContext.Field]
+    public let delivery: Delivery
+    public let provider: String?
+    private var saved: [String: String]?
+    private var endpoint: Data?
+
+    public init?(_ context: DictationContext?, settings: RewriteSettings, delivery: Delivery = .local) {
+        guard let values = context?.promptFields, !values.isEmpty else { return nil }
+        fields = DictationContext.Field.allCases.filter { values[$0.rawValue] != nil }
+        self.delivery = delivery
+        provider = delivery == .local ? nil : settings.deliveryName
+        endpoint = delivery == .sent ? Self.recipient(settings) : nil
+        saved = endpoint == nil ? nil : values
+    }
+
+    /// Recheck the global switches separately from the profile's cleanup level at capture time.
+    public func authorizedForStorage(_ current: RewriteSettings) -> Self {
+        guard isSaved else { return self }
+        if current.enabled, current.keepsScreenContext, endpoint != nil, endpoint == Self.address(current) { return self }
+        var metadata = self
+        metadata.saved = nil
+        metadata.endpoint = nil
+        return metadata
+    }
+
+    public var isSaved: Bool { saved != nil }
+    public func value(for field: DictationContext.Field) -> String? { saved?[field.rawValue] }
+
+    /// Consent for another provider or a new custom server never carries an earlier dictation's context there.
+    public func replay(for settings: RewriteSettings) -> DictationContext? {
+        guard let saved, let endpoint, endpoint == Self.recipient(settings) else { return nil }
+        return DictationContext(promptFields: saved)
+    }
+
+    private static func recipient(_ settings: RewriteSettings) -> Data? {
+        guard settings.enabled, settings.cleanup != .none, settings.keepsScreenContext else { return nil }
+        return address(settings)
+    }
+
+    private static func address(_ settings: RewriteSettings) -> Data? {
+        guard let url = try? settings.endpoint() else { return nil }
+        return Data(SHA256.hash(data: Data(url.absoluteString.utf8)))
+    }
+}
 
 public struct DictationTimings: Codable, Sendable, Equatable {
     public var captureMilliseconds: Double
