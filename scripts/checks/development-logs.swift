@@ -15,7 +15,15 @@ struct DevelopmentLogsCheck {
             try model.exportLogs(to: export)
             let text = try String(contentsOf: export, encoding: .utf8)
             precondition(text.contains("Source: unknown · modified: unknown"))
-            precondition(!text.contains("\"sourceModified\""))
+            let events = try text.split(separator: "\n").filter { $0.hasPrefix("{") }.map {
+                try JSONSerialization.jsonObject(with: Data($0.utf8)) as! [String: Any]
+            }
+            guard let startup = events.first(where: { $0["event"] as? String == "appStarted" }),
+                  let build = startup["build"] as? [String: Any] else {
+                preconditionFailure("Expected a startup event with build metadata in the export")
+            }
+            precondition(build["sourceRevision"] as? String == "unknown")
+            precondition(build["sourceModified"] == nil)
             print("Unstamped diagnostics report unknown source state and omit the modification flag.")
             return
         }
