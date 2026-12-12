@@ -50,9 +50,8 @@ final class AppModel: ObservableObject {
     var openWindow: ((String) -> Void)?
     /// Set by the popover while it's open, so the right-click menu can close it first.
     var closePopover: (() -> Void)?
-    /// While first run is testing the talk key, dictations made with gob.lin in front go here instead of
-    /// being refused as a focus change: gob.lin never types into its own windows.
-    var onboardingTake: ((OverlayResult, String) -> Void)?
+    weak var practice: DictationPractice?
+    private var pressedInSetup = false
     private var subscriptions: Set<AnyCancellable> = []
     private var insertionTask: Task<Void, Never>?
     private let processingQueue = DictationProcessingQueue()
@@ -242,7 +241,12 @@ final class AppModel: ObservableObject {
         meetingSurfaces = servicesEnabled ? MeetingSurfaces(meetings: meetings, overlay: overlay, defaults: defaults) { [weak self] id in
             self?.openMeeting(id)
         } : nil
-        permissions.onboardingContent = { [weak self] in self.map { AnyView(OnboardingView(model: $0)) } ?? AnyView(EmptyView()) }
+        if permissions.snapshot.ready { defaults.set(true, forKey: "setup.permissionsGranted") }
+        permissions.onSetupExit = { [weak self] in self?.cancelPracticeRecording() }
+        permissions.onboardingContent = { [weak self] in
+            guard let self else { return AnyView(EmptyView()) }
+            return AnyView(OnboardingView(model: self, repair: self.defaults.bool(forKey: "setup.permissionsGranted")))
+        }
         hotkeys.onAction = { [weak self] action in self?.handleHotkey(action) }
         insertion.lastTranscript = { [weak self] in self?.lastTranscript }
         insertion.onPasteRequested = { [weak self] in self?.pasteLastTranscript() }
@@ -467,7 +471,7 @@ final class AppModel: ObservableObject {
     /// of the app it started in, when that's settled already, isn't None. Text typed into the current field may land
     /// anywhere, so it always may.
     private func mayClean(_ session: DictationSession, _ settings: RewriteSettings) -> Bool {
-        guard servicesEnabled, settings.enabled else { return false }
+        guard session.practice == nil, servicesEnabled, settings.enabled else { return false }
         guard session.destination == .originalField else { return true }
         let profiles = profileRouter.profiles
         guard let known = profiles.placedProfile(for: session.target?.bundleIdentifier) ?? (profiles.sortsApps ? nil : profiles.everywhere) else {
@@ -499,7 +503,18 @@ final class AppModel: ObservableObject {
     func handleHotkey(_ action: HotkeyStateMachine.Action) {
         guard !shuttingDown else { return }
         switch action {
-        case .beginRecording:
+        case .beginRecording(let mode):
+            let setup = pressedInSetup
+            pressedInSetup = false
+            if setup || permissions.onboardingIsKey {
+                guard setup, permissions.onboardingIsKey, let practice,
+                      speechModels.state == .ready, practice.accepts(mode) else {
+                    hotkeys.cancelRecording()
+                    keyDownAt = nil
+                    endPreparation()
+                    return
+                }
+            }
             diagnostics.developmentLog.record(.hotkeyBegin, area: .hotkeys, operation: UUID())
             let failure: DiagnosticFailure?
             if permissions.snapshot.microphone != .authorized { failure = .microphonePermissionMissing }
@@ -509,7 +524,7 @@ final class AppModel: ObservableObject {
             else if !servicesEnabled { failure = .modelUnavailable }
             else { failure = nil }
             if let failure { hotkeys.cancelRecording(); showFailure(failure) }
-            else { beginDictation() }
+            else { beginDictation(practice: setup ? practice : nil) }
         case .finishRecording:
             diagnostics.developmentLog.record(.hotkeyFinish, area: .hotkeys)
             if let active = activeCapture { finishDictation(active, counted: true) }
@@ -525,9 +540,13 @@ final class AppModel: ObservableObject {
                 endPreparation()
             }
         case .prepareRecording:
+            pressedInSetup = permissions.onboardingIsKey
             keyDownAt = Date()
-            prepareDictation()
+            if !pressedInSetup || (practice?.state.busy == false && speechModels.state == .ready) {
+                prepareDictation()
+            }
         case .abandonPreparation:
+            pressedInSetup = false
             keyDownAt = nil
             endPreparation()
         }
@@ -538,7 +557,7 @@ final class AppModel: ObservableObject {
     private func prepareDictation() {
         guard servicesEnabled, activeCapture == nil else { return }
         let cleanup = RewriteSettingsStore.load(defaults: defaults)
-        Task { [processor] in await processor.prewarm(cleanup) }
+        if !pressedInSetup { Task { [processor] in await processor.prewarm(cleanup) } }
         // Without the grants the take is refused, and opening would only blink the microphone indicator. The same while
         // Secure Input is on, when the take is usually refused at a password field: it opens the microphone itself if not.
         guard permissions.snapshot.microphone == .authorized, permissions.snapshot.accessibility, !hotkeys.secureInput else { return }
@@ -567,8 +586,20 @@ final class AppModel: ObservableObject {
     /// The same as the overlay's close button.
     func cancelRecording() { if let activeCapture { cancelDictation(activeCapture) } }
 
-    /// Skip in onboarding: drops a take started with a gob.lin window in front, never one meant for another app.
-    func cancelPracticeRecording() { if let activeCapture, activeCapture.session.target == nil { cancelDictation(activeCapture) } }
+    /// Include released takes still waiting for recognition, never an ordinary take in another app.
+    func cancelPracticeRecording() {
+        if pressedInSetup { hotkeys.cancelRecording() }
+        for active in Array(liveSessions.values) where active.session.practice != nil && !active.session.cancelled {
+            // A released take may still be queued behind a previous dictation. Its stop already owns the
+            // capture drain. Cancelling the transcript must not disturb the next take’s microphone.
+            if active.stopping, active.captureStop != nil || active.audio != nil {
+                processingQueue.cancel(active.session)
+                active.finalTranscript?.cancel()
+                if let id = active.session.overlayID { overlay.hide(session: id) }
+                if let practice = active.session.practice, practice.state.busy { practice.state = .idle }
+            } else { cancelDictation(active) }
+        }
+    }
 
     /// Whether the app or field a take would type into is guarded by Secure Input. Another app's password field isn't.
     private func secureTarget() -> Bool {
@@ -576,20 +607,20 @@ final class AppModel: ObservableObject {
         return SecureInput.guards(pid) || FocusedText.capture(timeout: 0.1)?.secure == true
     }
 
-    private func beginDictation() {
+    private func beginDictation(practice: DictationPractice?) {
         guard activeCapture == nil else { return }
         finishEditObservation()
-        let frontmost = NSWorkspace.shared.frontmostApplication
+        let frontmost = practice == nil ? NSWorkspace.shared.frontmostApplication : nil
         let quirks = frontmost.map { AppInsertionQuirks.forBundle($0.bundleIdentifier ?? "", at: $0.bundleURL) }
         let treeRequested = quirks?.requestsAccessibilityTree == true && frontmost.map { FocusedText.requestAccessibilityTree(pid: $0.processIdentifier) } == true
-        let session = DictationSession(target: frontmost, destination: insertion.destination)
+        let session = DictationSession(target: frontmost, destination: insertion.destination, practice: practice)
         // The profile is picked while the user speaks, for the app the take started in; typing into the focused field
         // picks again if focus moves.
-        session.route = profileRouter.route(session.target)
+        if practice == nil { session.route = profileRouter.route(session.target) }
         session.routedProcess = session.target?.processIdentifier
         let cleanup = RewriteSettingsStore.load(defaults: defaults)
         // Normally opened at key-down already; one opened in the last 10 s is skipped.
-        if servicesEnabled { Task { [processor] in await processor.prewarm(cleanup) } }
+        if practice == nil, servicesEnabled { Task { [processor] in await processor.prewarm(cleanup) } }
         if let target = session.target, quirks?.credentialManager == false, cleanup.enabled, cleanup.usesScreenContext {
             let pid = target.processIdentifier
             session.nearbyReading = Task.detached(priority: .userInitiated) {
@@ -605,7 +636,12 @@ final class AppModel: ObservableObject {
         }
         let lease: SpeechModelLease
         do { lease = try speechModels.beginSession(vocabulary: dictionary.entries.vocabulary(in: DictionaryScope(application: session.dictionaryScope))) }
-        catch { hotkeys.cancelRecording(); showFailure(.modelUnavailable); return }
+        catch {
+            hotkeys.cancelRecording()
+            if let practice { practice.state = .hint("Speech recognition isn’t ready. Try again in a moment.") }
+            else { showFailure(.modelUnavailable) }
+            return
+        }
         // From here until the text is inserted, no meeting chunk starts on the speech model. The take's audio can
         // start at key-down, from the microphone opened then, so that's where its span in a meeting starts.
         meetings.dictationBegan(session.id, at: keyDownAt ?? Date())
@@ -617,6 +653,7 @@ final class AppModel: ObservableObject {
         dictationSessions[session.id] = session
         liveSessions[session.id] = active
         activeCapture = active
+        practice?.state = .listening
         session.overlayID = overlay.begin { [weak self, weak active] in
             guard let active else { return }
             self?.cancelDictation(active)
@@ -682,7 +719,7 @@ final class AppModel: ObservableObject {
                     }
                 }
                 active.captureID = try await self.capture.start(ranking: self.microphones.ranking,
-                    directory: self.captureDirectory, feedback: self.feedback, feedbackSessionID: session.id, onEvent: active.onEvent)
+                    directory: session.practiceDirectory ?? self.captureDirectory, feedback: self.feedback, feedbackSessionID: session.id, onEvent: active.onEvent)
                 active.eventTask = Task { @MainActor [weak self] in
                     for await event in active.events { await self?.consume(event, for: active) }
                 }
@@ -750,6 +787,7 @@ final class AppModel: ObservableObject {
     private func finishDictation(_ active: ActiveDictation, counted: Bool) {
         guard !active.stopping else { return }
         active.stopping = true
+        active.session.practice?.state = .transcribing
         // Key-up: what a meeting's mic hears from here on is no longer the dictation.
         meetings.dictationCaptureEnded(active.session.id)
         active.sounds?.cancelStart(sessionID: active.session.id)
@@ -874,7 +912,7 @@ final class AppModel: ObservableObject {
                     else { drafts.append(release) }
                 } else { startDraftCleanup(await active.live.speculativeText()) }
                 // The clipboard is saved while the text is prepared, so pasting only rereads it if it changed.
-                self.insertion.prepareClipboard()
+                if session.practice == nil { self.insertion.prepareClipboard() }
                 let ending: LiveEnding
                 if let final = active.finalTranscript {
                     ending = try await withTaskCancellationHandler { try await final.value } onCancel: { final.cancel() }
@@ -900,9 +938,19 @@ final class AppModel: ObservableObject {
                     timings.asrMilliseconds += run.timings.asrMilliseconds
                 }
                 self.diagnostics.developmentLog.record(.transcriptReady, area: .application, operation: active.session.id)
+                try session.checkCancellation()
+                if let practice = session.practice {
+                    practice.finish(raw)
+                    if let id = session.overlayID { self.overlay.hide(session: id) }
+                    return
+                }
                 try await self.completeDictation(raw, model: active.lease.modelID, audioURL: audio.fileURL,
                     duration: audio.duration, timings: timings, session: active.session, drafts: drafts)
             } catch is CancellationError {
+                if !active.session.cancelled, let practice = active.session.practice {
+                    practice.state = .idle
+                    if let id = active.session.overlayID { self.overlay.hide(session: id) }
+                }
             } catch {
                 await active.frameTask?.value
                 guard !active.session.cancelled else { return }
@@ -925,7 +973,9 @@ final class AppModel: ObservableObject {
             if let release = await active.releaseCleanup?.value { release.cancel() }
             await active.textTask?.value
             _ = try? await active.readiness.value
-            if active.session.cancelled, !active.session.audioOwnedByHistory, let audio = active.audio {
+            if let directory = active.session.practiceDirectory {
+                try? FileManager.default.removeItem(at: directory)
+            } else if active.session.cancelled, !active.session.audioOwnedByHistory, let audio = active.audio {
                 try? FileManager.default.removeItem(at: audio.fileURL)
             }
             self.speechModels.endSession(active.lease)
@@ -942,6 +992,7 @@ final class AppModel: ObservableObject {
         // Cancelling closes the take's mic now; what a meeting hears after it is the meeting's, even while the take
         // still waits for a loading model before it ends.
         meetings.dictationCaptureEnded(active.session.id)
+        if let practice = active.session.practice, practice.state.busy { practice.state = .idle }
         processingQueue.cancel(active.session)
         active.startTask?.cancel()
         // A close already under way is settled by the capture service's cancel below; its transcript isn't needed.
@@ -967,6 +1018,11 @@ final class AppModel: ObservableObject {
     }
 
     private func recordFailedDictation(_ active: ActiveDictation, failure: DiagnosticFailure) async {
+        if let practice = active.session.practice {
+            if let id = active.session.overlayID { overlay.hide(session: id) }
+            practice.state = .hint(active.failure == nil ? "I couldn’t transcribe that. Try again." : "I couldn’t hear you. Check the microphone in Audio settings.")
+            return
+        }
         diagnostics.report(failure, operation: active.session.id,
                            captureFailure: active.failure.map { [$0.kind.rawValue, $0.site].compactMap(\.self).joined(separator: " at ") })
         if let overlayID = active.session.overlayID {
@@ -1216,13 +1272,7 @@ final class AppModel: ObservableObject {
             if let overlayID = session.overlayID {
                 overlay.update(.transcribing, committed: result.finalText, tentative: "", session: overlayID)
             }
-            if !session.historyOnly, session.target == nil, let deliver = onboardingTake {
-                let seconds = (Self.milliseconds(since: session.captureStarted) - timings.captureMilliseconds) / 1000
-                let take = OverlayResult(application: "gob.lin", words: result.finalText.split(whereSeparator: \.isWhitespace).count,
-                                         seconds: seconds.isFinite ? max(0, seconds) : 0)
-                deliver(take, result.finalText)
-                if let overlayID = session.overlayID { overlay.update(.inserted(take), session: overlayID) }
-            } else if !session.historyOnly {
+            if !session.historyOnly {
                 let insertionStart = ContinuousClock.now
                 if !insertion.busy && insertionTask == nil {
                     insertionAttempted = true

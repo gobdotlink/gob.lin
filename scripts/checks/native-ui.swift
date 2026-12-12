@@ -386,21 +386,22 @@ final class Driver: NSObject, NSApplicationDelegate {
         await MainActor.run { check("Settings is frontmost and active", NSApp.isActive && window("settings")?.isKeyWindow == true) }
 
         // 8. Every Settings page.
-        let settingsWindow = windows().first { $0.label.contains("gob.lin Settings") || $0.find { $0.label == "General" } != nil && $0.find { $0.label == "Diagnostics" } != nil }
+        let settingsWindow = windows().first { $0.label.contains("gob.lin Settings") || $0.find { $0.label == "General" } != nil && $0.find { $0.label == "Advanced" } != nil }
         var switches: [String: Double] = [:]
-        for section in SettingsSection.allCases {
+        let pages = await MainActor.run { SettingsSection.sidebar(showMeetings: model.meetings.enabled || model.meetingsSync.isOn) }
+        for section in pages {
             guard let row = settingsWindow?.find({ $0.role == kAXButtonRole && $0.label.hasPrefix(section.rawValue) }) else { check("sidebar row \(section.rawValue)", false); continue }
             row.press()
             if let t = await until(2, { model.settingsSelection == section }) { switches[section.rawValue] = (t * 10).rounded() / 10 }
             try? await Task.sleep(for: .milliseconds(400))
             await MainActor.run { snapshot(window("settings"), "settings-\(section.rawValue.lowercased())") }
         }
-        check("every sidebar row switches page", switches.count == SettingsSection.allCases.count, "\(switches)")
+        check("every sidebar row switches page", switches.count == pages.count, "\(switches)")
         record("settingsPageSwitchMs", switches)
 
-        // 9. General: trailing space switch and the login item status (now read off the main thread).
-        settingsWindow?.find { $0.role == kAXButtonRole && $0.label.hasPrefix("General") }?.press()
-        _ = await until(2) { model.settingsSelection == .general }
+        // 9. Writing controls trailing space. General shows the login item status.
+        settingsWindow?.find { $0.role == kAXButtonRole && $0.label.hasPrefix("Writing") }?.press()
+        _ = await until(2) { model.settingsSelection == .writing }
         try? await Task.sleep(for: .milliseconds(500))
         let trailing = await MainActor.run { model.insertion.trailingSpace }
         if let toggle = settingsWindow?.find({ $0.label.contains("Add a space after each take") && $0.role != kAXStaticTextRole }) ?? settingsWindow?.find({ $0.label.contains("Add a space after each take") }) {
@@ -410,6 +411,9 @@ final class Driver: NSObject, NSApplicationDelegate {
             if !toggle.press(), let frame = toggle.frame { await click(frame) }
             _ = await until(2) { model.insertion.trailingSpace == trailing }
         } else { check("trailing space switch found", false) }
+        settingsWindow?.find { $0.role == kAXButtonRole && $0.label.hasPrefix("General") }?.press()
+        _ = await until(2) { model.settingsSelection == .general }
+        try? await Task.sleep(for: .milliseconds(500))
         let loginEnabled = SMAppService.mainApp.status == .enabled
         let loginShown = settingsWindow?.find { $0.label.contains("Open at login") }
         record("openAtLoginElement", loginShown.map { "\($0.role) \($0.label) value=\(String(describing: $0.attribute(kAXValueAttribute)))" } ?? "missing")
@@ -443,8 +447,8 @@ final class Driver: NSObject, NSApplicationDelegate {
         } else { check("Settings preview button found", false) }
 
         // 11. Overlay corner applies immediately.
-        settingsWindow?.find { $0.role == kAXButtonRole && $0.label.hasPrefix("Overlay") }?.press()
-        _ = await until(2) { model.settingsSelection == .overlay }
+        settingsWindow?.find { $0.role == kAXButtonRole && $0.label.hasPrefix("General") }?.press()
+        _ = await until(2) { model.settingsSelection == .general }
         await MainActor.run { model.defaults.set(OverlayPosition.top.rawValue, forKey: "overlayPosition") }
         let moved = await until(2) { model.overlay.position == .top }
         check("overlay position preference applies", moved != nil)

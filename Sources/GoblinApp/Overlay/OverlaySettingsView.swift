@@ -19,7 +19,7 @@ struct OverlaySettingsView: View {
                 Text("Corner")
                 Text("Bottom right sits above the Dock; top right, below the menu bar. If your cursor is in that corner, I use the left side.")
             }
-            LabeledContent("Show it for a moment") {
+            LabeledContent("Preview the overlay") {
                 Button("Preview") {
                     overlay.position = OverlayPosition(rawValue: position) ?? .bottom
                     let session = overlay.begin { overlay.hide() }
@@ -27,21 +27,26 @@ struct OverlaySettingsView: View {
                     overlay.hide(after: 4, session: session)
                 }
             }
-        } header: { Text("Where it sits") }
+        } header: { Text("Dictation overlay") }
         Section {
-            Toggle(isOn: $milestones) {
-                Text("Celebrate treasures")
-                Text("After a dictation, a note for something new in the Hoard, at most once a day.").rowDetail()
+            DisclosureGroup("Overlay suggestions") {
+                VStack(spacing: 14) {
+                    Toggle(isOn: $milestones) {
+                        Text("Celebrate treasures")
+                        Text("After a dictation, a note for something new in the Hoard, at most once a day.").rowDetail()
+                    }
+                    Toggle(isOn: $termSuggestions) {
+                        Text("Offer words from your fixes")
+                        Text("When you fix a misheard word, I ask to add it to the dictionary.").rowDetail()
+                    }
+                    Toggle(isOn: $profileQuestions) {
+                        Text("Ask about new apps")
+                        Text("When sorting isn't sure which profile an app belongs in, I ask after the take.").rowDetail()
+                    }
+                }
+                .padding(.vertical, 10)
             }
-            Toggle(isOn: $termSuggestions) {
-                Text("Offer words from your fixes")
-                Text("When you fix a misheard word, I ask to add it to the dictionary.").rowDetail()
-            }
-            Toggle(isOn: $profileQuestions) {
-                Text("Ask about new apps")
-                Text("When sorting isn't sure which profile an app belongs in, I ask after the take.").rowDetail()
-            }
-        } header: { Text("Moments") }
+        }
         .onChange(of: position) { _, value in overlay.position = OverlayPosition(rawValue: value) ?? .bottom }
     }
 }

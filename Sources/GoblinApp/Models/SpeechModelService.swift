@@ -26,7 +26,7 @@ enum SpeechModelServiceError: Error, LocalizedError {
         case .expiredLease: "This dictation no longer owns the speech model."
         case .modelInUse: "Finish the active dictations before changing the model."
         case .unsupportedModel: "This speech model is not supported."
-        case .notReady: "The speech model is not ready. Retry preparation in Model settings."
+        case .notReady: "The speech model is not ready. Retry preparation in Advanced."
         }
     }
 }

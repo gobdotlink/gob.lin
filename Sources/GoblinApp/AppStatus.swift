@@ -20,8 +20,8 @@ extension AppModel {
         case .ready: return AppStatus(light: .ready, title: "Ready", detail: "\(model) · on this Mac")
         case .unloaded: return AppStatus(light: .ready, title: "Ready", detail: "\(model) wakes when you talk")
         case .preparing, .unloading, .cancelling: return AppStatus(light: .waiting, title: "Getting ready", detail: "Preparing \(model)")
-        case .failed: return AppStatus(light: .problem, title: "Model failed", detail: "Retry in Model settings")
-        case .notPrepared, .cancelled, .stopped: return AppStatus(light: .off, title: "Not loaded", detail: "Prepare it in Model settings")
+        case .failed: return AppStatus(light: .problem, title: "Model failed", detail: "Retry in Advanced")
+        case .notPrepared, .cancelled, .stopped: return AppStatus(light: .off, title: "Not loaded", detail: "Prepare it in Advanced")
         }
     }
 
@@ -29,8 +29,8 @@ extension AppModel {
     func fix(for failure: DiagnosticFailure) -> (title: String, action: () -> Void)? {
         switch failure.area {
         case .microphone, .permissions: ("Open Setup…", { [weak self] in self?.permissions.showOnboarding() })
-        case .model: ("Open Model Settings", { [weak self] in self?.openSettings(.model) })
-        case .rewrite: ("Open Cleanup Settings", { [weak self] in self?.openSettings(.cleanup) })
+        case .model: ("Open Speech Models", { [weak self] in self?.openSettings(.advanced) })
+        case .rewrite: ("Open AI Cleanup", { [weak self] in self?.openSettings(.cleanup) })
         case .hotkeys: ("Open General Settings", { [weak self] in self?.openSettings(.general) })
         case .history: ("Open History", { [weak self] in self?.openHistory() })
         // Their copy says the dictation is waiting in History.
@@ -45,11 +45,11 @@ extension AppModel {
         openWindow?("settings")
     }
 
-    /// The Cleanup page with `profile` selected.
-    func openProfile(_ profile: String) {
+    /// Open Writing with `profile` selected.
+    func openProfile(_ profile: String, page: SettingsSection = .profiles) {
         cleanupProfileFocus = profile
         cleanupProfileRequest = UUID()
-        openSettings(.cleanup)
+        openSettings(page)
     }
 
     /// Changes one saved profile, from the menu bar.
@@ -86,10 +86,10 @@ extension DiagnosticFailure {
         case .requiredPermissionsMissing, .insertionPermissionMissing: ("Accessibility is off", "I can't type for you or notice the talk key until you allow it.")
         case .hotkeyUnavailable: ("The talk key isn't working", "Check it in General settings.")
         case .secureInputEnabled: ("Secure Input is on", "An app is guarding a password field, so modifier-only talk keys wait until it's done.")
-        case .modelUnavailable, .modelLoadFailed: ("The speech model isn't ready", "Retry it in Model settings.")
+        case .modelUnavailable, .modelLoadFailed: ("The speech model isn't ready", "Retry it in Advanced.")
         case .transcriptionFailed: ("A dictation couldn't be transcribed", "The recording is in History.")
         case .silenceTrimmingFailed: ("A recording couldn't be prepared", "It's in History if you want to retry.")
-        case .rewriteConfiguration: ("Cleanup isn't set up", "Finish it in Cleanup settings, or turn it off.")
+        case .rewriteConfiguration: ("Cleanup isn't set up", "Finish it in Writing › AI Cleanup, or turn it off.")
         case .rewriteTimeout, .rewriteTransport, .rewriteHTTPStatus, .rewriteInvalidResponse:
             ("Cleanup didn't work", "Your words went in as you said them.")
         case .insertionNotAcknowledged:

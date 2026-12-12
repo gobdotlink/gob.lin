@@ -404,7 +404,8 @@ struct PlateToggleStyle: ToggleStyle {
         HStack(spacing: 12) {
             RowTitle(label: AnyView(configuration.label))
             Spacer(minLength: 12)
-            Toggle("", isOn: configuration.$isOn).toggleStyle(.switch).labelsHidden().tint(GoblinBrand.moss)
+            Toggle(isOn: configuration.$isOn) { configuration.label }
+                .toggleStyle(.switch).labelsHidden().tint(GoblinBrand.moss)
         }
     }
 }
@@ -418,10 +419,12 @@ struct Hairline: View {
 
 /// The whole row opens and closes, not just the chevron and its words.
 struct RowDisclosureStyle: DisclosureGroupStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     func makeBody(configuration: Configuration) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             Button {
-                withAnimation(.easeOut(duration: 0.15)) { configuration.isExpanded.toggle() }
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) { configuration.isExpanded.toggle() }
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)

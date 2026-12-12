@@ -6,6 +6,9 @@ import UniformTypeIdentifiers
 /// The switch, sorting and every profile setting apply as soon as they change; the provider is edited in a sheet and
 /// applies on Save.
 struct RewriteSettingsView: View {
+    private let page: SettingsSection
+    private let onSelect: (String) -> Void
+    @AppStorage private var savedSettings: Data
     @State private var settings: RewriteSettings
     @AppStorage private var profilesData: Data
     private let defaults: UserDefaults
@@ -28,8 +31,11 @@ struct RewriteSettingsView: View {
     @State private var choosingApp = false
     @State private var showsPrompt = false
 
-    init(defaults: UserDefaults = .standard, inspectCredentials: Bool = true, profile: String = CleanupProfile.everywhereID,
-         onSaved: @escaping () -> Void = {}, onFailure: @escaping (DiagnosticFailure) -> Void = { _ in }) {
+    init(page: SettingsSection = .writing, defaults: UserDefaults = .standard, inspectCredentials: Bool = true, profile: String = CleanupProfile.everywhereID,
+         onSelect: @escaping (String) -> Void = { _ in }, onSaved: @escaping () -> Void = {}, onFailure: @escaping (DiagnosticFailure) -> Void = { _ in }) {
+        self.page = page
+        self.onSelect = onSelect
+        _savedSettings = AppStorage(wrappedValue: Data(), RewriteSettingsStore.preferenceKey, store: defaults)
         self.defaults = defaults; self.inspectCredentials = inspectCredentials
         self.onSaved = onSaved; self.onFailure = onFailure
         _settings = State(initialValue: RewriteSettingsStore.load(defaults: defaults))
@@ -46,22 +52,121 @@ struct RewriteSettingsView: View {
 
     var body: some View {
         let profiles = profiles, profile = profile
+        Group {
+            if page == .profiles {
+                Section {
+                    ProfileList(profiles: profiles, cleanupEnabled: settings.enabled, selectedID: $selectedID) { newProfile(profiles) }
+                }
+                .containerValue(\.plateless, true)
+            } else if page == .cleanup {
+                cleanupSwitch(profiles)
+            } else {
+                profileSection(profiles, profile)
+            }
+        }
+        .onAppear {
+            if profiles.profile(selectedID) == nil { selectedID = profile.id }
+            refreshKeyStatus()
+        }
+        .onChange(of: savedSettings) { settings = RewriteSettingsStore.load(defaults: defaults); refreshKeyStatus(); resetTest() }
+        .onChange(of: selectedID) { onSelect($1) }
+        .onDisappear { testTask?.cancel(); testTask = nil; testing = false }
+        // The profile can change from the menu bar too; a result must stay beside the settings it came from.
+        .onChange(of: profile) { resetTest() }
+        .sheet(isPresented: $editingProvider, onDismiss: { turnOnAfterEdit = false }) {
+            CleanupProviderSheet(settings: settings, defaults: defaults, inspectCredentials: inspectCredentials, turnOn: turnOnAfterEdit,
+                                 onSave: { saved in
+                                     settings = saved; message = nil; resetTest()
+                                     refreshKeyStatus(); onSaved()
+                                 }, onFailure: onFailure)
+        }
+        .confirmationDialog("Delete “\(deleting?.name ?? "")”?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+                            presenting: deleting) { doomed in
+            Button("Delete Profile") {
+                selectedID = CleanupProfile.everywhereID
+                updateProfiles { $0.remove(doomed.id) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("Its apps go back to Everywhere, or to sorting if it's on.")
+        }
+        if let message { Section { StatusRow(.problem, Text(message)) } }
+        if page == .profiles {
+            details(profile)
+            apps(profile, in: profiles)
+            tone(profile)
+            sorting(profiles)
+        } else {
+            if page == .writing { cleanupSwitch(profiles) }
+            if page == .cleanup {
+                providerSection
+                if settings.enabled {
+                    profileSection(profiles, profile)
+                    if profile.customPrompt == nil { level(profile) }
+                    if isOn(profile) { tryIt(profile) }
+                    if profile.customPrompt == nil && profile.cleanup != .none { formatting(profile) }
+                    prompt(profile)
+                }
+            }
+        }
+    }
+
+    private func cleanupSwitch(_ profiles: CleanupProfiles) -> some View {
         Section {
             Toggle(isOn: Binding(get: { settings.enabled }, set: { setEnabled($0) })) {
                 Text("AI cleanup")
-                Text("Sends text only, never audio.").rowDetail()
+                Text("Removes fillers and false starts. Tone works even when cleanup is off.").rowDetail()
             }
-            StatusRow(settings.enabled ? .ready : .off, cleanupStatus(profiles))
-            if let message { StatusRow(.problem, Text(message)) }
+            StatusRow(settings.enabled ? (setupProblem == nil ? .ready : .waiting) : .off, cleanupStatus(profiles))
         }
+    }
+
+    private func profileSection(_ profiles: CleanupProfiles, _ profile: CleanupProfile) -> some View {
         Section {
             LabeledContent {
-                Button("Edit…") { editingProvider = true }
+                Picker("Profile", selection: $selectedID) {
+                    ForEach(profiles.profiles) { Text($0.name).tag($0.id) }
+                }
+                .labelsHidden().fixedSize()
+            } label: {
+                Text("Editing profile")
+                Text(profile.isEverywhere ? "Applies to apps without their own profile." : "Applies to apps assigned to \(profile.name).").rowDetail()
+            }
+            if page == .writing {
+                Picker("Tone", selection: Binding(get: { profile.tone }, set: { value in edit { $0.tone = value } })) {
+                    ForEach(DictationTone.allCases) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.menu)
+                example(profile)
+            }
+        } header: { Text(page == .writing ? "Writing style" : "Profile") }
+    }
+
+    @ViewBuilder private func example(_ profile: CleanupProfile) -> some View {
+        if isOn(profile), profile.prompt != nil {
+            Text("This profile has a custom prompt. Try it in AI Cleanup.").font(.status).foregroundStyle(.secondary)
+        } else if isOn(profile) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Example").font(.row.weight(.medium))
+                Text(RewriteCleanup.exampleSaid).foregroundStyle(.secondary)
+                Label(ToneFormatter.format(profile.cleanup.exampleTyped, tone: profile.tone, protectedTerms: ["Maya"]),
+                      systemImage: "arrow.turn.down.right")
+            }
+            .accessibilityElement(children: .combine)
+        } else {
+            LabeledContent("Example", value: profile.tone.preview)
+        }
+    }
+
+    private var providerSection: some View {
+        Section {
+            LabeledContent {
+                Button(settings.enabled ? "Edit…" : "Configure Provider…") { editingProvider = true }
             } label: {
                 Text(settings.provider.title)
                 Text(providerSummary).rowDetail()
             }
-            if !settings.provider.runsOnDevice {
+            if settings.enabled, !settings.provider.runsOnDevice {
                 Toggle(isOn: Binding(get: { settings.usesScreenContext }, set: { on in
                     update { $0.usesScreenContext = on }
                 })) {
@@ -71,59 +176,26 @@ struct RewriteSettingsView: View {
                     Text("Text in password fields and password managers is never sent.")
                 }
             }
-            if let setupProblem {
+            if settings.enabled, let setupProblem {
                 StatusRow(.waiting, Text(setupProblem)) { Button("Set Up…") { editingProvider = true } }
             }
         } header: { Text("Provider") }
-        sorting(profiles)
-        Section {
-            ProfileList(profiles: profiles, selectedID: $selectedID) { newProfile(profiles) }
-        }
-        .containerValue(\.plateless, true)
-        details(profile)
-        apps(profile, in: profiles)
-        tone(profile)
-        level(profile)
-        formatting(profile)
-        prompt(profile)
-        tryIt(profile)
-            .onAppear { refreshKeyStatus() }
-            .onDisappear { testTask?.cancel(); testTask = nil; testing = false }
-            // The profile can change from the menu bar too; a result must stay beside the settings it came from.
-            .onChange(of: profile) { resetTest() }
-            .sheet(isPresented: $editingProvider, onDismiss: { turnOnAfterEdit = false }) {
-                CleanupProviderSheet(settings: settings, defaults: defaults, inspectCredentials: inspectCredentials, turnOn: turnOnAfterEdit,
-                                     onSave: { saved in
-                                         settings = saved; message = nil; resetTest()
-                                         refreshKeyStatus(); onSaved()
-                                     }, onFailure: onFailure)
-            }
-            .confirmationDialog("Delete “\(deleting?.name ?? "")”?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
-                                presenting: deleting) { doomed in
-                Button("Delete Profile") {
-                    selectedID = CleanupProfile.everywhereID
-                    updateProfiles { $0.remove(doomed.id) }
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: { _ in
-                Text("Its apps go back to Everywhere, or to sorting if it's on.")
-            }
     }
 
     /// Where cleanup's text goes, and app names too while a cloud model sorts them.
     private func cleanupStatus(_ profiles: CleanupProfiles) -> Text {
-        let provider = Text(settings.provider.title).fontWeight(.semibold)
-        let sorting = profiles.sortsApps ? resolvedSorter(profiles).flatMap { $0 == .appleIntelligence ? nil : $0 } : nil
-        let rest = sorting.map { Text("App names go to \(Text($0.title).fontWeight(.semibold)) for sorting.") } ?? Text("Everything else stays on this Mac.")
-        guard settings.enabled else {
-            return sorting == nil ? Text("Off. Tone still applies, and everything stays on this Mac.") : Text("Off. Tone still applies. \(rest)")
-        }
+        let provider = settings.provider.title
+        var summary: String
         if settings.provider.runsOnDevice {
-            return sorting == nil ? Text("Cleanup runs on this Mac with \(provider). Nothing is sent anywhere.")
-                                  : Text("Cleanup runs on this Mac with \(provider). \(rest)")
+            summary = settings.enabled ? "Cleanup runs on this Mac with \(provider)." : "If enabled, \(provider) cleans up your text on this Mac."
+        } else {
+            let content = settings.usesScreenContext ? "dictation, app name, window title and nearby text" : "dictation text"
+            summary = settings.enabled ? "\(provider) receives your \(content) for cleanup." : "If enabled, \(provider) receives your \(content)."
         }
-        return settings.usesScreenContext ? Text("Your text and the text near your cursor go to \(provider). \(rest)")
-                                          : Text("Your text goes to \(provider). \(rest)")
+        if profiles.sortsApps, let sorter = resolvedSorter(profiles), sorter != .appleIntelligence {
+            summary += " App names go to \(sorter.title) for sorting."
+        }
+        return Text(summary)
     }
 
     // MARK: Sorting
@@ -133,58 +205,58 @@ struct RewriteSettingsView: View {
         Section {
             Toggle(isOn: profileBinding(\.sortsApps)) {
                 Text("Sort new apps")
-                Text("The first time you dictate into an app, sends its name to \(sorter?.title ?? "a decision model") to pick its profile.").rowDetail()
+                Text("Uses \(sorter?.title ?? "a decision model") to choose a profile the first time you dictate in an app.").rowDetail()
                 Text("What goes: the app's name and bundle ID, and your profiles' names and When to use lines. Never what you say or what's on screen.")
                 Text("When it's sure, the app stays in that profile. When it's unsure, I use its pick once and ask you. Apps it can't place use Everywhere until you choose.")
             }
-            Toggle(isOn: profileBinding(\.sortsBrowserTabs)) {
-                Text("Sort browser tabs")
-                Text("Sends the window's title with each take in a browser, so Gmail and GitHub can differ.").rowDetail()
-                Text("A browser you put in a profile yourself always uses that profile.")
-            }
-            .disabled(!profiles.sortsApps)
-            .padding(.leading, 16)
-            LabeledContent {
-                Picker("Decides with", selection: profileBinding(\.sorter)) {
-                    ForEach(ProfileSorter.allCases) { option in
-                        Text(option == .automatic ? "Automatic\(sorter.map { " (\($0.title))" } ?? "")" : option.title).tag(option)
-                    }
+            if profiles.sortsApps {
+                Toggle(isOn: profileBinding(\.sortsBrowserTabs)) {
+                    Text("Sort browser tabs")
+                    Text("Sends the window's title with each take in a browser, so Gmail and GitHub can differ.").rowDetail()
+                    Text("A browser you put in a profile yourself always uses that profile.")
                 }
-                .pickerStyle(.menu).labelsHidden().fixedSize()
-            } label: {
-                Text("Decides with")
-                Text(sorterDetail(profiles.sorter == .automatic ? nil : profiles.sorter)).rowDetail()
-            }
-            if sorter == .openRouter || profiles.sorter == .openRouter {
                 LabeledContent {
-                    Picker("Model", selection: profileBinding(\.openRouterModel)) {
-                        ForEach(ProfileSorter.openRouterModels, id: \.id) { Text($0.title).tag($0.id) }
+                    Picker("Decides with", selection: profileBinding(\.sorter)) {
+                        ForEach(ProfileSorter.allCases) { option in
+                            Text(option == .automatic ? "Automatic\(sorter.map { " (\($0.title))" } ?? "")" : option.title).tag(option)
+                        }
                     }
                     .pickerStyle(.menu).labelsHidden().fixedSize()
                 } label: {
-                    Text("Model")
-                    Text("Any decision model OpenRouter routes to, billed to your OpenRouter key.").rowDetail()
-                    Text("Perplexity Decider 1.2 is pinned, so it doesn't change under you; Latest moves to each new Decider.")
+                    Text("Decides with")
+                    Text(sorterDetail(profiles.sorter == .automatic ? nil : profiles.sorter)).rowDetail()
                 }
-            }
-            if profiles.sorter == .typeSafe {
-                LabeledContent {
-                    SecureField("Paste a key", text: $typeSafeKey)
-                        .font(.system(.body, design: .monospaced)).frame(width: 220)
-                        .onSubmit(saveTypeSafeKey)
-                        .onChange(of: typeSafeKey) { saveTypeSafeKey() }
-                } label: {
-                    Text("TypeSafe API key")
-                    Text("Saved in gob.lin preferences.").rowDetail()
+                if sorter == .openRouter || profiles.sorter == .openRouter {
+                    LabeledContent {
+                        Picker("Model", selection: profileBinding(\.openRouterModel)) {
+                            ForEach(ProfileSorter.openRouterModels, id: \.id) { Text($0.title).tag($0.id) }
+                        }
+                        .pickerStyle(.menu).labelsHidden().fixedSize()
+                    } label: {
+                        Text("Model")
+                        Text("Any decision model OpenRouter routes to, billed to your OpenRouter key.").rowDetail()
+                        Text("Perplexity Decider 1.2 is pinned, so it doesn't change under you; Latest moves to each new Decider.")
+                    }
                 }
-            }
-            if profiles.sortsApps {
+                if profiles.sorter == .typeSafe {
+                    LabeledContent {
+                        SecureField("Paste a key", text: $typeSafeKey)
+                            .font(.system(.body, design: .monospaced)).frame(width: 220)
+                            .onSubmit(saveTypeSafeKey)
+                            .onChange(of: typeSafeKey) { saveTypeSafeKey() }
+                    } label: {
+                        Text("TypeSafe API key")
+                        Text("Saved in gob.lin preferences.").rowDetail()
+                    }
+                }
                 if let sorter {
                     StatusRow(.ready, sorter == .openRouter
                               ? Text("Sorting with \(Text(ProfileSorter.openRouterTitle(profiles.openRouterModel)).fontWeight(.semibold)) through OpenRouter.")
                               : Text("Sorting with \(Text(sorter.title).fontWeight(.semibold))."))
                 } else {
-                    StatusRow(.waiting, Text(sorterProblem(profiles.sorter)))
+                    StatusRow(.waiting, Text(sorterProblem(profiles.sorter))) {
+                        Button("Configure Provider…") { editingProvider = true }
+                    }
                 }
             }
         } header: { Text("Sorting") }
@@ -223,16 +295,7 @@ struct RewriteSettingsView: View {
     // MARK: The selected profile
 
     @ViewBuilder private func details(_ profile: CleanupProfile) -> some View {
-        if profile.isEverywhere {
-            Section {
-                LabeledContent {
-                    EmptyView()
-                } label: {
-                    Text("Everywhere")
-                    Text("Every app that isn't in another profile, and gob.lin's command line.").rowDetail()
-                }
-            } header: { Text(profile.name) }
-        } else {
+        if !profile.isEverywhere {
             Section {
                 LabeledContent("Name") {
                     TextField("Name", text: field(\.name)).labelsHidden().frame(width: 280)
@@ -326,19 +389,14 @@ struct RewriteSettingsView: View {
     }
 
     @ViewBuilder private func level(_ profile: CleanupProfile) -> some View {
-        let custom = profile.prompt != nil
         Section {
             ForEach(RewriteCleanup.allCases) { level in
-                CheckRow(title: level.title, selected: !custom && profile.cleanup == level) {
+                CheckRow(title: level.title, selected: profile.cleanup == level) {
                     Text(level.detail).font(.status).foregroundStyle(.secondary).multilineTextAlignment(.leading)
                     InlineDiff(from: RewriteCleanup.exampleSaid,
                                to: ToneFormatter.format(level.exampleTyped, tone: profile.tone, protectedTerms: ["Maya"]))
                         .font(.status).padding(.top, 3)
                 } action: { edit { $0.cleanup = level } }
-                .disabled(custom)
-            }
-            if custom {
-                StatusRow(.off, Text("Your prompt decides how much cleanup changes. Reset it to use these."))
             }
         } header: { Text("Level") } footer: {
             Text("Light and Medium also write what you say as you'd type it: “google dot com” becomes google.com, “five point four” 5.4 and “this slash that” this/that.")
@@ -347,31 +405,27 @@ struct RewriteSettingsView: View {
     }
 
     @ViewBuilder private func formatting(_ profile: CleanupProfile) -> some View {
-        let off = profile.cleanup == .none || profile.prompt != nil
         Section {
-            formattingToggle(\.paragraphs, off: off) {
+            formattingToggle(\.paragraphs) {
                 Text("Paragraphs")
                 Text("Starts a new paragraph when you move to a new point.").rowDetail()
                 Text("Saying “next” or “another thing” starts one too. Each point keeps its own words, in the order you said them.")
             }
-            formattingToggle(\.lists, off: off) {
+            formattingToggle(\.lists) {
                 Text("Lists")
                 Text("Turns “one… two…” or “first… second…” into a numbered list.").rowDetail()
                 Text("Three or more things after “three things” or a similar lead-in become bullets. Things you mention in passing, like “milk, eggs and bread”, stay in the sentence.")
                 Text("Lists use plain “1.” and “-”, so they read the same in every app.")
             }
-            formattingToggle(\.spokenBreaks, off: off) {
+            formattingToggle(\.spokenBreaks) {
                 Text("Say “New Line”")
                 Text("Say “new line” or “new paragraph” to start one.").rowDetail()
                 Text("Only when you say it on its own, between thoughts. “Add a new line to the file” stays as words.")
             }
-            formattingToggle(\.commands, off: off) {
+            formattingToggle(\.commands) {
                 Text("Commands and Issue IDs")
                 Text("“Slash review” becomes /review, “OLY four two four” becomes OLY-424.").rowDetail()
                 Text("Also “PR hash nine seven five” as PR #975. Anything ambiguous stays as words, and model names are never expanded.")
-            }
-            if profile.prompt != nil {
-                StatusRow(.off, Text("Your prompt decides the formatting too."))
             }
         } header: { Text("Formatting") }
     }
@@ -397,10 +451,10 @@ struct RewriteSettingsView: View {
                     }
                 } label: {
                     Text("Your prompt")
-                    Text("Replaces mine for \(profile.name). The level and formatting above wait until you reset it.").rowDetail()
+                    Text("Controls cleanup and formatting for \(profile.name). Reset to use the built-in options.").rowDetail()
                 }
                 if custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    StatusRow(.waiting, Text("An empty prompt uses mine instead."))
+                    StatusRow(.waiting, Text("The prompt is empty. I’ll use this profile’s saved level and formatting."))
                 } else if settings.provider.runsOnDevice, OnDeviceCleanup.exceedsContext(instructions: custom, transcript: String(repeating: "word ", count: 120)) {
                     StatusRow(.waiting, Text("This prompt leaves Apple Intelligence little room for what you say, so longer takes may be typed as you said them."))
                 }
@@ -449,13 +503,12 @@ struct RewriteSettingsView: View {
                 .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: Radius.row, style: .continuous).strokeBorder(.primary.opacity(0.12), lineWidth: 0.5))
                 HStack(spacing: 10) {
-                    Text(testMeta ?? (isOn(profile) ? (settings.provider.runsOnDevice ? "Runs this one sentence on this Mac." : "Sends this one sentence, nothing else.")
-                                      : settings.enabled ? "This profile's level is None." : "Turn on AI cleanup to try it."))
+                    Text(testMeta ?? (settings.provider.runsOnDevice ? "Tests this sample on this Mac." : "Sends the sample and instructions to \(settings.provider.title)."))
                         .font(.status).foregroundStyle(.secondary).monospacedDigit()
                     Spacer()
                     Button(testing ? "Testing…" : testOutput == nil ? "Run Test" : "Run Again") { testCleanup(profile) }
                         .prominent()
-                        .disabled(testing || !inspectCredentials || !isOn(profile))
+                        .disabled(testing || !inspectCredentials || setupProblem != nil)
                 }
             }
             .padding(.vertical, 4)
@@ -487,12 +540,11 @@ struct RewriteSettingsView: View {
 
     private func isOn(_ profile: CleanupProfile) -> Bool { settings.enabled && profile.applied(to: settings).cleanup != .none }
 
-    /// A formatting switch. It saves at once like the level, and does nothing while the level is None or a custom prompt decides.
-    private func formattingToggle<Label: View>(_ option: WritableKeyPath<RewriteFormatting, Bool>, off: Bool,
+    /// Formatting applies to built-in cleanup levels.
+    private func formattingToggle<Label: View>(_ option: WritableKeyPath<RewriteFormatting, Bool>,
                                                @ViewBuilder label: () -> Label) -> some View {
         Toggle(isOn: Binding(get: { profile.formatting[keyPath: option] }, set: { on in edit { $0.formatting[keyPath: option] = on } }),
                label: label)
-        .disabled(off)
     }
 
     // MARK: Saving
@@ -638,6 +690,7 @@ private struct CheckRow<Detail: View>: View {
 /// The profiles, Everywhere first, in one plate. The selected one is edited below.
 private struct ProfileList: View {
     let profiles: CleanupProfiles
+    let cleanupEnabled: Bool
     @Binding var selectedID: String
     let add: () -> Void
 
@@ -675,7 +728,7 @@ private struct ProfileList: View {
                         .font(.meta).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer(minLength: 8)
-                Text(profile.summary + (profile.isEverywhere ? "" : " · \(count) \(count == 1 ? "app" : "apps")"))
+                Text((cleanupEnabled ? profile.summary : profile.tone.title) + (profile.isEverywhere ? "" : " · \(count) \(count == 1 ? "app" : "apps")"))
                     .font(.status).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
             }
             .font(.row)

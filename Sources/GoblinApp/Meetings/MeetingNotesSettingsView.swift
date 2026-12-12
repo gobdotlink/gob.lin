@@ -76,9 +76,9 @@ struct MeetingNotesSettingsSection: View {
             } label: {
                 Text("Style")
             }
-            Toggle(isOn: Binding(get: { model.afterEachCall }, set: { model.afterEachCall = $0 })) {
+            Toggle(isOn: Binding(get: { model.afterEachCall && model.consented && model.choice != .none }, set: { model.afterEachCall = $0 })) {
                 Text("Write notes after each call")
-                Text("Starts once the transcript is ready. Otherwise, Write Notes on a meeting.").rowDetail()
+                Text(automaticNotesDetail).rowDetail()
             }
             .disabled(model.choice == .none)
             statusRow
@@ -89,10 +89,17 @@ struct MeetingNotesSettingsSection: View {
         .sheet(isPresented: $editingTemplates) { NotesTemplatesSheet(model: model) { editingTemplates = false } }
     }
 
+    private var automaticNotesDetail: String {
+        if model.choice == .none { return "Choose a notes model first." }
+        let recipient = model.settings?.tool.company ?? "OpenAI or Anthropic"
+        let content = keepsScreens ? "the transcript and saved screens" : "the transcript"
+        return "Sends \(content) to \(recipient) automatically. When off, use Write Notes on a meeting."
+    }
+
     /// What leaves the Mac, in one line.
     private var modelLine: String {
         let what = keepsScreens ? "Transcripts and shared screens" : "Transcripts"
-        if model.choice == .none { return "Off. \(what) stay on this Mac." }
+        if model.choice == .none { return "Off. No notes model receives your meetings." }
         guard let settings = model.settings else {
             if model.scanning { return "Looking for Codex and Claude Code…" }
             if let tool = model.unlistedTool { return "\(tool.title) is signed in, but I couldn't get its models. Check Again below." }

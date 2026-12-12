@@ -1,6 +1,8 @@
 import AVFoundation
 import Combine
 import GoblinCore
+import GoblinMeetings
+@testable import GoblinApp
 
 @main
 struct PermissionChecks {
@@ -95,7 +97,33 @@ struct PermissionChecks {
         model.reportTapFailure(.creationFailed)
         precondition(!model.snapshot.accessibility && model.tapFailure == .creationFailed)
         model.stop()
+        checkMeetingConsent()
         print("Permission recovery probes passed (synthetic status only; no TCC, UI, or microphone access).")
         print("Permission checks passed: 16 readiness combinations, Accessibility warning recovery, microphone and Secure Input warnings, informational listen access.")
+    }
+
+    @MainActor private static func checkMeetingConsent() {
+        let suite = "app.goblin.setup-test." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = MeetingStore(root: URL(fileURLWithPath: ".context").appendingPathComponent(suite))
+        let notes = MeetingNotesModel(defaults: defaults, store: store, discovers: false, vocabulary: { [] })
+        let switches = SystemAudioAccess.SetupChoices()
+        precondition(!switches.writeNotes && !switches.rememberVoices)
+        precondition(!notes.afterEachCall && !notes.consented)
+        notes.consented = true
+        precondition(!notes.afterEachCall, "manual consent must not enable automatic notes")
+        notes.consented = false
+        notes.afterEachCall = switches.writeNotes
+        precondition(!notes.consented)
+        notes.afterEachCall = true
+        precondition(notes.consented && notes.afterEachCall && notes.choice == .automatic)
+        let reloaded = MeetingNotesModel(defaults: defaults, store: store, discovers: false, vocabulary: { [] })
+        precondition(reloaded.afterEachCall && reloaded.consented)
+        reloaded.afterEachCall = false
+        precondition(!notes.afterEachCall)
+        defaults.removeObject(forKey: MeetingNotesModel.automaticKey)
+        precondition(notes.consented && notes.afterEachCall, "preserve legacy consent")
+        print("Meeting setup and notes consent checks passed.")
     }
 }

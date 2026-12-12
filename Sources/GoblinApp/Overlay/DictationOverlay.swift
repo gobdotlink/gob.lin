@@ -519,7 +519,7 @@ private struct NoticeCopy {
             detail = "Speech › recognition failed"; face = .squint
         case .modelUnavailable, .modelLoadFailed:
             sentence = "My speech model isn't ready yet."
-            detail = "Model › check Model settings"; face = .squint
+            detail = "Model › check Advanced"; face = .squint
         case .hotkeyUnavailable:
             sentence = "The talk key isn't working right now."
             detail = "Talk key › check General settings"

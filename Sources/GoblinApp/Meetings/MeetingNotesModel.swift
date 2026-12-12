@@ -122,14 +122,26 @@ final class MeetingNotesModel: ObservableObject {
     }
 
     var afterEachCall: Bool {
-        get { defaults.object(forKey: Self.automaticKey) as? Bool ?? true }
-        set { objectWillChange.send(); defaults.set(newValue, forKey: Self.automaticKey) }
+        get { defaults.object(forKey: Self.automaticKey) as? Bool ?? consented }
+        set {
+            objectWillChange.send()
+            defaults.set(newValue, forKey: Self.automaticKey)
+            if newValue { consented = true }
+        }
     }
 
     /// The person has said yes to sending transcripts to a notes model.
     var consented: Bool {
         get { defaults.bool(forKey: Self.consentKey) }
-        set { objectWillChange.send(); defaults.set(newValue, forKey: Self.consentKey) }
+        set {
+            objectWillChange.send()
+            // A first manual request must not enable future automatic uploads. Retain the implicit
+            // preference for users who had already consented before this switch was saved.
+            if newValue, !consented, defaults.object(forKey: Self.automaticKey) == nil {
+                defaults.set(false, forKey: Self.automaticKey)
+            }
+            defaults.set(newValue, forKey: Self.consentKey)
+        }
     }
 
     var allTemplates: [NotesTemplate] { NotesTemplate.builtIns + customTemplates }
@@ -268,7 +280,7 @@ final class MeetingNotesModel: ObservableObject {
         guard !writing.contains(meetingID) else { return false }
         guard let settings = override ?? settings else {
             failures[meetingID] = recordingEnabled() ? "There's no notes model to write with. Choose one in Settings › Meeting Recording."
-                : "There's no notes model to write with. Turn on Meetings in General to choose one."
+                : "There's no notes model to write with. Turn on Record meetings in Settings › Meeting Recording to choose one."
             failedRequests[meetingID] = nil
             return false
         }

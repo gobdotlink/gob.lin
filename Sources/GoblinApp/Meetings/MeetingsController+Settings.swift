@@ -26,6 +26,19 @@ extension MeetingsController {
                                     detail: "Chrome, Safari, Arc and others, when the tab looks like a meeting.")]
     }
 
+    /// Settings and the empty library show the same rules, including automatic recording.
+    var recordingPolicySummary: String {
+        let rows = Self.callAppRows
+        let automatic = rows.filter { row in row.bundleIDs.contains { policy(for: $0) == .always } }
+        let ignored = rows.filter { row in row.bundleIDs.contains { policy(for: $0) == .never } }
+        if automatic.isEmpty && ignored.isEmpty { return "Ask before recording every call." }
+        var rules = [String]()
+        if !automatic.isEmpty { rules.append("Record automatically in \(automatic.map(\.name).formatted(.list(type: .and))).") }
+        if !ignored.isEmpty { rules.append("Never record in \(ignored.map(\.name).formatted(.list(type: .and))).") }
+        if rows.contains(where: { policy(for: $0) == .ask }) { rules.append("Ask in other apps.") }
+        return rules.joined(separator: " ")
+    }
+
     var setupFinished: Bool {
         get { defaults.bool(forKey: Self.setupFinishedKey) }
         set { objectWillChange.send(); defaults.set(newValue, forKey: Self.setupFinishedKey) }

@@ -4,7 +4,7 @@
 
 ## Retrieve a previous launch
 
-Open **Settings → Diagnostics → Development logs**:
+Open **Settings → Advanced → Diagnostics → Development logs**:
 
 - **Reveal logs** opens `~/Library/Logs/gob.lin`.
 - **Export recent logs…** saves one private text file containing current diagnostics, build identity, candidate crash-report filenames, and the retained JSONL event trail, oldest first. The previous session does not disappear on relaunch.

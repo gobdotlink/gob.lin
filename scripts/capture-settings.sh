@@ -11,15 +11,14 @@ from pathlib import Path
 import sys
 root = Path(sys.argv[1])
 objects = (root / 'GoblinApp.product/Objects.LinkFileList').read_text().splitlines()
-Path(sys.argv[2]).write_text('\n'.join('"' + p + '"' for p in objects if '/GoblinApp.build/' not in p) + '\n')
+Path(sys.argv[2]).write_text('\n'.join('"' + p + '"' for p in objects if not p.endswith('/GoblinApp.build/GoblinApp.swift.o')) + '\n')
 PY
-sources=()
-while IFS= read -r source; do sources+=("$source"); done < <(find Sources/GoblinApp -name '*.swift' | sort | sed '/\/GoblinApp.swift$/d')
+# Use the built app’s SwiftUI views and substitute only the entry point.
 swiftc -parse-as-library -swift-version 6 -target arm64-apple-macosx26.0 \
     -I "$binary_directory/Modules" -I Sources/CSQLite \
     -I .build/checkouts/FluidAudio/Sources/MachTaskSelfWrapper/include \
     -I .build/checkouts/FluidAudio/Sources/FastClusterWrapper/include \
-    "${sources[@]}" scripts/capture-settings.swift "@$objects" -lc++ -lsqlite3 \
+    scripts/capture-settings.swift "@$objects" -lc++ -lsqlite3 \
     -o "$preview/Contents/MacOS/SettingsCapture"
 cp -R Sources/GoblinApp/Assets "$preview/Contents/Resources/"
 cat > "$preview/Contents/Info.plist" <<'PLIST'
