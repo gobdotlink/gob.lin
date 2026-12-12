@@ -7,14 +7,34 @@ import Darwin
 import Glibc
 #endif
 
+// A fresh timestamp and UUID should require only a resource copy, even in Release builds.
+private struct GoblinBuildStamp: Decodable {
+    let revision: String
+    let dirty: Bool
+    let builtAt: String
+    let id: String
+
+    static let current: GoblinBuildStamp? = {
+        // Apps embed package bundles in Resources. SwiftPM places them beside CLI executables.
+        // Standalone probes can omit bundles, in which case Bundle.module would trap.
+        for root in [Bundle.main.resourceURL, Bundle.main.bundleURL].compactMap({ $0 }) {
+            guard let bundle = Bundle(url: root.appendingPathComponent("Goblin_GoblinCore.bundle")),
+                  let url = bundle.url(forResource: "GoblinBuildStamp", withExtension: "json"),
+                  let data = try? Data(contentsOf: url) else { continue }
+            return try? JSONDecoder().decode(GoblinBuildStamp.self, from: data)
+        }
+        return nil
+    }()
+}
+
 public struct DevelopmentBuildIdentity: Encodable, Sendable {
     public let app = GoblinMetadata.name
     public let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? GoblinMetadata.version
     public let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "package"
-    public let sourceRevision = GoblinBuildStamp.revision
-    public let sourceModified = GoblinBuildStamp.dirty
-    public let builtAt = GoblinBuildStamp.builtAt
-    public let buildID = GoblinBuildStamp.id
+    public let sourceRevision = GoblinBuildStamp.current?.revision ?? "unknown"
+    public let sourceModified = GoblinBuildStamp.current?.dirty ?? false
+    public let builtAt = GoblinBuildStamp.current?.builtAt ?? "unknown"
+    public let buildID = GoblinBuildStamp.current?.id ?? "unknown"
     #if DEBUG
     public let configuration = "debug"
     #else

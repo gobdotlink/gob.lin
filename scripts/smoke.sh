@@ -2,11 +2,11 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-swift build
-swift run HistorySmoke
-swift run EvaluationSmoke
-swift run DiagnosticsSmoke
+[ -n "${GOBLIN_PREBUILT:-}" ] || swift build
 binary_directory=$(swift build --show-bin-path)
+"$binary_directory/HistorySmoke"
+"$binary_directory/EvaluationSmoke"
+"$binary_directory/DiagnosticsSmoke"
 python3 scripts/cli-smoke.py "$binary_directory"
 "$binary_directory/goblin" --self-check
 "$binary_directory/goblin" --version

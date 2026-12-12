@@ -25,27 +25,34 @@ jobs:
       - uses: actions/cache@v6
         with:
           path: .build
-          key: spm-${{ steps.xcode.outputs.build }}-${{ hashFiles('Package.resolved') }}
-          restore-keys: spm-${{ steps.xcode.outputs.build }}-
-      # Three checks link every object in GoblinCore's folder, so a restored object from a since-renamed
-      # source would be linked twice. GoblinCore recompiles every run anyway, as its build stamp changes.
-      - name: Drop restored GoblinCore objects
-        run: rm -f .build/*/debug/GoblinCore.build/*.o
-      - name: Build and smoke-check package
-        run: scripts/smoke.sh
+          key: spm-v2-${{ steps.xcode.outputs.build }}-${{ hashFiles('Package.resolved') }}
+          restore-keys: spm-v2-${{ steps.xcode.outputs.build }}-
+      - name: Build package, smoke executables and tests together
+        run: swift build --build-tests --disable-index-store --disable-build-manifest-caching
+      # Standalone checks link every Core object. Keep the ones SwiftPM used, including generated
+      # sources, and discard leftovers from files renamed since the cache was saved.
+      - name: Drop obsolete GoblinCore objects
+        shell: python3 {0}
+        run: |
+          from pathlib import Path
+          for sources in Path(".build").glob("*/debug/GoblinCore.build/sources"):
+              current = {Path(line).name + ".o" for line in sources.read_text().splitlines()}
+              for obj in sources.parent.glob("*.swift.o"):
+                  if obj.name not in current:
+                      obj.unlink()
+      - name: Smoke-check package
+        run: GOBLIN_PREBUILT=1 scripts/smoke.sh
       - name: Check dictionary and text-processing guardrails
-        run: swift test
+        run: swift test --skip-build
       - name: Check credentials, updater, live delivery, capture and media ownership
         env:
           GOBLIN_PREBUILT: '1'
         run: |
-          # Every swift build restamps GoblinCore, so a build inside one check would rewrite
-          # objects another check is linking. One build here serves them all.
-          swift build
+          # Use the same objects throughout. Rebuilding inside one check can race another's link.
           checks=(rewrite-credentials updates live-delivery live-transcription feedback-media)
           pids=()
           for check in "${checks[@]}"; do
-            scripts/check-$check.sh > "$RUNNER_TEMP/$check.log" 2>&1 &
+            "scripts/check-$check.sh" > "$RUNNER_TEMP/$check.log" 2>&1 &
             pids+=($!)
           done
           failed=0
@@ -65,18 +72,33 @@ jobs:
           exit "$failed"
 
   xcode:
+    name: ${{ matrix.job }}
     runs-on: macos-26
+    strategy:
+      fail-fast: false
+      matrix:
+        job: [xcode, iphone]
     steps:
       - uses: actions/checkout@v4
       - id: xcode
         run: echo "build=$(xcodebuild -version | awk '/Build version/ {print $3}')" >> "$GITHUB_OUTPUT"
+      # Each SDK gets its own DerivedData, including Xcode's CompilationCache.noindex.
       - uses: actions/cache@v6
         with:
           path: DerivedData
-          key: derived-data-${{ steps.xcode.outputs.build }}-${{ hashFiles('Package.resolved') }}
-          restore-keys: derived-data-${{ steps.xcode.outputs.build }}-
+          key: derived-data-v2-${{ matrix.job }}-${{ steps.xcode.outputs.build }}-${{ hashFiles('Package.resolved') }}
+          restore-keys: derived-data-v2-${{ matrix.job }}-${{ steps.xcode.outputs.build }}-
       # gob.lin runs on Apple silicon only, so an Intel slice would be built for nothing.
       - name: Build Xcode app without local signing credentials
-        run: xcodebuild -project Goblin.xcodeproj -scheme Goblin -configuration Release -derivedDataPath DerivedData ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build
+        if: matrix.job == 'xcode'
+        run: >-
+          xcodebuild -project Goblin.xcodeproj -scheme Goblin -configuration Release ARCHS=arm64
+          -derivedDataPath DerivedData COMPILATION_CACHE_ENABLE_CACHING=YES
+          SWIFT_COMPILATION_MODE=singlefile SWIFT_OPTIMIZATION_LEVEL=-O
+          COMPILER_INDEX_STORE_ENABLE=NO CODE_SIGNING_ALLOWED=NO build
       - name: Build the shared libraries for iPhone
-        run: xcodebuild -scheme GoblinMeetings -destination generic/platform=iOS -derivedDataPath DerivedData CODE_SIGNING_ALLOWED=NO build
+        if: matrix.job == 'iphone'
+        run: >-
+          xcodebuild -scheme GoblinMeetings -destination generic/platform=iOS
+          -derivedDataPath DerivedData COMPILATION_CACHE_ENABLE_CACHING=YES
+          COMPILER_INDEX_STORE_ENABLE=NO CODE_SIGNING_ALLOWED=NO build

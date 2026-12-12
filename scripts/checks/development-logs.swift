@@ -10,6 +10,7 @@ struct DevelopmentLogsCheck {
         let environment = DiagnosticEnvironment(microphonePermission: .granted, accessibilityPermission: .denied,
             inputMonitoringPermission: .granted, microphoneNames: ["PRIVATE DEVICE NAME"], defaultMicrophoneName: "PRIVATE DEVICE NAME")
         let model = DiagnosticsModel(environment: environment, logDirectory: directory.appendingPathComponent("logs"))
+        precondition(UUID(uuidString: model.developmentLog.build.buildID) != nil)
         let launch = model.developmentLog.launchID.uuidString
         model.report(.rewrite(.configuration("PRIVATE CREDENTIAL AND TRANSCRIPT")))
         for _ in 0..<5 { model.report(.rewriteConfiguration) }
