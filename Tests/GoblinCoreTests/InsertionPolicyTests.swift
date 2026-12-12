@@ -63,14 +63,74 @@ private func pasted(_ before: String, _ observed: String, _ inserted: String) ->
     #expect(!restores(observed: nil))
 }
 
-@Test func aRestoredFullStopSitsBeforeTheTakeAndOutsideItsSpan() {
-    #expect(InsertionPolicy.restoredFullStop(before: "Also check the logs", trailingSpace: true) == ". ")
-    #expect(InsertionPolicy.restoredFullStop(before: " Also check the logs", trailingSpace: true) == ".")
-    // Without the trailing space takes already run together; only the full stop is added.
-    #expect(InsertionPolicy.restoredFullStop(before: "Also check the logs", trailingSpace: false) == ".")
+@Test func aTakeFitsItsNeighboursWithoutDoublingSpaces() {
+    for previous in "É7.,;:!?…)]}”" {
+        #expect(InsertionPolicy.prefix(after: previous, before: "hello") == " ")
+    }
+    for previous in " \t\n([{“/@-" {
+        #expect(InsertionPolicy.prefix(after: previous, before: "hello") == "")
+    }
+    for text in [" already spaced", "\nnew line", ", please", "!"] {
+        #expect(InsertionPolicy.prefix(after: "a", before: text) == "")
+    }
+    for next in " \t\n.,;:!?…)]}”’»\"" {
+        #expect(InsertionPolicy.text("hello", trailingSpace: true, before: next) == "hello")
+    }
+    #expect(InsertionPolicy.text("hello", trailingSpace: true, before: "w") == "hello ")
+    #expect(InsertionPolicy.text("hello", trailingSpace: false, before: "w") == "hello")
+    #expect(InsertionPolicy.text("hello ", trailingSpace: true, before: "w") == "hello ")
+}
 
+@Test func spacingDistinguishesOpeningQuotesFromApostrophes() throws {
+    let name = try #require(DictationContext(promptFields: ["text_before_cursor": "O’", "selected_text": "Brian"]))
+    #expect(InsertionPolicy.prefix(in: name, before: "Brien") == "")
+    for quote in ["\"", "'"] {
+        let speech = try #require(DictationContext(promptFields: ["text_before_cursor": "She said ", "text_after_cursor": quote + "hello" + quote]))
+        #expect(InsertionPolicy.text("quietly", trailingSpace: true, context: speech) == "quietly ")
+        let closing = try #require(DictationContext(promptFields: ["text_after_cursor": quote + ", she said."]))
+        #expect(InsertionPolicy.text("hello", trailingSpace: true, context: closing) == "hello")
+    }
+    let possessive = try #require(DictationContext(promptFields: ["selected_text": "Jo", "text_after_cursor": "'s"]))
+    #expect(InsertionPolicy.text("Lee", trailingSpace: true, context: possessive) == "Lee")
+    let numbered = try #require(DictationContext(promptFields: ["selected_text": "GPT-4", "text_after_cursor": "'s release"]))
+    #expect(InsertionPolicy.text("GPT-5", trailingSpace: true, context: numbered) == "GPT-5")
+    let numberedCurly = try #require(DictationContext(promptFields: ["text_before_cursor": "GPT-4’", "selected_text": "s"]))
+    #expect(InsertionPolicy.prefix(in: numberedCurly, before: "s") == "")
+}
+
+@Test func undoOfAReplacementCannotBecomeASyncedCorrection() throws {
+    let before = "Phone: 1234567890", after = "Phone: none"
+    let replacement = try #require(EditObservation.Replacement(before: before, expected: after, inserted: " none"))
+    func sample(_ value: String) -> EditObservation.Sample {
+        EditObservation.evaluate(prefix: "Phone: ", inserted: "none", suffix: "", current: value, restored: " ", replacement: replacement)
+    }
+    #expect(sample(before) == .deleted)
+    #expect(sample(after) == .region(text: "none", distance: 0))
+    #expect(sample("Phone: one") == .region(text: "one", distance: 1))
+    let name = try #require(EditObservation.Replacement(before: "O’Brian", expected: "O’Brien", inserted: "Brien"))
+    #expect(EditObservation.evaluate(prefix: "O’", inserted: "Brien", suffix: "", current: "O’Brian", replacement: name) == .deleted)
+    #expect(EditObservation.Replacement(before: nil, expected: after, inserted: " none") == nil)
+    #expect(EditObservation.Replacement(before: after, expected: after, inserted: " none") == nil)
+}
+
+@Test func aLeadingSpaceIsPastedButNotCountedAsADictatedWord() throws {
+    let field = "🧌 Can, please?", selection = (field as NSString).range(of: ",")
+    let cursor = NSRange(location: selection.location, length: 0)
+    let context = DictationContext(application: nil, windowTitle: nil, fieldText: field, selection: cursor)
+    let lead = InsertionPolicy.prefix(after: context.textBefore.last, before: "you help")
+    let text = lead + InsertionPolicy.text("you help", trailingSpace: true, before: context.textAfter.first)
+    let expected = try #require(InsertionPolicy.expectedValue(before: field, selectedRange: cursor, inserted: text))
+    #expect(expected == "🧌 Can you help, please?")
+    let span = try #require(InsertionPolicy.span(of: text, at: cursor.location, lead: lead.utf16.count, in: expected))
+    #expect(span.dictated == "you help")
+    #expect(EditObservation.evaluate(prefix: span.prefix, inserted: span.dictated, suffix: span.suffix, current: field, restored: lead) == .deleted)
+}
+
+@Test func aRestoredFullStopSitsBeforeTheTakeAndOutsideItsSpan() {
     let before = "Please make that change", take = InsertionPolicy.text("Also check the logs", trailingSpace: true)
-    let lead = InsertionPolicy.restoredFullStop(before: "Also check the logs", trailingSpace: true)
+    let lead = InsertionPolicy.prefix(after: before.last, before: "Also check the logs", restoringFullStop: true)
+    #expect(InsertionPolicy.prefix(after: before.last, before: " Also check the logs", restoringFullStop: true) == ".")
+    #expect(before + lead + InsertionPolicy.text("Also check the logs", trailingSpace: false) == "Please make that change. Also check the logs")
     let location = (before as NSString).length
     let expected = InsertionPolicy.expectedValue(before: before, selectedRange: NSRange(location: location, length: 0), inserted: lead + take)
     #expect(expected == "Please make that change. Also check the logs ")

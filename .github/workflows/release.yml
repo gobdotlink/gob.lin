@@ -41,7 +41,10 @@ jobs:
 
       # Compile before any key exists on the runner, so build tools never run beside it.
       - name: Build
-        run: swift build -c release
+        id: build
+        run: |
+          products=$(scripts/compile-release.sh)
+          echo "products=$products" >> "$GITHUB_OUTPUT"
 
       - name: Load signing and notarization credentials
         env:
@@ -69,7 +72,9 @@ jobs:
           echo "GOBLIN_SIGNING_IDENTITY=$identity" >> "$GITHUB_ENV"
 
       - name: Sign, notarize and package
-        run: scripts/package-app.sh
+        env:
+          PRODUCTS: ${{ steps.build.outputs.products }}
+        run: scripts/package-app.sh --release-products "$PRODUCTS"
 
       - name: Refuse anything Gatekeeper would reject
         run: spctl --assess --type execute --verbose .build/app/gob.lin.app

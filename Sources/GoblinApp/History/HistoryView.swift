@@ -322,6 +322,7 @@ private struct EntryDetail: View {
     @ObservedObject var history: HistoryModel
     @State private var showRaw = true
     @State private var peaks: [Float] = []
+    @State private var screenContext: HistoryScreenContext?
 
     var body: some View {
         ScrollView {
@@ -354,6 +355,7 @@ private struct EntryDetail: View {
                 }
                 .disclosureGroupStyle(RowDisclosureStyle())
                 .padding(.top, 18)
+                if let screenContext { ScreenContextDetail(context: screenContext).padding(.top, 14) }
                 editObservation.padding(.top, 18)
                 ViewThatFits(in: .horizontal) {
                     actions(entry).labelStyle(.titleAndIcon)
@@ -365,6 +367,7 @@ private struct EntryDetail: View {
             .frame(maxWidth: 860, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .center)
         }
+        .task(id: entry.id) { screenContext = try? await history.store?.screenContext(for: entry.id) }
     }
 
     /// What became of the pasted text, when the target could be watched.
@@ -515,6 +518,57 @@ private struct EntryDetail: View {
     }
 
     private func ms(_ value: Double) -> String { "\(Int(value.rounded()).formatted()) ms" }
+}
+
+/// Keep the actual screen text folded away until someone asks to see it.
+private struct ScreenContextDetail: View {
+    let context: HistoryScreenContext
+
+    var body: some View {
+        if context.isSaved {
+            DisclosureGroup {
+                ForEach(context.fields, id: \.self) { field in
+                    if let value = context.value(for: field) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(name(field)).font(.status).foregroundStyle(.secondary)
+                            Text(verbatim: value).font(.row).textSelection(.enabled)
+                        }
+                        .padding(.top, 8)
+                    }
+                }
+            } label: { summary }
+            .disclosureGroupStyle(RowDisclosureStyle())
+        } else { summary }
+    }
+
+    private var summary: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text("Screen context · \(delivery)").font(.row.weight(.semibold))
+            Text(context.fields.map(name).joined(separator: " · ")).font(.status).foregroundStyle(.secondary)
+        }
+        .multilineTextAlignment(.leading)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var delivery: String {
+        let provider = context.provider ?? "Cleanup"
+        switch context.delivery {
+        case .local: return "Read on this Mac only"
+        case .attempted: return "Delivery to \(provider) unconfirmed"
+        case .sent: return "Sent to \(provider)"
+        }
+    }
+
+    private func name(_ field: DictationContext.Field) -> String {
+        switch field {
+        case .application: "App name"
+        case .windowTitle: "Window title"
+        case .textBefore: "Text before the cursor"
+        case .selectedText: "Selected text"
+        case .textAfter: "Text after the cursor"
+        case .nearbyText: "Nearby window text"
+        }
+    }
 }
 
 /// Asleep, still scowling. The first line is the joke; the second is the instruction.

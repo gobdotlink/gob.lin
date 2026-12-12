@@ -63,9 +63,10 @@ path.write_text(re.sub(r'public static let version = "[^"]+"',
 PY
 
 # Validate before committing/publishing. A failure restores the version files.
-scripts/smoke.sh
-swift test
-scripts/check-updates.sh
+swift build --build-tests --disable-index-store
+GOBLIN_PREBUILT=1 scripts/smoke.sh
+swift test --skip-build
+GOBLIN_PREBUILT=1 scripts/check-updates.sh
 python3 scripts/check-repository.py
 git add Resources/Info.plist Sources/GoblinCore/GoblinMetadata.swift
 git commit -m "Release v$version"

@@ -81,6 +81,8 @@ precondition(Set(records.dropFirst().dropLast().map { $0["operationID"] as! Stri
 precondition(!trail.contains("private-") && !trail.contains("private dictated text"))
 let identity = records.last!["build"] as! [String: Any]
 precondition((identity["sourceRevision"] as! String).count == 40 && UUID(uuidString: identity["buildID"] as! String) != nil)
+precondition(ISO8601DateFormatter().date(from: identity["builtAt"] as! String) != nil)
+precondition((records.first!["build"] as! [String: Any])["buildID"] as! String == identity["buildID"] as! String)
 precondition((records[9]["details"] as! [String: Any])["errors"] != nil)
 let mode = try FileManager.default.attributesOfItem(atPath: directory.appendingPathComponent("events.jsonl").path)[.posixPermissions] as! NSNumber
 precondition(mode.intValue == 0o600)

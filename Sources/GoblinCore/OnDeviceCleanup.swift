@@ -1,5 +1,7 @@
+import CryptoKit
 import Foundation
 #if canImport(FoundationModels)
+import CryptoKit
 import FoundationModels
 #endif
 
@@ -77,23 +79,29 @@ public enum OnDeviceCleanup {
         guard availability == .available else {
             return RewriteResult(rawText: rawText, failure: .configuration(availability.problem ?? "Apple Intelligence is unavailable."))
         }
+        let digest = Data(SHA256.hash(data: Data(instructions.utf8)))
+        func result(polished: String? = nil, failure: RewriteFailure? = nil) -> RewriteResult {
+            var result = RewriteResult(rawText: rawText, polishedText: polished, failure: failure)
+            result.systemPromptDigest = digest
+            return result
+        }
         do {
             let text = try await generate(instructions: instructions, payload: payload)
             if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 guard RewritePrompt.permitsEmptyOutput(for: rawText, preferredSpellings: preferredSpellings) else {
-                    return RewriteResult(rawText: rawText, failure: .invalidResponse)
+                    return result(failure: .invalidResponse)
                 }
-                return RewriteResult(rawText: rawText, polishedText: "")
+                return result(polished: "")
             }
-            return RewriteResult(rawText: rawText, polishedText: text)
+            return result(polished: text)
         } catch let failure as RewriteFailure {
-            return RewriteResult(rawText: rawText, failure: failure)
+            return result(failure: failure)
         } catch is CancellationError {
-            return RewriteResult(rawText: rawText, failure: .transport)
+            return result(failure: .transport)
         } catch let error as LanguageModelSession.GenerationError {
-            return RewriteResult(rawText: rawText, failure: failure(for: error))
+            return result(failure: failure(for: error))
         } catch {
-            return RewriteResult(rawText: rawText, failure: .invalidResponse)
+            return result(failure: .invalidResponse)
         }
         #else
         return RewriteResult(rawText: rawText, failure: .configuration(OnDeviceCleanupAvailability.notInThisBuild.problem!))

@@ -118,7 +118,8 @@ final class DiagnosticsModel: ObservableObject {
         let report = DiagnosticsReport.render(environment: environment, activeFailures: warnings,
             events: events, timings: latestTimings, includeDeviceNames: includeDeviceNames)
         let build = developmentLog.build
-        return report + "\n\nDevelopment logs: \(logStatus)\nBuild: \(build.build) (\(build.configuration)) · \(build.buildID)\nSource: \(build.sourceRevision) · modified: \(build.sourceModified)\nBuilt at: \(build.builtAt)\nLaunch: \(developmentLog.launchID) · PID: \(getpid())\n" + crashReportSummary
+        let modified = build.sourceModified?.description ?? "unknown"
+        return report + "\n\nDevelopment logs: \(logStatus)\nBuild: \(build.build) (\(build.configuration)) · \(build.buildID)\nSource: \(build.sourceRevision) · modified: \(modified)\nBuilt at: \(build.builtAt)\nLaunch: \(developmentLog.launchID) · PID: \(getpid())\n" + crashReportSummary
     }
 
     var logStatus: String { developmentLog.lastError ?? "Up to 3 MiB of lifecycle events are kept locally across launches." }
