@@ -171,7 +171,6 @@ struct PermissionChecks {
 
         actor ProbeGate {
             private var results: [([NotesTool: MeetingNotesModel.ToolState], [NotesTool: [NotesModelOption]])]
-            private var started: CheckedContinuation<Void, Never>?
             private var release: CheckedContinuation<Void, Never>?
             private var blockedPasses: Set<Int>
             private var count = 0
@@ -186,16 +185,17 @@ struct PermissionChecks {
                 let pass = count
                 let result = results[min(pass - 1, results.count - 1)]
                 if blockedPasses.contains(pass) {
-                    started?.resume()
-                    started = nil
                     await withCheckedContinuation { release = $0 }
                 }
                 return result
             }
 
-            func waitForStart() async {
-                if release != nil { return }
-                await withCheckedContinuation { started = $0 }
+            func waitForStart(pass: Int, timeout: Duration = .seconds(5)) async {
+                let deadline = ContinuousClock.now.advanced(by: timeout)
+                while count < pass || release == nil {
+                    precondition(ContinuousClock.now < deadline, "Timed out waiting for discovery probe pass \(pass)")
+                    try? await Task.sleep(for: .milliseconds(5))
+                }
             }
 
             func proceed() {
@@ -223,10 +223,11 @@ struct PermissionChecks {
         let joinNotes = MeetingNotesModel(defaults: defaults, store: store, discovers: true,
                                           probeTools: { await joinGate.probe() }, vocabulary: { [] })
         joinNotes.refresh()
-        await joinGate.waitForStart()
-        let joinWaiter = Task { await joinNotes.ready() }
-        await Task.yield()
-        await joinGate.proceed()
+        await joinGate.waitForStart(pass: 1)
+        let joinWaiter = Task { @MainActor in
+            Task { @MainActor in await joinGate.proceed() }
+            await joinNotes.ready()
+        }
         await joinWaiter.value
         let joinPasses = await joinGate.passes()
         precondition(joinPasses == 1 && joinNotes.tools[.codex] == .ready(codexReady),
@@ -239,10 +240,10 @@ struct PermissionChecks {
         let coalesceNotes = MeetingNotesModel(defaults: defaults, store: store, discovers: true,
                                               probeTools: { await coalesceGate.probe() }, vocabulary: { [] })
         coalesceNotes.refresh()
-        await coalesceGate.waitForStart()
+        await coalesceGate.waitForStart(pass: 1)
         coalesceNotes.refresh()
         await coalesceGate.proceed()
-        await coalesceGate.waitForStart()
+        await coalesceGate.waitForStart(pass: 2)
         precondition(coalesceNotes.tools.isEmpty && coalesceNotes.scanning,
                      "Intermediate discovery results must not publish while a coalesced rescan is pending")
         await coalesceGate.proceed()
@@ -269,16 +270,17 @@ struct PermissionChecks {
         _ = await raceNotes.write("meeting-1", override: oldOverride, consent: true, stillWanted: { true })
         precondition(raceNotes.failedRequests["meeting-1"]?.ask == "old instruction" && !raceNotes.consented)
         raceNotes.refresh()
-        await raceGate.waitForStart()
-        let writeTask = Task {
-            await raceNotes.write("meeting-1", consent: true, stillWanted: {
+        await raceGate.waitForStart(pass: 2)
+        let writeTask = Task { @MainActor in
+            Task { @MainActor in
+                precondition(raceNotes.writing.contains("meeting-1"),
+                             "Manual write must reserve the meeting in writing before awaiting discovery")
+                await raceGate.proceed()
+            }
+            return await raceNotes.write("meeting-1", consent: true, stillWanted: {
                 raceNotes.settings?.tool == disclosedTool
             })
         }
-        for _ in 0..<20 where !raceNotes.writing.contains("meeting-1") { await Task.yield() }
-        precondition(raceNotes.writing.contains("meeting-1"),
-                     "Manual write must reserve the meeting in writing before awaiting discovery")
-        await raceGate.proceed()
         let wrote = await writeTask.value
         precondition(!wrote, "Route change during discovery must abort the write")
         precondition(!raceNotes.consented, "Aborted write must not persist consent for a different recipient")
@@ -286,21 +288,27 @@ struct PermissionChecks {
         precondition(raceNotes.failures["meeting-1"] == nil && raceNotes.failedRequests["meeting-1"] == nil,
                      "Rejected manual write must clear superseded failure and retry state")
 
-        // Pass 3: Codex signs out while Best Available switches to Claude Code; explicit Codex override keeps new ask.
+        // Pass 3: Codex signs out while Best Available switches to Claude Code; explicit Codex override keeps new ask,
+        // and generic Try Again stays disabled rather than sending to Anthropic.
         let newOverride = NotesSettings(tool: .codex, model: gpt.id, ask: "new instruction")
         raceNotes.refresh()
-        await raceGate.waitForStart()
-        let overrideTask = Task {
-            await raceNotes.write("meeting-1", override: newOverride, consent: true, stillWanted: {
+        await raceGate.waitForStart(pass: 3)
+        let overrideTask = Task { @MainActor in
+            Task { @MainActor in
+                precondition(raceNotes.writing.contains("meeting-1"),
+                             "Override write must reserve the meeting in writing before awaiting discovery")
+                await raceGate.proceed()
+            }
+            return await raceNotes.write("meeting-1", override: newOverride, consent: true, stillWanted: {
                 raceNotes.settings?.tool == .codex
             })
         }
-        for _ in 0..<20 where !raceNotes.writing.contains("meeting-1") { await Task.yield() }
-        await raceGate.proceed()
         let overrideWrote = await overrideTask.value
         precondition(!overrideWrote && !raceNotes.consented)
         precondition(raceNotes.failedRequests["meeting-1"]?.ask == "new instruction",
                      "Unavailable override must retain its latest instruction for Try Again")
+        precondition(!raceNotes.canRetry("meeting-1"),
+                     "Try Again beside a Codex sign-in error must stay disabled when Best Available switched to Claude Code")
 
         // 3. afterProcessing reserves writing before awaiting discovery and releases on early exit.
         let autoSuite = "app.goblin.notes-auto." + UUID().uuidString
@@ -313,7 +321,7 @@ struct PermissionChecks {
                                           probeTools: { await autoGate.probe() }, vocabulary: { [] })
         autoNotes.afterEachCall = true
         let autoTask = Task { await autoNotes.afterProcessing("meeting-auto") }
-        await autoGate.waitForStart()
+        await autoGate.waitForStart(pass: 1)
         precondition(autoNotes.writing.contains("meeting-auto"),
                      "afterProcessing must reserve the meeting in writing before awaiting discovery")
         await autoGate.proceed()

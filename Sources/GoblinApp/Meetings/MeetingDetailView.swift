@@ -216,9 +216,14 @@ struct MeetingDetailView: View {
                                     model: notesModel, player: player,
                                     onName: { who($0) }, onMoment: { showMoment($0) }, onDone: tick, onRestore: restoreNotes,
                                     onWrite: {
-                                        // After a failure, Try Again asks for what failed; otherwise it's a plain write.
-                                        let failed = notesModel.failures[meeting.id] != nil ? notesModel.failedRequests[meeting.id] : nil
-                                        write(template: failed?.template, ask: failed?.ask)
+                                        // After a failure, Try Again asks for what failed only when its tool is still selected.
+                                        if notesModel.failures[meeting.id] != nil {
+                                            guard notesModel.canRetry(meeting.id) else { return }
+                                            let failed = notesModel.failedRequests[meeting.id]
+                                            write(template: failed?.template, ask: failed?.ask)
+                                        } else {
+                                            write(template: nil, ask: nil)
+                                        }
                                     }, screens: shared)
                     .padding(.top, 26)
             }
@@ -531,7 +536,7 @@ struct MeetingDetailView: View {
 
     /// Writes the notes, or rewrites them with a template or an ask on top of the one they follow.
     private func write(template: NotesTemplate?, ask: String?) {
-        guard var settings = notesModel.settings else { return }
+        guard !notesModel.scanning, var settings = notesModel.settings else { return }
         settings.template = template ?? savedNotes?.written.template ?? notesModel.template
         settings.ask = ask
         let rewriting = savedNotes != nil

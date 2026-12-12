@@ -45,7 +45,7 @@ struct MeetingNotesSection: View {
             } else if let failure {
                 notice {
                     StatusRow(notes == nil ? .problem : .waiting, Text(failure)) {
-                        if model.settings != nil, failure != MeetingNotesError.tooShort.localizedDescription {
+                        if model.canRetry(meeting.id) {
                             Button("Try Again", action: onWrite)
                         }
                     }
@@ -53,7 +53,7 @@ struct MeetingNotesSection: View {
             } else if stale, notes != nil {
                 notice {
                     StatusRow(.waiting, Text("The transcript changed after I wrote these notes.")) {
-                        Button("Write Again", action: onWrite).disabled(model.settings == nil)
+                        Button("Write Again", action: onWrite).disabled(model.settings == nil || model.scanning)
                     }
                 }
             }
@@ -95,6 +95,8 @@ struct MeetingNotesSection: View {
     @ViewBuilder private var empty: some View {
         if meeting.state != .ready {
             placeholder("I'll write the notes once the transcript is done.")
+        } else if model.scanning {
+            placeholder("Looking for Codex and Claude Code on this Mac…")
         } else if let settings = model.settings {
             HStack(spacing: 14) {
                 PixelSprite(sprite: .look, scale: 1).frame(width: 64, height: 64).accessibilityHidden(true)
@@ -372,7 +374,7 @@ struct MeetingAskBar<Strip: View>: View {
     static var suggestions: [String] { ["Make it shorter", "Only the action items", "Draft a follow-up email", "More detail on the decisions"] }
 
     private var writing: Bool { model.writing.contains(meeting.id) }
-    private var canWrite: Bool { model.settings != nil && meeting.state == .ready && !writing }
+    private var canWrite: Bool { !model.scanning && model.settings != nil && meeting.state == .ready && !writing }
     private var current: NotesTemplate { notes?.written.template ?? model.template }
 
     var body: some View {
@@ -432,7 +434,10 @@ struct MeetingAskBar<Strip: View>: View {
     private var field: some View {
         HStack(spacing: 6) {
             TextField(canWrite ? (notes == nil ? "Tell me what you want in the notes…" : "Tell me what to change…")
-                      : writing ? "Writing…" : model.settings == nil ? "Choose a notes model in Settings to write notes" : "Notes come once the transcript is done",
+                      : writing ? "Writing…"
+                      : model.scanning ? "Looking for notes models…"
+                      : model.settings == nil ? "Choose a notes model in Settings to write notes"
+                      : "Notes come once the transcript is done",
                       text: $ask)
                 .textFieldStyle(.plain).font(.row)
                 .focused($focused)

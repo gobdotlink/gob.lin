@@ -435,6 +435,17 @@ final class MeetingNotesModel: ObservableObject {
         consented && afterEachCall && choice != .none && allowed()
     }
 
+    /// Whether the generic Try Again action beside a meeting's failure matches the currently selected, ready tool.
+    func canRetry(_ meetingID: String) -> Bool {
+        guard !scanning, let current = settings,
+              let failure = failures[meetingID],
+              failure != MeetingNotesError.tooShort.localizedDescription else { return false }
+        if let failed = failedRequests[meetingID] {
+            return failed.tool == current.tool
+        }
+        return true
+    }
+
     // MARK: Fixes
 
     func dismissFix(_ meetingID: String, heard: String) async throws { try await store.dismissFix(meetingID, heard: heard) }
