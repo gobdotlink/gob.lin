@@ -96,6 +96,34 @@ struct RewriteSafetyTests {
         #expect(try JSONDecoder().decode([String: String].self, from: Data(input.utf8)) == ["command": command, "selection": selection])
     }
 
+    @Test func commandRetriesOnlyAutomaticEffortAndSharesOneDeadline() async throws {
+        let state = RewriteStubState.shared
+        let rejected = StubReply(status: 400, body: #"{"error":{"param":"reasoning_effort"}}"#)
+        let ok = StubReply(status: 200, body: #"{"choices":[{"message":{"content":"{\"replacement\":\"YES\"}"}}]}"#)
+        state.prepare([rejected, ok])
+        let result = try await VoiceCommand.apply("uppercase", to: "yes", settings: settings, apiKey: "fixture", session: stubSession())
+        #expect(result == "YES")
+        let efforts = try state.received().map { request in
+            let body = try JSONSerialization.jsonObject(with: request.httpBody!) as? [String: Any]
+            return body?["reasoning_effort"] as? String
+        }
+        #expect(efforts == ["none", "low"])
+
+        var explicit = settings
+        explicit.reasoning = .off
+        state.prepare([rejected, ok])
+        await #expect(throws: RewriteFailure.httpStatus(400)) {
+            try await VoiceCommand.apply("uppercase", to: "yes", settings: explicit, apiKey: "fixture", session: stubSession())
+        }
+        #expect(state.received().count == 1)
+
+        let schema = #"{"error":{"param":"response_format","message":"Invalid JSON schema"}}"#
+        state.prepare([StubReply(status: 422, body: schema, delay: 0.15), StubReply(status: 200, body: ok.body, delay: 0.2)])
+        await #expect(throws: RewriteFailure.timeout) {
+            try await VoiceCommand.apply("uppercase", to: "yes", settings: settings, apiKey: "fixture", session: stubSession(), timeout: 0.28)
+        }
+    }
+
     @Test func voiceCommandNeverTypesTheInstructionOnFailure() async throws {
         let session = stubSession()
         let state = RewriteStubState.shared

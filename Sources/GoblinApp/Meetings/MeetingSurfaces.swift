@@ -17,6 +17,9 @@ final class MeetingSurfaces {
     private var subscriptions: Set<AnyCancellable> = []
     private var offered: String?
     private var recordingID: String?
+    var shortcutsSuspended = false {
+        didSet { updateShortcuts(for: meetings.phase) }
+    }
 
     init(meetings: MeetingsController, overlay: OverlayController, defaults: UserDefaults,
          openMeeting: @escaping (String) -> Void) {
@@ -44,9 +47,14 @@ final class MeetingSurfaces {
                                session: UUID())
     }
 
-    private func phaseChanged(_ phase: MeetingsController.Phase) {
+    private func updateShortcuts(for phase: MeetingsController.Phase) {
         // ⌃⌥R works whenever Meetings is on, and leaves the combination to other apps while it's off.
-        if phase == .off { recordHotkey.unregister() } else { recordHotkey.register() }
+        if shortcutsSuspended || phase == .off { recordHotkey.unregister() } else { recordHotkey.register() }
+        if !shortcutsSuspended, case .recording = phase { hotkey.register() } else { hotkey.unregister() }
+    }
+
+    private func phaseChanged(_ phase: MeetingsController.Phase) {
+        updateShortcuts(for: phase)
         if case .offered(let candidate) = phase {
             if offered != candidate.id, !MeetingsController.screenLocked { showOffer(candidate) }
             offered = candidate.id
@@ -57,13 +65,11 @@ final class MeetingSurfaces {
         if case .recording(let recording) = phase {
             guard recordingID != recording.meetingID else { return }
             recordingID = recording.meetingID
-            hotkey.register()
             sidekick.recordingStarted()
             // With the Sidekick off, one line says it started and how to stop it.
             if !meetings.sidekickVisible { overlay.showCompletion(.meetingRecording(title: recording.title), session: UUID()) }
         } else if recordingID != nil {
             recordingID = nil
-            hotkey.unregister()
             overlay.withdraw { if case .meetingQuiet = $0 { true } else { false } }
         }
     }

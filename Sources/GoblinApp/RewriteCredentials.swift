@@ -9,6 +9,8 @@ final class RewriteCredentials {
     // Provider and endpoint: Custom and a named provider at the same address hold different keys.
     private var scope: String?
     private var credential: Result<String, Error>?
+    /// A command can detect a replacement key without retaining the key in its session.
+    private(set) var revision = UUID()
 
     init(load: @escaping (RewriteSettings) throws -> String = { try RewriteKeyStore.load(for: $0) }) {
         self.load = load
@@ -19,6 +21,7 @@ final class RewriteCredentials {
         guard settings.enabled else { reset(); return }
         let scope = try Self.scope(settings)
         guard self.scope != scope else { return }
+        revision = UUID()
         self.scope = scope
         let result = Result { try load(settings) }
         credential = result
@@ -33,7 +36,7 @@ final class RewriteCredentials {
         return try credential.get()
     }
 
-    func reset() { scope = nil; credential = nil }
+    func reset() { scope = nil; credential = nil; revision = UUID() }
 
     private static func scope(_ settings: RewriteSettings) throws -> String {
         // The on-device provider has no endpoint or key; it still needs a stable scope.

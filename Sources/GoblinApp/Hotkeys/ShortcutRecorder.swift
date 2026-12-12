@@ -30,7 +30,7 @@ struct ShortcutRecorder: View {
                 if recording {
                     if let preview = capture.preview { KeyCombo(label: preview.label) }
                     else { Text("press keys…").font(.status.monospaced()).foregroundStyle(GoblinBrand.mossText) }
-                } else if showsCurrent, let current {
+                } else if showsCurrent, let current, current.keyCode != nil || current.keys.count == 1 {
                     KeyCombo(label: current.label)
                 }
                 Button(buttonTitle) {
@@ -45,10 +45,15 @@ struct ShortcutRecorder: View {
                 }
             }
             Group {
+                if showsCurrent, !recording, let current, current.keyCode == nil, current.keys.count > 1 {
+                    Text(current.title).foregroundStyle(.primary)
+                }
                 if recording {
                     Text(command ? "Press and release the keys. Press Esc to cancel."
                                  : "Press any key or combination, then let go. If nothing shows up, the keyboard isn't sending that key to the Mac.")
                         .foregroundStyle(GoblinBrand.plateDetail)
+                } else if let conflict = command ? service.commandConflict : service.talkConflict {
+                    Text(conflict).foregroundStyle(GoblinBrand.candleText)
                 } else if let current, let caution = current.caution, !command || service.commandLayoutConflict == nil {
                     Text(command ? "I'll catch \(current.label) before other apps see it." : caution).foregroundStyle(GoblinBrand.candleText)
                 }

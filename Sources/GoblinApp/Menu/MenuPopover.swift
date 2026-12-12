@@ -158,8 +158,8 @@ private struct PopoverNotices: View {
             .moduleBackground(attention: true)
         }
         if insertion.hasRecoveryClipboard {
-            moduleRow(symbol: "doc.on.clipboard", attention: true, title: "Your last dictation is on the clipboard",
-                      detail: "What you'd copied before is kept.") {
+            moduleRow(symbol: "doc.on.clipboard", attention: true, title: "Previous clipboard saved",
+                      detail: "I kept a copy of what you had on the clipboard.") {
                 Button("Restore Previous Clipboard") { insertion.restorePreviousClipboard() }.disabled(insertion.busy)
             }
             .moduleBackground(attention: true)

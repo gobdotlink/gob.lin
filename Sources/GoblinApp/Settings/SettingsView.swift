@@ -255,6 +255,7 @@ private struct GeneralSettingsView: View {
                     Text("⌥ Space").tag(HotkeyShortcut.optionSpace)
                 }
                 .pickerStyle(.segmented).labelsHidden().fixedSize().tint(GoblinBrand.moss)
+                .disabled(hotkeys.recorderActive)
             }
             LabeledContent("Cancel a take") {
                 if hotkeys.shortcut.keyCode == 53 { Text("× on the overlay").foregroundStyle(.secondary) } else { KeyCap("esc") }
@@ -352,7 +353,7 @@ private struct GeneralSettingsView: View {
             }
             StatusRow(insertionLight, Text(insertion.status))
             if insertion.hasRecoveryClipboard {
-                StatusRow(.waiting, Text("Your last dictation is on the clipboard.")) {
+                StatusRow(.waiting, Text("I kept a copy of your previous clipboard.")) {
                     Button("Restore Previous Clipboard") { insertion.restorePreviousClipboard() }.disabled(insertion.busy)
                 }
             }
@@ -369,32 +370,42 @@ private struct GeneralSettingsView: View {
 
     private var commandMode: some View {
         let cleanup = RewriteSettingsStore.load(defaults: model.defaults)
+        let disclosure: String
+        if !cleanup.enabled {
+            disclosure = "When you use a command, Cleanup gets your full selection and instruction."
+        } else if cleanup.provider.runsOnDevice {
+            disclosure = "Apple Intelligence uses your full selection and command on this Mac."
+        } else {
+            disclosure = "I send your full selection and command to \(cleanup.providerDisplayName)."
+        }
         return Section {
             LabeledContent {
                 ShortcutRecorder(service: hotkeys, command: true)
             } label: {
                 Text("Edit Selected Text")
-                Text("Select text, hold the shortcut and say “Make it rhyme.” Let go to apply.").rowDetail()
+                Text(disclosure).rowDetail()
                 Text("Try “Remove every space”, “Translate to German” or “Insert a poem between every word”.")
                 Text("I replace the selection when you let go. Press Esc to cancel, or use Undo in your app after the edit.")
-                Text("Your Cleanup model gets the selection and your command, even with “Send text near the cursor” off. Commands stay out of History.")
+                Text("This includes the full selection even with “Send text near the cursor” off. Commands stay out of History.")
             }
             commandStatus(cleanup)
-        } header: { CapsHeader("Command Mode") }
+        } header: { CapsHeader("Command Mode") } footer: {
+            Text("Select text, hold the shortcut and say “Make it rhyme.” Let go to apply.")
+                .foregroundStyle(GoblinBrand.plateDetail)
+        }
+        .containerValue(\.footerShown, true)
     }
 
     @ViewBuilder private func commandStatus(_ cleanup: RewriteSettings) -> some View {
         let assigned = hotkeys.commandShortcut != nil
-        if let conflict = hotkeys.shortcutConflict ?? hotkeys.commandLayoutConflict {
+        if let conflict = hotkeys.commandLayoutConflict {
             StatusRow(.waiting, Text(conflict))
         } else if !cleanup.enabled {
             StatusRow(assigned ? .waiting : .off, Text("Turn on AI cleanup to use Command Mode.")) {
                 Button("Cleanup Settings…") { model.openSettings(.cleanup) }
             }
         } else if !assigned {
-            StatusRow(.off, Text(cleanup.provider.runsOnDevice
-                ? "Off. Commands run on this Mac with Apple Intelligence."
-                : "Off. When you run a command, I send it and the selection to \(cleanup.provider.title)."))
+            StatusRow(.off, Text("Off. Set a shortcut to turn on Command Mode."))
         } else if !permissions.snapshot.ready || permissions.tapFailure != nil {
             let message = switch (permissions.snapshot.isGranted(.microphone), permissions.snapshot.accessibility) {
             case (false, false): "I need Microphone and Accessibility access to edit text."
@@ -419,12 +430,12 @@ private struct GeneralSettingsView: View {
                 StatusRow(.waiting, Text("I need a speech model to hear commands.")) {
                     Button("Model Settings…") { model.openSettings(.model) }
                 }
+            case .unloaded where speechModels.pendingModel != nil:
+                StatusRow(.waiting, Text("I’m switching speech models."))
             case .preparing, .cancelling, .unloading:
                 StatusRow(.waiting, Text("I’m getting the speech model ready."))
             case .ready, .unloaded:
-                StatusRow(.ready, Text(cleanup.provider.runsOnDevice
-                    ? "Ready. Apple Intelligence edits the selection on this Mac."
-                    : "Ready. I send the selection and your command to \(cleanup.provider.title)."))
+                StatusRow(.ready, Text("Ready to edit selected text."))
             }
         }
     }

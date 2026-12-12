@@ -69,3 +69,16 @@ import Testing
     #expect(state.recording == .handsFree)
     #expect(state.processingCount == 1)
 }
+
+@Test func commandChordsDoNotDebounceTheTalkKey() {
+    var keys = HotkeyStateMachine()
+    #expect(keys.press(at: 1, command: true) == [.prepareCommand])
+    #expect(keys.chord() == [.abandonPreparation])
+    #expect(keys.release(at: 1.1).isEmpty)
+    #expect(keys.press(at: 1.15) == [.prepareRecording])
+    #expect(keys.tick(at: 1.46) == [.beginRecording(.hold)])
+    #expect(keys.release(at: 1.5) == [.finishRecording(queueForProcessing: false)])
+    #expect(keys.press(at: 1.54, command: true) == [.prepareCommand])
+    #expect(keys.release(at: 1.55) == [.abandonPreparation])
+    #expect(keys.press(at: 1.57, command: true).isEmpty)
+}

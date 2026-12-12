@@ -17,17 +17,19 @@ public struct HotkeyStateMachine: Sendable {
     private var pressedAt: TimeInterval?
     private var chorded = false
     private var command = false
+    public var pressedIsCommand: Bool? { pressedAt == nil ? nil : command }
     public var commandPressed: Bool { pressedAt != nil && command && !chorded }
     /// A preparation is outstanding: it ends in `beginRecording` or `abandonPreparation`, never both.
     private var prepared = false
-    private var lastRelease = -Double.infinity
+    private var lastTalkRelease = -Double.infinity
+    private var lastCommandRelease = -Double.infinity
     public init() {}
 
     @discardableResult
     public mutating func press(at time: TimeInterval, command: Bool = false) -> [Action] {
         // A command never ends a hands-free dictation.
         guard !command || recording == nil else { return [] }
-        guard pressedAt == nil, time - lastRelease >= 0.08 else { return [] }
+        guard pressedAt == nil, time - (command ? lastCommandRelease : lastTalkRelease) >= 0.08 else { return [] }
         pressedAt = time
         self.command = command
         chorded = false
@@ -48,7 +50,7 @@ public struct HotkeyStateMachine: Sendable {
     public mutating func release(at time: TimeInterval) -> [Action] {
         guard let pressedAt else { return [] }
         self.pressedAt = nil
-        lastRelease = time
+        if command { lastCommandRelease = time } else { lastTalkRelease = time }
         guard !chorded else { chorded = false; return [] }
         if recording != nil { return finish() }
         // Commands only run while held. A quick tap or a delayed timer must never arm hands-free mode.

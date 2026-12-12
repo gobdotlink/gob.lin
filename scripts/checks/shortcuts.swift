@@ -78,6 +78,10 @@ func checkShortcuts() {
     expect(conflict(6, shift | command) != nil, "the editor keeps Redo")
     expect(conflict(9, option | shift | command) != nil, "paste last dictation remains available")
     expect(conflict(46, control | option) != nil && conflict(15, control | option) != nil, "meeting keys remain available")
+    for code: UInt16 in [46, 15] {
+        let key = HotkeyShortcut(keyCode: code, modifiers: control | option, keyLabel: "Other")
+        expect(key.commandConflict(with: .fn) { _, _ in nil } != nil, "meetings keep their fallback key on non-Latin layouts")
+    }
     expect(conflict(53, 0) != nil, "Esc stays available for cancellation")
     expect(conflict(49, option) == nil && conflict(49, fn) != nil, "only the combination overlapping the talk key is refused")
 
@@ -88,6 +92,8 @@ func checkShortcuts() {
     expect(rightControl.modifiers == control && rightControl.sides == 0x2000 && rightControl.title == "Right Control", "Right Control keeps its side")
     expect(tap(rightControl, tapped(59)).isEmpty, "Left Control does not trigger a Right Control talk key")
     expect(tap(rightControl, tapped(62)) == ["press", "release"], "Right Control presses and releases")
+    expect(rightControl.modifierChange(code: 59, flags: control, held: false) == nil, "left Control without side flags stays distinct")
+    expect(rightControl.modifierChange(code: 62, flags: control, held: false) == .press, "remapped right Control still works")
     expect(tap(rightControl, [.modifier(62, true), .modifier(59, true), .modifier(59, false), .modifier(62, false)]) == ["press", "chord", "release"],
            "adding Left Control while holding Right Control is a chord")
     // Insert alone, in both modes. macOS adds the Fn flag to it.

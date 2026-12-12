@@ -82,8 +82,9 @@ struct HotkeyShortcut: Hashable, Sendable {
         if flags == [.maskShift, .maskCommand], matches("z") {
             return "⇧⌘Z is for Redo. Choose another shortcut."
         }
+        // Meetings registers the ANSI key when the layout can't produce its letter.
         if (flags == [.maskAlternate, .maskShift, .maskCommand] && matches("v"))
-            || (flags == [.maskControl, .maskAlternate] && (matches("m") || matches("r"))) {
+            || (flags == [.maskControl, .maskAlternate] && (keyCode == (keyFor("m", 0) ?? 46) || keyCode == (keyFor("r", 0) ?? 15))) {
             return "I already use that shortcut. Choose another."
         }
         return nil
@@ -170,9 +171,8 @@ struct HotkeyShortcut: Hashable, Sendable {
     /// any of them coming up releases it, and an extra modifier while held is a chord.
     func modifierChange(code: UInt16, flags: UInt64, held: Bool) -> ModifierChange? {
         let generic = flags & Self.relevantFlags.rawValue, device = flags & Self.sideFlags
-        // Events without any side bits (some remappers) can only match by the shared flag.
-        let sides = device == 0 ? 0 : sides
-        let required = generic & modifiers == modifiers && device & sides == sides
+        // Remappers can omit side bits but still identify the physical key that changed.
+        let required = generic & modifiers == modifiers && (device == 0 || device & sides == sides)
         let extra = generic & ~modifiers != 0 || (sides != 0 && device & ~sides != 0)
         if held { return !required ? .release : extra ? .chord : nil }
         let ownKey = Self.modifierKeys.contains { $0.code == code && modifiers & $0.flag != 0 && (sides == 0 || $0.side == 0 || sides & $0.side != 0) }

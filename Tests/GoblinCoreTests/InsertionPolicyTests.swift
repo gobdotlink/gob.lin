@@ -179,6 +179,22 @@ private func pasted(_ before: String, _ observed: String, _ inserted: String) ->
     #expect(InsertionPolicy.selectedText(in: nil, range: range) == nil)
 }
 
+@Test func commandRecoveryRequiresTheExactEditAndClipboardHandoff() {
+    func verifies(_ before: String, _ expected: String, _ observed: String, _ inserted: String,
+                  read: Bool = true, count: Int = 3) -> Bool {
+        InsertionPolicy.mayRestoreClipboard(providerRead: read, targetPID: 7, focusedPID: 7,
+            before: before, expected: expected, observed: observed, inserted: inserted,
+            ownedChangeCount: 3, currentChangeCount: count, replacingSelection: true)
+    }
+    #expect(verifies("ONE two", "One two", "One two", "One "))
+    #expect(!verifies("ONE two", "One two", "Onetwo", "One "))
+    #expect(!verifies("x x", "a x", "x a", "a"))
+    #expect(!verifies("x x", "a x", "a x", "a", read: false))
+    #expect(!verifies("x x", "a x", "a x", "a", count: 4))
+    #expect(verifies("e\u{301}", "é", "é", "é"))
+    #expect(!verifies("e\u{301}", "é", "e\u{301}", "é"))
+}
+
 @Test func commandReselectsOnlyTheVerifiedReplacementBeforeTheCaretMoves() {
     let expected = "Keep 🧌 together"
     func range(_ observed: String?, _ caret: NSRange) -> NSRange? {

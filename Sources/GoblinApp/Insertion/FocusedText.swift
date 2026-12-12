@@ -13,7 +13,8 @@ struct NearbyText: @unchecked Sendable {
     let milliseconds: Double
 }
 
-struct FocusedText {
+/// A value snapshot. The AX elements are immutable handles, as in NearbyText.
+struct FocusedText: @unchecked Sendable {
     let pid: pid_t
     let element: AXUIElement
     let value: String?
@@ -132,11 +133,19 @@ struct FocusedText {
         return text
     }
 
-    func stillSelects(_ text: String) -> Bool {
-        guard AXIsProcessTrusted(), !SecureInput.guards(pid), isStillFocused() else { return false }
+    @MainActor func stillSelects(_ text: String) async -> Bool {
+        guard AXIsProcessTrusted(), !SecureInput.guards(pid), !Task.isCancelled,
+              await matchesSelection(text), !Task.isCancelled, !SecureInput.guards(pid) else { return false }
+        // A background editor can keep its window and selection. Ask about live
+        // focus last, after all reads from that editor have completed.
+        return isStillFocused()
+    }
+
+    @concurrent private func matchesSelection(_ text: String) async -> Bool {
         let now = Self.read(pid: pid, element: element)
-        return hasSameContext(as: now) && selection == now.selection && value == now.value
-            && now.commandSelection?.utf16.elementsEqual(text.utf16) == true
+        guard hasSameContext(as: now), selection == now.selection, let value, let observed = now.value,
+              value.utf16.elementsEqual(observed.utf16), now.commandSelection?.utf16.elementsEqual(text.utf16) == true else { return false }
+        return window == nil || hasLiveWindow
     }
 
     var supportsDirectInsertion: Bool {
@@ -226,7 +235,7 @@ struct FocusedText {
         // No value: nothing has focus.
         if result == .noValue { return .elsewhere }
         guard result == .success, let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return .unreadable }
-        return CFEqual(raw, element) ? .here : .elsewhere
+        return CFEqual(raw, element) && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid ? .here : .elsewhere
     }
 }
 

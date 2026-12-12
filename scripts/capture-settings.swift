@@ -125,6 +125,20 @@ struct SettingsCapture {
                                             size: DictationOverlay.panelSize, dark: dark)
                         }
                     }
+                    model.hotkeys.setShortcut(.optionSpace)
+                    for dark in [false, true] {
+                        try await shoot("onboarding-command-conflict" + (dark ? "-dark" : ""), OnboardingView(model: model, startAt: .talkKey),
+                                        size: NSSize(width: 660, height: 516), dark: dark)
+                    }
+                    cleanup.selectProvider(.local)
+                    cleanup.baseURL = "https://models.example.com/v1"
+                    try RewriteSettingsStore.save(cleanup, defaults: defaults)
+                    model.hotkeys.setCommandShortcut(HotkeyShortcut(modifierKeys: [62, 61]))
+                    model.hotkeys.setCommandShortcut(.fn)
+                    for dark in [false, true] {
+                        try await shoot("settings-command-conflict" + (dark ? "-dark" : ""), SettingsView(model: model, speechModels: model.speechModels),
+                                        size: NSSize(width: 970, height: 620), dark: dark)
+                    }
                 }
                 if wanted("settings") {
                     for page in SettingsSection.allCases where page != .meetings {

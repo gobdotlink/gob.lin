@@ -56,9 +56,13 @@ public enum InsertionPolicy {
 
     public static func mayRestoreClipboard(providerRead: Bool, targetPID: Int32, focusedPID: Int32,
                                            before: String?, expected: String?, observed: String?, inserted: String,
-                                           ownedChangeCount: Int, currentChangeCount: Int) -> Bool {
+                                           ownedChangeCount: Int, currentChangeCount: Int, replacingSelection: Bool = false) -> Bool {
         guard providerRead, targetPID == focusedPID, ownedChangeCount == currentChangeCount,
-              let before, let expected, before != expected, let observed else { return false }
+              let before, let expected, let observed else { return false }
+        if replacingSelection {
+            return !before.utf16.elementsEqual(expected.utf16) && observed.utf16.elementsEqual(expected.utf16)
+        }
+        guard before != expected else { return false }
         return observed == expected || landedPaste(before: before, observed: observed, inserted: inserted) != nil
     }
 
