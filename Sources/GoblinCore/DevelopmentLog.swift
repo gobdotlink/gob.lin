@@ -10,7 +10,7 @@ import Glibc
 // A fresh timestamp and UUID should require only a resource copy, even in Release builds.
 private struct GoblinBuildStamp: Decodable {
     let revision: String
-    let dirty: Bool
+    let dirty: Bool?
     let builtAt: String
     let id: String
 
@@ -32,7 +32,7 @@ public struct DevelopmentBuildIdentity: Encodable, Sendable {
     public let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? GoblinMetadata.version
     public let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "package"
     public let sourceRevision = GoblinBuildStamp.current?.revision ?? "unknown"
-    public let sourceModified = GoblinBuildStamp.current?.dirty ?? false
+    public let sourceModified = GoblinBuildStamp.current?.dirty
     public let builtAt = GoblinBuildStamp.current?.builtAt ?? "unknown"
     public let buildID = GoblinBuildStamp.current?.id ?? "unknown"
     #if DEBUG

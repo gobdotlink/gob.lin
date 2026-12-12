@@ -36,9 +36,11 @@ jobs:
         run: |
           from pathlib import Path
           for sources in Path(".build").glob("*/debug/GoblinCore.build/sources"):
-              current = {Path(line).name + ".o" for line in sources.read_text().splitlines()}
+              # A case-only rename can leave the old spelling on disk. Compare file IDs in this directory.
+              objects = (sources.parent / (Path(line).name + ".o") for line in sources.read_text().splitlines())
+              current = {obj.stat().st_ino for obj in objects}
               for obj in sources.parent.glob("*.swift.o"):
-                  if obj.name not in current:
+                  if obj.stat().st_ino not in current:
                       obj.unlink()
       - name: Smoke-check package
         run: GOBLIN_PREBUILT=1 scripts/smoke.sh
