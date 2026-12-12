@@ -7,7 +7,7 @@ import GoblinEngines
 
 @main
 struct PermissionChecks {
-    @MainActor static func main() throws {
+    @MainActor static func main() async throws {
         for microphone in [AVAuthorizationStatus.notDetermined, .denied, .restricted, .authorized] {
             for accessibility in [false, true] {
                 for inputMonitoring in [false, true] {
@@ -98,12 +98,12 @@ struct PermissionChecks {
         model.reportTapFailure(.creationFailed)
         precondition(!model.snapshot.accessibility && model.tapFailure == .creationFailed)
         model.stop()
-        try checkMeetingConsent()
+        try await checkMeetingConsent()
         print("Permission recovery probes passed (synthetic status only; no TCC, UI, or microphone access).")
         print("Permission checks passed: 16 readiness combinations, Accessibility warning recovery, microphone and Secure Input warnings, informational listen access.")
     }
 
-    @MainActor private static func checkMeetingConsent() throws {
+    @MainActor private static func checkMeetingConsent() async throws {
         let suite = "app.goblin.setup-test." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -160,6 +160,102 @@ struct PermissionChecks {
         precondition(controller().policy(for: browsers) == .ask, "An inherited Never must not return after relaunch")
         let retained = try Data(contentsOf: log)
         precondition(retained == Data("retained".utf8), "A controller without services must leave the detection log alone")
+        await checkNotesDiscoveryRaces(store: store)
         print("Meeting setup, recording rules and notes consent checks passed.")
+    }
+
+    @MainActor private static func checkNotesDiscoveryRaces(store: MeetingStore) async {
+        let suite = "app.goblin.notes-race." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        actor ProbeGate {
+            private var results: [([NotesTool: MeetingNotesModel.ToolState], [NotesTool: [NotesModelOption]])]
+            private var started: CheckedContinuation<Void, Never>?
+            private var release: CheckedContinuation<Void, Never>?
+            private var blockedPasses: Set<Int>
+            private var count = 0
+
+            init(results: [([NotesTool: MeetingNotesModel.ToolState], [NotesTool: [NotesModelOption]])], blockedPasses: Set<Int>) {
+                self.results = results
+                self.blockedPasses = blockedPasses
+            }
+
+            func probe() async -> ([NotesTool: MeetingNotesModel.ToolState], [NotesTool: [NotesModelOption]]) {
+                count += 1
+                let pass = count
+                let result = results[min(pass - 1, results.count - 1)]
+                if blockedPasses.contains(pass) {
+                    started?.resume()
+                    started = nil
+                    await withCheckedContinuation { release = $0 }
+                }
+                return result
+            }
+
+            func waitForStart() async {
+                if release != nil { return }
+                await withCheckedContinuation { started = $0 }
+            }
+
+            func proceed() {
+                release?.resume()
+                release = nil
+            }
+
+            func passes() -> Int { count }
+        }
+
+        let codexSignedOut = NotesToolInstall(tool: .codex, executable: URL(fileURLWithPath: "/usr/bin/true"),
+                                              version: "1.0", signedIn: false, signIn: nil)
+        let codexReady = NotesToolInstall(tool: .codex, executable: URL(fileURLWithPath: "/usr/bin/true"),
+                                          version: "1.0", signedIn: true, signIn: "ChatGPT")
+        let claudeReady = NotesToolInstall(tool: .claudeCode, executable: URL(fileURLWithPath: "/usr/bin/true"),
+                                           version: "1.0", signedIn: true, signIn: "Claude")
+        let gpt = NotesModelOption(id: "gpt-5", title: "GPT-5", efforts: [], defaultEffort: nil)
+        let claude = NotesModelOption(id: "claude-sonnet", title: "Sonnet", efforts: [], defaultEffort: nil)
+
+        // 1. Overlapping refresh coalesces into a follow-up pass so mid-scan sign-in is picked up.
+        let coalesceGate = ProbeGate(results: [
+            ([.codex: .signedOut(codexSignedOut), .claudeCode: .ready(claudeReady)], [.claudeCode: [claude]]),
+            ([.codex: .ready(codexReady), .claudeCode: .ready(claudeReady)], [.codex: [gpt], .claudeCode: [claude]]),
+        ], blockedPasses: [1])
+        let coalesceNotes = MeetingNotesModel(defaults: defaults, store: store, discovers: true,
+                                              probeTools: { await coalesceGate.probe() }, vocabulary: { [] })
+        coalesceNotes.refresh()
+        await coalesceGate.waitForStart()
+        coalesceNotes.refresh()
+        await coalesceGate.proceed()
+        await coalesceNotes.ready()
+        precondition(!coalesceNotes.scanning && coalesceNotes.tools[.codex] == .ready(codexReady),
+                     "Overlapping refresh must run a follow-up pass before ready() returns")
+        let passCount = await coalesceGate.passes()
+        precondition(passCount == 2, "Expected coalesced second discovery pass")
+
+        // 2. Manual write reserves writing before awaiting ready() and does not persist consent if the route changed.
+        let raceGate = ProbeGate(results: [
+            ([.codex: .notInstalled, .claudeCode: .ready(claudeReady)], [.claudeCode: [claude]]),
+            ([.codex: .ready(codexReady), .claudeCode: .ready(claudeReady)], [.codex: [gpt], .claudeCode: [claude]]),
+        ], blockedPasses: [2])
+        let raceNotes = MeetingNotesModel(defaults: defaults, store: store, discovers: true,
+                                          probeTools: { await raceGate.probe() }, vocabulary: { [] })
+        await raceNotes.ready()
+        precondition(raceNotes.settings?.tool == .claudeCode && !raceNotes.consented)
+        let disclosedTool = raceNotes.settings?.tool
+        raceNotes.refresh()
+        await raceGate.waitForStart()
+        let writeTask = Task {
+            await raceNotes.write("meeting-1", consent: true, stillWanted: {
+                raceNotes.settings?.tool == disclosedTool
+            })
+        }
+        await Task.yield()
+        precondition(raceNotes.writing.contains("meeting-1"),
+                     "Manual write must reserve the meeting in writing before awaiting discovery")
+        await raceGate.proceed()
+        let wrote = await writeTask.value
+        precondition(!wrote, "Route change during discovery must abort the write")
+        precondition(!raceNotes.consented, "Aborted write must not persist consent for a different recipient")
+        precondition(!raceNotes.writing.contains("meeting-1"), "Aborted write must release its writing reservation")
     }
 }

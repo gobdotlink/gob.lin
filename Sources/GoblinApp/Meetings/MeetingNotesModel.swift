@@ -52,6 +52,8 @@ final class MeetingNotesModel: ObservableObject {
     private let vocabulary: @MainActor () -> [String]
     private let logger = Logger(subsystem: "app.goblin.dictation", category: "meetings")
     private var scan: Task<Void, Never>?
+    private var rescanNeeded = false
+    private let probeTools: @Sendable () async -> ([NotesTool: ToolState], [NotesTool: [NotesModelOption]])
 
     static let choiceKey = "meetings.notes.choice"
     static let effortKey = "meetings.notes.effort"
@@ -64,15 +66,30 @@ final class MeetingNotesModel: ObservableObject {
     /// Off in previews and screenshots: nothing on this Mac is run or looked for.
     private var discovers: Bool
 
-    init(defaults: UserDefaults, store: MeetingStore, discovers: Bool = true, vocabulary: @escaping @MainActor () -> [String]) {
+    init(defaults: UserDefaults, store: MeetingStore, discovers: Bool = true,
+         probeTools: @escaping @Sendable () async -> ([NotesTool: ToolState], [NotesTool: [NotesModelOption]]) = MeetingNotesModel.defaultProbeTools,
+         vocabulary: @escaping @MainActor () -> [String]) {
         self.defaults = defaults
         self.store = store
         self.discovers = discovers
+        self.probeTools = probeTools
         self.vocabulary = vocabulary
         if let data = defaults.data(forKey: Self.customTemplatesKey),
            let saved = try? JSONDecoder().decode([NotesTemplate].self, from: data) {
             customTemplates = saved
         }
+    }
+
+    private nonisolated static func defaultProbeTools() async -> ([NotesTool: ToolState], [NotesTool: [NotesModelOption]]) {
+        var found: [NotesTool: ToolState] = [:]
+        var lists: [NotesTool: [NotesModelOption]] = [:]
+        for tool in NotesTool.allCases {
+            guard let install = await NotesTools.find(tool) else { found[tool] = .notInstalled; continue }
+            guard install.signedIn else { found[tool] = .signedOut(install); continue }
+            found[tool] = .ready(install)
+            lists[tool] = (try? await NotesTools.models(install)) ?? []
+        }
+        return (found, lists)
     }
 
     // MARK: Settings
@@ -260,23 +277,28 @@ final class MeetingNotesModel: ObservableObject {
     // MARK: Finding tools
 
     /// Looks for Codex and Claude Code again, and asks each signed-in one for its models.
+    /// Overlapping calls coalesce into one follow-up pass so sign-ins completed mid-scan are never missed.
     func refresh() {
-        guard discovers, scan == nil else { return }
+        guard discovers else { return }
+        if scan != nil {
+            rescanNeeded = true
+            return
+        }
         scanning = true
+        let probe = probeTools
         scan = Task { [weak self] in
-            var found: [NotesTool: ToolState] = [:]
-            var lists: [NotesTool: [NotesModelOption]] = [:]
-            for tool in NotesTool.allCases {
-                guard let install = await NotesTools.find(tool) else { found[tool] = .notInstalled; continue }
-                guard install.signedIn else { found[tool] = .signedOut(install); continue }
-                found[tool] = .ready(install)
-                lists[tool] = (try? await NotesTools.models(install)) ?? []
+            while true {
+                if let self { self.rescanNeeded = false } else { return }
+                let (found, lists) = await probe()
+                guard let self else { return }
+                self.tools = found
+                self.models = lists
+                if !self.rescanNeeded {
+                    self.scanning = false
+                    self.scan = nil
+                    return
+                }
             }
-            guard let self else { return }
-            self.tools = found
-            self.models = lists
-            self.scanning = false
-            self.scan = nil
         }
     }
 
@@ -290,7 +312,7 @@ final class MeetingNotesModel: ObservableObject {
     /// Waits for a scan, starting one when nothing was ever found.
     func ready() async {
         if tools.isEmpty { refresh() }
-        await scan?.value
+        while let active = scan { await active.value }
     }
 
     // MARK: Writing
@@ -321,9 +343,13 @@ final class MeetingNotesModel: ObservableObject {
     func write(_ meetingID: String, override: NotesSettings? = nil, consent: Bool = true,
                stillWanted: @escaping @MainActor @Sendable () -> Bool = { true }) async -> Bool {
         guard !writing.contains(meetingID) else { return false }
+        writing.insert(meetingID)
+        defer {
+            writing.remove(meetingID)
+            active[meetingID] = nil
+        }
         await ready()
-        // Another request for this meeting may have started while the tools were being found.
-        guard !writing.contains(meetingID) else { return false }
+        guard stillWanted() else { return false }
         guard let settings = override ?? settings else {
             failures[meetingID] = recordingEnabled() ? "There's no notes model to write with. Choose one in Settings › Meeting Recording."
                 : "There's no notes model to write with. Turn on Record meetings in Settings › Meeting Recording to choose one."
@@ -338,7 +364,6 @@ final class MeetingNotesModel: ObservableObject {
             return false
         }
         if consent { consented = true }
-        writing.insert(meetingID)
         active[meetingID] = settings
         failures[meetingID] = nil
         failedRequests[meetingID] = nil
