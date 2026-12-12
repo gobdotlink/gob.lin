@@ -7,7 +7,7 @@ import GoblinCore
 enum RewriteEvaluation {
     static let usage = """
         Usage: goblin rewrite-eval <dictionary-eval.jsonl> (--glossary <terms.txt> | --no-glossary)
-          [--source raw|text] [--concurrency 4]
+          [--source raw|text] [--concurrency 4] [--context <contexts.json>]
         """
 
     static func run(_ arguments: [String]) async throws {
@@ -18,8 +18,8 @@ enum RewriteEvaluation {
         while index < arguments.count {
             let option = arguments[index]
             if option == "--no-glossary" { flags.insert(option); index += 1; continue }
-            guard ["--glossary", "--source", "--concurrency"].contains(option),
-                  values[option] == nil, index + 1 < arguments.count else { throw CommandError.usage(usage) }
+            guard ["--glossary", "--source", "--concurrency", "--context"].contains(option),
+                  values[option] == nil, index + 1 < arguments.count, !arguments[index + 1].hasPrefix("--") else { throw CommandError.usage(usage) }
             values[option] = arguments[index + 1]
             index += 2
         }
@@ -41,6 +41,19 @@ enum RewriteEvaluation {
         let records = try jsonLines(URL(fileURLWithPath: source))
         let clips = records.filter { $0["recordType"] as? String == "clip" }
         guard !clips.isEmpty else { throw CommandError.usage("No clip records in \(source)") }
+        let contexts = try configuration.contexts(at: values["--context"])
+        var matched = Set<String>()
+        let clipContexts = try clips.map { clip -> DictationContext? in
+            guard let id = clip["id"] as? String, let context = contexts[id] else { return nil }
+            guard matched.insert(id).inserted else {
+                throw CommandError.usage("A context ID matches multiple clips. Supply unique clip IDs across splits.")
+            }
+            return context
+        }
+        let contextCount = clipContexts.count { $0 != nil }
+        guard contexts.isEmpty || contextCount > 0 else { throw CommandError.usage("No context IDs match the input clips.") }
+        // Equal transcripts can belong to different windows. Only share results in a context-free run.
+        let deduplicate = configuration.rewrite.temperature == 0 && contexts.isEmpty
 
         let sourceConfiguration = records.first { $0["recordType"] as? String == "configuration" } ?? [:]
         try write(["recordType": "configuration", "source": URL(fileURLWithPath: source).lastPathComponent,
@@ -50,59 +63,66 @@ enum RewriteEvaluation {
                    "provider": configuration.rewrite.provider.rawValue, "model": configuration.rewrite.model,
                    "cleanup": configuration.rewrite.cleanup.rawValue, "reasoning": configuration.rewrite.reasoning.rawValue,
                    "temperature": configuration.rewrite.temperature ?? NSNull(), "tone": configuration.tone.rawValue,
-                   // The instructions actually sent: a custom prompt, or the ones built for this level, formatting and tone.
-                   "promptSHA256": sha256(Data((configuration.customPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? RewritePrompt.instructions(cleanup: configuration.rewrite.cleanup,
+                   "basePromptSHA256": sha256(Data((configuration.customPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? RewritePrompt.instructions(cleanup: configuration.rewrite.cleanup,
                        formatting: configuration.rewrite.formatting, tone: configuration.tone)).utf8)),
                    "formatsTone": configuration.formatsTone,
-                   "deduplicated": configuration.rewrite.temperature == 0, "goblinVersion": GoblinMetadata.version])
+                   "deduplicated": deduplicate, "clipsWithContext": contextCount, "goblinVersion": GoblinMetadata.version])
 
         struct Job: Sendable { let order: Int; let input: String }
         let jobs = clips.enumerated().map { order, clip in
             Job(order: order, input: (useRaw ? clip["rawText"] : clip["text"]) as? String ?? "")
         }
 
-        // Identical requests at temperature 0 are sent once; repeated transcripts reuse the first result.
-        // Any other temperature samples every clip separately.
+        struct Outcome: Sendable {
+            let finalText: String
+            let systemPromptDigest: Data?
+            let rewriteMilliseconds: Double
+            let warningMessage: String?
+            let attempts: Int
+        }
         let processor = TranscriptPostprocessor()
         let settings = configuration
-        let deterministic = settings.rewrite.temperature == 0
-        let requestKey = { (job: Job) in deterministic ? job.input : "\(job.order)" }
+        let requestKey = { (job: Job) in deduplicate ? job.input : "\(job.order)" }
         let unique = Dictionary(jobs.map { (requestKey($0), $0) }, uniquingKeysWith: { first, _ in first })
-        var results: [String: (result: TranscriptProcessingResult, attempts: Int)] = [:]
+        var results: [String: Outcome] = [:]
         let limit = values["--concurrency"].flatMap(Int.init) ?? 4
-        try await withThrowingTaskGroup(of: (String, TranscriptProcessingResult, Int).self) { group in
+        try await withThrowingTaskGroup(of: (String, Outcome).self) { group in
             var pending = unique.sorted { $0.value.order < $1.value.order }.makeIterator()
             func enqueue() {
                 guard let (key, job) = pending.next() else { return }
                 group.addTask {
                     var attempt = 1
                     while true {
-                        let result = await processor.process(job.input, dictionaryEntries: settings.entries, tone: settings.tone,
-                            rewriteSettings: settings.rewrite, apiKey: settings.apiKey, customPrompt: settings.customPrompt,
-                            formatsTone: settings.formatsTone)
+                        let result = try await settings.process(job.input, using: processor, context: clipContexts[job.order])
                         // Rate limits and timeouts are retried; the app would show the raw text instead.
-                        guard result.warning != nil, attempt < 4 else { return (key, result, attempt) }
+                        guard result.warning != nil, attempt < 4 else {
+                            return (key, Outcome(finalText: result.finalText, systemPromptDigest: result.systemPromptDigest,
+                                                 rewriteMilliseconds: result.timings.rewriteMilliseconds,
+                                                 warningMessage: result.warning?.message, attempts: attempt))
+                        }
                         try await Task.sleep(for: .seconds(Double(attempt) * 2))
                         attempt += 1
                     }
                 }
             }
             for _ in 0..<limit { enqueue() }
-            while let (key, result, attempts) = try await group.next() {
-                results[key] = (result, attempts)
+            while let (key, outcome) = try await group.next() {
+                results[key] = outcome
                 enqueue()
             }
         }
 
         for (clip, job) in zip(clips, jobs) {
-            let (result, attempts) = results[requestKey(job)]!
+            let outcome = results[requestKey(job)]!
             var record = clip
             record.removeValue(forKey: "rawWords")
+            record["hasScreenContext"] = clipContexts[job.order] != nil
+            record["systemPromptSHA256"] = outcome.systemPromptDigest.map { $0.map { String(format: "%02x", $0) }.joined() }
             record["preRewriteText"] = job.input
-            record["text"] = result.finalText
-            record["rewriteMilliseconds"] = result.timings.rewriteMilliseconds
-            record["rewriteAttempts"] = attempts
-            record["rewriteFailure"] = result.warning?.message ?? NSNull()
+            record["text"] = outcome.finalText
+            record["rewriteMilliseconds"] = outcome.rewriteMilliseconds
+            record["rewriteAttempts"] = outcome.attempts
+            record["rewriteFailure"] = outcome.warningMessage ?? NSNull()
             try write(record)
         }
     }

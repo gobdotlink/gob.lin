@@ -22,6 +22,9 @@ struct OriginalFieldCheck {
             defaults.set(false, forKey: "goblin.trailingSpace")
             let service = TextInsertionService(defaults: defaults, registerShortcuts: false)
             let overlay = OverlayController()
+            func processed(_ text: String) -> TranscriptProcessingResult {
+                TranscriptProcessingResult(rawText: text, finalText: text, tone: .formal, polished: false)
+            }
             var report: [String: Any] = [:]
             do {
                 guard AXIsProcessTrusted() else { throw Failure("Signed probe has no Accessibility permission") }
@@ -55,7 +58,7 @@ struct OriginalFieldCheck {
                 app.activate(ignoringOtherApps: true)
                 try await wait("background delivery foreground") { NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() }
                 let clipboardCount = NSPasteboard.general.changeCount
-                await service.insert("replacement", into: original)
+                _ = await service.insert(processed("replacement"), into: original)
                 try require(service.outcome == .success, "Background insertion failed: " + service.status)
                 try require(FocusedText.read(pid: original.pid, element: original.element).value == "left replacement right", "Wrong original selection")
                 try require(FocusedText.read(pid: original.pid, element: pasteOnly).value == "draft", "Other field changed")
@@ -65,20 +68,20 @@ struct OriginalFieldCheck {
 
                 let empty = FocusedText.read(pid: original.pid, element: valueOnly)
                 try require(empty.supportsValueInsertion && !empty.supportsDirectInsertion, "Value-only fixture exposes the wrong write capabilities")
-                await service.insert("value 🧌", into: empty)
+                _ = await service.insert(processed("value 🧌"), into: empty)
                 let valueInserted = FocusedText.read(pid: original.pid, element: valueOnly)
                 try require(service.outcome == .success && valueInserted.value == "value 🧌" && valueInserted.selection == NSRange(location: "value 🧌".utf16.count, length: 0), "Empty background value insertion or caret failed: " + service.status)
                 try require(NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() && NSPasteboard.general.changeCount == clipboardCount, "Value insertion changed foreground or clipboard")
-                await service.insert("must not replace the draft", into: empty)
+                _ = await service.insert(processed("must not replace the draft"), into: empty)
                 try require(service.outcome == .readyToPaste && FocusedText.read(pid: original.pid, element: valueOnly).value == "value 🧌", "Value insertion replaced a nonempty draft")
                 report["emptyValueInsertionAndDraftProtection"] = true
 
                 var currentCaret = CFRange(location: "left replacement right".utf16.count, length: 0)
                 try set(original.element, kAXSelectedTextRangeAttribute, AXValueCreate(.cfRange, &currentCaret)!)
-                await service.insert(" end", into: original)
+                _ = await service.insert(processed(" end"), into: original)
                 let changedValue = FocusedText.read(pid: original.pid, element: original.element).value
                 try require(service.outcome == .success && changedValue == "left replacement right end", "Changed field reused a stale selection")
-                let cancelled = Task { @MainActor in await service.insert("cancelled", into: original) }
+                let cancelled = Task { @MainActor in _ = await service.insert(processed("cancelled"), into: original) }
                 cancelled.cancel()
                 await cancelled.value
                 try require(service.outcome != .success && FocusedText.read(pid: original.pid, element: original.element).value == changedValue,
@@ -135,22 +138,22 @@ struct OriginalFieldCheck {
                 try await wait("foreground after model fixture shutdown") { NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() }
 
                 let unsupported = FocusedText.read(pid: original.pid, element: pasteOnly)
-                await service.insert("must stay ready", into: unsupported)
+                _ = await service.insert(processed("must stay ready"), into: unsupported)
                 try require(service.outcome == .readyToPaste && NSPasteboard.general.changeCount == clipboardCount, "Unsupported target did not preserve manual recovery")
-                await service.insert("missing target", into: nil)
+                _ = await service.insert(processed("missing target"), into: nil)
                 try require(service.outcome == .readyToPaste, "Missing target recaptured another field")
                 var changedDocument = original
                 changedDocument.document = "file:///a-different-document"
-                await service.insert("stale document", into: changedDocument)
+                _ = await service.insert(processed("stale document"), into: changedDocument)
                 try require(service.outcome == .readyToPaste, "Changed document accepted insertion")
                 var changedIdentity = original
                 changedIdentity.identity[kAXDescriptionAttribute] = "A different destination"
-                await service.insert("reused control", into: changedIdentity)
+                _ = await service.insert(processed("reused control"), into: changedIdentity)
                 try require(service.outcome == .readyToPaste, "Reused control identity accepted insertion")
                 report["unsupportedAndMissingTargets"] = true
 
                 let ambiguous = FocusedText.read(pid: original.pid, element: unconfirmed)
-                await service.insert("unconfirmed", into: ambiguous)
+                _ = await service.insert(processed("unconfirmed"), into: ambiguous)
                 try require(service.outcome == .failure(.insertionNotAcknowledged), "Accepted no-op write claimed success")
                 try require(NSPasteboard.general.changeCount == clipboardCount, "Ambiguous write attempted a duplicate paste")
                 report["ambiguousWriteNotRetried"] = true
@@ -198,7 +201,7 @@ struct OriginalFieldCheck {
                 try require(AXUIElementPerformAction(unsafeDowncast(close, to: AXUIElement.self), kAXPressAction as CFString) == .success, "Target did not close")
                 app.activate(ignoringOtherApps: true)
                 try await wait("closed target foreground") { NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() }
-                await service.insert("closed target", into: original)
+                _ = await service.insert(processed("closed target"), into: original)
                 try require(service.outcome == .readyToPaste, "Closed target received text")
                 report["closedWindowRejected"] = true
                 if let slack = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == "com.tinyspeck.slackmacgap" }) {

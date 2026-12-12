@@ -12,19 +12,21 @@ struct HistoryReprocessResult {
     var warning: String? = nil
     var profile: String? = nil
     var profileID: String? = nil
+    var screenContext: HistoryScreenContext? = nil
 }
 
 struct PendingHistoryEntry: Identifiable {
     var entry: HistoryEntry
     var audioURL: URL?
     var ownsAudioSource: Bool
+    var screenContext: HistoryScreenContext?
     var id: UUID { entry.id }
 }
 
 @MainActor
 final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
-    /// The entry, its audio, and for a rewrite the profile to write it with (nil: the one it used, or its app's).
-    typealias ReprocessAction = (HistoryEntry, URL?, String?) async throws -> HistoryReprocessResult
+    /// The entry, its audio, its chosen profile (nil: the one it used, or its app's), and its local screen context.
+    typealias ReprocessAction = (HistoryEntry, URL?, String?, HistoryScreenContext?) async throws -> HistoryReprocessResult
 
     @Published private(set) var entries: [HistoryEntry] = []
     @Published private(set) var revision = 0
@@ -59,13 +61,25 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
         catch { lastFailure = .historyUnavailable; errorMessage = error.localizedDescription }
     }
 
+    func refreshPendingConsent(_ settings: RewriteSettings) {
+        for index in pending.indices where pending[index].screenContext?.isSaved == true {
+            pending[index].screenContext = pending[index].screenContext?.authorizedForStorage(settings)
+        }
+    }
+
     /// A failed save keeps its text and original capture available for copy/retry.
     @discardableResult
-    func record(_ entry: HistoryEntry, untrimmedAudioURL: URL? = nil, ownsAudioSource: Bool = false) async -> Bool {
+    func record(_ entry: HistoryEntry, untrimmedAudioURL: URL? = nil, ownsAudioSource: Bool = false,
+                screenContext: HistoryScreenContext? = nil) async -> Bool {
+        // UserDefaults supports concurrent reads, including on the History store's actor.
+        nonisolated(unsafe) let preferences = defaults
+        let current: @Sendable () -> RewriteSettings = { RewriteSettingsStore.load(defaults: preferences) }
+        let permitted = screenContext?.authorizedForStorage(current())
         do {
             if store == nil { store = try HistoryStore(directory: directory) }
             guard let store else { return false }
-            let saved = try await store.insert(entry, untrimmedAudioURL: untrimmedAudioURL)
+            let saved = try await store.insert(entry, untrimmedAudioURL: untrimmedAudioURL,
+                                               screenContext: permitted, currentSettings: current)
             pending.removeAll { $0.id == entry.id }
             lastFailure = nil
             errorMessage = nil
@@ -78,7 +92,10 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
             return true
         } catch {
             if !pending.contains(where: { $0.id == entry.id }) {
-                pending.append(PendingHistoryEntry(entry: entry, audioURL: untrimmedAudioURL, ownsAudioSource: ownsAudioSource))
+                pending.append(PendingHistoryEntry(entry: entry, audioURL: untrimmedAudioURL, ownsAudioSource: ownsAudioSource,
+                                                   screenContext: permitted?.authorizedForStorage(current())))
+            } else {
+                refreshPendingConsent(current())
             }
             errorMessage = "History could not save this dictation. Your raw text is still available below. \(error.localizedDescription)"
             lastFailure = .historySaveFailed
@@ -88,7 +105,8 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     func retryPending() async {
         for item in pending {
-            let saved = await record(item.entry, untrimmedAudioURL: item.audioURL, ownsAudioSource: item.ownsAudioSource)
+            let saved = await record(item.entry, untrimmedAudioURL: item.audioURL, ownsAudioSource: item.ownsAudioSource,
+                                     screenContext: item.screenContext)
             if saved, item.ownsAudioSource, let source = item.audioURL { try? FileManager.default.removeItem(at: source) }
         }
     }
@@ -267,7 +285,8 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
         }
         do {
             let audioURL = try await store?.audioFileURL(for: entry.id)
-            let result = try await action(entry, audioURL, profile)
+            let context = try await store?.screenContext(for: entry.id)
+            let result = try await action(entry, audioURL, profile, context)
             let revised = HistoryEntry(rawText: result.rawText, finalText: result.finalText,
                                        tone: result.tone, polished: result.polished,
                                        targetBundleIdentifier: entry.targetBundleIdentifier,
@@ -277,7 +296,7 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
                                        audioDuration: entry.audioDuration, model: result.model,
                                        latencies: result.latencies, processingWarning: result.warning, profile: result.profile,
                                        profileID: result.profileID)
-            let saved = await record(revised, untrimmedAudioURL: audioURL)
+            let saved = await record(revised, untrimmedAudioURL: audioURL, screenContext: result.screenContext)
             if saved, let warning = result.warning { errorMessage = warning }
         } catch { lastFailure = .historyOperationFailed; errorMessage = "History reprocessing failed: \(error.localizedDescription)" }
     }

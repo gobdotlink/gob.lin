@@ -26,27 +26,34 @@ public struct DictationContext: Equatable, Sendable {
 
     /// `selection` is the field's selected range in `fieldText`; without both, only the app and window are kept.
     public init(application: String?, windowTitle: String?, fieldText: String? = nil, selection: NSRange? = nil, nearbyText: String? = nil) {
-        func trimmed(_ text: String?, limit: Int) -> String? {
-            guard let text = text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
-            return String(text.prefix(limit))
-        }
-        self.application = trimmed(application, limit: Self.titleLimit)
-        self.windowTitle = trimmed(windowTitle, limit: Self.titleLimit)
-        self.nearbyText = String((nearbyText ?? "").trimmingCharacters(in: .whitespacesAndNewlines).suffix(Self.nearbyLimit))
+        self.application = Self.trimmed(application, limit: Self.titleLimit)
+        self.windowTitle = Self.trimmed(windowTitle, limit: Self.titleLimit)
+        self.nearbyText = Self.nearby(nearbyText)
         let text = (fieldText ?? "") as NSString
-        guard let selection, selection.location != NSNotFound, NSMaxRange(selection) <= text.length else {
+        guard let selection, selection.location >= 0, selection.location <= text.length,
+              selection.length >= 0, selection.length <= text.length - selection.location else {
             textBefore = ""; selectedText = ""; textAfter = ""; textBeforeIsWhole = true
             return
         }
-        // Whole characters only: a UTF-16 cut can split an emoji or accented letter.
-        func slice(_ start: Int, _ end: Int) -> String {
-            guard end > start else { return "" }
-            return text.substring(with: text.rangeOfComposedCharacterSequences(for: NSRange(location: start, length: end - start)))
-        }
-        textBefore = slice(max(0, selection.location - Self.beforeLimit), selection.location)
+        textBefore = Self.slice(text, max(0, selection.location - Self.beforeLimit), selection.location)
         textBeforeIsWhole = (textBefore as NSString).length == selection.location
-        selectedText = slice(selection.location, min(NSMaxRange(selection), selection.location + Self.selectionLimit))
-        textAfter = slice(NSMaxRange(selection), min(text.length, NSMaxRange(selection) + Self.afterLimit))
+        selectedText = Self.slice(text, selection.location, min(NSMaxRange(selection), selection.location + Self.selectionLimit))
+        textAfter = Self.slice(text, NSMaxRange(selection), min(text.length, NSMaxRange(selection) + Self.afterLimit))
+    }
+
+    private static func trimmed(_ text: String?, limit: Int) -> String? {
+        guard let text = text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+        return String(text.prefix(limit))
+    }
+
+    private static func nearby(_ text: String?) -> String {
+        String((text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).suffix(nearbyLimit))
+    }
+
+    // Whole characters only: a UTF-16 cut can split an emoji or accented letter.
+    private static func slice(_ text: NSString, _ start: Int, _ end: Int) -> String {
+        guard end > start else { return "" }
+        return text.substring(with: text.rangeOfComposedCharacterSequences(for: NSRange(location: start, length: end - start)))
     }
 
     /// The cursor follows unfinished text on its line, so the dictation carries on a sentence.
@@ -59,7 +66,13 @@ public struct DictationContext: Equatable, Sendable {
         // A list item ends without a full stop, but what follows the end of one isn't more of the item.
         let endOfLine = selectedText.isEmpty && textAfter.prefix { !$0.isNewline }.allSatisfy(\.isWhitespace)
         guard !endOfLine || line.range(of: #"^\s*(?:[-*•]|\d+[.)])[ \t]+\S"#, options: .regularExpression) == nil else { return false }
-        return !".!?…".contains(last)
+        return !".!?…。！？".contains(last)
+    }
+
+    /// A lowercase word or punctuation on this line already follows the dictation. A new paragraph stands alone.
+    var continuesAfterCursor: Bool {
+        guard let next = textAfter.first(where: { !$0.isWhitespace || $0.isNewline }) else { return false }
+        return next.isLowercase || ",.;:!?…".contains(next)
     }
 
     /// This context after `take`, when `take` went to `application`, the process this field is in.
@@ -108,15 +121,35 @@ public struct DictationContext: Equatable, Sendable {
         return Self.joiningWords.contains(first.lowercased().filter(\.isLetter))
     }
 
+    /// The parts of a Cleanup request, in reading order for History.
+    public enum Field: String, Codable, CaseIterable, Sendable {
+        case application = "app", windowTitle = "window_title", textBefore = "text_before_cursor"
+        case selectedText = "selected_text", textAfter = "text_after_cursor", nearbyText = "nearby_text"
+    }
+
+    /// Replays only the bounded screen text. A previous insertion and its process ID never travel with it.
+    public init?(promptFields fields: [String: String]) {
+        guard fields.keys.allSatisfy({ Field(rawValue: $0) != nil }) else { return nil }
+        func value(_ field: Field) -> String { fields[field.rawValue] ?? "" }
+        application = Self.trimmed(value(.application), limit: Self.titleLimit)
+        windowTitle = Self.trimmed(value(.windowTitle), limit: Self.titleLimit)
+        nearbyText = Self.nearby(value(.nearbyText))
+        // A combining mark in one supplied field must never borrow a letter from another.
+        let before = value(.textBefore) as NSString, selected = value(.selectedText) as NSString, after = value(.textAfter) as NSString
+        textBefore = Self.slice(before, max(0, before.length - Self.beforeLimit), before.length)
+        textBeforeIsWhole = textBefore.utf16.count == before.length
+        selectedText = Self.slice(selected, 0, min(selected.length, Self.selectionLimit))
+        textAfter = Self.slice(after, 0, min(after.length, Self.afterLimit))
+        guard !promptFields.isEmpty else { return nil }
+    }
+
     /// The payload's `screen_context` object. Empty parts are left out.
     var promptFields: [String: String] {
-        var fields: [String: String] = [:]
-        fields["app"] = application
-        fields["window_title"] = windowTitle
-        for (key, value) in [("text_before_cursor", textBefore), ("selected_text", selectedText), ("text_after_cursor", textAfter),
-                             ("nearby_text", nearbyText)]
-        where !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { fields[key] = value }
-        return fields
+        let parts: [(Field, String?)] = [(.application, application), (.windowTitle, windowTitle), (.textBefore, textBefore),
+                                        (.selectedText, selectedText), (.textAfter, textAfter), (.nearbyText, nearbyText)]
+        return parts.reduce(into: [:]) { fields, part in
+            if let value = part.1, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { fields[part.0.rawValue] = value }
+        }
     }
 
     /// The text before `field` in reading order, nearest first kept: the messages above a message box, the email a reply

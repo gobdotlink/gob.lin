@@ -144,6 +144,18 @@ struct RewriteSafetyTests {
         #expect(requests.first?.httpBody?.isEmpty ?? true)
     }
 
+    @Test func reasoningRetryRequiresFreshScreenConsent() async {
+        let reject = #"{"error":{"message":"Unsupported reasoning_effort","param":"reasoning_effort"}}"#
+        RewriteStubState.shared.prepare([StubReply(status: 400, body: reject), StubReply(status: 200, body: success)])
+        var consented = settings
+        consented.usesScreenContext = true
+        let result = await client().rewrite("hello", settings: consented, apiKey: "fixture-key",
+            context: DictationContext(application: "Mail", windowTitle: nil),
+            allowsContext: { RewriteStubState.shared.received().isEmpty })
+        #expect(RewriteStubState.shared.received().count == 1)
+        #expect(result.failure != nil && result.outputText == "hello" && result.contextDelivery == .sent)
+    }
+
     @Test func screenContextReachesACloudProviderOnlyWithConsent() async throws {
         let context = DictationContext(application: "Mail", windowTitle: "Re: Postgres upgrade",
                                        fieldText: "Hi Nikolai, ", selection: NSRange(location: 12, length: 0))
@@ -158,8 +170,57 @@ struct RewriteSafetyTests {
             let messages = body["messages"] as! [[String: String]]
             #expect(messages[1]["content"]!.contains("Nikolai") == sent)
             #expect(messages[0]["content"]!.contains("screen_context") == sent)
+            let history = try #require(result.screenContext)
+            #expect(history.delivery == (sent ? .sent : .local))
+            #expect(history.fields == [.application, .windowTitle, .textBefore])
+            #expect(!history.isSaved && history.replay(for: consented) == nil)
+            let json = String(decoding: try JSONEncoder().encode(history), as: UTF8.self)
+            #expect(!json.contains("Nikolai") && !json.contains("Postgres") && !json.contains("Mail"))
             // Fitting the sentence happens on this Mac, sent or not.
             #expect(result.finalText == "thanks for the help.")
+        }
+    }
+
+    @Test func historyReportsDeliveryEvenWhenCleanupFailsAndReplaysOnlyForTheSameRecipient() async throws {
+        let context = DictationContext(application: "Mail", windowTitle: "Review",
+                                       fieldText: "Hi 🙂 Maya, thanks", selection: NSRange(location: 6, length: 4),
+                                       nearbyText: "Sent yesterday")
+            .following(PreviousTake(application: 21, text: "Outside the field", removedFullStop: true), in: 21)
+        var consented = settings
+        consented.usesScreenContext = true
+        consented.keepsScreenContext = true
+        let processor = TranscriptPostprocessor(rewriteClient: client())
+        RewriteStubState.shared.prepare([StubReply(status: 429, body: "{}"), StubReply(status: 200, body: success)])
+        let skipped = await processor.process("reply", dictionaryEntries: [], tone: .formal, rewriteSettings: consented, context: context)
+        #expect(skipped.warning != nil && skipped.screenContext?.delivery == .local && skipped.screenContext?.isSaved == false)
+        let failed = await processor.process("reply", dictionaryEntries: [], tone: .formal, rewriteSettings: consented, apiKey: "fixture-key", context: context)
+        let history = try #require(failed.screenContext)
+        #expect(failed.warning != nil && history.delivery == .sent && history.isSaved)
+        #expect(DraftTranscriptMatch.same.providerFallback(failed, final: "Reply")?.screenContext == history)
+        let saved = String(decoding: try JSONEncoder().encode(history), as: UTF8.self)
+        #expect(!saved.contains("Outside the field") && !saved.contains("provider.invalid") && !saved.contains("fixture-key"))
+        let replay = try #require(history.replay(for: consented))
+        #expect(replay.promptFields == context.promptFields && replay.previousTake == nil)
+        let retried = await processor.process("reply", dictionaryEntries: [], tone: .formal, rewriteSettings: consented, apiKey: "fixture-key", context: replay)
+        #expect(retried.warning == nil && retried.screenContext == history)
+        let request = try #require(RewriteStubState.shared.received().last?.httpBody)
+        #expect(String(decoding: request, as: UTF8.self).contains("Sent yesterday"))
+        consented.keepsScreenContext = false
+        #expect(history.replay(for: consented) == nil)
+        consented.baseURL = "https://other.invalid/v1"
+        consented.usesScreenContext = true
+        consented.keepsScreenContext = true
+        #expect(history.replay(for: consented) == nil)
+    }
+
+    @Test func aFormalCleanupFitsTheFollowingWordLocallyUnlessToneIsBypassed() async {
+        let context = DictationContext(application: nil, windowTitle: nil, fieldText: " until Friday", selection: NSRange(location: 0, length: 0))
+        for formatsTone in [true, false] {
+            RewriteStubState.shared.prepare([StubReply(status: 200, body: #"{"choices":[{"message":{"content":"Wait."}}]}"#)])
+            let result = await TranscriptPostprocessor(rewriteClient: client()).process("wait", dictionaryEntries: [], tone: .formal,
+                rewriteSettings: settings, apiKey: "fixture-key", context: context, customPrompt: "Fix the spelling", formatsTone: formatsTone)
+            #expect(result.finalText == (formatsTone ? "Wait" : "Wait."))
+            #expect(!result.removedFullStop && result.polished)
         }
     }
 
@@ -392,5 +453,23 @@ struct RewriteSafetyTests {
         automatic.reasoning = .providerDefault
         automatic.extraRequestJSON = #"{"reasoning_effort":"none","temperature":0.4}"#
         #expect(try automatic.requestParameters(automaticEffort: nil)["temperature"] as? Double == 0.4)
+    }
+
+    @Test func adoptingAnUnfinishedFinalTranscriptDropsTheDraftPeriod() async throws {
+        let reply = #"{"choices":[{"finish_reason":"stop","message":{"content":"and I think"}}]}"#
+        let middle = try #require(DictationContext(promptFields: ["text_before_cursor": "We should talk", "text_after_cursor": " about it"]))
+        let end = try #require(DictationContext(promptFields: ["text_before_cursor": "We should talk about it"]))
+        let processor = TranscriptPostprocessor(rewriteClient: client())
+        RewriteStubState.shared.prepare([StubReply(status: 200, body: reply)])
+        let draftedAtMiddle = await processor.process("And I think.", dictionaryEntries: [], tone: .casual,
+                                                      rewriteSettings: settings, apiKey: "fixture-key", context: middle)
+        let moved = draftedAtMiddle.withFinalTranscript("And I think").fitting(end)
+        #expect(!moved.removedFullStop && moved.polished && moved.screenContext == draftedAtMiddle.screenContext)
+        RewriteStubState.shared.prepare([StubReply(status: 200, body: reply)])
+        let draftedAtEnd = await processor.process("And I think.", dictionaryEntries: [], tone: .casual,
+                                                   rewriteSettings: settings, apiKey: "fixture-key", context: end)
+        #expect(draftedAtEnd.removedFullStop)
+        let adoptedAtEnd = draftedAtEnd.withFinalTranscript("And I think")
+        #expect(!adoptedAtEnd.removedFullStop && !adoptedAtEnd.fitting(end).removedFullStop)
     }
 }

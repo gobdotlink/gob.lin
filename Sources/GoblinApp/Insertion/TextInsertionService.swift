@@ -88,24 +88,27 @@ final class TextInsertionService: ObservableObject {
 
     func insert(_ transcript: String, onPasteSent: (() -> Void)? = nil) async {
         lastTake = nil
-        await insert(transcript, originalTarget: nil, automatic: false, after: nil, onPasteSent: onPasteSent)
+        await insert(transcript, originalTarget: nil, automatic: false, after: nil, fit: nil, onPasteSent: onPasteSent)
     }
 
-    /// `removedFullStop` and `restoresFullStop` come from the take's `TranscriptProcessingResult`.
-    func insert(_ transcript: String, into originalTarget: FocusedText?, removedFullStop: Bool = false, restoresFullStop: Bool = false,
-                onPasteSent: (() -> Void)? = nil) async {
-        let previous = restoresFullStop ? lastTake : nil
+    /// Finalize local punctuation at the same range used for spacing and verification.
+    func insert(_ result: TranscriptProcessingResult, into originalTarget: FocusedText?,
+                onPasteSent: (() -> Void)? = nil) async -> TranscriptProcessingResult {
+        let previous = lastTake
         lastTake = nil
-        await insert(transcript, originalTarget: originalTarget, automatic: true, after: previous, onPasteSent: onPasteSent)
-        // An unverified paste usually landed; the next take checks the field still ends with it before relying on it.
+        var delivered = result
+        await insert(result.finalText, originalTarget: originalTarget, automatic: true, after: previous, fit: { context in
+            delivered = result.fitting(context)
+            return delivered
+        }, onPasteSent: onPasteSent)
         if outcome == .success || outcome == .unverified, let inserting {
-            lastTake = PreviousTake(application: inserting.pid, text: inserting.text, removedFullStop: removedFullStop)
+            lastTake = PreviousTake(application: inserting.pid, text: inserting.text, removedFullStop: delivered.removedFullStop)
         }
+        return delivered
     }
 
-    /// `previous`: the take this one starts the next sentence after, whose full stop goes back in when nothing follows it.
     private func insert(_ transcript: String, originalTarget: FocusedText?, automatic: Bool, after previous: PreviousTake?,
-                        onPasteSent: (() -> Void)?) async {
+                        fit: ((DictationContext) -> TranscriptProcessingResult)?, onPasteSent: (() -> Void)?) async {
         guard !busy else { setStatus("A paste is still awaiting confirmation", outcome: .failure(.insertionNotAcknowledged)); return }
         // Before any early return, so a failure here never logs the last insertion's field.
         seenField = nil
@@ -117,8 +120,6 @@ final class TextInsertionService: ObservableObject {
         lastAnchor = nil
         inserting = nil
         defer { busy = false }
-        let dictated = InsertionPolicy.text(transcript, trailingSpace: trailingSpace)
-        var text = dictated
         if !automatic, NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() {
             guard let previousApplication, !previousApplication.isTerminated else {
                 setStatus("Focus the app you want to paste into first", outcome: .failure(.insertionTargetChanged)); return
@@ -173,7 +174,7 @@ final class TextInsertionService: ObservableObject {
         }
         if let originalTarget, !target.applicationFallback, let selection = originalTarget.selection,
            let before = originalTarget.value, target.value == before, target.selection != selection {
-            guard InsertionPolicy.expectedValue(before: before, selectedRange: selection, inserted: text) != nil,
+            guard InsertionPolicy.expectedValue(before: before, selectedRange: selection, inserted: transcript) != nil,
                   isSafe(target, background: background, quirks: quirks) else { readyToPaste(); return }
             var range = CFRange(location: selection.location, length: selection.length)
             guard let value = AXValueCreate(.cfRange, &range),
@@ -185,16 +186,30 @@ final class TextInsertionService: ObservableObject {
                   isSafe(refreshed, background: background, quirks: quirks) else { readyToPaste(); return }
             target = refreshed
         }
-        // Checked against the field as it is now: if anything was typed after that take, or the cursor moved, nothing
-        // goes before this one, and text already in the field is never changed.
-        var lead = 0
-        if previous != nil, !valueInsertion, !target.applicationFallback,
-           DictationContext(application: nil, windowTitle: nil, fieldText: target.value, selection: target.selection)
-               .following(previous, in: target.pid).restoresFullStop {
-            let fullStop = InsertionPolicy.restoredFullStop(before: transcript, trailingSpace: trailingSpace)
-            text = fullStop + dictated
-            lead = (fullStop as NSString).length
+        // Join at the actual replacement range, after any earlier queued take and cursor restoration. An empty
+        // web editor's placeholder line break disappears on paste, so it cannot supply the trailing space.
+        var context: DictationContext?
+        if !valueInsertion, !target.applicationFallback, !quirks.remoteDesktop, !quirks.credentialManager,
+           !(quirks.emptyEditorLineBreak && target.value == "\n" && target.selection == NSRange(location: 0, length: 0)) {
+            context = DictationContext(application: nil, windowTitle: nil, fieldText: target.value, selection: target.selection)
         }
+        // A T3 Code quote chip counts as a single caret position but contributes its full label
+        // to the value. An offset inside that label cannot safely supply either neighbour.
+        if application?.bundleIdentifier?.hasPrefix(ProjectResolution.t3CodeBundlePrefix) == true,
+           let range = target.selection, range.location > 0, let value = target.value,
+           range.location < value.utf16.count, let neighbours = context {
+            // Even a matching value can describe the label instead of the insertion point.
+            let insideWord = range.length == 0 && neighbours.textBefore.last?.isLetter == true && neighbours.textAfter.first?.isLetter == true
+            if insideWord || !target.rangeMatchesValue { context = nil }
+        }
+        context = context?.following(previous, in: target.pid)
+        let fitted = context.flatMap { fit?($0) }
+        let transcript = fitted?.finalText ?? transcript
+        let dictated = InsertionPolicy.text(transcript, trailingSpace: trailingSpace, context: context)
+        let prefix = InsertionPolicy.prefix(in: context, before: transcript,
+                                            restoringFullStop: fitted?.restoresFullStop == true && context?.restoresFullStop == true)
+        let text = prefix + dictated
+        let lead = prefix.utf16.count
         inserting = (target.pid, dictated)
         let expected = valueInsertion ? text : target.value.flatMap { before in
             target.selection.flatMap { InsertionPolicy.expectedValue(before: before, selectedRange: $0, inserted: text,
@@ -404,8 +419,9 @@ final class TextInsertionService: ObservableObject {
                                            forwardedMatch: forwarded != nil) {
         case .forwarded:
             if let forwarded {
-                anchorLanded(forwarded.landed, in: forwarded.value, field: forwarded.field,
-                             forwarded: !CFEqual(forwarded.field.element, target.element), text: text, lead: lead, quirks: quirks)
+                let sameElement = CFEqual(forwarded.field.element, target.element)
+                anchorLanded(forwarded.landed, in: forwarded.value, field: sameElement ? target : forwarded.field,
+                             forwarded: !sameElement, text: text, lead: lead, quirks: quirks)
             }
             finishVerifiedPaste(restoring: snapshot, ownedCount: ownedCount)
         case .unconfirmed:
@@ -425,7 +441,7 @@ final class TextInsertionService: ObservableObject {
                               text: String, lead: Int, quirks: AppInsertionQuirks) {
         guard landed.text.hasPrefix((text as NSString).substring(to: lead)) else { return }
         lastAnchor = anchor(target: field, expected: value, selection: NSRange(location: landed.range.location, length: 0),
-                            text: landed.text, lead: lead, quirks: quirks)
+                            text: landed.text, lead: lead, quirks: quirks, forwarded: forwarded)
         // A forwarded paste that is all the field holds went into an empty field; emptied again, it reads as a line break.
         if forwarded, landed.range.length == (value as NSString).length { lastAnchor?.normalizesEmptyLineBreak = quirks.emptyEditorLineBreak }
     }
@@ -564,9 +580,9 @@ final class TextInsertionService: ObservableObject {
 
     /// The watcher anchor for a verified insertion: the target element plus the
     /// expected value split around the inserted span (UTF-16, like the AX ranges).
-    /// A restored full stop `lead` units long at the start of `text` counts with the text before the span.
+    /// A leading space or restored full stop `lead` units long counts with the text before the span.
     private func anchor(target: FocusedText, expected: String, selection: NSRange, text: String, lead: Int,
-                        quirks: AppInsertionQuirks) -> InsertionAnchor? {
+                        quirks: AppInsertionQuirks, forwarded: Bool = false) -> InsertionAnchor? {
         guard watchEdits, !quirks.credentialManager, !quirks.remoteDesktop,
               let span = InsertionPolicy.span(of: text, at: selection.location, lead: lead, in: expected) else { return nil }
         return InsertionAnchor(pid: target.pid, element: target.element,
@@ -574,6 +590,7 @@ final class TextInsertionService: ObservableObject {
                                inserted: span.dictated,
                                suffix: span.suffix,
                                restored: (text as NSString).substring(to: min(lead, (text as NSString).length)),
+                               replacement: forwarded ? nil : EditObservation.Replacement(before: target.value, expected: expected, inserted: text),
                                normalizesEmptyLineBreak: quirks.emptyEditorLineBreak && target.value == "\n"
                                    && selection == NSRange(location: 0, length: 0))
     }
