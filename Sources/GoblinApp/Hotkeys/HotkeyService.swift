@@ -6,6 +6,10 @@ import SwiftUI
 @MainActor
 final class HotkeyService: ObservableObject {
     @Published private(set) var shortcut: HotkeyShortcut
+    @Published private(set) var commandShortcut: HotkeyShortcut?
+    @Published private(set) var commandLayoutConflict: String?
+    @Published private(set) var shortcutConflict: String?
+    @Published private(set) var tapReady = false
     @Published private(set) var secureInput = false
     @Published private(set) var status = "Waiting for permissions"
     @Published private(set) var recording: HotkeyStateMachine.Recording?
@@ -13,6 +17,12 @@ final class HotkeyService: ObservableObject {
     @Published private(set) var recorderActive = false
     @Published private(set) var lastFailure: DiagnosticFailure?
     var onAction: ((HotkeyStateMachine.Action) -> Void)?
+    /// While the model works, Escape still cancels the edit.
+    var pendingCommand: (id: UUID, cancel: () -> Void)? { didSet { configureTap() } }
+
+    func commandFinished(_ id: UUID) {
+        if pendingCommand?.id == id { pendingCommand = nil }
+    }
     var engineConnected = false { didSet { updateStatus() } }
     // Cancellation cause is available during synchronous onAction delivery.
     private(set) var isSuspending = false
@@ -31,6 +41,7 @@ final class HotkeyService: ObservableObject {
     private var carbonModifiedEscape: EventHotKeyRef?
     private var carbonPressed = false
     private var sessionObservers: [NSObjectProtocol] = []
+    private var layoutObserver: NSObjectProtocol?
     private let monitorSystem: Bool
     private let defaults: UserDefaults
     private weak var diagnostics: DiagnosticsModel?
@@ -43,6 +54,11 @@ final class HotkeyService: ObservableObject {
         if let data = defaults.data(forKey: "goblin.dictationShortcut"),
            let stored = try? JSONDecoder().decode(HotkeyShortcut.self, from: data), stored.isValid { shortcut = stored }
         else { shortcut = .fn }
+        if let data = defaults.data(forKey: "goblin.commandShortcut"),
+           let stored = try? JSONDecoder().decode(HotkeyShortcut.self, from: data), stored.isValid {
+            commandShortcut = stored
+            checkCommandLayout()
+        }
         permissions.onRevocation = { [weak self] _ in self?.stop() }
         permissions.onChange = { [weak self] _, new in
             guard let self else { return }
@@ -50,6 +66,11 @@ final class HotkeyService: ObservableObject {
         }
         permissions.onRetry = { [weak self] in self?.start() }
         guard monitorSystem else { return }
+        layoutObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String), object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.checkCommandLayout() }
+        }
         secureTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.checkSecureInput() }
         }
@@ -94,6 +115,7 @@ final class HotkeyService: ObservableObject {
                 self.diagnostics?.developmentLog.record(.hotkeyReady, area: .hotkeys, severity: details.succeeded == true ? .info : .warning, details: details)
                 switch result {
                 case .success:
+                    self.tapReady = true
                     self.lastFailure = self.carbonIssue == nil ? nil : .hotkeyUnavailable
                     self.permissions.reportTapWorking()
                     self.updateStatus()
@@ -114,6 +136,7 @@ final class HotkeyService: ObservableObject {
         if tap != nil { diagnostics?.developmentLog.record(.hotkeyStopped, area: .hotkeys) }
         tap?.stop()
         tap = nil
+        tapReady = false
         tapGeneration = UUID()
         holdTimer?.invalidate()
         releaseTask?.cancel()
@@ -131,12 +154,39 @@ final class HotkeyService: ObservableObject {
         if let handler { RemoveEventHandler(handler); self.handler = nil }
         for observer in sessionObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         sessionObservers.removeAll()
+        if let layoutObserver { DistributedNotificationCenter.default().removeObserver(layoutObserver) }
+        layoutObserver = nil
+    }
+
+    /// Pause a saved binding on layouts where it would take over an editing shortcut.
+    /// Leave the talk key and any recording already in progress alone.
+    private func checkCommandLayout() {
+        commandLayoutConflict = commandShortcut?.commandConflict(with: shortcut, keyFor: KeyboardLayout.keyCode)
+        configureTap()
+    }
+
+    func setCommandShortcut(_ value: HotkeyShortcut?) {
+        shortcutConflict = value?.commandConflict(with: shortcut, keyFor: KeyboardLayout.keyCode)
+        guard shortcutConflict == nil else { return }
+        pendingCommand?.cancel()
+        if recording == .command || state.commandPressed { cancelRecording() }
+        commandShortcut = value
+        commandLayoutConflict = nil
+        if let value { defaults.set(try? JSONEncoder().encode(value), forKey: "goblin.commandShortcut") }
+        else { defaults.removeObject(forKey: "goblin.commandShortcut") }
+        configureTap()
     }
 
     func setShortcut(_ value: HotkeyShortcut) {
+        shortcutConflict = nil
+        if let commandShortcut, value.conflicts(with: commandShortcut) {
+            shortcutConflict = "Choose a talk key that doesn’t overlap the Command Mode shortcut."
+            return
+        }
         guard value.isValid else { lastFailure = .hotkeyUnavailable; status = "Choose a supported shortcut"; return }
         stop()
         shortcut = value
+        checkCommandLayout()
         carbonIssue = nil
         if let encoded = try? JSONEncoder().encode(value) { defaults.set(encoded, forKey: "goblin.dictationShortcut") }
         recorderActive = false
@@ -145,7 +195,7 @@ final class HotkeyService: ObservableObject {
 
     func setRecorderActive(_ active: Bool) {
         recorderActive = active
-        if active { apply(state.cancel()); unregisterCarbonShortcut(); setCarbonEscape(false) }
+        if active { shortcutConflict = nil; apply(state.cancel()); unregisterCarbonShortcut(); setCarbonEscape(false) }
         else { registerCarbonShortcut() }
         configureTap()
     }
@@ -165,6 +215,7 @@ final class HotkeyService: ObservableObject {
 
     private func suspendRecording() {
         isSuspending = true
+        pendingCommand?.cancel()
         defer { isSuspending = false }
         cancelRecording()
     }
@@ -175,10 +226,12 @@ final class HotkeyService: ObservableObject {
         guard tap != nil, !recorderActive, permissions.snapshot.accessibility else { return }
         let now = ProcessInfo.processInfo.systemUptime
         switch input {
-        case .press:
+        case .press, .commandPress:
+            let command = input == .commandPress
+            if command && (secureInput || recording != nil || releasePending) { return }
             releaseTask?.cancel()
             releasePending = false
-            let accepted = state.press(at: now)
+            let accepted = state.press(at: now, command: command)
             holdTimer?.invalidate()
             holdTimer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: false) { [weak self] _ in
                 Task { @MainActor in
@@ -189,8 +242,13 @@ final class HotkeyService: ObservableObject {
             // After the threshold timer is set, so preparing can't delay it.
             if !accepted.isEmpty { apply(accepted) }
         case .release:
-            releasePending = true
             holdTimer?.invalidate()
+            // A following talk-key press must never be folded into the command being released.
+            if state.commandPressed {
+                apply(state.release(at: now))
+                return
+            }
+            releasePending = true
             // A small hold-back absorbs repeat release/press pairs, never clipboard restoration. Remappers and macro
             // keys send them within a few milliseconds; every dictation waits this long before capture closes.
             releaseTask?.cancel()
@@ -203,6 +261,7 @@ final class HotkeyService: ObservableObject {
             }
         case .chord: apply(state.chord())
         case .escape:
+            if recording == nil { pendingCommand?.cancel() }
             holdTimer?.invalidate()
             releaseTask?.cancel()
             releasePending = false
@@ -234,7 +293,11 @@ final class HotkeyService: ObservableObject {
     }
 
     private func configureTap() {
-        tap?.configure(recording: recording != nil, suspended: recorderActive || (secureInput && !shortcut.worksUnderSecureInput), keyedFallback: secureInput)
+        // Esc can itself be the talk key. It still cancels an edit while its model is working.
+        let capturesEscape = state.commandPressed || pendingCommand != nil || (recording != nil && shortcut.keyCode != 53)
+        tap?.configure(command: commandLayoutConflict == nil ? commandShortcut : nil,
+                       capturesEscape: capturesEscape,
+                       suspended: recorderActive || (secureInput && !shortcut.worksUnderSecureInput), keyedFallback: secureInput)
     }
 
     private func updateStatus() {

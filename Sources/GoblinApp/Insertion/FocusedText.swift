@@ -120,6 +120,25 @@ struct FocusedText {
                           milliseconds: Double(elapsed.seconds) * 1000 + Double(elapsed.attoseconds) / 1e15)
     }
 
+    /// Only editable fields with a verifiable range can be command targets. When the app
+    /// exposes the selected string too, make sure its offsets refer to the same text.
+    var commandSelection: String? {
+        guard !secure, !applicationFallback, !SecureInput.guards(pid),
+              let text = InsertionPolicy.selectedText(in: value, range: selection),
+              supportsDirectInsertion || supportsValueInsertion || Self.attribute(element, "AXEditable") as? Bool == true
+        else { return nil }
+        if let selected = Self.attribute(element, kAXSelectedTextAttribute) as? String,
+           !selected.utf16.elementsEqual(text.utf16) { return nil }
+        return text
+    }
+
+    func stillSelects(_ text: String) -> Bool {
+        guard AXIsProcessTrusted(), !SecureInput.guards(pid), isStillFocused() else { return false }
+        let now = Self.read(pid: pid, element: element)
+        return hasSameContext(as: now) && selection == now.selection && value == now.value
+            && now.commandSelection?.utf16.elementsEqual(text.utf16) == true
+    }
+
     var supportsDirectInsertion: Bool {
         canSetTextAttribute(kAXSelectedTextAttribute)
     }

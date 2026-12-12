@@ -54,8 +54,32 @@ private func tap(_ shortcut: HotkeyShortcut, _ events: [Event]) -> [String] {
 private func tapped(_ code: UInt16) -> [Event] { [.modifier(code, true), .modifier(code, false)] }
 
 func checkShortcuts() {
+    let fnSpace = HotkeyShortcut(keyCode: 49, modifiers: fn, keyLabel: "Space")
+    expect(fnSpace.conflicts(with: .fn) && HotkeyShortcut.fn.conflicts(with: fnSpace), "modifier-only prefix overlaps")
+    expect(!fnSpace.conflicts(with: .optionSpace), "different modifiers on the same key are independent")
+    expect(!HotkeyShortcut.rightOption.conflicts(with: HotkeyShortcut(modifierKeys: [58])), "opposite sides work separately")
+    expect(HotkeyShortcut.optionSpace.conflicts(with: .rightOption), "a keyed shortcut matches either side")
     let control = CGEventFlags.maskControl.rawValue, option = CGEventFlags.maskAlternate.rawValue
     let command = CGEventFlags.maskCommand.rawValue, shift = CGEventFlags.maskShift.rawValue
+
+    // A layout can produce a different letter with Command held. The displayed key name
+    // alone can't protect the editor's Undo or Paste.
+    let editorKeys: [String: UInt16] = ["z": 6, "v": 9, "x": 7, "c": 8, "a": 0]
+    func conflict(_ code: UInt16, _ flags: UInt64) -> String? {
+        let shortcut = HotkeyShortcut(keyCode: code, modifiers: flags, keyLabel: "Other")
+        return shortcut.commandConflict(with: .fn) { letter, modifiers in
+            modifiers == 0 ? ["m": 46, "r": 15][letter] : editorKeys[letter]
+        }
+    }
+    for code in editorKeys.values {
+        expect(conflict(code, command) != nil, "the editor keeps its standard shortcuts")
+        expect(conflict(code, option) == nil, "a different modifier remains available")
+    }
+    expect(conflict(6, shift | command) != nil, "the editor keeps Redo")
+    expect(conflict(9, option | shift | command) != nil, "paste last dictation remains available")
+    expect(conflict(46, control | option) != nil && conflict(15, control | option) != nil, "meeting keys remain available")
+    expect(conflict(53, 0) != nil, "Esc stays available for cancellation")
+    expect(conflict(49, option) == nil && conflict(49, fn) != nil, "only the combination overlapping the talk key is refused")
 
     // Measured on an external keyboard. Mac mode: physical Right Ctrl sends Right Option.
     expect(record(tapped(61)) == .rightOption, "Mac-mode Right Ctrl records as the Right Option preset")

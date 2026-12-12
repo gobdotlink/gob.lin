@@ -19,6 +19,13 @@ enum GoblinBrand {
     /// Window background for Settings and History.
     static let caseBackground = Color(nsColor: .dynamic(light: 0xEDECE9, dark: 0x1E1F21))
     static let plate = Color(nsColor: .dynamic(light: 0xFBFAF8, dark: 0x2A2B2E))
+    /// Small instructions and status text need more contrast on the warm plate than a secondary label gives.
+    struct PlateDetail: ShapeStyle {
+        func resolve(in environment: EnvironmentValues) -> Color {
+            Color.primary.opacity(environment.colorSchemeContrast == .increased ? 1 : 0.78)
+        }
+    }
+    static let plateDetail = PlateDetail()
     /// The overlay, in both appearances.
     static let bubble = Color(nsColor: NSColor(hex: 0x181A1C, alpha: 0.92))
     /// The selected row in a list inside a plate: History, Model, Dictionary places, first run.

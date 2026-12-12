@@ -2,13 +2,13 @@ import Foundation
 
 /// Capture may overlap a previous transcription; only processing is queued.
 public struct HotkeyStateMachine: Sendable {
-    public enum Recording: Equatable, Sendable { case hold, handsFree }
+    public enum Recording: Equatable, Sendable { case hold, handsFree, command }
     public enum Action: Equatable, Sendable {
         case beginRecording(Recording)
         case finishRecording(queueForProcessing: Bool)
         case cancelRecording
         /// An accepted press that can become a take, before tap or hold is known: what a take needs can open now.
-        case prepareRecording
+        case prepareRecording, prepareCommand
         /// That press ended without a take (a chord, Escape or a cancel came first), so what it opened can close.
         case abandonPreparation
     }
@@ -16,27 +16,33 @@ public struct HotkeyStateMachine: Sendable {
     public private(set) var processingCount = 0
     private var pressedAt: TimeInterval?
     private var chorded = false
-    /// A `prepareRecording` is outstanding: it ends in `beginRecording` or `abandonPreparation`, never both.
+    private var command = false
+    public var commandPressed: Bool { pressedAt != nil && command && !chorded }
+    /// A preparation is outstanding: it ends in `beginRecording` or `abandonPreparation`, never both.
     private var prepared = false
     private var lastRelease = -Double.infinity
     public init() {}
 
     @discardableResult
-    public mutating func press(at time: TimeInterval) -> [Action] {
+    public mutating func press(at time: TimeInterval, command: Bool = false) -> [Action] {
+        // A command never ends a hands-free dictation.
+        guard !command || recording == nil else { return [] }
         guard pressedAt == nil, time - lastRelease >= 0.08 else { return [] }
         pressedAt = time
+        self.command = command
         chorded = false
         // A press during a hands-free take ends it at release; only a press with nothing recording can start one.
         guard recording == nil else { return [] }
         prepared = true
-        return [.prepareRecording]
+        return [command ? .prepareCommand : .prepareRecording]
     }
 
     public mutating func tick(at time: TimeInterval) -> [Action] {
         guard let pressedAt, !chorded, recording == nil, time - pressedAt >= 0.3 else { return [] }
-        recording = .hold
+        let mode: Recording = command ? .command : .hold
+        recording = mode
         prepared = false
-        return [.beginRecording(.hold)]
+        return [.beginRecording(mode)]
     }
 
     public mutating func release(at time: TimeInterval) -> [Action] {
@@ -45,6 +51,8 @@ public struct HotkeyStateMachine: Sendable {
         lastRelease = time
         guard !chorded else { chorded = false; return [] }
         if recording != nil { return finish() }
+        // Commands only run while held. A quick tap or a delayed timer must never arm hands-free mode.
+        if command { return abandon() }
         prepared = false
         // If the run loop was busy at the threshold, preserve the hold's start/stop.
         if time - pressedAt >= 0.3 {
@@ -58,7 +66,7 @@ public struct HotkeyStateMachine: Sendable {
     public mutating func chord() -> [Action] {
         guard pressedAt != nil else { return [] }
         chorded = true
-        if recording == .hold { recording = nil; return [.cancelRecording] }
+        if recording == .hold || recording == .command { recording = nil; return [.cancelRecording] }
         return abandon()
     }
 

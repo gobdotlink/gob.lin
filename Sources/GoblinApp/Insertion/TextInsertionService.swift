@@ -28,6 +28,7 @@ final class TextInsertionService: ObservableObject {
     private var inserting: (pid: pid_t, text: String)?
     @Published private(set) var status = "Ready to insert your dictation"
     @Published private(set) var busy = false
+    private(set) var replacingSelection = false
     @Published private(set) var hasRecoveryClipboard = false
     @Published private(set) var outcome: InsertionOutcome = .idle
     /// The paste went to an app that doesn't expose its text, so there was nothing to check, rather than one whose check
@@ -274,6 +275,48 @@ final class TextInsertionService: ObservableObject {
             }
         }
         guard !background else { readyToPaste(); return }
+        await paste(text, lead: lead, target: target, expected: expected, quirks: quirks, onPasteSent: onPasteSent)
+    }
+
+    /// Use the editor's own Paste action for Undo. Never restore a moved selection, type
+    /// into the background, add a trailing space or make this the previous dictation.
+    func replaceSelection(_ selection: String, in field: FocusedText, with text: String,
+                          onPasteSent: @escaping () -> Void) async -> InsertionOutcome {
+        guard !busy, !Task.isCancelled, !text.isEmpty, field.pid != getpid(),
+              let app = NSRunningApplication(processIdentifier: field.pid), !app.isTerminated,
+              let value = field.value, let range = field.selection,
+              let expected = InsertionPolicy.expectedValue(before: value, selectedRange: range, inserted: text)
+        else { return .failure(.insertionTargetChanged) }
+        let quirks = AppInsertionQuirks.forBundle(app.bundleIdentifier ?? "", at: app.bundleURL)
+        guard !quirks.credentialManager, !quirks.remoteDesktop, field.stillSelects(selection) else {
+            return .failure(.insertionTargetChanged)
+        }
+        if expected == value { return .success }
+        busy = true
+        lastTake = nil
+        lastAnchor = nil
+        seenClasses = nil
+        seenField = field.shape()
+        replacingSelection = true
+        defer { busy = false; replacingSelection = false; lastAnchor = nil }
+        await paste(text, lead: 0, target: field, expected: expected, quirks: quirks, onPasteSent: onPasteSent)
+        // Leave the replacement selected for a follow-up command, but don't move a caret the user moved.
+        if outcome == .success, !Task.isCancelled, !SecureInput.guards(field.pid), field.isStillFocused() {
+            let now = FocusedText.read(pid: field.pid, element: field.element)
+            if field.hasSameContext(as: now),
+               let span = InsertionPolicy.replacementRange(text, at: range.location, expected: expected,
+                                                           observed: now.value, caret: now.selection) {
+                var range = CFRange(location: span.location, length: span.length)
+                if let selected = AXValueCreate(.cfRange, &range) {
+                    _ = AXUIElementSetAttributeValue(field.element, kAXSelectedTextRangeAttribute as CFString, selected)
+                }
+            }
+        }
+        return outcome
+    }
+
+    private func paste(_ text: String, lead: Int, target: FocusedText, expected: String?, quirks: AppInsertionQuirks,
+                       onPasteSent: (() -> Void)?) async {
         guard let code = KeyboardLayout.pasteKeyCode() else { setStatus("Could not resolve Paste for this keyboard layout", outcome: .failure(.insertionFailed), detail: "paste:layout"); return }
         let preservationCount = pasteboard.changeCount
         guard let snapshot = clipboardToPreserve() else { setStatus("The current clipboard could not be preserved; nothing was pasted", outcome: .failure(.insertionClipboardBusy),
@@ -304,6 +347,12 @@ final class TextInsertionService: ObservableObject {
         hasRecoveryClipboard = true
         unverifiedChangeCount = ownedCount
         guard await sendPaste(code: code, target: target, quirks: quirks) else {
+            if replacingSelection, pasteboard.changeCount == ownedCount {
+                // No paste was sent, so this clipboard was never handed to the editor.
+                restoreSnapshot(snapshot)
+                setStatus("Command cancelled before paste", outcome: .failure(.insertionTargetChanged))
+                return
+            }
             setStatus("Paste cancelled after focus changed; transcript remains on clipboard and the previous clipboard is recoverable",
                       outcome: .failure(.insertionTargetChanged), detail: "paste:cancelled")
             return
@@ -455,17 +504,25 @@ final class TextInsertionService: ObservableObject {
             setStatus("Paste verified in the focused app · another app changed the clipboard, so it was left alone", outcome: .success)
             return
         }
-        if snapshot.restore(to: pasteboard) {
-            recovery = nil
-            hasRecoveryClipboard = false
-            unverifiedChangeCount = nil
-            providers.removeAll()
+        if restoreSnapshot(snapshot) {
             setStatus("Paste verified in the focused app · clipboard restored", outcome: .success)
         } else {
-            unverifiedChangeCount = pasteboard.changeCount
             setStatus("Paste verified, but clipboard restore failed; recovery remains available", outcome: .failure(.insertionClipboardBusy),
                       detail: "restore:failed")
         }
+    }
+
+    @discardableResult
+    private func restoreSnapshot(_ snapshot: ClipboardSnapshot) -> Bool {
+        guard snapshot.restore(to: pasteboard) else {
+            unverifiedChangeCount = pasteboard.changeCount
+            return false
+        }
+        recovery = nil
+        hasRecoveryClipboard = false
+        unverifiedChangeCount = nil
+        providers.removeAll()
+        return true
     }
 
     private func readyToPaste() {
@@ -514,6 +571,11 @@ final class TextInsertionService: ObservableObject {
     }
 
     private func pasteTargetIsUnchanged(_ target: FocusedText) -> Bool {
+        if replacingSelection {
+            guard let selected = InsertionPolicy.selectedText(in: target.value, range: target.selection),
+                  target.stillSelects(selected) else { return false }
+            return target.window == nil || target.hasLiveWindow
+        }
         guard target.isStillFocused() else { return false }
         if target.applicationFallback { return true }
         let fresh = FocusedText.read(pid: target.pid, element: target.element)
@@ -523,14 +585,9 @@ final class TextInsertionService: ObservableObject {
 
     func restorePreviousClipboard() {
         guard !busy, let recovery else { return }
-        if recovery.restore(to: pasteboard) {
-            self.recovery = nil
-            hasRecoveryClipboard = false
-            unverifiedChangeCount = nil
-            providers.removeAll()
+        if restoreSnapshot(recovery) {
             setStatus("Previous clipboard restored by your request", outcome: .success)
         } else {
-            unverifiedChangeCount = pasteboard.changeCount
             setStatus("Clipboard restore failed; recovery remains available", outcome: .failure(.insertionClipboardBusy))
         }
     }

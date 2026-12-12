@@ -1,6 +1,26 @@
 import Foundation
 
 public enum InsertionPolicy {
+    /// Accessibility ranges are UTF-16 offsets. A missing range or an offset inside a composed
+    /// character can't safely identify text to send to a model.
+    public static func selectedText(in value: String?, range: NSRange?) -> String? {
+        guard let value, let range, range.location >= 0, range.length > 0,
+              range.location <= value.utf16.count, range.length <= value.utf16.count - range.location,
+              let indices = Range(range, in: value),
+              indices.lowerBound.samePosition(in: value) != nil, indices.upperBound.samePosition(in: value) != nil else { return nil }
+        return String(value[indices])
+    }
+
+    /// Re-select only a verified replacement whose caret is still at the end of the paste.
+    public static func replacementRange(_ replacement: String, at location: Int, expected: String,
+                                        observed: String?, caret: NSRange?) -> NSRange? {
+        guard let observed, expected.utf16.elementsEqual(observed.utf16) else { return nil }
+        let range = NSRange(location: location, length: replacement.utf16.count)
+        guard selectedText(in: observed, range: range)?.utf16.elementsEqual(replacement.utf16) == true,
+              caret == NSRange(location: NSMaxRange(range), length: 0) else { return nil }
+        return range
+    }
+
     public static func text(_ transcript: String, trailingSpace: Bool) -> String {
         guard trailingSpace, let last = transcript.last, !last.isWhitespace else { return transcript }
         return transcript + " "

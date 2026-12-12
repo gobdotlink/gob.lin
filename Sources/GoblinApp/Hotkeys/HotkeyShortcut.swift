@@ -47,6 +47,48 @@ struct HotkeyShortcut: Hashable, Sendable {
     static let rightOption = HotkeyShortcut(modifierKeys: [61])
     static let optionSpace = HotkeyShortcut(keyCode: 49, modifiers: CGEventFlags.maskAlternate.rawValue, keyLabel: "Space")
 
+    /// A modifier-only binding fires before a longer combination containing it. Key labels can
+    /// change with the keyboard layout, so compare the keys themselves.
+    func conflicts(with other: Self) -> Bool {
+        if let keyCode, let otherCode = other.keyCode {
+            return keyCode == otherCode && modifiers == other.modifiers
+        }
+        return starts(other) || other.starts(self)
+    }
+
+    private func starts(_ longer: Self) -> Bool {
+        keyCode == nil && modifiers & longer.modifiers == modifiers &&
+            (longer.keyCode != nil || sides == 0 || longer.sides == 0 || sides & longer.sides == sides)
+    }
+
+    /// An edit must leave the host app's editing shortcuts available, especially Undo.
+    /// Resolve letters with Command held because some layouts switch keys for shortcuts.
+    func commandConflict(with talkKey: Self, keyFor: (String, UInt32) -> UInt16?) -> String? {
+        guard isValid else { return "Choose a different shortcut." }
+        if conflicts(with: talkKey) { return "Choose a shortcut that doesn’t overlap the talk key." }
+        guard let keyCode else { return nil }
+        let flags = CGEventFlags(rawValue: modifiers)
+        func matches(_ letter: String) -> Bool {
+            let layoutFlags = flags.contains(.maskCommand) ? UInt32(cmdKey >> 8) : 0
+            guard let code = keyFor(letter, layoutFlags) else { return keyLabel.lowercased() == letter }
+            return keyCode == code
+        }
+        if keyCode == 53 { return "Esc cancels a command. Choose another shortcut." }
+        if flags == .maskCommand {
+            for (letter, action) in [("z", "Undo"), ("v", "Paste"), ("x", "Cut"), ("c", "Copy"), ("a", "Select All")] where matches(letter) {
+                return "⌘\(letter.uppercased()) is for \(action). Choose another shortcut."
+            }
+        }
+        if flags == [.maskShift, .maskCommand], matches("z") {
+            return "⇧⌘Z is for Redo. Choose another shortcut."
+        }
+        if (flags == [.maskAlternate, .maskShift, .maskCommand] && matches("v"))
+            || (flags == [.maskControl, .maskAlternate] && (matches("m") || matches("r"))) {
+            return "I already use that shortcut. Choose another."
+        }
+        return nil
+    }
+
     var isValid: Bool {
         guard !keyLabel.isEmpty, modifiers & ~Self.relevantFlags.rawValue == 0, sides & ~Self.sideFlags == 0 else { return false }
         if let keyCode { return sides == 0 && !Self.modifierKeys.contains { $0.code == keyCode } }
