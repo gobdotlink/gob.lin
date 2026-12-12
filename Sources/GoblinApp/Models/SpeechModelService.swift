@@ -268,6 +268,8 @@ final class SpeechModelService: ObservableObject {
 
     func retry() {
         guard leases.isEmpty, !stopping else { return }
+        selectionFailure = nil
+        selectionFailureModelID = nil
         preload()
     }
 

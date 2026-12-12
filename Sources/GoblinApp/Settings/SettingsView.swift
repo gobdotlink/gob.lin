@@ -480,7 +480,7 @@ private struct PrivacySettingsView: View {
                 if meetingsSync.isAvailable {
                     Toggle(isOn: Binding(get: { meetingsSync.isOn }, set: { on in Task { await meetingsSync.setOn(on) } })) {
                         Text("Sync Meetings")
-                        Text("Your meetings' transcripts, notes and named voices, in your own iCloud. Recordings stay here.").rowDetail()
+                        Text("Sync transcripts, notes and remembered voices, including yours, to iCloud. Recordings stay here.").rowDetail()
                         Text("Deleting a meeting deletes it on every device. Shared screens stay on the Mac that kept them, and voices sync only while Remember voices is on. Turning this off leaves the copy in iCloud.")
                     }
                     meetingsSyncStatus
@@ -502,7 +502,7 @@ private struct PrivacySettingsView: View {
     private var meetingSummary: String {
         guard meetings.enabled else { return "Recording is off on this Mac." }
         var parts = ["I remove unstarred audio at the next cleanup after one week."]
-        if meetings.rememberVoices { parts.append(meetingsSync.isOn ? "Named voiceprints sync to iCloud." : "Voiceprints stay on this Mac.") }
+        if meetings.rememberVoices { parts.append(meetingsSync.isOn ? "Voiceprints, including yours, sync to iCloud." : "Voiceprints stay on this Mac.") }
         if notes.afterEachCall {
             if notes.consented, let recipient = notes.notesRecipient {
                 let detail = notes.settings.map { notes.choice == .automatic ? " (currently \($0.tool.company))" : "" }

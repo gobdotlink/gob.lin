@@ -170,7 +170,9 @@ struct SettingsCapture {
                         model.historySync.preview(status)
                         model.meetingsSync.preview(status)
                         for dark in [false, true] {
-                            try await shoot("settings-icloud-\(name)\(dark ? "-dark" : "")", SettingsView(model: model, speechModels: model.speechModels),
+                            let privacy = SettingsView(model: model, speechModels: model.speechModels)
+                                .defaultScrollAnchor(compactSize == nil ? nil : .bottom, for: .initialOffset)
+                            try await shoot("settings-icloud-\(name)\(dark ? "-dark" : "")", privacy,
                                             size: compactSize ?? NSSize(width: 1040, height: 1080), dark: dark)
                         }
                     }

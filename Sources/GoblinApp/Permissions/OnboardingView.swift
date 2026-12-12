@@ -58,7 +58,9 @@ struct OnboardingView: View {
             case .permissions: permissionsStep
             case .firstTake:
                 if hotkeys.recording != nil && practice.state != .listening {
-                    headline("Dictation is still recording.", Text("Finish your current dictation or press Escape to cancel it before you practice."))
+                    headline("Dictation is still recording.", hotkeys.shortcut.keyCode == 53
+                             ? Text("Finish your dictation or click × on the overlay to cancel it before you practice.")
+                             : Text("Finish your dictation or press Escape to cancel it before you practice."))
                     footer("Your usual dictation settings still apply.") {
                         Button("Close") { permissions.closeOnboarding() }
                     }
@@ -158,7 +160,16 @@ struct OnboardingView: View {
         }
     }
 
+    private func recoveryStatus(_ message: String) -> Text {
+        guard speech.selectionFailure != nil else { return Text(message) }
+        if let failed = speech.models.first(where: { $0.id == speech.selectionFailureModelID }) {
+            return Text("Couldn’t switch to \(failed.name). \(speech.selectedModel.name) is still selected. Retry \(failed.name) in Advanced → Speech Models.")
+        }
+        return Text("Switch cancelled. \(speech.selectedModel.name) is still selected. Retry the other model in Advanced → Speech Models.")
+    }
+
     @ViewBuilder private var preparation: some View {
+        let selected = speech.selectedModel.name
         switch modelState {
         case .preparing(let progress):
             VStack(spacing: 6) {
@@ -175,20 +186,22 @@ struct OnboardingView: View {
                     .accessibilityLabel("Preparing speech recognition")
             }
         case .failed(let message):
-            StatusRow(.problem, Text("I couldn’t load speech recognition.")) {
+            StatusRow(.problem, recoveryStatus("I couldn’t load \(selected).")) {
                 Button("Details…") { showingFailure = true }
                     .popover(isPresented: $showingFailure) {
                         VStack(alignment: .leading, spacing: 10) {
+                            Text("I couldn’t load \(selected).").font(.headline)
                             Text(message).textSelection(.enabled)
                             Text("For damaged files, open Advanced → Speech Models → Details and choose Download Again.")
                                 .foregroundStyle(.secondary)
                         }.padding().frame(width: 320)
                     }
-                Button("Retry") { speech.retry() }.disabled(!speech.canChangeModel)
+                Button("Retry \(selected)") { speech.retry() }.disabled(!speech.canChangeModel)
             }
         case .cancelled, .unloaded, .notPrepared:
-            StatusRow(.waiting, Text("Speech recognition needs to load before you can practice.")) {
-                Button(modelState == .cancelled ? "Resume" : "Load Now") { speech.retry() }.disabled(!speech.canChangeModel)
+            StatusRow(.waiting, recoveryStatus("Load \(selected) to start practicing.")) {
+                Button(modelState == .cancelled ? "Resume \(selected)" : "Load \(selected)") { speech.retry() }
+                    .disabled(!speech.canChangeModel)
             }
         case .ready:
             StatusRow(.ready, Text("Speech recognition is ready on this Mac."))

@@ -276,7 +276,7 @@ public struct RewriteSettings: Codable, Equatable, Sendable {
 
     private func providerURL(appending leaf: String) throws -> URL {
         guard var components = URLComponents(string: (provider.hasFixedAddress ? provider.baseURL : baseURL).trimmingCharacters(in: .whitespacesAndNewlines)),
-              let scheme = components.scheme?.lowercased(), let host = components.host,
+              let scheme = components.scheme?.lowercased(), let host = components.host, !host.isEmpty,
               components.user == nil, components.password == nil, components.query == nil, components.fragment == nil,
               scheme == "https" || (scheme == "http" && ["localhost", "127.0.0.1", "[::1]", "::1"].contains(host)) else {
             throw RewriteFailure.configuration("Use an HTTPS provider URL, or HTTP on localhost for a local provider.")

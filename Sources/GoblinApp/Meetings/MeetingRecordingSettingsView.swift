@@ -120,8 +120,8 @@ struct MeetingRecordingSettingsView: View {
                 if on { meetings.setRememberVoices(true) } else { confirmingForget = true }
             })) {
                 Text("Remember voices")
-                Text("I keep voiceprints on this Mac. Sync Meetings also saves named voices in iCloud.").rowDetail()
-                Text("I recognize the voices you name in calls and in the room. Turning this off forgets them on this Mac. Existing copies in iCloud and on other devices stay.")
+                Text(MeetingCopy.rememberVoices).rowDetail()
+                Text("I learn your voice from your mic and recognize speakers you name in calls and in the room. Turning this off forgets every voiceprint on this Mac. Existing copies in iCloud and on other devices stay.")
             }
             .confirmationDialog("Forget every voice?", isPresented: $confirmingForget) {
                 Button("Turn Off and Forget", role: .destructive) { meetings.setRememberVoices(false) }
@@ -352,7 +352,7 @@ struct MeetingsSetupSheet: View {
                     Toggle(isOn: $choices.writeNotes) {
                         Text("Write notes after each call")
                         // Shown, not behind the ⓘ: it says where the transcript goes, which is what this yes is for.
-                        Text(notes.automaticNotesDetail).rowDetail()
+                        Text(notes.setupNotesDetail).rowDetail()
                     }
                     .toggleStyle(PlateToggleStyle())
                     .disabled(notes.choice == .none && !choices.writeNotes)
@@ -360,7 +360,7 @@ struct MeetingsSetupSheet: View {
                     Hairline().padding(.horizontal, 10)
                     Toggle(isOn: $choices.rememberVoices) {
                         Text("Remember voices")
-                        Text("I keep voiceprints on this Mac. Sync Meetings also saves named voices in iCloud.").rowDetail()
+                        Text(MeetingCopy.rememberVoices).rowDetail()
                     }
                     .toggleStyle(PlateToggleStyle())
                     .padding(.horizontal, 10).padding(.vertical, 8)

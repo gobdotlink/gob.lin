@@ -159,6 +159,26 @@ final class MeetingNotesModel: ObservableObject {
         "Writing notes sends \(notesInputs) to \(recipient)."
     }
 
+    /// Setup stages its own choice before the model picker is available.
+    var setupNotesDetail: String {
+        guard let notesRecipient else { return "Choose a notes model in Meeting Recording after setup." }
+        let sharing = Self.sharingDescription(to: notesRecipient)
+        if let settings { return "\(sharing) Currently using \(describe(settings))." }
+        let selected: NotesTool? = if case .model(let tool, _) = choice { tool } else { nil }
+        let required = selected?.title ?? "Codex or Claude Code"
+        if scanning || (discovers && tools.isEmpty) { return "\(sharing) Looking for \(required)…" }
+        if let tool = unlistedTool, selected == nil || selected == tool {
+            return "\(sharing) I couldn’t load the models for \(tool.title). Check again in Meeting Recording."
+        }
+        let candidates = selected.map { [$0] } ?? NotesTool.allCases
+        let signedOut = candidates.filter { if case .signedOut = tools[$0] { true } else { false } }
+        if !signedOut.isEmpty {
+            let names = signedOut.map(\.title).joined(separator: " or ")
+            return "\(sharing) Sign in to \(names) to write notes."
+        }
+        return "\(sharing) Install \(required) and sign in to write notes."
+    }
+
     var automaticNotesDetail: String {
         guard let notesRecipient else {
             return afterEachCall ? "Paused while Notes model is None." : "Choose a notes model first."

@@ -367,7 +367,10 @@ final class MeetingsController: ObservableObject {
         let people = library.people
         // Names in People read right in every transcript, even meetings they weren't matched in.
         MeetingVocabulary.peopleNames = { rememberVoices.value ? people.people().map(\.name) : [] }
-        MeetingDetector.removeLog(unless: defaults.bool(forKey: MeetingStorage.debugLogKey))
+        if servicesEnabled {
+            MeetingDetector.removeLog(at: root.deletingLastPathComponent().appendingPathComponent("detection.jsonl"),
+                                      unless: defaults.bool(forKey: MeetingStorage.debugLogKey))
+        }
         var policies = (defaults.dictionary(forKey: Self.appPoliciesKey) as? [String: String] ?? [:])
             .compactMapValues(AppPolicy.init(rawValue:))
         for bundle in defaults.stringArray(forKey: Self.neverAskKey) ?? [] where policies[bundle] == nil { policies[bundle] = .never }

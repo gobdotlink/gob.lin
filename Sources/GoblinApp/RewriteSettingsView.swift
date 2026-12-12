@@ -201,7 +201,7 @@ struct RewriteSettingsView: View {
     /// Where cleanup's text goes, and app names too while a cloud model sorts them.
     private func cleanupStatus(_ profiles: CleanupProfiles) -> Text {
         var summary = settings.cleanupDisclosure
-        if profiles.sortsApps, profiles.profiles.count > 1, let sorter = resolvedSorter(profiles), sorter != .appleIntelligence {
+        if profiles.sortsApps, profiles.profiles.count > 1, let sorter = resolvedSorter(profiles.sorter), sorter != .appleIntelligence {
             let data = profiles.sortsBrowserTabs ? "App names and browser titles" : "App names"
             summary += " \(data) go to \(sorter.title) for sorting."
         }
@@ -211,7 +211,7 @@ struct RewriteSettingsView: View {
     // MARK: Sorting
 
     @ViewBuilder private func sorting(_ profiles: CleanupProfiles) -> some View {
-        let sorter = resolvedSorter(profiles)
+        let sorter = resolvedSorter(profiles.sorter)
         Section {
             Toggle(isOn: profileBinding(\.sortsApps)) {
                 Text("Sort new apps")
@@ -221,6 +221,7 @@ struct RewriteSettingsView: View {
                 Text("When it's sure, the app stays in that profile. When it's unsure, I use its pick once and ask you. Apps it can't place use Everywhere until you choose.")
             }
             if profiles.sortsApps {
+                let automatic = profiles.sorter == .automatic ? sorter : resolvedSorter(.automatic)
                 Toggle(isOn: profileBinding(\.sortsBrowserTabs)) {
                     Text("Sort browser tabs")
                     Text("Sends the window's title with each take in a browser, so Gmail and GitHub can differ.").rowDetail()
@@ -229,7 +230,7 @@ struct RewriteSettingsView: View {
                 LabeledContent {
                     Picker("Decides with", selection: profileBinding(\.sorter)) {
                         ForEach(ProfileSorter.allCases) { option in
-                            Text(option == .automatic ? "Automatic\(sorter.map { " (\($0.title))" } ?? "")" : option.title).tag(option)
+                            Text(option == .automatic ? "Automatic\(automatic.map { " (\($0.title))" } ?? "")" : option.title).tag(option)
                         }
                     }
                     .pickerStyle(.menu).labelsHidden().fixedSize()
@@ -257,7 +258,7 @@ struct RewriteSettingsView: View {
                             .onChange(of: typeSafeKey) { saveTypeSafeKey() }
                     } label: {
                         Text("TypeSafe API key")
-                        Text("Saved in gob.lin preferences.").rowDetail()
+                        Text("Stored unencrypted in gob.lin preferences.").rowDetail()
                     }
                 }
                 if sorter == nil, (profiles.sorter == .openAI || profiles.sorter == .openRouter),
@@ -272,7 +273,7 @@ struct RewriteSettingsView: View {
                         }
                     } label: {
                         Text("\(profiles.sorter.title) API key")
-                        Text("Also used if you choose this service for cleanup.").rowDetail()
+                        Text("Stored unencrypted in gob.lin preferences. Cleanup uses the same key if you choose this service.").rowDetail()
                     }
                     .disabled(!inspectCredentials)
                     .onChange(of: profiles.sorter) { sortingKey = "" }
@@ -326,10 +327,10 @@ struct RewriteSettingsView: View {
         }
     }
 
-    private func resolvedSorter(_ profiles: CleanupProfiles) -> ProfileSorter? {
-        profiles.sorter.resolved(cleanup: settings.provider,
-                                 hasKey: { sorter in inspectCredentials && sorter.keyAccount.map { !RewriteKeyStore.load(account: $0, defaults: defaults).isEmpty } == true },
-                                 onDevice: OnDeviceCleanup.availability == .available)
+    private func resolvedSorter(_ selection: ProfileSorter) -> ProfileSorter? {
+        selection.resolved(cleanup: settings.provider,
+                           hasKey: { sorter in inspectCredentials && sorter.keyAccount.map { !RewriteKeyStore.load(account: $0, defaults: defaults).isEmpty } == true },
+                           onDevice: OnDeviceCleanup.availability == .available)
     }
 
     private func saveTypeSafeKey() {
