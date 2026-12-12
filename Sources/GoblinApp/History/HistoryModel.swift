@@ -61,14 +61,25 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
         catch { lastFailure = .historyUnavailable; errorMessage = error.localizedDescription }
     }
 
+    func refreshPendingConsent(_ settings: RewriteSettings) {
+        for index in pending.indices where pending[index].screenContext?.isSaved == true {
+            pending[index].screenContext = pending[index].screenContext?.authorizedForStorage(settings)
+        }
+    }
+
     /// A failed save keeps its text and original capture available for copy/retry.
     @discardableResult
     func record(_ entry: HistoryEntry, untrimmedAudioURL: URL? = nil, ownsAudioSource: Bool = false,
                 screenContext: HistoryScreenContext? = nil) async -> Bool {
+        // UserDefaults supports concurrent reads, including on the History store's actor.
+        nonisolated(unsafe) let preferences = defaults
+        let current: @Sendable () -> RewriteSettings = { RewriteSettingsStore.load(defaults: preferences) }
+        let permitted = screenContext?.authorizedForStorage(current())
         do {
             if store == nil { store = try HistoryStore(directory: directory) }
             guard let store else { return false }
-            let saved = try await store.insert(entry, untrimmedAudioURL: untrimmedAudioURL, screenContext: screenContext)
+            let saved = try await store.insert(entry, untrimmedAudioURL: untrimmedAudioURL,
+                                               screenContext: permitted, currentSettings: current)
             pending.removeAll { $0.id == entry.id }
             lastFailure = nil
             errorMessage = nil
@@ -82,7 +93,9 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
         } catch {
             if !pending.contains(where: { $0.id == entry.id }) {
                 pending.append(PendingHistoryEntry(entry: entry, audioURL: untrimmedAudioURL, ownsAudioSource: ownsAudioSource,
-                                                   screenContext: screenContext))
+                                                   screenContext: permitted?.authorizedForStorage(current())))
+            } else {
+                refreshPendingConsent(current())
             }
             errorMessage = "History could not save this dictation. Your raw text is still available below. \(error.localizedDescription)"
             lastFailure = .historySaveFailed

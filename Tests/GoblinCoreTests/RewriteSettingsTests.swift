@@ -49,6 +49,26 @@ struct RewriteSettingsTests {
         #expect(!settings.keepsScreenContext)
     }
 
+    @Test func livePermissionsDistinguishSavedContextFromNewScreenText() {
+        var original = RewriteSettings(enabled: true)
+        original.selectProvider(.local)
+        original.usesScreenContext = true
+        original.keepsScreenContext = true
+        var current = original
+        current.keepsScreenContext = false
+        #expect(current.authorizesContext(for: original, saved: false))
+        #expect(!current.authorizesContext(for: original, saved: true))
+        current.usesScreenContext = false
+        #expect(!current.authorizesContext(for: original, saved: false))
+        current.baseURL = "https://other.example/v1"
+        current.usesScreenContext = true
+        current.keepsScreenContext = true
+        #expect(!current.authorizesContext(for: original, saved: false))
+        let context = DictationContext(application: "Mail", windowTitle: nil)
+        #expect(HistoryScreenContext(context, settings: current, delivery: .attempted)?.provider == "your server")
+        #expect(HistoryScreenContext(context, settings: original, delivery: .sent)?.provider == "Local")
+    }
+
     @Test func openAIConsentAndSpeedSurviveTheMoveToTheResponsesAPI() throws {
         // Consent and a typed speed saved for Chat Completions, while another provider was selected.
         let saved = #"{"enabled":true,"baseURL":"https://api.groq.com/openai/v1","model":"openai/gpt-oss-20b","cleanup":"light","provider":"groq","screenContextEndpoint":"https://api.openai.com/v1/chat/completions","providerConfigurations":{"openAI":{"baseURL":"https://api.openai.com/v1","model":"gpt-6-luna","reasoning":"off","temperature":0,"extraRequestJSON":"{\"service_tier\": \"priority\", \"max_tokens\": 512}"}}}"#

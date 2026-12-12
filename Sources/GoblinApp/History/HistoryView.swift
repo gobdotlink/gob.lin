@@ -566,7 +566,7 @@ private struct ScreenContextDetail: View {
         case .textBefore: "Text before the cursor"
         case .selectedText: "Selected text"
         case .textAfter: "Text after the cursor"
-        case .nearbyText: "Text above the field"
+        case .nearbyText: "Nearby window text"
         }
     }
 }

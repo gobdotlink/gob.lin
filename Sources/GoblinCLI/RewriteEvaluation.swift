@@ -42,7 +42,14 @@ enum RewriteEvaluation {
         let clips = records.filter { $0["recordType"] as? String == "clip" }
         guard !clips.isEmpty else { throw CommandError.usage("No clip records in \(source)") }
         let contexts = try configuration.contexts(at: values["--context"])
-        let clipContexts = clips.map { ($0["id"] as? String).flatMap { contexts[$0] } }
+        var matched = Set<String>()
+        let clipContexts = try clips.map { clip -> DictationContext? in
+            guard let id = clip["id"] as? String, let context = contexts[id] else { return nil }
+            guard matched.insert(id).inserted else {
+                throw CommandError.usage("A context ID matches multiple clips. Supply unique clip IDs across splits.")
+            }
+            return context
+        }
         let contextCount = clipContexts.count { $0 != nil }
         guard contexts.isEmpty || contextCount > 0 else { throw CommandError.usage("No context IDs match the input clips.") }
         // Equal transcripts can belong to different windows. Only share results in a context-free run.
@@ -56,8 +63,7 @@ enum RewriteEvaluation {
                    "provider": configuration.rewrite.provider.rawValue, "model": configuration.rewrite.model,
                    "cleanup": configuration.rewrite.cleanup.rawValue, "reasoning": configuration.rewrite.reasoning.rawValue,
                    "temperature": configuration.rewrite.temperature ?? NSNull(), "tone": configuration.tone.rawValue,
-                   // The instructions actually sent: a custom prompt, or the ones built for this level, formatting and tone.
-                   "promptSHA256": sha256(Data((configuration.customPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? RewritePrompt.instructions(cleanup: configuration.rewrite.cleanup,
+                   "basePromptSHA256": sha256(Data((configuration.customPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? RewritePrompt.instructions(cleanup: configuration.rewrite.cleanup,
                        formatting: configuration.rewrite.formatting, tone: configuration.tone)).utf8)),
                    "formatsTone": configuration.formatsTone,
                    "deduplicated": deduplicate, "clipsWithContext": contextCount, "goblinVersion": GoblinMetadata.version])
@@ -80,7 +86,7 @@ enum RewriteEvaluation {
                 group.addTask {
                     var attempt = 1
                     while true {
-                        let result = await settings.process(job.input, using: processor, context: clipContexts[job.order])
+                        let result = try await settings.process(job.input, using: processor, context: clipContexts[job.order])
                         // Rate limits and timeouts are retried; the app would show the raw text instead.
                         guard result.warning != nil, attempt < 4 else { return (key, result, attempt) }
                         try await Task.sleep(for: .seconds(Double(attempt) * 2))
@@ -100,6 +106,7 @@ enum RewriteEvaluation {
             var record = clip
             record.removeValue(forKey: "rawWords")
             record["hasScreenContext"] = clipContexts[job.order] != nil
+            record["systemPromptSHA256"] = result.systemPromptDigest.map { $0.map { String(format: "%02x", $0) }.joined() }
             record["preRewriteText"] = job.input
             record["text"] = result.finalText
             record["rewriteMilliseconds"] = result.timings.rewriteMilliseconds

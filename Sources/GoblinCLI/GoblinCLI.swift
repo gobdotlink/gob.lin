@@ -161,7 +161,7 @@ private struct GoblinCommands {
             var result = try await pipeline.transcribe(file)
             if options.enabled {
                 let configuration = try CLIProcessingConfiguration(options: options)
-                let processed = await configuration.process(result.rawText, using: processor)
+                let processed = try await configuration.process(result.rawText, using: processor)
                 result.finalText = processed.finalText
                 result.tone = processed.tone.rawValue
                 result.polished = processed.polished
@@ -237,7 +237,7 @@ private struct GoblinCommands {
                     if savedContext, let configuration {
                         context = try await store.screenContext(for: entry.id)?.replay(for: configuration.rewrite)
                     }
-                    try await emit(record, configuration: configuration, context: context)
+                    try await emit(record, configuration: configuration, context: context, saved: savedContext)
                 }
                 if entries.count < 200 { break }
                 offset += entries.count
@@ -275,10 +275,10 @@ private struct GoblinCommands {
         }
     }
 
-    private func emit(_ record: EvaluationRecord, configuration: CLIProcessingConfiguration?, context: DictationContext?) async throws {
+    private func emit(_ record: EvaluationRecord, configuration: CLIProcessingConfiguration?, context: DictationContext?, saved: Bool = false) async throws {
         var processed = record
         if let configuration {
-            let result = await configuration.process(record.rawText, using: processor, context: context)
+            let result = try await configuration.process(record.rawText, using: processor, context: context, saved: saved)
             processed.finalText = result.finalText
             processed.postprocessingError = result.warning?.message
             var timings = record.source == "recorded_transcript" ? DictationTimings() : record.timings ?? DictationTimings()
@@ -377,6 +377,8 @@ private struct GoblinCommands {
     whole terms fit most specific first, up to 32, within the token budget; transcribe reports dictionaryUsage).
     --rewrite additionally opts into your enabled provider and reads its saved key.
     Directory replay and rewrite-eval accept --context <contexts.json>, keyed by clip ID.
+    With --recorded, --context reprocesses every clip, replacing final text and timings.
+    Only matching IDs use context. Directory replay needs --rewrite to send it to a provider.
     Example: {"clip.wav":{"app":"Mail","text_before_cursor":"Hi ","nearby_text":"From Jo"}}
     With AI cleanup this sends context to the provider and requires “Send text near the cursor”.
     Ground truth, jargon, and ordinary-word annotations are needed for accuracy metrics.

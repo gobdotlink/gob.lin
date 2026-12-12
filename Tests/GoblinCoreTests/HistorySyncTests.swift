@@ -86,11 +86,18 @@ final class HistorySyncTests {
         #expect(try await mac.screenContext(for: entry.id)?.replay(for: settings) == context)
         try await mac.setStarred(false, id: entry.id)
         try await cloud.send(mac)
-        #expect(try await mac.applyRetention(trim) == 1)
+        #expect(try await mac.applyRemote(retention: trim).deleted == 1)
         #expect(try await mac.screenContext(for: entry.id) == nil)
         try await cloud.fetch(mac)
         #expect(try await mac.screenContext(for: entry.id) == nil)
-        let another = try await mac.insert(HistoryEntry(rawText: "Bye", finalText: "Bye."), screenContext: screen)
+        settings.keepsScreenContext = false
+        let revoked = settings
+        let another = try await mac.insert(HistoryEntry(rawText: "Bye", finalText: "Bye."), screenContext: screen,
+                                           currentSettings: { revoked })
+        let metadata = try #require(try await mac.screenContext(for: another.id))
+        #expect(metadata.fields == screen.fields && metadata.delivery == .sent && !metadata.isSaved)
+        let json = String(decoding: try JSONEncoder().encode(metadata), as: UTF8.self)
+        #expect(!json.contains("Private") && !json.contains("endpoint"))
         try await mac.delete(id: another.id)
         #expect(try await mac.screenContext(for: another.id) == nil)
     }

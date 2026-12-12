@@ -66,7 +66,7 @@ struct RewriteSettingsView: View {
                     update { $0.usesScreenContext = on }
                 })) {
                     Text("Send text near the cursor")
-                    Text("Sends the app, window title and nearby text to \(settings.provider.title) with each take.").rowDetail()
+                    Text("Sends the app, window title and nearby text to \(settings.deliveryName) with each take.").rowDetail()
                     Text("Nearby text is what's around the cursor, such as the messages above it. It helps spell names and fit what's already there.")
                     Text("Text in password fields and password managers is never sent.")
                 }
@@ -74,8 +74,8 @@ struct RewriteSettingsView: View {
                     update { $0.keepsScreenContext = on }
                 })) {
                     Text("Keep screen context in History")
-                    Text("Saves the window title and nearby text on this Mac for each dictation.").rowDetail()
-                    Text("Rewrite and Re-transcribe can send that context to the same provider again. It stays out of iCloud.")
+                    Text("Saved when the provider replies. Delete the dictation to clear it.").rowDetail()
+                    Text("When the provider responds, I save the window title and nearby text on this Mac. Rewrite and Re-transcribe can send that context to the same provider again. It stays out of iCloud.")
                     Text("Turning this off stops saving and reusing context. Delete a dictation to remove its saved context.")
                 }
                 .disabled(!settings.usesScreenContext)
@@ -122,7 +122,7 @@ struct RewriteSettingsView: View {
 
     /// Where cleanup's text goes, and app names too while a cloud model sorts them.
     private func cleanupStatus(_ profiles: CleanupProfiles) -> Text {
-        let provider = Text(settings.provider.title).fontWeight(.semibold)
+        let provider = Text(settings.deliveryName).fontWeight(.semibold)
         let sorting = profiles.sortsApps ? resolvedSorter(profiles).flatMap { $0 == .appleIntelligence ? nil : $0 } : nil
         let rest = sorting.map { Text("App names go to \(Text($0.title).fontWeight(.semibold)) for sorting.") } ?? Text("Everything else stays on this Mac.")
         guard settings.enabled else {

@@ -77,7 +77,8 @@ public enum ToneFormatter {
         var ending = last
         while ending > text.startIndex, #")"'”’]}"#.contains(text[ending]) { ending = text.index(before: ending) }
         let endingRange = NSRange(ending...ending, in: text)
-        let needsFullStop = tone == .formal && !continuesAfterCursor
+        let lineBreak = text[text.index(after: last)...].contains(where: \.isNewline)
+        let needsFullStop = tone == .formal && (!continuesAfterCursor || lineBreak)
         let endingProtection = needsFullStop ? protectedRanges(in: text, terms: [], technicalOnly: true) : protected
         let protectedEnd = endingProtection.contains { NSIntersectionRange($0, endingRange).length > 0 }
         if needsFullStop {
@@ -87,7 +88,10 @@ public enum ToneFormatter {
             }
         } else if text[ending] == ".", !protectedEnd {
             let before = ending > text.startIndex ? text[text.index(before: ending)] : nil
-            if before != "." { text.remove(at: ending); return (text, !continuesAfterCursor) }
+            if let before, !before.isWhitespace, before != "." {
+                text.remove(at: ending)
+                return (text, !continuesAfterCursor)
+            }
         }
         return (text, false)
     }
@@ -123,7 +127,7 @@ public enum ToneFormatter {
     private static func protectedRanges(in text: String, terms: [String], technicalOnly: Bool = false) -> [NSRange] {
         // Keep fenced/inline code, URLs, emails, acronyms, camelCase, and supplied names verbatim.
         var pattern = #"```[\s\S]*?(?:```|$)|`[^`\n]*(?:`|$)|(?i:https?://|www\.)[^\s]+|[\w.+-]+@[\w.-]+\.[\p{L}]{2,}"#
-        if !technicalOnly { pattern += #"|\b[\p{Lu}]{2,}[\p{L}\p{N}]*\b|\b[\p{Ll}]+[\p{Lu}][\p{L}\p{N}]*\b|\b(?:\p{L}\.){2,}"# }
+        if !technicalOnly { pattern += #"|\b[\p{Lu}]{2,}[\p{L}\p{N}]*\b|\b[\p{Ll}]+[\p{Lu}][\p{L}\p{N}]*\b|\b(?:(?:\p{Lu}\p{Ll}|\p{L})\.){2,}"# }
         let regex = try! NSRegularExpression(pattern: pattern)
         var ranges = regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).map(\.range)
         for term in terms where !technicalOnly && !term.isEmpty {

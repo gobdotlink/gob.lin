@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -125,6 +126,16 @@ public struct RewriteSettings: Codable, Equatable, Sendable {
             return screenContextEndpoint == (try? endpoint().absoluteString)
         }
         set { screenContextEndpoint = newValue && !provider.runsOnDevice ? try? endpoint().absoluteString : nil }
+    }
+
+    public var deliveryName: String {
+        provider == .local && !isLocalHost(try? endpoint().host) ? "your server" : provider.title
+    }
+
+    public func authorizesContext(for original: RewriteSettings, saved: Bool) -> Bool {
+        guard enabled, usesScreenContext, !saved || keepsScreenContext,
+              let recipient = try? original.endpoint() else { return false }
+        return (try? endpoint()) == recipient
     }
 
     /// Sending context never opts a person into keeping it. Revoking or moving consent resets both choices.
@@ -330,6 +341,7 @@ public struct RewriteResult: Equatable, Sendable {
     public let failure: RewriteFailure?
     public var warning: String? { failure == nil ? nil : "polish failed — pasted raw" }
     public var wasRewritten: Bool { polishedText != nil }
+    var systemPromptDigest: Data?
     var contextDelivery = HistoryScreenContext.Delivery.local
 
     public init(rawText: String, polishedText: String? = nil, failure: RewriteFailure? = nil) {
@@ -390,6 +402,8 @@ public enum RewritePrompt {
         let spelling = word.last == "." ? word.dropLast() : word[...]
         guard spelling.utf16.count <= previewLimit, spelling.first?.isLetter == true,
               spelling.allSatisfy({ $0.isLetter || $0 == "'" || $0 == "’" }),
+              // In scripts without regular word separators the whole phrase may look like one token.
+              spelling.range(of: #"[\p{Han}\p{Hiragana}\p{Katakana}\p{Thai}\p{Lao}\p{Khmer}\p{Myanmar}]"#, options: .regularExpression) == nil,
               !permitsEmptyOutput(for: word, preferredSpellings: []) else { return nil }
         let before = context.textBefore.suffix(previewLimit).split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).last ?? ""
         let after = context.textAfter.prefix(previewLimit).prefix { !$0.isNewline }
@@ -551,7 +565,8 @@ public actor RewriteClient {
     /// `context` is sent only when the settings allow it for their provider; see `RewriteSettings.usesScreenContext`.
     /// `customPrompt` replaces gob.lin's instructions; see `RewritePrompt.messages`.
     public func rewrite(_ rawText: String, settings: RewriteSettings, apiKey: String, tone: DictationTone = .formal, preferredSpellings: [String] = [],
-                        context: DictationContext? = nil, customPrompt: String? = nil) async -> RewriteResult {
+                        context: DictationContext? = nil, customPrompt: String? = nil,
+                        allowsContext: (@Sendable () -> Bool)? = nil) async -> RewriteResult {
         guard settings.enabled, settings.cleanup != .none, !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return RewriteResult(rawText: rawText)
         }
@@ -560,9 +575,11 @@ public actor RewriteClient {
             return await OnDeviceCleanup.rewrite(rawText, cleanup: settings.cleanup, formatting: settings.formatting, tone: tone,
                                                  preferredSpellings: preferredSpellings, customPrompt: customPrompt)
         }
+        var systemPromptDigest: Data?
         var delivery = HistoryScreenContext.Delivery.local
         func result(polished: String? = nil, failure: RewriteFailure? = nil) -> RewriteResult {
             var result = RewriteResult(rawText: rawText, polishedText: polished, failure: failure)
+            result.systemPromptDigest = systemPromptDigest
             result.contextDelivery = delivery
             return result
         }
@@ -593,6 +610,12 @@ public actor RewriteClient {
                 guard remaining.seconds >= 0, remaining.attoseconds >= 0 else { throw RewriteFailure.timeout }
                 let request = try Self.post(body, to: endpoint, provider: settings.provider, apiKey: apiKey,
                                             timeout: max(0.001, Double(remaining.seconds) + Double(remaining.attoseconds) / 1e18))
+                if context != nil, allowsContext?() == false {
+                    throw RewriteFailure.configuration("Screen context permission changed.")
+                }
+                if systemPromptDigest == nil, let system = messages.first?["content"] {
+                    systemPromptDigest = Data(SHA256.hash(data: Data(system.utf8)))
+                }
                 // Even an HTTP rejection confirms a request. A transport error leaves delivery uncertain.
                 if context != nil, delivery == .local { delivery = .attempted }
                 let (data, response) = try await fetch(request, deadline: deadline)

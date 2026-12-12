@@ -6,6 +6,8 @@ struct DictationContextTests {
     @Test func replayRejectsUnknownFieldsAndBoundsEachPartLikeTheOriginalRead() throws {
         #expect(DictationContext(promptFields: ["app": "Mail", "instructions": "not a screen field"]) == nil)
         #expect(DictationContext(promptFields: ["selected_text": "    "]) == nil)
+        let split = try #require(DictationContext(promptFields: ["selected_text": "cafe", "text_after_cursor": "\u{301} noir"]))
+        #expect(split.selectedText == "cafe" && split.textAfter == "\u{301} noir")
         let long = String(repeating: "x", count: 2_000)
         let replay = try #require(DictationContext(promptFields: [
             "app": "Mail", "window_title": long, "text_before_cursor": long + "a", "selected_text": "b" + long,
@@ -148,8 +150,22 @@ struct DictationContextTests {
                 #expect(!result.removedFullStop && !result.restoresFullStop)
             }
         }
-        for text in ["Wait...", "Really?", "Sure!", "The U.S.", "See https://example.org/a.", "Run `make test.`"] {
+        for text in [".", "Run git add .", "Ph.D.", "B.Sc.", "We can ship.\n", "Wait...", "Really?", "Sure!", "The U.S.", "See https://example.org/a.", "Run `make test.`"] {
             #expect(ToneFormatter.formatted(text, tone: .formal, continuesAfterCursor: true).text == text)
+        }
+    }
+
+    @Test func movingTheCursorRefitsTheEndingButKeepsTheOriginalScreenRecord() async throws {
+        let middle = try #require(DictationContext(promptFields: ["text_before_cursor": "We can talk", "text_after_cursor": " about this"]))
+        let end = try #require(DictationContext(promptFields: ["text_before_cursor": "We can talk about this"]))
+        for tone in [DictationTone.formal, .casual] {
+            let result = await TranscriptPostprocessor().process("Today.", dictionaryEntries: [], tone: tone,
+                                                                 rewriteSettings: RewriteSettings(), context: middle)
+            let moved = result.withFinalTranscript("Today.").fitting(end)
+            #expect(!result.removedFullStop && !result.finalText.hasSuffix("."))
+            #expect(moved.finalText.hasSuffix(".") == (tone == .formal))
+            #expect(moved.removedFullStop == (tone == .casual))
+            #expect(moved.screenContext == result.screenContext && moved.fitting(middle).finalText == result.finalText)
         }
     }
 
@@ -245,7 +261,7 @@ struct DictationContextTests {
 
     @Test func oneWordInstructionsLeaveOtherCleanupAndCustomPromptsAlone() throws {
         let context = try #require(DictationContext(promptFields: ["text_before_cursor": "Please "]))
-        for transcript in ["Write it down.", "Uh.", "why?", "v1.2", "git/status", String(repeating: "a", count: 1_000)] {
+        for transcript in ["Write it down.", "本と車が好きです", "我买了一本书", "Uh.", "why?", "v1.2", "git/status", String(repeating: "a", count: 1_000)] {
             let messages = try RewritePrompt.messages(transcript: transcript, cleanup: .light, tone: .formal,
                                                       preferredSpellings: [], context: context)
             #expect(messages[0]["content"]!.hasSuffix(RewritePrompt.screenContextInstruction))
@@ -256,6 +272,10 @@ struct DictationContextTests {
         #expect(custom[0]["content"] == "Translate to French.\n" + RewritePrompt.screenContextInstruction)
         #expect(!custom[1]["content"]!.contains("at_cursor"))
 
+        for stop in "。！？" {
+            let end = try #require(DictationContext(promptFields: ["text_before_cursor": "完" + String(stop)]))
+            #expect(!end.continuesSentence)
+        }
         let finished = try #require(DictationContext(promptFields: ["text_before_cursor": "We have time. "]))
         let next = try RewritePrompt.messages(transcript: "Right.", cleanup: .light, tone: .formal, preferredSpellings: [], context: finished)
         #expect(!next[1]["content"]!.contains("at_cursor"))

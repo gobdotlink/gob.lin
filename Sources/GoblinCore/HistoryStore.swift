@@ -84,7 +84,8 @@ public actor HistoryStore {
 
     /// Copy the original capture before trimming; the caller keeps it until this succeeds.
     @discardableResult
-    public func insert(_ entry: HistoryEntry, untrimmedAudioURL: URL? = nil, screenContext: HistoryScreenContext? = nil) throws -> HistoryEntry {
+    public func insert(_ entry: HistoryEntry, untrimmedAudioURL: URL? = nil, screenContext: HistoryScreenContext? = nil,
+                       currentSettings: (@Sendable () -> RewriteSettings)? = nil) throws -> HistoryEntry {
         var saved = entry
         saved.audioFilename = nil
         saved.device = saved.device ?? deviceID
@@ -109,7 +110,9 @@ public actor HistoryStore {
                                   .text(saved.rawText), .text(saved.finalText), .text(saved.targetApplicationName ?? ""),
                                   .number(saved.starred ? 1 : 0), saved.audioFilename.map(SQLValue.text) ?? .null, .text(metadata)])
                 if let screenContext {
-                    let json = String(decoding: try JSONEncoder().encode(screenContext), as: UTF8.self)
+                    // Copying the recording can take time. Check again at the write, inside the transaction.
+                    let permitted = currentSettings.map { screenContext.authorizedForStorage($0()) } ?? screenContext
+                    let json = String(decoding: try JSONEncoder().encode(permitted), as: UTF8.self)
                     try database.run("INSERT INTO screen_context (id, context) VALUES (?, ?)", [.text(saved.id.uuidString), .text(json)])
                 }
             }
@@ -616,7 +619,7 @@ public actor HistoryStore {
             for record in saves { try apply(record, clearedThrough: cleared, to: &result) }
             // Synced dictations count in the transaction that saves them, before a later page can delete them.
             try countForHoardQuietly()
-            _ = try trim(retention, now: now)
+            result.deleted += try trim(retention, now: now)
         }
         return result
     }

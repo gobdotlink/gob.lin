@@ -326,13 +326,14 @@ final class AppModel: ObservableObject {
             do { try rewriteCredentials.prepare(for: settings) }
             catch { showFailure(.rewriteConfiguration) }
         }
+        if cleanupChanged { history.refreshPendingConsent(settings) }
         if cleanupChanged, settings.provider.runsOnDevice, settings.enabled { OnDeviceCleanup.prewarm() }
         if settings.enabled {
             history.rewriteAction = { [weak self] entry, _, profile, context in
                 guard let self, !self.shuttingDown else { throw CancellationError() }
                 let inputs = self.processingInputs(self.profile(for: entry, choosing: profile))
                 let result = await self.processTranscript(entry.rawText, scope: entry.dictionaryContext,
-                                                          context: context?.replay(for: inputs.settings), inputs: inputs)
+                                                          context: context?.replay(for: inputs.settings), savedContext: true, inputs: inputs)
                 return HistoryReprocessResult(rawText: result.rawText, finalText: result.finalText,
                     tone: result.tone.rawValue, polished: result.polished, model: entry.model,
                     latencies: result.timings, warning: result.warning?.message, profile: inputs.profile.name, profileID: inputs.profile.id,
@@ -353,7 +354,7 @@ final class AppModel: ObservableObject {
             try Task.checkCancellation()
             let inputs = self.processingInputs(self.profile(for: entry))
             let result = await self.processTranscript(run.rawText, scope: entry.dictionaryContext,
-                                                      context: context?.replay(for: inputs.settings), inputs: inputs)
+                                                      context: context?.replay(for: inputs.settings), savedContext: true, inputs: inputs)
             try Task.checkCancellation()
             var timings = run.timings
             timings.rewriteMilliseconds = result.timings.rewriteMilliseconds
@@ -395,7 +396,7 @@ final class AppModel: ObservableObject {
     /// `reportsOutcome: false` leaves a provider failure unshown, for a draft cleanup that may be discarded.
     /// `inputs` are the take's profile applied to the saved settings; see `processingInputs(_:)`.
     func processTranscript(_ raw: String, scope: DictionaryScope, context: DictationContext? = nil,
-                           reportsOutcome: Bool = true, inputs: ProcessingInputs) async -> TranscriptProcessingResult {
+                           savedContext: Bool = false, reportsOutcome: Bool = true, inputs: ProcessingInputs) async -> TranscriptProcessingResult {
         let operation = UUID()
         diagnostics.developmentLog.record(.processingStarted, area: .application, operation: operation)
         var completed = DevelopmentDetails()
@@ -416,9 +417,15 @@ final class AppModel: ObservableObject {
         }
         let rewriting = settings.enabled && settings.cleanup != .none && !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if rewriting { diagnostics.developmentLog.record(.rewriteStarted, area: .rewrite, operation: operation) }
+        // An automatic retry is another disclosure, even when the first request was authorized.
+        nonisolated(unsafe) let preferences = defaults
         let result = await processor.process(raw, dictionaryEntries: inputs.entries.active(in: scope), tone: tone,
                                              rewriteSettings: settings, apiKey: key, context: context,
-                                             customPrompt: inputs.profile.prompt, formatsTone: inputs.profile.formatsTone)
+                                             customPrompt: inputs.profile.prompt, formatsTone: inputs.profile.formatsTone,
+                                             allowsContext: {
+            let current = RewriteSettingsStore.load(defaults: preferences)
+            return current.authorizesContext(for: settings, saved: savedContext)
+        })
         // A draft's cleanup cancelled for the final transcript is not a provider failure.
         let cancelled = Task.isCancelled
         completed.failure = cancelled ? nil : result.warning
@@ -1093,9 +1100,7 @@ final class AppModel: ObservableObject {
             guard let result = value else { continue }
             if match.keeps(result) {
                 // History keeps the final transcript, not the draft's spelling of the same words.
-                drafted = TranscriptProcessingResult(rawText: raw, finalText: result.finalText, tone: result.tone, polished: result.polished,
-                                                     warning: result.warning, timings: result.timings, removedFullStop: result.removedFullStop,
-                                                     restoresFullStop: result.restoresFullStop, screenContext: result.screenContext)
+                drafted = result.withFinalTranscript(raw)
                 break
             }
             if let fallback = match.providerFallback(result, final: raw) { drafted = fallback; break }
@@ -1194,6 +1199,7 @@ final class AppModel: ObservableObject {
     func finishDictation(_ result: TranscriptProcessingResult, model: String, audioURL: URL,
                          duration: Double, timings: DictationTimings, session: DictationSession, route: ProfileRoute? = nil) async throws {
         try session.checkCancellation()
+        var result = result
         var timings = timings
         timings.rewriteMilliseconds = result.timings.rewriteMilliseconds
         var warning = result.warning?.message
@@ -1248,11 +1254,11 @@ final class AppModel: ObservableObject {
                     // Pastes report as soon as they're sent; direct Accessibility writes once verified.
                     finishEditObservation()
                     pendingEditObservationID = session.id
-                    await insertion.insert(result.finalText, into: insertionTarget, removedFullStop: result.removedFullStop,
-                                           restoresFullStop: result.restoresFullStop, onPasteSent: { [weak self] in
+                    result = await insertion.insert(result, into: insertionTarget, onPasteSent: { [weak self] in
                         self?.diagnostics.developmentLog.record(.pasteSent, area: .insertion, operation: session.id)
                         showChip()
                     })
+                    lastTranscript = result.finalText
                     insertions += 1
                     insertionAnchor = insertion.takeLastAnchor()
                     var details = DevelopmentDetails()

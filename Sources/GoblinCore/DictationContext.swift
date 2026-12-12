@@ -26,28 +26,34 @@ public struct DictationContext: Equatable, Sendable {
 
     /// `selection` is the field's selected range in `fieldText`; without both, only the app and window are kept.
     public init(application: String?, windowTitle: String?, fieldText: String? = nil, selection: NSRange? = nil, nearbyText: String? = nil) {
-        func trimmed(_ text: String?, limit: Int) -> String? {
-            guard let text = text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
-            return String(text.prefix(limit))
-        }
-        self.application = trimmed(application, limit: Self.titleLimit)
-        self.windowTitle = trimmed(windowTitle, limit: Self.titleLimit)
-        self.nearbyText = String((nearbyText ?? "").trimmingCharacters(in: .whitespacesAndNewlines).suffix(Self.nearbyLimit))
+        self.application = Self.trimmed(application, limit: Self.titleLimit)
+        self.windowTitle = Self.trimmed(windowTitle, limit: Self.titleLimit)
+        self.nearbyText = Self.nearby(nearbyText)
         let text = (fieldText ?? "") as NSString
         guard let selection, selection.location >= 0, selection.location <= text.length,
               selection.length >= 0, selection.length <= text.length - selection.location else {
             textBefore = ""; selectedText = ""; textAfter = ""; textBeforeIsWhole = true
             return
         }
-        // Whole characters only: a UTF-16 cut can split an emoji or accented letter.
-        func slice(_ start: Int, _ end: Int) -> String {
-            guard end > start else { return "" }
-            return text.substring(with: text.rangeOfComposedCharacterSequences(for: NSRange(location: start, length: end - start)))
-        }
-        textBefore = slice(max(0, selection.location - Self.beforeLimit), selection.location)
+        textBefore = Self.slice(text, max(0, selection.location - Self.beforeLimit), selection.location)
         textBeforeIsWhole = (textBefore as NSString).length == selection.location
-        selectedText = slice(selection.location, min(NSMaxRange(selection), selection.location + Self.selectionLimit))
-        textAfter = slice(NSMaxRange(selection), min(text.length, NSMaxRange(selection) + Self.afterLimit))
+        selectedText = Self.slice(text, selection.location, min(NSMaxRange(selection), selection.location + Self.selectionLimit))
+        textAfter = Self.slice(text, NSMaxRange(selection), min(text.length, NSMaxRange(selection) + Self.afterLimit))
+    }
+
+    private static func trimmed(_ text: String?, limit: Int) -> String? {
+        guard let text = text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+        return String(text.prefix(limit))
+    }
+
+    private static func nearby(_ text: String?) -> String {
+        String((text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).suffix(nearbyLimit))
+    }
+
+    // Whole characters only: a UTF-16 cut can split an emoji or accented letter.
+    private static func slice(_ text: NSString, _ start: Int, _ end: Int) -> String {
+        guard end > start else { return "" }
+        return text.substring(with: text.rangeOfComposedCharacterSequences(for: NSRange(location: start, length: end - start)))
     }
 
     /// The cursor follows unfinished text on its line, so the dictation carries on a sentence.
@@ -60,7 +66,7 @@ public struct DictationContext: Equatable, Sendable {
         // A list item ends without a full stop, but what follows the end of one isn't more of the item.
         let endOfLine = selectedText.isEmpty && textAfter.prefix { !$0.isNewline }.allSatisfy(\.isWhitespace)
         guard !endOfLine || line.range(of: #"^\s*(?:[-*•]|\d+[.)])[ \t]+\S"#, options: .regularExpression) == nil else { return false }
-        return !".!?…".contains(last)
+        return !".!?…。！？".contains(last)
     }
 
     /// A lowercase word or punctuation on this line already follows the dictation. A new paragraph stands alone.
@@ -125,11 +131,15 @@ public struct DictationContext: Equatable, Sendable {
     public init?(promptFields fields: [String: String]) {
         guard fields.keys.allSatisfy({ Field(rawValue: $0) != nil }) else { return nil }
         func value(_ field: Field) -> String { fields[field.rawValue] ?? "" }
-        let before = value(.textBefore), selected = value(.selectedText)
-        self.init(application: value(.application), windowTitle: value(.windowTitle),
-                  fieldText: before + selected + value(.textAfter),
-                  selection: NSRange(location: before.utf16.count, length: selected.utf16.count),
-                  nearbyText: value(.nearbyText))
+        application = Self.trimmed(value(.application), limit: Self.titleLimit)
+        windowTitle = Self.trimmed(value(.windowTitle), limit: Self.titleLimit)
+        nearbyText = Self.nearby(value(.nearbyText))
+        // A combining mark in one supplied field must never borrow a letter from another.
+        let before = value(.textBefore) as NSString, selected = value(.selectedText) as NSString, after = value(.textAfter) as NSString
+        textBefore = Self.slice(before, max(0, before.length - Self.beforeLimit), before.length)
+        textBeforeIsWhole = textBefore.utf16.count == before.length
+        selectedText = Self.slice(selected, 0, min(selected.length, Self.selectionLimit))
+        textAfter = Self.slice(after, 0, min(after.length, Self.afterLimit))
         guard !promptFields.isEmpty else { return nil }
     }
 

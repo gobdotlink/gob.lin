@@ -81,6 +81,32 @@ private func pasted(_ before: String, _ observed: String, _ inserted: String) ->
     #expect(InsertionPolicy.text("hello ", trailingSpace: true, before: "w") == "hello ")
 }
 
+@Test func spacingDistinguishesOpeningQuotesFromApostrophes() throws {
+    let name = try #require(DictationContext(promptFields: ["text_before_cursor": "O’", "selected_text": "Brian"]))
+    #expect(InsertionPolicy.prefix(in: name, before: "Brien") == "")
+    for quote in ["\"", "'"] {
+        let speech = try #require(DictationContext(promptFields: ["text_before_cursor": "She said ", "text_after_cursor": quote + "hello" + quote]))
+        #expect(InsertionPolicy.text("quietly", trailingSpace: true, context: speech) == "quietly ")
+        let closing = try #require(DictationContext(promptFields: ["text_after_cursor": quote + ", she said."]))
+        #expect(InsertionPolicy.text("hello", trailingSpace: true, context: closing) == "hello")
+    }
+    let possessive = try #require(DictationContext(promptFields: ["selected_text": "Jo", "text_after_cursor": "'s"]))
+    #expect(InsertionPolicy.text("Lee", trailingSpace: true, context: possessive) == "Lee")
+}
+
+@Test func undoOfAReplacementCannotBecomeASyncedCorrection() throws {
+    let before = "Phone: 1234567890", after = "Phone: none"
+    let replacement = try #require(EditObservation.Replacement(before: before, expected: after, inserted: " none"))
+    func sample(_ value: String) -> EditObservation.Sample {
+        EditObservation.evaluate(prefix: "Phone: ", inserted: "none", suffix: "", current: value, restored: " ", replacement: replacement)
+    }
+    #expect(sample(before) == .deleted)
+    #expect(sample(after) == .region(text: "none", distance: 0))
+    #expect(sample("Phone: one") == .region(text: "one", distance: 1))
+    #expect(EditObservation.Replacement(before: nil, expected: after, inserted: " none") == nil)
+    #expect(EditObservation.Replacement(before: after, expected: after, inserted: " none") == nil)
+}
+
 @Test func aLeadingSpaceIsPastedButNotCountedAsADictatedWord() throws {
     let field = "🧌 Can, please?", selection = (field as NSString).range(of: ",")
     let cursor = NSRange(location: selection.location, length: 0)

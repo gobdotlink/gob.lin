@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// What became of inserted text while it was watched in the target app.
 public enum EditOutcome: String, Codable, Sendable, Equatable {
@@ -34,12 +35,30 @@ public enum EditObservation {
         max(10, insertedCount / 2)
     }
 
+    /// An in-memory comparison for Undo. A forwarded paste has no known original field.
+    public struct Replacement: Sendable {
+        private let fingerprint: SHA256.Digest
+
+        public init?(before: String?, expected: String, inserted: String) {
+            guard let before, before != expected, before.utf16.count > expected.utf16.count - inserted.utf16.count,
+                  before.count <= maximumFieldCharacters else { return nil }
+            fingerprint = Self.digest(before)
+        }
+
+        fileprivate func restored(_ text: String) -> Bool { Self.digest(text) == fingerprint }
+        private static func digest(_ text: String) -> SHA256.Digest {
+            SHA256.hash(data: Data(text.precomposedStringWithCanonicalMapping.utf8))
+        }
+    }
+
     /// Locate the inserted span in `current` and measure its drift.
     /// `restored` is a space or full stop typed at the end of `prefix` in the same insertion. Undo takes it
     /// away with the dictation, which counts as the dictation being deleted.
-    public static func evaluate(prefix: String, inserted: String, suffix: String, current: String, restored: String = "") -> Sample {
+    public static func evaluate(prefix: String, inserted: String, suffix: String, current: String, restored: String = "",
+                                replacement: Replacement? = nil) -> Sample {
         guard current.count <= maximumFieldCharacters else { return .tooLong }
         if current == prefix + inserted + suffix { return .region(text: inserted, distance: 0) }
+        if replacement?.restored(current) == true { return .deleted }
         if !restored.isEmpty, !inserted.isEmpty, prefix.hasSuffix(restored), current == prefix.dropLast(restored.count) + suffix { return .deleted }
         guard current.count >= prefix.count + suffix.count,
               current.hasPrefix(prefix), current.hasSuffix(suffix) else { return .anchorLost }

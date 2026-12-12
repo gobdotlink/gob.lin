@@ -3,6 +3,27 @@ import Foundation
 public enum InsertionPolicy {
     private static let closingPunctuation = ".,;:!?…)]}”’»"
 
+    /// Straight quotes can open or close speech. A single quote joining letters is an apostrophe.
+    public static func text(_ transcript: String, trailingSpace: Bool, context: DictationContext?) -> String {
+        let after = context?.textAfter ?? ""
+        if let quote = after.first, quote == "\"" || quote == "'",
+           let next = after.dropFirst().first, !next.isWhitespace, !closingPunctuation.contains(next) {
+            let left = context?.selectedText.last ?? context?.textBefore.last
+            if quote != "'" || left?.isLetter != true || !next.isLetter {
+                return text(transcript, trailingSpace: trailingSpace)
+            }
+        }
+        return text(transcript, trailingSpace: trailingSpace, before: after.first)
+    }
+
+    public static func prefix(in context: DictationContext?, before transcript: String, restoringFullStop: Bool = false) -> String {
+        if !restoringFullStop, let context, context.textBefore.last == "’",
+           context.textBefore.dropLast().last?.isLetter == true,
+           (context.selectedText.first ?? context.textAfter.first)?.isLetter == true,
+           transcript.first?.isLetter == true { return "" }
+        return prefix(after: context?.textBefore.last, before: transcript, restoringFullStop: restoringFullStop)
+    }
+
     /// A restored full stop belongs to the previous take. Like a full stop already in the field, it takes a space
     /// before the next word even when adding a space at the *end* of a take is off.
     public static func prefix(after previous: Character?, before transcript: String, restoringFullStop: Bool = false) -> String {

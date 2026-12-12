@@ -144,6 +144,18 @@ struct RewriteSafetyTests {
         #expect(requests.first?.httpBody?.isEmpty ?? true)
     }
 
+    @Test func reasoningRetryRequiresFreshScreenConsent() async {
+        let reject = #"{"error":{"message":"Unsupported reasoning_effort","param":"reasoning_effort"}}"#
+        RewriteStubState.shared.prepare([StubReply(status: 400, body: reject), StubReply(status: 200, body: success)])
+        var consented = settings
+        consented.usesScreenContext = true
+        let result = await client().rewrite("hello", settings: consented, apiKey: "fixture-key",
+            context: DictationContext(application: "Mail", windowTitle: nil),
+            allowsContext: { RewriteStubState.shared.received().isEmpty })
+        #expect(RewriteStubState.shared.received().count == 1)
+        #expect(result.failure != nil && result.outputText == "hello" && result.contextDelivery == .sent)
+    }
+
     @Test func screenContextReachesACloudProviderOnlyWithConsent() async throws {
         let context = DictationContext(application: "Mail", windowTitle: "Re: Postgres upgrade",
                                        fieldText: "Hi Nikolai, ", selection: NSRange(location: 12, length: 0))
