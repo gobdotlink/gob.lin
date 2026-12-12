@@ -367,6 +367,11 @@ private let settings = NotesSettings(tool: .codex, model: "gpt-6.2-sol", effort:
     #expect(codex.contains("features.shell_tool=false") && codex.contains(#"model_provider="openai""#))
     #expect(codex.contains("mcp_servers.docs.enabled=false") && codex.contains(#"mcp_servers."my server".enabled=false"#))
     #expect(!codex.contains("--disable"))
+
+    // A turn can end without its items. The full answer must still arrive, including when the tool retries.
+    let skipped = Set(CodexAppServer.unusedNotifications)
+    #expect(skipped.isDisjoint(with: ["error", "item/completed", "turn/completed"]))
+    #expect(skipped.isSuperset(of: ["item/started", "item/agentMessage/delta"]))
 }
 
 @Test func aToolsRunsWithItsOwnFolderFirstOnPath() {

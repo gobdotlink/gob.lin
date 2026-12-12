@@ -43,7 +43,8 @@ enum ModelAssetDownload {
             if asset.size == 0, !FileManager.default.fileExists(atPath: partial.path) { try Data().write(to: partial) }
             if size != asset.size, asset.size > 0 {
                 do {
-                    try await ModelFileTransfer(asset: asset, partial: partial, configuration: configuration, progress: progress).run()
+                    try await ModelFileTransfer(asset: asset, partial: partial, configuration: configuration, progress: progress)
+                        .run(firstAttempt: attempt == 0)
                 } catch {
                     try Task.checkCancellation()
                     let retryable: Bool
@@ -113,7 +114,7 @@ private final class ModelFileTransfer: NSObject, URLSessionDataDelegate, @unchec
         self.asset = asset; self.partial = partial; self.configuration = configuration; self.progress = progress
     }
 
-    func run() async throws {
+    func run(firstAttempt: Bool) async throws {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let configuration = self.configuration.copy() as! URLSessionConfiguration
@@ -126,8 +127,10 @@ private final class ModelFileTransfer: NSObject, URLSessionDataDelegate, @unchec
                 queue.maxConcurrentOperationCount = 1
                 let session = URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
                 var request = URLRequest(url: asset.url)
-                request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
                 received = ModelAssetDownload.fileSize(partial) ?? 0
+                // Only full text assets benefit. Range offsets always refer to the decoded file.
+                let compress = firstAttempt && received == 0 && ["json", "txt", "mil"].contains(asset.url.pathExtension)
+                request.setValue(compress ? "gzip" : "identity", forHTTPHeaderField: "Accept-Encoding")
                 if received > 0 { request.setValue("bytes=\(received)-", forHTTPHeaderField: "Range") }
                 let task = session.dataTask(with: request)
                 let cancelled = state.withLock { state in
@@ -155,7 +158,11 @@ private final class ModelFileTransfer: NSObject, URLSessionDataDelegate, @unchec
             } else if response.statusCode == 416 {
                 throw ModelAssetDownloadError.invalidRange
             } else { throw ModelAssetDownloadError.response(response.statusCode) }
-            if response.expectedContentLength >= 0, response.expectedContentLength != asset.size - received {
+            // URLSession delivers decoded bytes. A gzip Content-Length measures the encoded body.
+            // The streaming cap, final size and pinned digest still apply to the installed bytes.
+            let gzip = response.value(forHTTPHeaderField: "Content-Encoding")?.lowercased() == "gzip"
+            if gzip && response.statusCode == 206 { throw ModelAssetDownloadError.invalidRange }
+            if !gzip, response.expectedContentLength >= 0, response.expectedContentLength != asset.size - received {
                 throw ModelAssetDownloadError.invalidSize(expected: asset.size - received, actual: response.expectedContentLength)
             }
             if !FileManager.default.fileExists(atPath: partial.path) { try Data().write(to: partial) }
@@ -193,7 +200,9 @@ private final class ModelFileTransfer: NSObject, URLSessionDataDelegate, @unchec
         let result: Result<Void, Error>
         if state.withLock({ $0.cancelled }) { result = .failure(CancellationError()) }
         else if let failure = failure ?? error { result = .failure(failure) }
-        else if received != asset.size { result = .failure(ModelAssetDownloadError.invalidSize(expected: asset.size, actual: received)) }
+        // A response without Content-Length can end early without a transport error.
+        // Keep its prefix for Range, just as for an interrupted connection.
+        else if received < asset.size { result = .failure(URLError(.networkConnectionLost)) }
         else { result = .success(()) }
         let continuation = state.withLock { state in
             let value = state.continuation

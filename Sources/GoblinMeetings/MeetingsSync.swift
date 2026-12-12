@@ -67,7 +67,11 @@ public final class MeetingsSync: SyncedLibrary {
     public func outgoingRecord(named name: String) async throws -> SyncedOutgoingRecord? { try await store.syncOutgoing(name) }
 
     public func markSent(named name: String, serverFields: Data, revision: Int) async throws {
-        try await store.syncMarkSent(name, serverFields: serverFields, revision: revision)
+        try await markSent([(name, serverFields, revision)])
+    }
+
+    public func markSent(_ records: [(name: String, serverFields: Data, revision: Int)]) async throws {
+        try await store.syncMarkSent(records)
     }
 
     public func markDeleted(named names: [String]) async throws { try await store.syncMarkDeleted(names) }
@@ -245,23 +249,35 @@ extension MeetingStore {
 
     func syncOutgoing(_ name: String) throws -> SyncedOutgoingRecord? {
         try updateLedger { ledger in
-            if ledger.meetings[name] != nil { return try outgoingMeeting(name, &ledger) }
-            try lookAtPeople(&ledger)
-            return try outgoingPerson(name, ledger)
+            var record: SyncedOutgoingRecord
+            if ledger.meetings[name] != nil {
+                guard let meeting = try outgoingMeeting(name, &ledger) else { return nil }
+                record = meeting
+                record.alreadySynced = ledger.meetings[name]?.sent == record.revision
+            } else {
+                try lookAtPeople(&ledger)
+                guard let person = try outgoingPerson(name, ledger) else { return nil }
+                record = person
+                let sent = name == PeopleSync.declinedName ? ledger.declined.sent : ledger.people[name]?.sent
+                record.alreadySynced = sent == record.revision
+            }
+            return record
         }
     }
 
-    func syncMarkSent(_ name: String, serverFields: Data, revision: Int) throws {
+    func syncMarkSent(_ records: [(name: String, serverFields: Data, revision: Int)]) throws {
         try updateLedger { ledger in
-            if ledger.meetings[name] != nil {
-                ledger.meetings[name]!.server = serverFields
-                if ledger.meetings[name]!.revision == revision { ledger.meetings[name]!.sent = revision }
-            } else if ledger.people[name] != nil {
-                ledger.people[name]!.server = serverFields
-                if ledger.people[name]!.revision == revision { ledger.people[name]!.sent = revision }
-            } else if name == PeopleSync.declinedName {
-                ledger.declined.server = serverFields
-                if ledger.declined.revision == revision { ledger.declined.sent = revision }
+            for (name, serverFields, revision) in records {
+                if ledger.meetings[name] != nil {
+                    ledger.meetings[name]!.server = serverFields
+                    if ledger.meetings[name]!.revision == revision { ledger.meetings[name]!.sent = revision }
+                } else if ledger.people[name] != nil {
+                    ledger.people[name]!.server = serverFields
+                    if ledger.people[name]!.revision == revision { ledger.people[name]!.sent = revision }
+                } else if name == PeopleSync.declinedName {
+                    ledger.declined.server = serverFields
+                    if ledger.declined.revision == revision { ledger.declined.sent = revision }
+                }
             }
         }
     }

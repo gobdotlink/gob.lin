@@ -43,8 +43,9 @@ final class MeetingsSyncModel: ObservableObject {
         }
         // A meeting finished processing, or one was renamed, starred, deleted, given names, notes or corrections, or
         // People changed. What changed is found by looking, so a refresh after something arrived costs one look.
-        Publishers.Merge3(meetings.$meetings.map { _ in () }, meetings.$people.map { _ in () },
-                          NotificationCenter.default.publisher(for: .meetingsEdited).map { _ in () })
+        Publishers.Merge4(meetings.$meetings.map { _ in () }, meetings.$people.map { _ in () },
+                          NotificationCenter.default.publisher(for: .meetingsEdited).map { _ in () },
+                          NotificationCenter.default.publisher(for: .meetingActionItemChanged).map { _ in () })
             .debounce(for: .seconds(2), scheduler: RunLoop.main)
             .sink { [weak self] in self?.host.libraryChanged() }
             .store(in: &subscriptions)

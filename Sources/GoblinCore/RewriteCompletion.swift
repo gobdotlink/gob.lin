@@ -1,4 +1,6 @@
+import CryptoKit
 import Foundation
+import Synchronization
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -103,6 +105,11 @@ public struct RewriteReply: Equatable, Sendable {
 /// One request to the Cleanup provider that isn't a cleanup: longer, with the caller's own deadline, and optionally
 /// held to a JSON schema. It goes to the same address with the same key, in the provider's own API shape.
 public enum RewriteCompletion {
+    // Some Chat Completions models reject structured output. Remember just the most recent
+    // successful fallback for an hour. The fingerprint covers the account, model, options and
+    // schema, before the prompt or transcript is added.
+    private static let fallback = Mutex<(scope: SHA256.Digest, until: ContinuousClock.Instant)?>(nil)
+
     /// Output tokens Anthropic's Messages API is asked for, which requires a number: room for a long answer, and short
     /// enough to arrive in one unstreamed reply.
     static let anthropicMaxTokens = 16_000
@@ -117,6 +124,7 @@ public enum RewriteCompletion {
         let endpoint = try settings.endpoint()
         var body = try settings.requestParameters(automaticEffort: effort)
         var system = system
+        var scope: SHA256.Digest?
         if provider == .anthropic, try settings.extraRequestParameters()["max_tokens"] == nil { body["max_tokens"] = anthropicMaxTokens }
         if let schema, let object = try? JSONSerialization.jsonObject(with: schema) {
             if provider == .anthropic {
@@ -129,6 +137,12 @@ public enum RewriteCompletion {
                 body["text"] = text
             } else {
                 body["response_format"] = ["type": "json_schema", "json_schema": ["name": schemaName, "strict": true, "schema": object]]
+                let parameters: [Any] = [provider.rawValue, endpoint.absoluteString, apiKey, body]
+                let fingerprint = SHA256.hash(data: try JSONSerialization.data(withJSONObject: parameters, options: .sortedKeys))
+                scope = fingerprint
+                if let cached = fallback.withLock({ $0 }), cached.scope == fingerprint, cached.until > .now {
+                    body.removeValue(forKey: "response_format")
+                }
                 // Chat Completions servers differ in how much of a schema they hold the model to, and some ignore
                 // it, so the instructions spell the shape out as well.
                 system += "\n\nAnswer with one JSON object and nothing else. It must match this JSON Schema:\n" + String(decoding: schema, as: UTF8.self)
@@ -139,6 +153,7 @@ public enum RewriteCompletion {
         defer { ownSession?.finishTasksAndInvalidate() }
         // ponytail: one unstreamed reply, which a server that closes quiet connections would drop on a long answer;
         // stream it if a provider does that.
+        var unsupported = false
         while true {
             let request = try RewriteClient.post(body, to: endpoint, provider: provider, apiKey: apiKey, timeout: timeout)
             let data: Data, response: URLResponse
@@ -148,13 +163,19 @@ public enum RewriteCompletion {
             }
             guard let response = response as? HTTPURLResponse else { throw RewriteFailure.invalidResponse }
             if (200..<300).contains(response.statusCode) {
-                do { return try RewriteReply(data, provider: provider) } catch { throw RewriteFailure.invalidResponse }
+                guard let reply = try? RewriteReply(data, provider: provider) else { throw RewriteFailure.invalidResponse }
+                if unsupported, let scope, [.finished, .unstated].contains(reply.ending), !reply.text.isEmpty {
+                    fallback.withLock { $0 = (scope, .now.advanced(by: .seconds(3600))) }
+                }
+                return reply
             }
             // A server or model that doesn't take a schema says so at once: ask again with the shape in the
             // instructions alone.
             if [400, 422].contains(response.statusCode), body["response_format"] != nil, let error = RewriteClient.providerError(data),
                error.param == "response_format" || ["response_format", "response format", "json_schema", "json schema", "structured output"]
                 .contains(where: error.message.localizedCaseInsensitiveContains) {
+                unsupported = ["does not support", "not supported", "unsupported", "not available"]
+                    .contains(where: error.message.localizedCaseInsensitiveContains)
                 body.removeValue(forKey: "response_format")
                 continue
             }

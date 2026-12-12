@@ -128,6 +128,26 @@ private actor Cloud {
     func records(of type: String) -> [SyncedRemoteRecord] { records.values.filter { $0.type == type } }
 }
 
+@Test func oneResponseConfirmsOnlyTheRevisionsThatReachedTheServer() async throws {
+    let base = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: base) }
+    let device = Device(base, "mac")
+    try await device.store.updateLedger { ledger in
+        ledger.meetings["meeting"] = .init(folder: "meeting", revision: 2, sent: 0)
+        ledger.people["person"] = .init(revision: 1, name: "Alex", nameAt: 0)
+        ledger.declined.revision = 3
+    }
+    try await device.sync.markSent([("meeting", Data([1]), 1), ("person", Data([2]), 1),
+                                    (PeopleSync.declinedName, Data([3]), 3), ("gone", Data([4]), 1)])
+    let saved = await Device(base, "mac").store.ledger()
+    #expect(saved.meetings.count == 1 && saved.people.count == 1)
+    #expect(saved.meetings["meeting"]?.server == Data([1]))
+    #expect(saved.meetings["meeting"]?.sent == 0)
+    #expect(saved.people["person"]?.server == Data([2]))
+    #expect(saved.people["person"]?.sent == 1)
+    #expect(saved.declined.server == Data([3]) && saved.declined.sent == 3)
+}
+
 @Test func aMeetingArrivesAsAnOrdinaryFolderWithoutItsRecordingAndGoesBackUnchanged() async throws {
     let base = try Fixtures.temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: base) }
@@ -175,10 +195,12 @@ private actor Cloud {
 
     // What arrived is what was sent: the phone has nothing to say, and would send the same record.
     #expect(try await phone.sync.pendingChanges() == SyncedLibraryPending())
-    #expect(try await phone.sync.outgoingRecord(named: record.name)?.body == record.body)
+    let copy = try #require(try await phone.sync.outgoingRecord(named: record.name))
+    #expect(copy.body == record.body && copy.alreadySynced)
 
     // Notes written on the phone, by a tool this build has never heard of, reach the Mac as they are.
     try await phone.writeNotes(id, summary: "Written on the phone.")
+    #expect(try await phone.sync.outgoingRecord(named: record.name)?.alreadySynced == false)
     let phoneFolder = phone.root.appendingPathComponent(id)
     var notes = try #require(try json(phoneFolder, MeetingNotesFile.notesFile) as? [String: Any])
     var written = try #require(notes["written"] as? [String: Any])

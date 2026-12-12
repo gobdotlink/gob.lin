@@ -231,13 +231,41 @@ enum WAVFile {
     /// header so a recording cut short by a crash still loads.
     static func readSamples(_ url: URL) throws -> [Float] {
         let data = try Data(contentsOf: url, options: .mappedIfSafe)
-        guard data.count > 44 else { return [] }
-        let count = (data.count - 44) / 2
+        return decode(data.dropFirst(44))
+    }
+
+    /// Read selected stretches without decoding the whole recording. As with a full read, ignore
+    /// stale header lengths and a trailing half sample left by an interrupted recording.
+    struct Reader {
+        private let file: FileHandle
+        let count: Int
+
+        init(_ url: URL) throws {
+            file = try FileHandle(forReadingFrom: url)
+            count = max(0, Int(try file.seekToEnd()) - 44) / 2
+        }
+
+        func samples(_ range: Range<Int>) throws -> [Float] {
+            let range = range.clamped(to: 0..<count)
+            guard !range.isEmpty else { return [] }
+            try file.seek(toOffset: UInt64(44 + range.lowerBound * 2))
+            let size = range.count * 2
+            var data = Data()
+            while data.count < size {
+                guard let bytes = try file.read(upToCount: size - data.count), !bytes.isEmpty else { break }
+                data.append(bytes)
+            }
+            return decode(data)
+        }
+    }
+
+    private static func decode(_ data: Data) -> [Float] {
+        let count = data.count / 2
+        guard count > 0 else { return [] }
         var samples = [Float](repeating: 0, count: count)
         data.withUnsafeBytes { raw in
-            let base = raw.baseAddress!.advanced(by: 44)
             for index in 0..<count {
-                let value = Int16(littleEndian: base.loadUnaligned(fromByteOffset: index * 2, as: Int16.self))
+                let value = Int16(littleEndian: raw.loadUnaligned(fromByteOffset: index * 2, as: Int16.self))
                 samples[index] = Float(value) / 32_768
             }
         }

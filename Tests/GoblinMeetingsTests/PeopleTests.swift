@@ -335,6 +335,31 @@ private func voiceOptions(_ people: PeopleStore, enabled: Bool = true) -> Meetin
     #expect(pieces.reduce(0) { $0 + ($1.upperBound - $1.lowerBound) } == VoiceStretches.budget)
 }
 
+@Test func savedVoiceprintsUseTheSameSamplesAcrossGapsAndAnInterruptedTrack() async throws {
+    let directory = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appendingPathComponent(MeetingStorage.audioFile(.microphone))
+    let samples = (0..<160_000).map { Float($0 % 199 - 99) / 100 }
+    try Fixtures.writeWAV(samples, to: url, finished: false)
+    // One trailing byte, and a last turn that continues past the audio on disk.
+    let file = try FileHandle(forWritingTo: url)
+    try file.seekToEnd()
+    try file.write(contentsOf: Data([0x7F]))
+    try file.close()
+    let turns = [
+        TranscriptTurn(speaker: "You", track: .microphone, start: 1, end: 4, text: "first"),
+        TranscriptTurn(speaker: "You", track: .microphone, start: 8, end: 12, text: "last")
+    ]
+    try JSONEncoder.pretty.encode(turns).write(to: directory.appendingPathComponent(MeetingStorage.attributedFile))
+    let all = try WAVFile.readSamples(url)
+    let expected = Array(all[16_000..<64_000]) + all[128_000...]
+    let voices = try await VoiceStretches.voices(inMeeting: directory, embed: { input in
+        #expect(input == expected)
+        return Voices.print(1)
+    })
+    #expect(voices.map(\.label) == ["You"])
+}
+
 @Test func aRemovedSampleOrForgottenPersonStaysOutWhenTheMeetingIsLearnedAgain() throws {
     let root = try Fixtures.temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }

@@ -13,6 +13,7 @@ private actor Shelf: SyncedLibrary {
     nonisolated let formatVersion = 1
     var books: [String: Book] = [:]
     var removed: Set<String> = []
+    private(set) var scans = 0
     private(set) var localOnly: Set<String> = []
     private(set) var signOuts = 0
     private(set) var forgotten: [Bool] = []
@@ -33,14 +34,18 @@ private actor Shelf: SyncedLibrary {
     var texts: [String: String] { books.mapValues(\.text) }
 
     func pendingChanges() -> SyncedLibraryPending {
-        SyncedLibraryPending(saves: books.filter { $0.value.sent != $0.value.revision && !localOnly.contains($0.key) }.keys.sorted(),
-                             deletions: removed.sorted())
+        scans += 1
+        return SyncedLibraryPending(saves: books.filter { $0.value.sent != $0.value.revision && !localOnly.contains($0.key) }.keys.sorted(),
+                                    deletions: removed.sorted())
     }
 
     func needsEverything() -> Bool { wantsEverything }
 
     func outgoingRecord(named name: String) -> SyncedOutgoingRecord? {
-        books[name].map { SyncedOutgoingRecord(type: "Book", body: Data($0.text.utf8), formatVersion: 1, serverFields: $0.server, revision: $0.revision) }
+        guard let book = books[name] else { return nil }
+        var record = SyncedOutgoingRecord(type: "Book", body: Data(book.text.utf8), formatVersion: 1, serverFields: book.server, revision: book.revision)
+        record.alreadySynced = book.sent == book.revision
+        return record
     }
 
     func markSent(named name: String, serverFields: Data, revision: Int) {
@@ -163,6 +168,45 @@ final class SyncedLibraryTests {
         #expect(await cloud.dictations == [mine, theirs])
     }
 
+    @Test func aHistoryChangeDoesNotScanTheLibraryAndConfirmedSavesAreNotEchoed() async throws {
+        let (store, shelf, cloud, engine, mine, _) = try await synced()
+        let batches = await cloud.batches
+        // Settling a library save shouldn't pick up unrelated History edits before historyChanged runs.
+        await cloud.queue([.librarySave("here")])
+        await cloud.set(beforeUnqueuing: { try await store.setStarred(true, id: mine) })
+        #expect(await cloud.run(engine))
+        #expect(try await store.pendingChanges().saves == [mine])
+        #expect(await cloud.pending.isEmpty)
+
+        // A local library notification must also leave the pending dictation alone.
+        await engine.libraryChanged()
+        #expect(await cloud.pending.isEmpty)
+
+        let scans = await shelf.scans
+        await engine.historyChanged()
+        #expect(await shelf.scans == scans)
+        #expect(await cloud.run(engine))
+        #expect(await cloud.batches == batches + [1])
+
+        // A restored transport can have saves still queued after the store received confirmation.
+        await cloud.queue([.save(mine.uuidString), .librarySave("here")])
+        #expect(await cloud.run(engine))
+        #expect(await cloud.pending.isEmpty)
+        #expect(await cloud.batches == batches + [1])
+
+        // Editing the same records as their stale saves leave the queue must enqueue the new revisions.
+        await cloud.queue([.save(mine.uuidString), .librarySave("here")])
+        await cloud.set(beforeUnqueuing: {
+            try await store.setStarred(false, id: mine)
+            await shelf.write("here", "changed again")
+            await engine.libraryChanged()
+        })
+        #expect(await cloud.run(engine))
+        #expect(await cloud.batches == batches + [1, 1, 1])
+        #expect(await cloud.shelved["here"] == "changed again")
+        #expect(try await store.pendingChanges().saves.isEmpty)
+    }
+
     @Test func aQueuedDeletionTheLibraryLetGoOfIsNeverSent() async throws {
         let (_, shelf, cloud, engine, _, _) = try await synced()
         await shelf.remove("there")
@@ -208,6 +252,7 @@ final class SyncedLibraryTests {
         await alone.syncNow()
         #expect(await otherCloud.run(alone))
         #expect(await alone.nextBatch([.save(unsent.uuidString), .delete(UUID().uuidString)]) == nil)
+        await shelf.write("here", "mine")
         #expect(await alone.nextBatch([.librarySave("here")])?.count == 1)
         await alone.stop()
         #expect(shelf.status == .off)
@@ -227,6 +272,8 @@ final class SyncedLibraryTests {
         engine = try await makeEngine(other, otherCloud, nil)
         let later = try await add(other, "later")
         await shelf.write("here", "changed while off")
+        await engine.libraryChanged()
+        #expect(await otherCloud.pending.isEmpty)
         await engine.historyChanged()
         #expect(await otherCloud.run(engine))
         #expect(await otherCloud.dictations == [unsent, unfetched, later])

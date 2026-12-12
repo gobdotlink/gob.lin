@@ -178,13 +178,13 @@ public actor HistorySyncEngine {
 
     /// Call after every local History write: insert, delete, star, edit observation, Keep, Delete All.
     public func historyChanged() async {
-        await queuePending()
+        await queuePending(library: false)
     }
 
     /// Call after a local change to what the library holds.
     public func libraryChanged() async {
         if await libraryNeedsEverything() { return await fetchAll() }
-        await queuePending()
+        await queuePending(history: false)
     }
 
     /// Fetches, then sends. For launch, coming to the foreground, or the person asking; it also retries after iCloud
@@ -407,14 +407,16 @@ public actor HistorySyncEngine {
     private func sent(_ sent: [HistorySyncSent], deleted: [String], failed: [HistorySyncFailure]) async throws {
         Self.log.info("Sent \(sent.count) saves and \(deleted.count) deletions; \(failed.count) failed")
         for failure in failed { Self.log.error("Save failed: \(failure.kind, privacy: .public)") }
+        var confirmed: [(id: UUID, serverFields: Data, serverCreated: Date, revision: Int)] = []
         for record in sent {
             let revision = revisions.removeValue(forKey: record.name) ?? -1
             if record.name == HistorySync.settingsName {
                 try await store.markSettingsSent(serverFields: record.serverFields, revision: revision)
             } else if let id = UUID(uuidString: record.name) {
-                try await store.markSent(id: id, serverFields: record.serverFields, serverCreated: record.created, revision: revision)
+                confirmed.append((id, record.serverFields, record.created, revision))
             }
         }
+        if !confirmed.isEmpty { try await store.markSent(confirmed) }
         if !sent.isEmpty { full = false }
         try await store.markDeleted(ids: deleted.compactMap(UUID.init(uuidString:)))
         // A change made while its record was on its way is still pending here, but the engine has just let go of the
@@ -470,11 +472,11 @@ public actor HistorySyncEngine {
         guard let library else { return }
         Self.log.info("Sent \(sent.count) library saves and \(deleted.count) deletions; \(failed.count) failed")
         for failure in failed { Self.log.error("Library save failed: \(failure.kind, privacy: .public)") }
-        for record in sent {
-            try await library.markSent(named: record.name, serverFields: record.serverFields,
-                                       revision: libraryRevisions.removeValue(forKey: record.name) ?? -1)
+        if !sent.isEmpty {
+            let confirmed = sent.map { ($0.name, $0.serverFields, libraryRevisions.removeValue(forKey: $0.name) ?? -1) }
+            try await library.markSent(confirmed)
+            full = false
         }
-        if !sent.isEmpty { full = false }
         try await library.markDeleted(named: deleted)
         let names = Set(sent.map(\.name))
         if !names.isEmpty {
@@ -675,6 +677,7 @@ public actor HistorySyncEngine {
         }
         var batch = HistorySyncBatch(), bytes = 0
         var libraryDeletions: Set<String>?
+        var settled: [HistorySyncChange] = []
         scan: for change in pending where !attempted.contains(change) {
             if batch.count == Self.maximumItems { break }
             // One family to a request, so its answer is one family's too. The other's go in the next.
@@ -684,6 +687,7 @@ public actor HistorySyncEngine {
             switch change {
             case .librarySave(let name):
                 guard let library, let record = try? await library.outgoingRecord(named: name) else { await transport.unqueue([change]); continue }
+                if record.alreadySynced { settled.append(change); continue }
                 if record.body.count > Self.maximumBody {
                     try? await library.markLocalOnly(named: name)
                     await transport.unqueue([change])
@@ -700,7 +704,11 @@ public actor HistorySyncEngine {
                 guard libraryDeletions?.contains(name) == true else { await transport.unqueue([change]); continue }
                 batch.libraryDeletions.append(name)
             case .save(let name):
-                guard let record = try? await outgoing(name) else { await transport.unqueue([change]); continue }
+                let record: HistoryOutgoingRecord
+                do {
+                    guard let current = try await outgoing(name) else { settled.append(change); continue }
+                    record = current
+                } catch { await transport.unqueue([change]); continue }
                 if record.body.count > Self.maximumBody, let id = UUID(uuidString: name) {
                     try? await store.markLocalOnly(id: id)
                     await transport.unqueue([change])
@@ -715,6 +723,12 @@ public actor HistorySyncEngine {
             }
             attempted.insert(change)
         }
+        if !settled.isEmpty {
+            // A fetch may have settled an already queued save. Check again after removing it:
+            // a concurrent edit could have tried to queue the same name while it was still there.
+            await transport.unqueue(settled)
+            await queuePending(history: settled.contains { !$0.isLibrary }, library: settled.contains(where: \.isLibrary))
+        }
         lastBatchCount = batch.count
         guard batch.count > 0 else { return nil }
         sending = true
@@ -724,13 +738,13 @@ public actor HistorySyncEngine {
     private func outgoing(_ name: String) async throws -> HistoryOutgoingRecord? {
         if name == HistorySync.settingsName { return try await store.outgoingSettings() }
         guard let id = UUID(uuidString: name) else { return nil }
-        return try await store.outgoingRecord(id: id)
+        return try await store.outgoingRecord(id: id, pendingOnly: true)
     }
 
-    private func queuePending(library asksLibrary: Bool = true) async {
+    private func queuePending(history asksHistory: Bool = true, library asksLibrary: Bool = true) async {
         guard let transport else { return }
         var changes: [HistorySyncChange] = []
-        if historyOn {
+        if asksHistory, historyOn {
             guard let pending = try? await store.pendingChanges() else { return }
             changes = pending.saves.map { HistorySyncChange.save($0.uuidString) } + pending.deletions.map { .delete($0.uuidString) }
             if pending.settings { changes.append(.save(HistorySync.settingsName)) }
@@ -738,7 +752,7 @@ public actor HistorySyncEngine {
         if asksLibrary, let library, let pending = try? await library.pendingChanges() {
             changes += pending.saves.map(HistorySyncChange.librarySave) + pending.deletions.map(HistorySyncChange.libraryDelete)
         }
-        await transport.queue(changes)
+        if !changes.isEmpty { await transport.queue(changes) }
     }
 
     private func persist() async throws {

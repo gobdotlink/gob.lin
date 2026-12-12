@@ -196,7 +196,8 @@ private final class BehindEngine: PCMSpeechEngine, @unchecked Sendable {
     var info = MeetingSessionInfo(title: "Call", source: "Call", target: "microphone", startedAt: Date(timeIntervalSince1970: 1_800_000_000))
     info.transcriptOpen = true
 
-    try MeetingPostProcessor.deferUntranscribed(directory: directory, session: info, log: { _ in })
+    var tracks = MeetingPostProcessor.Tracks(directory: directory)
+    try MeetingPostProcessor.deferUntranscribed(session: info, tracks: &tracks, log: { _ in })
     let heard = 40_001, end = cuts[0].startSample + cuts[0].samples.count
     #expect(MeetingPostProcessor.deferredChunks(directory) == [
         DeferredChunk(track: .microphone, startSample: heard, sampleCount: end - heard),
@@ -208,7 +209,12 @@ private final class BehindEngine: PCMSpeechEngine, @unchecked Sendable {
     options.transcribeLater = { chunks, recognition in
         try await MeetingTranscriber.transcribeAll(chunks, engine: ScriptedEngine(), options: recognition)
     }
-    try await MeetingPostProcessor.transcribeDeferred(directory: directory, session: info, options: options, log: { _ in })
+    // This pass already decoded the track during repair. A new attempt should see a deletion.
+    try FileManager.default.removeItem(at: directory.appendingPathComponent(MeetingStorage.audioFile(.microphone)))
+    var retry = MeetingPostProcessor.Tracks(directory: directory)
+    #expect(try retry.samples(.microphone).isEmpty)
+    let count = try await MeetingPostProcessor.transcribeDeferred(session: info, options: options, tracks: &tracks, log: { _ in })
+    #expect(count == 3)
     let lines = try MeetingPostProcessor.loadSegments(directory.appendingPathComponent(MeetingStorage.segmentsFile))
     #expect(lines.map(\.text) == ["heard live", "alpha1 beta1", "alpha2 beta2", "alpha3 beta3"])
 }

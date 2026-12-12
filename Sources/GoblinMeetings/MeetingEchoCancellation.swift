@@ -15,7 +15,7 @@ public typealias MeetingEchoCanceller = @Sendable (_ microphone: [Float], _ refe
 public enum MeetingEchoModel {
     public static let folder = "localvqe"
     public static let manifestID = "localvqe-v1.3-256ms"
-    public static var files: PinnedModelFiles { PinnedModelFiles(manifestID: manifestID, folder: folder) }
+    public static let files = PinnedModelFiles(manifestID: manifestID, folder: folder)
     static let config = LocalVqeConfig(variant: .v13, chunk: .batch256ms)
     /// The compiled bundle FluidAudio loads for `config`, which the pinned files must hold.
     static var bundleName: String { ModelNames.LocalVQE.modelFile(variant: config.variant, chunk: config.chunk) }

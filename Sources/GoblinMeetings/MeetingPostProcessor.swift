@@ -104,9 +104,14 @@ public typealias MeetingDiarizer = @Sendable (_ samples: [Float], _ log: @Sendab
 public enum MeetingSpeakerModel {
     public static let folder = "nemotron-3-diarization"
 
+    // Share acquisition and verification across calls, including live and post-call use of the same preset.
+    private static let byPreset = Dictionary(uniqueKeysWithValues: MeetingPostProcessOptions.presets.map {
+        ($0, PinnedModelFiles(manifestID: "nemotron-3-diarization-\($0)", folder: folder))
+    })
+
     /// One preset's model and the shared silence embedding.
     public static func files(preset: String) -> PinnedModelFiles {
-        PinnedModelFiles(manifestID: "nemotron-3-diarization-\(preset)", folder: folder)
+        byPreset[preset] ?? PinnedModelFiles(manifestID: "nemotron-3-diarization-\(preset)", folder: folder)
     }
 
     static func config(preset: String) -> Nemotron3Config {
@@ -233,25 +238,25 @@ public enum MeetingPostProcessor {
         let session = try? JSONDecoder.meeting.decode(MeetingSessionInfo.self,
                                                       from: Data(contentsOf: directory.appendingPathComponent(MeetingStorage.sessionFile)))
         let memory = PeakMemory()
-        if let session, session.transcriptOpen == true { try deferUntranscribed(directory: directory, session: session, log: log) }
-        let deferredCount = deferredChunks(directory).count, deferredStart = Date()
-        try await transcribeDeferred(directory: directory, session: session, options: options, log: log)
+        var tracks = Tracks(directory: directory)
+        if let session, session.transcriptOpen == true {
+            try deferUntranscribed(session: session, tracks: &tracks, log: log)
+        }
+        let deferredStart = Date()
+        let deferredCount = try await transcribeDeferred(session: session, options: options, tracks: &tracks, log: log)
         let deferredSeconds = Date().timeIntervalSince(deferredStart)
         var segments = try loadSegments(directory.appendingPathComponent(MeetingStorage.segmentsFile))
 
         // Speakers on the system track; for a conversation in the room, on the microphone track.
         let inPerson = session?.kind == .inPerson
-        // Audio deleted before a retry leaves nothing to diarize: the lines are kept, under one voice.
-        func samples(_ track: MeetingTrack) throws -> [Float] {
-            let url = directory.appendingPathComponent(MeetingStorage.audioFile(track))
-            return FileManager.default.fileExists(atPath: url.path) ? try WAVFile.readSamples(url) : []
-        }
         // A call's microphone may hold more than the person at this Mac. Which of its voices is you takes voiceprints,
         // so they're only told apart with Remember voices on.
         let voiceOptions = options.voices.flatMap { $0.enabled() ? $0 : nil }
         let splitsMicrophone = !inPerson && voiceOptions != nil
-        let systemSamples = try samples(.system)
-        let microphoneSamples = inPerson || options.cancelsEcho || splitsMicrophone ? try samples(.microphone) : nil
+        let systemSamples = try tracks.samples(.system)
+        let microphoneSamples = inPerson || options.cancelsEcho || splitsMicrophone ? try tracks.samples(.microphone) : nil
+        // Release a microphone track that only deferred transcription needed before loading the speaker model.
+        tracks = Tracks(directory: directory)
         let diarizedSamples = inPerson ? microphoneSamples ?? [] : systemSamples
         // Both slow and independent: the microphone's echo is taken out while the system track's voices are told apart.
         async let echoPass = echoCancelledMicrophone(directory: directory, microphone: microphoneSamples ?? [], system: systemSamples,
@@ -406,7 +411,7 @@ public enum MeetingPostProcessor {
                 var audio: [MeetingTrack: [Float]] = [:]
                 if !inPerson { audio[.system] = systemSamples }
                 // Read already when it was diarized (in person) or had its echo cancelled.
-                audio[.microphone] = try microphoneSamples ?? samples(.microphone)
+                audio[.microphone] = try microphoneSamples ?? tracks.samples(.microphone)
                 var heard: [MeetingTrack: [DiarizedSpan]] = [inPerson ? .microphone : .system: spans]
                 if !inPerson, !microphoneSpans.isEmpty { heard[.microphone] = microphoneSpans }
                 try await recognizeVoices(directory, turns: turns, audio: audio, inPerson: inPerson, spans: heard,
@@ -616,23 +621,41 @@ public enum MeetingPostProcessor {
         return chunks.sorted { ($0.track.rawValue, $0.startSample) < ($1.track.rawValue, $1.startSample) }
     }
 
+    /// Repair, deferred speech and diarization all use the same stopped recording. Decode each track
+    /// once per attempt so Try Again still sees any changes or deletions.
+    struct Tracks {
+        let directory: URL
+        private var audio: [MeetingTrack: [Float]] = [:]
+
+        init(directory: URL) { self.directory = directory }
+
+        mutating func samples(_ track: MeetingTrack) throws -> [Float] {
+            if let cached = audio[track] { return cached }
+            let url = directory.appendingPathComponent(MeetingStorage.audioFile(track))
+            let samples = FileManager.default.fileExists(atPath: url.path) ? try WAVFile.readSamples(url) : []
+            audio[track] = samples
+            return samples
+        }
+    }
+
     /// For a recording whose app was killed while speech still waited for the speech model in memory: leaves that speech
     /// for `transcribeDeferred`, then marks the session as seen to. The transcript took each track's chunks in order, so
     /// what it never got to is everything after the track's last line. Each track's audio is cut again, and each chunk is
     /// clipped to start after that line and past any chunk already in deferred.jsonl that holds its start; what's left is
     /// added. Every sample after the last line is then left once or more: a cut that moved can repeat a word where it
     /// runs into a chunk already left, and never drops one.
-    static func deferUntranscribed(directory: URL, session: MeetingSessionInfo, log: @Sendable (String) -> Void) throws {
+    static func deferUntranscribed(session: MeetingSessionInfo, tracks: inout Tracks, log: @Sendable (String) -> Void) throws {
+        let directory = tracks.directory
         let segments = try loadSegments(directory.appendingPathComponent(MeetingStorage.segmentsFile))
         let known = deferredChunks(directory)
         var left: [DeferredChunk] = []
         for track in MeetingTrack.allCases {
-            let url = directory.appendingPathComponent(MeetingStorage.audioFile(track))
-            guard FileManager.default.fileExists(atPath: url.path) else { continue }
+            let samples = try tracks.samples(track)
+            guard !samples.isEmpty else { continue }
             // The first sample after the last line, so no line heard live is ever taken for one transcribed again.
             let heard = segments.filter { $0.track == track }.map { Int(($0.end * MeetingAudio.sampleRate).rounded(.down)) + 1 }.max() ?? 0
             let saved = known.filter { $0.track == track }
-            for chunk in SpeechChunker.chunks(of: try WAVFile.readSamples(url), track: track) {
+            SpeechChunker.forEachChunk(of: samples, track: track) { chunk in
                 let end = chunk.startSample + chunk.samples.count
                 var start = max(chunk.startSample, heard)
                 while let range = saved.first(where: { $0.startSample <= start && start < $0.startSample + $0.sampleCount }) {
@@ -658,25 +681,21 @@ public enum MeetingPostProcessor {
     /// and removes deferred.jsonl. Throws `MeetingProcessingError.untranscribed` when it can't, leaving both as they
     /// were so Try Again can. A chunk whose audio is gone (deleted after an earlier run) can't be transcribed again,
     /// so whatever that run recovered from it stays.
-    static func transcribeDeferred(directory: URL, session: MeetingSessionInfo?, options: MeetingPostProcessOptions,
-                                   log: @Sendable (String) -> Void) async throws {
+    static func transcribeDeferred(session: MeetingSessionInfo?, options: MeetingPostProcessOptions,
+                                   tracks: inout Tracks, log: @Sendable (String) -> Void) async throws -> Int {
+        let directory = tracks.directory
         let deferredURL = directory.appendingPathComponent(MeetingStorage.deferredFile)
-        guard FileManager.default.fileExists(atPath: deferredURL.path) else { return }
+        guard FileManager.default.fileExists(atPath: deferredURL.path) else { return 0 }
         let deferred = deferredChunks(directory)
-        var audio: [MeetingTrack: [Float]] = [:]
         var chunks: [SpeechChunk] = []
         for chunk in deferred {
-            if audio[chunk.track] == nil {
-                let url = directory.appendingPathComponent(MeetingStorage.audioFile(chunk.track))
-                audio[chunk.track] = FileManager.default.fileExists(atPath: url.path) ? try WAVFile.readSamples(url) : []
-            }
-            let samples = audio[chunk.track] ?? []
-            let start = min(max(0, chunk.startSample), samples.count), end = min(start + max(0, chunk.sampleCount), samples.count)
+            let samples = try tracks.samples(chunk.track)
+            let start = min(max(0, chunk.startSample), samples.count), end = start + min(max(0, chunk.sampleCount), samples.count - start)
             guard end > start else { continue }
             chunks.append(SpeechChunk(track: chunk.track, startSample: start, samples: Array(samples[start..<end])))
         }
         if chunks.count < deferred.count { log("\(deferred.count - chunks.count) chunks left for after the call have no audio") }
-        guard !chunks.isEmpty else { try FileManager.default.removeItem(at: deferredURL); return }
+        guard !chunks.isEmpty else { try FileManager.default.removeItem(at: deferredURL); return deferred.count }
         // Only lines from the audio transcribed now are replaced.
         let replayed = chunks.map(DeferredChunk.init)
         let seconds = replayed.reduce(0) { $0 + $1.seconds }
@@ -702,6 +721,7 @@ public enum MeetingPostProcessor {
         for segment in segments { if let line = try? encoder.encode(segment) { lines.append(String(decoding: line, as: UTF8.self)) } }
         try lines.map { $0 + "\n" }.joined().write(to: segmentsURL, atomically: true, encoding: .utf8)
         try FileManager.default.removeItem(at: deferredURL)
+        return deferred.count
     }
 
     /// Moves speakers.json's names from the voices of an earlier run (`previous`, under their labels then) to this

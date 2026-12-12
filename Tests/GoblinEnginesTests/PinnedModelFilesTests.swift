@@ -65,3 +65,23 @@ func theMeetingSpeakerModelIsPinnedLikeTheSpeechModels(preset: String) throws {
     #expect(Set(manifest.files.map(\.revision)).count == 1)
     #expect(manifest.files.allSatisfy { $0.revision.count == 40 && $0.sha256.count == 64 && $0.size > 0 })
 }
+
+@Test func aVerifiedModelIsCheckedAgainAfterASameSizeChange() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appendingPathComponent("model")
+    try Data("good".utf8).write(to: url)
+    let asset = SpeechModelAsset(repository: "test/model", revision: String(repeating: "a", count: 40),
+                                 path: "model", destination: "model", size: 4, sha256: try ModelAssetDownload.digest(url))
+    let cache = SpeechArtifactCache(directory: directory, manifest: .init(languages: [], files: [asset]))
+    for mode in [Data.WritingOptions.atomic, []] {
+        #expect(try await cache.ensureAvailable(progress: { _ in }) == .cached)
+        try Data("oops".utf8).write(to: url, options: mode)
+        do {
+            _ = try await cache.ensureAvailable(progress: { _ in })
+            Issue.record("A changed file was treated as verified")
+        } catch SpeechModelStoreError.invalidCache { }
+        try Data("good".utf8).write(to: url)
+    }
+}

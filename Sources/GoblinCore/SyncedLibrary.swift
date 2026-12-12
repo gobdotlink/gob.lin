@@ -22,6 +22,8 @@ public protocol SyncedLibrary: Sendable {
     func outgoingRecord(named name: String) async throws -> SyncedOutgoingRecord?
     /// iCloud saved the record `outgoingRecord` built at `revision`. Changes made since stay pending.
     func markSent(named name: String, serverFields: Data, revision: Int) async throws
+    /// Confirm one CloudKit response together, so a file-backed library can write its ledger once.
+    func markSent(_ records: [(name: String, serverFields: Data, revision: Int)]) async throws
     /// iCloud deleted these records, or had no such record, which counts the same.
     func markDeleted(named names: [String]) async throws
     /// The record is too big for iCloud: it's never sent again.
@@ -43,6 +45,14 @@ public protocol SyncedLibrary: Sendable {
     func turnedOff(_ status: HistorySyncStatus) async throws
     /// What sync is doing for this library now. Called on the engine, so return at once.
     func statusChanged(_ status: HistorySyncStatus)
+}
+
+public extension SyncedLibrary {
+    func markSent(_ records: [(name: String, serverFields: Data, revision: Int)]) async throws {
+        for record in records {
+            try await markSent(named: record.name, serverFields: record.serverFields, revision: record.revision)
+        }
+    }
 }
 
 public struct SyncedLibraryPending: Sendable, Equatable {
@@ -80,6 +90,8 @@ public struct SyncedOutgoingRecord: Sendable {
     public var serverFields: Data?
     /// Handed back to `markSent`, so changes made while this was on its way are sent too.
     public var revision: Int
+    /// A fetch or save already confirmed this revision after the engine queued it.
+    public var alreadySynced = false
 
     public init(type: String, body: Data, formatVersion: Int, serverFields: Data?, revision: Int) {
         self.type = type; self.body = body; self.formatVersion = formatVersion

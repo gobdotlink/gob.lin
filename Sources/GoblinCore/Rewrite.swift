@@ -456,7 +456,7 @@ public actor RewriteClient {
     private let timeout: TimeInterval
     private struct EffortScope: Hashable { let endpoint: URL; let model: String }
     private var rejectedEfforts: [EffortScope: Set<String>] = [:]
-    private var lastPrewarm: (endpoint: URL, at: ContinuousClock.Instant)?
+    private var lastConnectionUse: (endpoint: URL, at: ContinuousClock.Instant)?
 
     public init(session: URLSession? = nil, hardTimeout: TimeInterval = RewriteClient.hardTimeout) {
         timeout = hardTimeout
@@ -482,7 +482,7 @@ public actor RewriteClient {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(GoblinMetadata.userAgent, forHTTPHeaderField: "User-Agent")
         for (field, value) in provider.authorizationHeaders(apiKey: apiKey) { request.setValue(value, forHTTPHeaderField: field) }
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        request.httpBody = try JSONSerialization.data(withJSONObject: body, options: .withoutEscapingSlashes)
         return request
     }
 
@@ -493,8 +493,8 @@ public actor RewriteClient {
         guard settings.enabled, !settings.provider.runsOnDevice, let endpoint = try? settings.endpoint() else { return }
         let now = ContinuousClock.now
         // A connection opened moments ago is still open.
-        if let last = lastPrewarm, last.endpoint == endpoint, last.at.duration(to: now) < .seconds(10) { return }
-        lastPrewarm = (endpoint, now)
+        if let last = lastConnectionUse, last.endpoint == endpoint, last.at.duration(to: now) < .seconds(10) { return }
+        lastConnectionUse = (endpoint, now)
         var request = URLRequest(url: endpoint)
         request.httpMethod = "HEAD"
         request.timeoutInterval = Self.hardTimeout
@@ -545,6 +545,8 @@ public actor RewriteClient {
                 let (data, response) = try await fetch(request, deadline: deadline)
                 guard ContinuousClock.now < deadline else { throw RewriteFailure.timeout }
                 guard let response = response as? HTTPURLResponse else { throw RewriteFailure.invalidResponse }
+                // The POST itself also warmed this connection for the next take.
+                lastConnectionUse = (endpoint, .now)
                 if !(200..<300).contains(response.statusCode) {
                     if canRetryEffort, let currentEffort = effort, [400, 422].contains(response.statusCode),
                        rejectsReasoningEffort(data, anthropic: anthropic) {
