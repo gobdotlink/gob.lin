@@ -10,12 +10,10 @@ public struct TranscriptProcessingResult: Sendable {
         copy.rawText = text
         if var pass = copy.tonePass, pass.said != nil, pass.said != text {
             pass.said = text
-            let cached = (pass.continues, pass.followed)
-            pass.continues = nil
-            pass.followed = nil
             copy.tonePass = pass
-            if let continues = cached.0, let followed = cached.1 {
-                copy.applyTonePass(continues: continues, followed: followed)
+            if let followed = pass.followed {
+                copy.removedFullStop = pass.formatterRemovedFullStop || (!followed && ToneFormatter.leftOutFullStop(
+                    said: text, typed: copy.finalText, tone: tone))
             }
         }
         return copy
@@ -37,10 +35,11 @@ public struct TranscriptProcessingResult: Sendable {
 
     private mutating func applyTonePass(continues: Bool, followed: Bool) {
         guard let tonePass else { return }
-        self.tonePass?.continues = continues
-        self.tonePass?.followed = followed
         let formatted = ToneFormatter.formatted(tonePass.output, tone: tone, protectedTerms: tonePass.preferred,
                                                 continuesSentence: continues, continuesAfterCursor: followed)
+        self.tonePass?.continues = continues
+        self.tonePass?.followed = followed
+        self.tonePass?.formatterRemovedFullStop = formatted.removedFullStop
         finalText = formatted.text
         removedFullStop = formatted.removedFullStop || (!followed && tonePass.said.map {
             ToneFormatter.leftOutFullStop(said: $0, typed: formatted.text, tone: tone)
@@ -84,6 +83,7 @@ fileprivate struct TonePass: Sendable {
     var said: String?
     var continues: Bool?
     var followed: Bool?
+    var formatterRemovedFullStop = false
 }
 
 /// How the draft transcript a cleanup started from compares with the final transcript.
@@ -93,10 +93,14 @@ public enum DraftTranscriptMatch: Sendable, Equatable {
     public init(draft: String, final: String) {
         let draftWords = draft.split(whereSeparator: \.isWhitespace), finalWords = final.split(whereSeparator: \.isWhitespace)
         if draftWords == finalWords { self = .same; return }
-        // Only sentence punctuation at a word's edges, which cleanup sets itself; signs and symbols change meaning
-        // ("-5", "$50", "50%", "C++").
+        // Only sentence punctuation at a word's edges, which cleanup sets itself; signs, symbols and standalone
+        // literal dots change meaning ("-5", "$50", "50%", "C++", "git add .").
         let plain = { (words: [Substring]) in
-            words.map { $0.lowercased().trimmingCharacters(in: Self.sentencePunctuation) }.filter { !$0.isEmpty }
+            words.compactMap { word -> String? in
+                if word == "." { return "." }
+                let trimmed = word.lowercased().trimmingCharacters(in: Self.sentencePunctuation)
+                return trimmed.isEmpty ? nil : trimmed
+            }
         }
         self = plain(draftWords) == plain(finalWords) ? .sameIgnoringCaseAndPunctuation : .different
     }

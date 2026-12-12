@@ -114,7 +114,8 @@ public enum ToneFormatter {
     /// `formatted` removed the full stop or cleanup, told to write that tone, had left it out already. The recognizer
     /// ends a finished sentence with one and a take that trails off without, so what was said decides, not who typed it.
     public static func leftOutFullStop(said: String, typed: String, tone: DictationTone) -> Bool {
-        guard tone != .formal, let spoken = lastSpoken(said), spoken.character == ".", spoken.before != ".",
+        guard tone != .formal, let spoken = lastSpoken(said), spoken.character == ".",
+              let before = spoken.before, !before.isWhitespace, before != ".",
               let shown = lastSpoken(typed) else { return false }
         return shown.character.isLetter || shown.character.isNumber
     }
