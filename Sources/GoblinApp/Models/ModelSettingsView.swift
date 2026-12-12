@@ -3,6 +3,50 @@ import Foundation
 import GoblinEngines
 import SwiftUI
 
+struct DictationLanguageSection: View {
+    @ObservedObject var service: SpeechModelService
+    @State private var selectionError: String?
+
+    var body: some View {
+        Section("Dictation Language") {
+            let explicit = service.selectedModel.capabilities.languageControl == .explicit
+            LabeledContent {
+                if service.selectedModel.capabilities.languageControl == .fixed {
+                    Text("\(languageName(service.recognitionOptions.language ?? "en")) (fixed)").foregroundStyle(.secondary)
+                } else {
+                    Picker(explicit ? "Recognition language" : "Preferred language",
+                           selection: Binding(get: { service.recognitionOptions.language ?? "auto" }, set: { language in
+                        do { try service.selectLanguage(language); selectionError = nil }
+                        catch { selectionError = error.localizedDescription }
+                    })) {
+                        if service.selectedModel.capabilities.automaticLanguage { Text("Automatic").tag("auto") }
+                        ForEach(languages, id: \.self) { code in Text(languageName(code)).tag(code) }
+                    }
+                    .labelsHidden().fixedSize().disabled(service.pendingModel != nil)
+                }
+            } label: {
+                Text(service.selectedModel.capabilities.languageControl == .fixed ? "Language" : explicit ? "Recognition language" : "Preferred language")
+                Text(languageHint).rowDetail()
+                if service.preferredLanguage != (service.recognitionOptions.language ?? "auto") {
+                    Text("You prefer \(languageName(service.preferredLanguage)), but \(service.selectedModel.name) uses \(languageName(service.recognitionOptions.language ?? "auto")). Your preference is kept for other models.")
+                }
+            }
+            if let selectionError { StatusRow(.problem, Text(selectionError)) }
+        }
+    }
+
+    private var languageHint: String {
+        switch service.selectedModel.capabilities.languageControl {
+        case .fixed: "\(service.selectedModel.name) recognizes English only."
+        case .scriptHint: "Automatic detects the language. Choose a preference to guide the writing system."
+        case .hint: "Automatic detects the language. Choose one if I often get it wrong."
+        case .explicit: "Pick the language you speak, or Automatic if you switch."
+        }
+    }
+
+    private var languages: [String] { sortedLanguages(service.selectedModel.capabilities.languageCodes) }
+}
+
 struct ModelSettingsView: View {
     @ObservedObject var service: SpeechModelService
     @State private var selectionError: String?
@@ -36,7 +80,7 @@ struct ModelSettingsView: View {
                     HStack(spacing: 8) {
                         SearchField(prompt: "Search models or languages", text: $search)
                         Picker("Supports Language", selection: $languageFilter) {
-                            Text("Any Language").tag("all")
+                            Text("Filter by Language").tag("all")
                             ForEach(catalogLanguages, id: \.self) { code in Text(languageName(code)).tag(code) }
                         }
                         .labelsHidden().frame(width: 150)
@@ -63,30 +107,6 @@ struct ModelSettingsView: View {
                 }
             }
             .containerValue(\.plateless, true)
-            Section("Dictation Language") {
-                let explicit = service.selectedModel.capabilities.languageControl == .explicit
-                LabeledContent {
-                    if service.selectedModel.capabilities.languageControl == .fixed {
-                        Text("\(languageName(service.recognitionOptions.language ?? "en")) (fixed)").foregroundStyle(.secondary)
-                    } else {
-                        Picker(explicit ? "Recognition language" : "Preferred language",
-                               selection: Binding(get: { service.recognitionOptions.language ?? "auto" }, set: { language in
-                            do { try service.selectLanguage(language); selectionError = nil }
-                            catch { selectionError = error.localizedDescription; failedModelID = service.selectedModel.id }
-                        })) {
-                            if service.selectedModel.capabilities.automaticLanguage { Text("Automatic").tag("auto") }
-                            ForEach(languages, id: \.self) { code in Text(languageName(code)).tag(code) }
-                        }
-                        .labelsHidden().fixedSize().disabled(service.pendingModel != nil)
-                    }
-                } label: {
-                    Text(service.selectedModel.capabilities.languageControl == .fixed ? "Language" : explicit ? "Recognition language" : "Preferred language")
-                    Text(languageHint).rowDetail()
-                    if service.preferredLanguage != (service.recognitionOptions.language ?? "auto") {
-                        Text("You prefer \(languageName(service.preferredLanguage)), but \(service.selectedModel.name) uses \(languageName(service.recognitionOptions.language ?? "auto")). Your preference is kept for other models.")
-                    }
-                }
-            }
             Section {
                 LabeledContent {
                     Picker("Unload after idle", selection: $service.idleTimeout) {
@@ -119,16 +139,6 @@ struct ModelSettingsView: View {
         }
     }
 
-    private var languageHint: String {
-        switch service.selectedModel.capabilities.languageControl {
-        case .fixed: "This model recognizes English only."
-        case .scriptHint: "Automatic suits switching languages. A preference picks the script."
-        case .hint: "Automatic detects the language. A preference is a hint."
-        case .explicit: "Pick the language you speak, or Automatic if you switch."
-        }
-    }
-
-    private var languages: [String] { sortedLanguages(service.selectedModel.capabilities.languageCodes) }
     private var catalogLanguages: [String] { sortedLanguages(Array(Set(service.models.flatMap(\.capabilities.languageCodes)))) }
     private var matchingModels: [SpeechModelDescriptor] {
         SpeechModelCatalog.matching(query: search, language: languageFilter == "all" ? nil : languageFilter)

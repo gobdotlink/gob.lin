@@ -52,6 +52,8 @@ final class MeetingNotesModel: ObservableObject {
     private let vocabulary: @MainActor () -> [String]
     private let logger = Logger(subsystem: "app.goblin.dictation", category: "meetings")
     private var scan: Task<Void, Never>?
+    private var rescanNeeded = false
+    private let probeTools: @Sendable () async -> ([NotesTool: ToolState], [NotesTool: [NotesModelOption]])
 
     static let choiceKey = "meetings.notes.choice"
     static let effortKey = "meetings.notes.effort"
@@ -64,15 +66,30 @@ final class MeetingNotesModel: ObservableObject {
     /// Off in previews and screenshots: nothing on this Mac is run or looked for.
     private var discovers: Bool
 
-    init(defaults: UserDefaults, store: MeetingStore, discovers: Bool = true, vocabulary: @escaping @MainActor () -> [String]) {
+    init(defaults: UserDefaults, store: MeetingStore, discovers: Bool = true,
+         probeTools: @escaping @Sendable () async -> ([NotesTool: ToolState], [NotesTool: [NotesModelOption]]) = MeetingNotesModel.defaultProbeTools,
+         vocabulary: @escaping @MainActor () -> [String]) {
         self.defaults = defaults
         self.store = store
         self.discovers = discovers
+        self.probeTools = probeTools
         self.vocabulary = vocabulary
         if let data = defaults.data(forKey: Self.customTemplatesKey),
            let saved = try? JSONDecoder().decode([NotesTemplate].self, from: data) {
             customTemplates = saved
         }
+    }
+
+    private nonisolated static func defaultProbeTools() async -> ([NotesTool: ToolState], [NotesTool: [NotesModelOption]]) {
+        var found: [NotesTool: ToolState] = [:]
+        var lists: [NotesTool: [NotesModelOption]] = [:]
+        for tool in NotesTool.allCases {
+            guard let install = await NotesTools.find(tool) else { found[tool] = .notInstalled; continue }
+            guard install.signedIn else { found[tool] = .signedOut(install); continue }
+            found[tool] = .ready(install)
+            lists[tool] = (try? await NotesTools.models(install)) ?? []
+        }
+        return (found, lists)
     }
 
     // MARK: Settings
@@ -122,14 +139,72 @@ final class MeetingNotesModel: ObservableObject {
     }
 
     var afterEachCall: Bool {
-        get { defaults.object(forKey: Self.automaticKey) as? Bool ?? true }
-        set { objectWillChange.send(); defaults.set(newValue, forKey: Self.automaticKey) }
+        get { defaults.object(forKey: Self.automaticKey) as? Bool ?? consented }
+        set {
+            objectWillChange.send()
+            if newValue { consented = true }
+            defaults.set(newValue, forKey: Self.automaticKey)
+        }
     }
 
     /// The person has said yes to sending transcripts to a notes model.
     var consented: Bool {
         get { defaults.bool(forKey: Self.consentKey) }
-        set { objectWillChange.send(); defaults.set(newValue, forKey: Self.consentKey) }
+        set {
+            objectWillChange.send()
+            // Older builds could save an automatic preference without consent. A first
+            // manual request or model choice authorizes no future uploads on its own.
+            if newValue, !consented {
+                defaults.set(false, forKey: Self.automaticKey)
+            }
+            defaults.set(newValue, forKey: Self.consentKey)
+        }
+    }
+
+    /// Best Available can choose another tool the next time discovery runs.
+    var notesRecipient: String? {
+        switch choice {
+        case .automatic: "OpenAI or Anthropic"
+        case .model(let tool, _): tool.company
+        case .none: nil
+        }
+    }
+
+    static let notesInputs = "transcripts, typed notes, saved screen images and extracted text"
+
+    static func sharingDescription(to recipient: String) -> String {
+        "Writing notes sends \(notesInputs) to \(recipient)."
+    }
+
+    /// Setup stages its own choice before the model picker is available.
+    var setupNotesDetail: String {
+        guard let notesRecipient else { return "Choose a notes model in Meeting Recording after setup." }
+        let sharing = Self.sharingDescription(to: notesRecipient)
+        let selected: NotesTool? = if case .model(let tool, _) = choice { tool } else { nil }
+        let required = selected?.title ?? "Codex or Claude Code"
+        if scanning || (discovers && tools.isEmpty) { return "\(sharing) Looking for \(required)…" }
+        if let settings { return "\(sharing) Currently using \(describe(settings))." }
+        if let tool = unlistedTool, selected == nil || selected == tool {
+            return "\(sharing) I couldn’t load the models for \(tool.title). Check again in Meeting Recording."
+        }
+        let candidates = selected.map { [$0] } ?? NotesTool.allCases
+        let signedOut = candidates.filter { if case .signedOut = tools[$0] { true } else { false } }
+        if !signedOut.isEmpty {
+            let names = signedOut.map(\.title).joined(separator: " or ")
+            return "\(sharing) Sign in to \(names) to write notes."
+        }
+        return "\(sharing) Install \(required) and sign in to write notes."
+    }
+
+    var automaticNotesDetail: String {
+        guard let notesRecipient else {
+            return afterEachCall ? "Paused while Notes model is None." : "Choose a notes model first."
+        }
+        if afterEachCall && !consented {
+            return "Paused. Switch off and back on to allow automatic notes. " + Self.sharingDescription(to: notesRecipient)
+        }
+        let availability = settings == nil ? " when a model is available" : ""
+        return "If enabled, I send \(Self.notesInputs) to \(notesRecipient)\(availability)."
     }
 
     var allTemplates: [NotesTemplate] { NotesTemplate.builtIns + customTemplates }
@@ -202,23 +277,28 @@ final class MeetingNotesModel: ObservableObject {
     // MARK: Finding tools
 
     /// Looks for Codex and Claude Code again, and asks each signed-in one for its models.
+    /// Overlapping calls coalesce into one follow-up pass so sign-ins completed mid-scan are never missed.
     func refresh() {
-        guard discovers, scan == nil else { return }
+        guard discovers else { return }
+        if scan != nil {
+            rescanNeeded = true
+            return
+        }
         scanning = true
+        let probe = probeTools
         scan = Task { [weak self] in
-            var found: [NotesTool: ToolState] = [:]
-            var lists: [NotesTool: [NotesModelOption]] = [:]
-            for tool in NotesTool.allCases {
-                guard let install = await NotesTools.find(tool) else { found[tool] = .notInstalled; continue }
-                guard install.signedIn else { found[tool] = .signedOut(install); continue }
-                found[tool] = .ready(install)
-                lists[tool] = (try? await NotesTools.models(install)) ?? []
+            while true {
+                if let self { self.rescanNeeded = false } else { return }
+                let (found, lists) = await probe()
+                guard let self else { return }
+                if !self.rescanNeeded {
+                    self.tools = found
+                    self.models = lists
+                    self.scanning = false
+                    self.scan = nil
+                    return
+                }
             }
-            guard let self else { return }
-            self.tools = found
-            self.models = lists
-            self.scanning = false
-            self.scan = nil
         }
     }
 
@@ -231,8 +311,8 @@ final class MeetingNotesModel: ObservableObject {
 
     /// Waits for a scan, starting one when nothing was ever found.
     func ready() async {
-        if tools.isEmpty { refresh() }
-        await scan?.value
+        if tools.isEmpty, scan == nil { refresh() }
+        while let active = scan { await active.value }
     }
 
     // MARK: Writing
@@ -263,12 +343,25 @@ final class MeetingNotesModel: ObservableObject {
     func write(_ meetingID: String, override: NotesSettings? = nil, consent: Bool = true,
                stillWanted: @escaping @MainActor @Sendable () -> Bool = { true }) async -> Bool {
         guard !writing.contains(meetingID) else { return false }
+        writing.insert(meetingID)
+        defer {
+            writing.remove(meetingID)
+            active[meetingID] = nil
+        }
         await ready()
-        // Another request for this meeting may have started while the tools were being found.
-        guard !writing.contains(meetingID) else { return false }
+        return await performWrite(meetingID, override: override, consent: consent, isManual: true, stillWanted: stillWanted)
+    }
+
+    /// Runs a write whose `meetingID` is already reserved in `writing` by its caller.
+    private func performWrite(_ meetingID: String, override: NotesSettings?, consent: Bool, isManual: Bool,
+                              stillWanted: @escaping @MainActor @Sendable () -> Bool) async -> Bool {
         guard let settings = override ?? settings else {
+            guard stillWanted() else {
+                if isManual { failures[meetingID] = nil; failedRequests[meetingID] = nil }
+                return false
+            }
             failures[meetingID] = recordingEnabled() ? "There's no notes model to write with. Choose one in Settings › Meeting Recording."
-                : "There's no notes model to write with. Turn on Meetings in General to choose one."
+                : "There's no notes model to write with. Turn on Record meetings in Settings › Meeting Recording to choose one."
             failedRequests[meetingID] = nil
             return false
         }
@@ -279,8 +372,14 @@ final class MeetingNotesModel: ObservableObject {
             failedRequests[meetingID] = settings
             return false
         }
+        guard stillWanted() else {
+            if isManual {
+                failures[meetingID] = nil
+                failedRequests[meetingID] = nil
+            }
+            return false
+        }
         if consent { consented = true }
-        writing.insert(meetingID)
         active[meetingID] = settings
         failures[meetingID] = nil
         failedRequests[meetingID] = nil
@@ -313,23 +412,38 @@ final class MeetingNotesModel: ObservableObject {
     /// on. Returns whether it wrote any.
     /// `allowed` is the caller's own say, asked again after finding the tools: Meetings still on, not quitting.
     func afterProcessing(_ meetingID: String, allowed: @escaping @MainActor @Sendable () -> Bool = { true }) async -> Bool {
-        guard wanted(allowed) else { return false }
+        guard wanted(allowed), !writing.contains(meetingID) else { return false }
+        writing.insert(meetingID)
+        defer {
+            writing.remove(meetingID)
+            active[meetingID] = nil
+        }
         await ready()
         // Finding the tools takes a moment, in which notes or Meetings may have been turned off; so does starting the
         // tool, so the runner asks once more right before the transcript goes.
         guard wanted(allowed), let chosen = settings else { return false }
         // The tool and model it's sent to must still be the chosen ones when it goes, or Settings would have named
         // another destination meanwhile.
-        await write(meetingID, override: chosen, consent: false, stillWanted: { [weak self] in
+        return await performWrite(meetingID, override: chosen, consent: false, isManual: false, stillWanted: { [weak self] in
             guard let self, self.wanted(allowed), let now = self.settings else { return false }
             return now.tool == chosen.tool && now.model == chosen.model
         })
-        return failures[meetingID] == nil
     }
 
     /// The person said yes once, wants notes after each call, has a model chosen, and the caller still agrees.
     private func wanted(_ allowed: @MainActor () -> Bool) -> Bool {
         consented && afterEachCall && choice != .none && allowed()
+    }
+
+    /// Whether the generic Try Again action beside a meeting's failure matches the currently selected, ready tool.
+    func canRetry(_ meetingID: String) -> Bool {
+        guard !scanning, let current = settings,
+              let failure = failures[meetingID],
+              failure != MeetingNotesError.tooShort.localizedDescription else { return false }
+        if let failed = failedRequests[meetingID] {
+            return failed.tool == current.tool
+        }
+        return true
     }
 
     // MARK: Fixes

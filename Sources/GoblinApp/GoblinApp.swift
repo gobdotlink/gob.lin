@@ -19,7 +19,7 @@ enum GoblinEntryPoint {
             let enabledKey = MeetingsController.enabledKey
             MeetingsMCPServer.serveStandardIO(unavailable: {
                 UserDefaults.standard.bool(forKey: enabledKey) ? nil
-                    : "Meetings is off in gob.lin, so I can't read meetings. Turn on Record meetings in gob.lin's Settings → General."
+                    : "Meetings is off in gob.lin, so I can't read meetings. Turn on Record meetings in gob.lin's Settings → Meeting Recording."
             })
         } else {
             GoblinApp.main()
@@ -107,9 +107,9 @@ private struct MenuBarLabel: View {
                     openWindow(id: id)
                     NSApp.activate(ignoringOtherApps: true)
                 }
-                // The last run quit partway through Meetings setup; General opens the setup sheet again.
+                // The last run quit partway through Meetings setup; Meeting Recording opens the setup sheet again.
                 if SystemAudioAccess.shared.resumeSetup != nil {
-                    model.settingsSelection = .general
+                    model.settingsSelection = .meetingRecording
                     model.openWindow?("settings")
                 }
             }

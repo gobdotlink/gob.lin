@@ -16,7 +16,7 @@ if pgrep -x GoblinApp >/dev/null || pgrep -x NativeTarget >/dev/null; then
     printf 'Close existing app/check instances before rebuilding native check bundles.\n' >&2
     exit 1
 fi
-swift build --product GoblinApp
+swift build --build-system native --product GoblinApp
 mkdir -p "$check_root/gob.lin.app/Contents/MacOS" "$check_root/gob.lin.app/Contents/Resources"
 mkdir -p "$check_root/Native Target.app/Contents/MacOS" "$check_root/Native Target.app/Contents/Resources"
 python3 - "$check_root" <<'PY'
@@ -28,9 +28,8 @@ for item in desc['swiftCommands'].values():
   values=item['otherArguments']
   for i,value in enumerate(values):
    if value=='-Xcc': args.extend([value,values[i+1]])
-objects=pathlib.Path('.build/debug/GoblinApp.product/Objects.LinkFileList').read_text().splitlines()
-objects=[x for x in objects if not x.endswith('/GoblinApp.build/GoblinApp.swift.o')]
-(root/'objects.txt').write_text('\n'.join(objects)+'\n')
+with (root/'objects.txt').open('w') as output:
+ subprocess.run([sys.executable, 'scripts/checks/app-objects.py', '.build/debug'], stdout=output, check=True)
 args.extend(['scripts/checks/native-ui.swift','@'+str(root/'objects.txt'),'-lc++','-lsqlite3','-o',str(root/'gob.lin.app/Contents/MacOS/GoblinApp')])
 subprocess.run(args,check=True)
 PY

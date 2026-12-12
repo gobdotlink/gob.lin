@@ -12,7 +12,8 @@ gob.lin needs a Mac with Apple silicon and macOS 26 or later.
 3. Open gob.lin from Applications. macOS asks once whether to open an app
    downloaded from the internet; choose **Open**.
 4. gob.lin lives in the menu bar, with no Dock icon. Its first run asks for
-   microphone and Accessibility access.
+   microphone and Accessibility access. Hold the talk key and read the sample
+   sentence to practice. Practice stays out of History and skips AI cleanup.
 
 gob.lin checks for updates at launch and every hour, and installs one when you
 choose **Install & relaunch**. Updates keep your settings, history and permissions.
@@ -50,12 +51,11 @@ Quit your current app before rebuilding/relaunching; do not grant permissions
 to unsigned SwiftPM executables or ad-hoc validation bundles.
 
 If a System Settings toggle is on but gob.lin reports a permission unavailable,
-check the individual row in Permissions & onboarding and its **Running app**
-path. After opening System Settings through gob.lin's **Settings**/**Allow**
-buttons, return to gob.lin to refresh statuses and retry an unavailable shortcut.
-If you opened System Settings independently, choose **Check again** to refresh
-and retry, even when statuses are unchanged. If needed, quit and reopen the same
-signed bundle: some permission changes require a process restart. A shortcut-tap
+open **Settings → Privacy & Data → Open Setup…** to check which access is
+missing. Return to gob.lin from System Settings to refresh the status and
+retry an unavailable shortcut.
+Access refreshes automatically. If a talk key startup error offers **Check Again**, choose it. Some permission changes
+require quitting and reopening the same signed bundle. A shortcut-tap
 failure alone is not evidence of a stale Accessibility grant. See
 [permissions and recovery](docs/permissions.md) before changing any grants.
 Build and launch scripts never reset or request privacy permissions.
@@ -105,7 +105,7 @@ scripts/smoke.sh                   # package, CLI, and bundle metadata checks
 ## Releases and updates
 
 gob.lin checks GitHub Releases at launch and hourly, and offers **Install & relaunch**
-in the menu and **Settings → About**. Checking and installing need no GitHub account.
+in the menu and **Settings → Advanced → About**. Checking and installing need no GitHub account.
 Updates must match the installed app's signing identity; recording and unsaved history
 block installation.
 
@@ -189,14 +189,16 @@ calendar/time zone; a current streak can end today or yesterday.
 
 ## Meetings
 
-Off by default; turn it on with **Record meetings** in Settings → General → Meetings. Its setup sheet also
-offers notes after each call (with your own Codex or Claude Code) and Remember voices, both on unless you switch them off.
+Turn on **Record meetings** in Settings → Meeting Recording. Recording, automatic
+notes and Remember voices all start off. You can opt into notes and voiceprints
+separately during setup or later in Meeting Recording.
 When a call app such as Zoom, Teams, Slack, FaceTime or a browser meeting picks up
-the microphone, gob.lin asks whether to record it. It records your microphone and
+the microphone, gob.lin asks before recording by default. You can set each app to
+Ask, Always or Never. A recording includes your microphone and
 the call app's audio, shows live captions in the Sidekick panel, and afterwards
 separates the voices on your Mac, leaves out what you said while muted or dictated,
 and lets you name each voice. Record Conversation in the menu bar records people in
-the room from the microphone alone. Meetings live under History; audio is deleted
+the room from the microphone alone. Meetings appear in the Library and audio is deleted
 after a week unless the meeting is starred. It needs System Audio Recording and
 Notifications; see [permissions](docs/permissions.md#meetings) and
 [privacy](PRIVACY.md#meetings).

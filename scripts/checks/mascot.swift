@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+@testable import GoblinApp
 
 // Hidden production rendering: no recording, visible window, focus, or clipboard access.
 @main

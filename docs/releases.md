@@ -9,7 +9,7 @@ scheduled publisher, or update service to operate.
 
 Releases of `gobdotlink/gob.lin` are public and need no authentication.
 If the GitHub CLI is signed in, the app uses that authentication; otherwise it uses a
-token saved in Settings → About, and with neither it checks anonymously. The token is
+token saved in Settings → Advanced → About, and with neither it checks anonymously. The token is
 saved in gob.lin preferences separately from rewrite keys. The app looks for `gh` in
 `/opt/homebrew/bin` and `/usr/local/bin`, so launching from Finder works too.
 
@@ -125,7 +125,7 @@ Build workflow only validates builds and updater safety and has no signing secre
 ## Update behavior
 
 The app checks the latest stable release on launch and every hour. Manual checking
-and status are in the menu and Settings → About; no release yet is a normal visible
+and status are in the menu and Settings → Advanced → About; no release yet is a normal visible
 status. No update installs without choosing **Install & relaunch**. The app downloads
 the exact `gob.lin-VERSION.zip` asset, strips authorization on cross-host redirects,
 and verifies the extracted bundle. Staging is beside the installation for same-volume

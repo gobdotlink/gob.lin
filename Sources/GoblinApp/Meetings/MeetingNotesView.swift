@@ -45,7 +45,7 @@ struct MeetingNotesSection: View {
             } else if let failure {
                 notice {
                     StatusRow(notes == nil ? .problem : .waiting, Text(failure)) {
-                        if model.settings != nil, failure != MeetingNotesError.tooShort.localizedDescription {
+                        if model.canRetry(meeting.id) {
                             Button("Try Again", action: onWrite)
                         }
                     }
@@ -53,7 +53,7 @@ struct MeetingNotesSection: View {
             } else if stale, notes != nil {
                 notice {
                     StatusRow(.waiting, Text("The transcript changed after I wrote these notes.")) {
-                        Button("Write Again", action: onWrite).disabled(model.settings == nil)
+                        Button("Write Again", action: onWrite).disabled(model.settings == nil || model.scanning)
                     }
                 }
             }
@@ -79,7 +79,7 @@ struct MeetingNotesSection: View {
             onName(name)
             return .handled
         })
-        .task { if model.tools.isEmpty { model.refresh() } }
+        .task { await model.ready() }
     }
 
     private var writingLine: String {
@@ -95,6 +95,8 @@ struct MeetingNotesSection: View {
     @ViewBuilder private var empty: some View {
         if meeting.state != .ready {
             placeholder("I'll write the notes once the transcript is done.")
+        } else if model.scanning {
+            placeholder("Looking for Codex and Claude Code on this Mac…")
         } else if let settings = model.settings {
             HStack(spacing: 14) {
                 PixelSprite(sprite: .look, scale: 1).frame(width: 64, height: 64).accessibilityHidden(true)
@@ -102,7 +104,7 @@ struct MeetingNotesSection: View {
                     Text("No notes for this one yet.").font(.row.weight(.semibold))
                     Text(model.consented
                          ? "Pick a template below, or tell me what you want, and I'll write them from the transcript."
-                         : "I can write notes with \(model.describe(settings)). The transcript goes to \(settings.tool.company).")
+                         : MeetingNotesModel.sharingDescription(to: settings.tool.company))
                         .font(.status).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 8)
@@ -114,10 +116,10 @@ struct MeetingNotesSection: View {
             placeholder("Looking for Codex and Claude Code on this Mac…")
         } else if model.choice == .none {
             placeholder(model.recordingEnabled() ? "Notes are off. Choose a notes model in Settings › Meeting Recording to get them."
-                        : "Notes are off. Turn on Meetings in General to choose a notes model.")
+                        : "Notes are off. Turn on Record meetings in Settings › Meeting Recording to choose a notes model.")
         } else if let tool = model.unlistedTool {
             placeholder("\(tool.title) is signed in, but I couldn't get its models. "
-                        + (model.recordingEnabled() ? "Check Again in Settings › Meeting Recording." : "Turn on Meetings in General to check again."))
+                        + (model.recordingEnabled() ? "Check Again in Settings › Meeting Recording." : "Turn on Record meetings in Settings › Meeting Recording to check again."))
         } else {
             placeholder("Install Codex or Claude Code and sign in, and I'll write notes here: a summary, decisions and action items.")
         }
@@ -372,7 +374,7 @@ struct MeetingAskBar<Strip: View>: View {
     static var suggestions: [String] { ["Make it shorter", "Only the action items", "Draft a follow-up email", "More detail on the decisions"] }
 
     private var writing: Bool { model.writing.contains(meeting.id) }
-    private var canWrite: Bool { model.settings != nil && meeting.state == .ready && !writing }
+    private var canWrite: Bool { !model.scanning && model.settings != nil && meeting.state == .ready && !writing }
     private var current: NotesTemplate { notes?.written.template ?? model.template }
 
     var body: some View {
@@ -392,7 +394,7 @@ struct MeetingAskBar<Strip: View>: View {
                 field
             }
             if let settings = model.settings, !model.consented, canWrite {
-                Text("Writing notes sends the transcript to \(settings.tool.company).").font(.meta).foregroundStyle(.secondary)
+                Text(MeetingNotesModel.sharingDescription(to: settings.tool.company)).font(.meta).foregroundStyle(.secondary)
             }
         }
         .animation(.easeOut(duration: 0.14), value: focused)
@@ -432,7 +434,10 @@ struct MeetingAskBar<Strip: View>: View {
     private var field: some View {
         HStack(spacing: 6) {
             TextField(canWrite ? (notes == nil ? "Tell me what you want in the notes…" : "Tell me what to change…")
-                      : writing ? "Writing…" : model.settings == nil ? "Choose a notes model in Settings to write notes" : "Notes come once the transcript is done",
+                      : writing ? "Writing…"
+                      : model.scanning ? "Looking for notes models…"
+                      : model.settings == nil ? "Choose a notes model in Settings to write notes"
+                      : "Notes come once the transcript is done",
                       text: $ask)
                 .textFieldStyle(.plain).font(.row)
                 .focused($focused)

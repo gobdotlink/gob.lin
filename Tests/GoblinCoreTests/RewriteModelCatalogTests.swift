@@ -76,6 +76,11 @@ struct RewriteModelCatalogTests {
         #expect(try anthropic.endpoint().absoluteString == "https://api.anthropic.com/v1/messages")
         #expect(try anthropic.modelsEndpoint().absoluteString == "https://api.anthropic.com/v1/models")
         #expect(throws: RewriteFailure.self) { try RewriteSettings(baseURL: "http://example.com/v1").modelsEndpoint() }
+        for address in ["https://", "https:///v1"] {
+            let settings = RewriteSettings(baseURL: address)
+            #expect(throws: RewriteFailure.self) { try settings.endpoint() }
+            #expect(throws: RewriteFailure.self) { try settings.modelsEndpoint() }
+        }
     }
 
     @Test func keysFollowTheProvider() throws {

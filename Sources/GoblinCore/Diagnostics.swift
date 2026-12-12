@@ -46,7 +46,7 @@ public enum DiagnosticFailure: Equatable, Sendable {
         case .hotkeyUnavailable: "The dictation shortcut is unavailable. Check shortcut settings and permissions."
         case .pasteShortcutUnavailable: "The Paste Last Dictation shortcut is unavailable. Use the menu bar item instead."
         case .secureInputEnabled: "Secure Input is enabled. Modifier-only shortcuts are paused, and protected fields cannot receive dictation."
-        case .modelUnavailable: "The speech model is unavailable. Check Model settings and retry preparation."
+        case .modelUnavailable: "The speech model is unavailable. Check Advanced › Speech Models and retry preparation."
         case .modelLoadFailed: "The speech model could not load. Check engine setup and try again."
         case .transcriptionFailed: "Speech recognition failed. Your dictation could not be transcribed."
         case .silenceTrimmingFailed: "Silence trimming failed. The audio could not be prepared for recognition."

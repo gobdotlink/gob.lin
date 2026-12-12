@@ -305,6 +305,7 @@ private final class DownloadFixtureProtocol: URLProtocol, @unchecked Sendable {
         try expect(service.state == .ready && service.canChangeModel && service.selectedModel.id == SpeechModelCatalog.whisperTiny.id,
                    "Cancelled switch did not drain and restore")
         try expect(service.selectionFailureModelID == nil, "Cancellation left an unrelated model marked as failed")
+        try expect(service.switchFallback == nil, "Cancellation with a ready model left a setup fallback active")
 
         let leasedCancellation = Task { try await service.selectModel(id: SpeechModelCatalog.whisperTurbo.id) }
         try await waitForSwitch(service)
@@ -323,6 +324,15 @@ private final class DownloadFixtureProtocol: URLProtocol, @unchecked Sendable {
         service.endSession(batchOnly)
         let relaunched = SpeechModelService(defaults: defaults, makeRuntime: factory)
         try expect(relaunched.selectedModel.id == SpeechModelCatalog.senseVoice.id && relaunched.recognitionOptions.language == nil, "Restart ignored selected backend")
+        await stores[SpeechModelCatalog.whisperLarge.id]!.failOnce()
+        do { try await relaunched.selectModel(id: SpeechModelCatalog.whisperLarge.id); throw CheckFailure(message: "Unloaded switch failure was swallowed") }
+        catch let error as CheckFailure { try expect(error.message == "Simulated transfer failure", "Unexpected download failure") }
+        try expect(relaunched.switchFallback == .failed(modelID: SpeechModelCatalog.whisperLarge.id),
+                   "Failed switch from unloaded model did not record setup fallback")
+        relaunched.retry()
+        try expect(relaunched.switchFallback == nil, "Retrying selected model did not clear setup fallback")
+        try expect(relaunched.selectionFailureModelID == SpeechModelCatalog.whisperLarge.id && relaunched.selectionFailure != nil,
+                   "Retrying selected model erased failed candidate diagnostics for Advanced")
         await relaunched.shutdown()
         defaults.set("cohere-transcribe", forKey: "speechModelID")
         let excluded = SpeechModelService(defaults: defaults, makeRuntime: factory)

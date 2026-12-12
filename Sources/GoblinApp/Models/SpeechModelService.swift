@@ -26,7 +26,7 @@ enum SpeechModelServiceError: Error, LocalizedError {
         case .expiredLease: "This dictation no longer owns the speech model."
         case .modelInUse: "Finish the active dictations before changing the model."
         case .unsupportedModel: "This speech model is not supported."
-        case .notReady: "The speech model is not ready. Retry preparation in Model settings."
+        case .notReady: "The speech model is not ready. Retry preparation in Advanced."
         }
     }
 }
@@ -48,8 +48,15 @@ final class SpeechModelService: ObservableObject {
     @Published private(set) var pendingModel: SpeechModelDescriptor?
     @Published private(set) var selectionProgress: SpeechModelPreparationProgress?
     @Published private(set) var preferredLanguage: String
+    enum SwitchFallback: Equatable {
+        case cancelled
+        case failed(modelID: String)
+    }
+
     @Published private(set) var selectionFailure: String?
     @Published private(set) var selectionFailureModelID: String?
+    /// Active only when a failed or cancelled model switch immediately leaves the selected model unavailable.
+    @Published private(set) var switchFallback: SwitchFallback?
     @Published private(set) var activeSessionCount = 0
     @Published private(set) var preparationStartedAt: Date?
     @Published private(set) var lastLoadTiming: SpeechModelLoadTiming?
@@ -188,6 +195,7 @@ final class SpeechModelService: ObservableObject {
         pendingModel = descriptor
         selectionFailure = nil
         selectionFailureModelID = nil
+        switchFallback = nil
         preparationStartedAt = Date()
         selectionProgress = .init(phase: .checkingCache)
         let task = Task { [weak self] in
@@ -219,12 +227,23 @@ final class SpeechModelService: ObservableObject {
                 await candidate.engine.unload()
                 self.selectionFailure = error is CancellationError ? "Model switch cancelled. Previous selection kept." : error.localizedDescription
                 self.selectionFailureModelID = error is CancellationError ? nil : descriptor.id
+                let fallback: SwitchFallback = error is CancellationError ? .cancelled : .failed(modelID: descriptor.id)
                 if !self.stopping, wasLoaded, unloadedPrevious {
                     // Restoration runs outside the cancelled switch so the previous model can recover.
                     let restore = Task { try await previous.engine.prepare() }
-                    do { try await restore.value; self.loaded = true; self.state = .ready }
-                    catch { self.state = .failed("Previous model could not reload: \(error.localizedDescription)") }
-                } else { self.state = self.stopping ? .stopped : previousState }
+                    do {
+                        try await restore.value
+                        self.loaded = true
+                        self.state = .ready
+                        self.switchFallback = nil
+                    } catch {
+                        self.state = .failed("Previous model could not reload: \(error.localizedDescription)")
+                        self.switchFallback = fallback
+                    }
+                } else {
+                    self.state = self.stopping ? .stopped : previousState
+                    self.switchFallback = (self.state == .ready || self.state == .stopped) ? nil : fallback
+                }
                 self.finishSwitch()
                 throw error
             }
@@ -283,6 +302,7 @@ final class SpeechModelService: ObservableObject {
 
     func repair() async {
         guard canChangeModel else { return }
+        switchFallback = nil
         repairing = true
         defer { repairing = false }
         do {
@@ -323,6 +343,7 @@ final class SpeechModelService: ObservableObject {
         loaded = false
         leases.removeAll()
         activeSessionCount = 0
+        switchFallback = nil
         state = .stopped
     }
 
@@ -359,6 +380,7 @@ final class SpeechModelService: ObservableObject {
 
     private func startPreparation() {
         guard !stopping, !loaded, preparationTask == nil, switchTask == nil else { return }
+        switchFallback = nil
         let id = UUID()
         preparationID = id
         preparationStartedAt = Date()

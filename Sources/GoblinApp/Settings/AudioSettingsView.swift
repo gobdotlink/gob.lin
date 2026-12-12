@@ -99,6 +99,8 @@ struct AudioSettingsView: View {
     @ObservedObject var permissions: PermissionModel
     @ObservedObject var preview: AudioPreviewModel
     @ObservedObject var microphones: MicrophonesModel
+    @AppStorage("audio.pauseMediaWhileDictating") private var pauseMedia = false
+    @AppStorage("audio.muteWhileDictating") private var muteAudio = false
     @AppStorage("audio.keepMicrophoneWarm") private var keepMicrophoneWarm = false
     @AppStorage("audio.bluetoothHighStereo") private var bluetoothHighStereo = true
 
@@ -158,6 +160,20 @@ struct AudioSettingsView: View {
         .onDisappear { preview.stop(reason: .viewClosed) }
         .onChange(of: microphones.choice) { if preview.running { preview.stop(reason: .selectionChanged); preview.start(ranking: microphones.ranking) } }
         .onChange(of: permissions.snapshot.microphone) { _, status in if status != .authorized { preview.stop(reason: .permissionLost) } }
+        Section {
+            Toggle(isOn: $pauseMedia) {
+                Text("Pause current media")
+                Text("Pauses what's playing, then resumes it.").rowDetail()
+                Text("Only the player macOS controls is paused; others keep playing. It stays paused if you changed playback meanwhile.")
+            }
+            Toggle(isOn: $muteAudio) {
+                Text("Mute audio")
+                Text("Silences the sound; music and videos keep running.").rowDetail()
+                Text("Sound comes back when you finish. Anything already muted stays muted.")
+            }
+        } header: { CapsHeader("Reduce audio while dictating") } footer: {
+            Text("Use either, or both. Some external audio devices can't be muted.")
+        }
     }
 
     @ViewBuilder private var status: some View {

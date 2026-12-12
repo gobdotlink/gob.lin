@@ -6,7 +6,7 @@ import SwiftUI
 /// The store's meeting summary, as the list and the meeting's page show it.
 typealias StoredMeeting = GoblinMeetings.MeetingSummary
 
-/// Meetings in the Settings window, under History: a list grouped by day beside the selected meeting.
+/// Meetings in the Library: a list grouped by day beside the selected meeting.
 struct MeetingsView: View {
     @ObservedObject var model: AppModel
     @ObservedObject private var meetings: MeetingsController
@@ -158,7 +158,8 @@ struct MeetingsView: View {
 
     @ViewBuilder private var content: some View {
         if loaded, list.isEmpty {
-            EmptyMeetingsView(enabled: meetings.enabled, syncs: model.meetingsSync.isOn, canRecord: meetings.canStart) { meetings.startConversation() }
+            EmptyMeetingsView(recordingPolicy: meetings.enabled ? meetings.recordingPolicySummary : nil,
+                              syncs: model.meetingsSync.isOn, canRecord: meetings.canStart) { meetings.startConversation() }
         } else {
             HStack(spacing: 0) {
                 VStack(spacing: 0) {
@@ -250,23 +251,9 @@ struct MeetingsView: View {
         let sizes = [ByteCountFormatter.string(fromByteCount: Int64(audioBytes), countStyle: .file)]
             + (screenBytes > 0 ? ["screens \(ByteCountFormatter.string(fromByteCount: Int64(screenBytes), countStyle: .file))"] : [])
         let kept = Text((["Audio kept 1 week"] + sizes).joined(separator: " · ")).font(.meta).foregroundStyle(.secondary).monospacedDigit()
-        return Group { if meetings.enabled {
-            Button { model.settingsSelection = .meetingRecording } label: {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    kept
-                    Spacer(minLength: 0)
-                    Text("Change…").font(.meta).foregroundStyle(GoblinBrand.mossText)
-                }
-                .padding(.horizontal, 16).padding(.vertical, 12)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel((["Audio kept 1 week"] + sizes + ["Open Meeting Recording settings"]).joined(separator: ". "))
-        } else {
-            // Meeting Recording is hidden while Meetings is off, so there is nowhere for Change… to lead.
-            kept.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16).padding(.vertical, 12)
-        } }
-        .overlay(alignment: .top) { Divider() }
+        return kept.frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16).padding(.vertical, 12)
+            .overlay(alignment: .top) { Divider() }
     }
 
     private var meetingList: some View {
@@ -463,7 +450,8 @@ struct MeetingIcon: View {
 
 /// No meetings yet: a rare surface, so the full goblin, asleep. While Meetings is on, the one button records the room.
 struct EmptyMeetingsView: View {
-    var enabled = true
+    let recordingPolicy: String?
+    private var enabled: Bool { recordingPolicy != nil }
     /// Sync Meetings is on: with Meetings off, the page is here for meetings recorded on other devices.
     var syncs = false
     /// False while a recording runs, starts or is still closing.
@@ -475,9 +463,9 @@ struct EmptyMeetingsView: View {
             PixelSprite(sprite: .closed, scale: 2)
                 .overlay(alignment: .topTrailing) { PixelSprite(sprite: .zz, scale: 2).offset(x: 22, y: -2) }
             Text(enabled || !syncs ? "No calls on tape yet." : "No meetings here yet.").font(.cardTitle).padding(.top, 18)
-            Text(enabled ? "When Zoom, Meet or FaceTime picks up your mic, I'll ask before I record anything."
-                 : syncs ? "Meetings from your other devices show up here once they've synced. Turn on Meetings in General, and I'll record on this Mac too."
-                 : "Turn on Meetings in General, and I'll ask before I record your next call.")
+            Text(recordingPolicy ?? (syncs
+                 ? "Meetings from other devices appear here once they sync. To record on this Mac, open Settings › Meeting Recording."
+                 : "To record calls on this Mac, open Settings › Meeting Recording."))
                 .foregroundStyle(.secondary).frame(maxWidth: 380).padding(.top, 4)
             if enabled {
                 Button(action: recordConversation) { Label("Record Conversation", systemImage: "record.circle") }

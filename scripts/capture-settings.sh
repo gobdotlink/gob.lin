@@ -6,20 +6,12 @@ binary_directory=$(swift build --build-system native --show-bin-path)
 preview='.build/settings-capture/gob.lin Settings Capture.app'
 mkdir -p "$preview/Contents/MacOS" "$preview/Contents/Resources"
 objects="$binary_directory/settings-capture-objects.txt"
-python3 - "$binary_directory" "$objects" <<'PY'
-from pathlib import Path
-import sys
-root = Path(sys.argv[1])
-objects = (root / 'GoblinApp.product/Objects.LinkFileList').read_text().splitlines()
-Path(sys.argv[2]).write_text('\n'.join('"' + p + '"' for p in objects if '/GoblinApp.build/' not in p) + '\n')
-PY
-sources=()
-while IFS= read -r source; do sources+=("$source"); done < <(find Sources/GoblinApp -name '*.swift' | sort | sed '/\/GoblinApp.swift$/d')
+python3 scripts/checks/app-objects.py "$binary_directory" > "$objects"
 swiftc -parse-as-library -swift-version 6 -target arm64-apple-macosx26.0 \
     -I "$binary_directory/Modules" -I Sources/CSQLite \
     -I .build/checkouts/FluidAudio/Sources/MachTaskSelfWrapper/include \
     -I .build/checkouts/FluidAudio/Sources/FastClusterWrapper/include \
-    "${sources[@]}" scripts/capture-settings.swift "@$objects" -lc++ -lsqlite3 \
+    scripts/capture-settings.swift "@$objects" -lc++ -lsqlite3 \
     -o "$preview/Contents/MacOS/SettingsCapture"
 cp -R Sources/GoblinApp/Assets "$preview/Contents/Resources/"
 cat > "$preview/Contents/Info.plist" <<'PLIST'
