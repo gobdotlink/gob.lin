@@ -15,6 +15,8 @@ final class ActiveDictation {
     let levelContinuation: AsyncStream<Double>.Continuation
     let onEvent: @Sendable (AudioCaptureEvent) -> Void
     var captureID: UUID?
+    var captureReadyAt: ContinuousClock.Instant?
+    var commandReleasedAt: ContinuousClock.Instant?
     var audioReduction: AudioReductionSession?
     var sounds: FeedbackSounds?
     var startTask: Task<Void, Never>?
@@ -68,5 +70,13 @@ final class ActiveDictation {
         eventContinuation.finish()
         frameContinuation.finish()
         levelContinuation.finish()
+    }
+
+    /// The capture service has released its file. A cancelled command mustn't
+    /// keep it around until queued transcription or speech model loading ends.
+    func discardCommandAudio() {
+        guard session.commandSettings != nil else { return }
+        if let url = audio?.fileURL { try? FileManager.default.removeItem(at: url) }
+        if let url = failure?.recoveryURL, url != audio?.fileURL { try? FileManager.default.removeItem(at: url) }
     }
 }

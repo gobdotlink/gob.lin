@@ -53,7 +53,7 @@ struct StatusRow<Trailing: View>: View {
             // Light and words read as one; the trailing control stays its own element.
             HStack(spacing: 9) {
                 StatusLight(state: state)
-                text.font(.status).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                text.font(.status).foregroundStyle(GoblinBrand.plateDetail).fixedSize(horizontal: false, vertical: true)
             }
             .accessibilityElement(children: .combine)
             Spacer(minLength: 8)
@@ -73,7 +73,7 @@ struct CapsHeader: View {
     init(_ title: String) { self.title = title }
 
     var body: some View {
-        Text(title.uppercased()).font(.capsLabel).tracking(0.85).foregroundStyle(.secondary)
+        Text(title.uppercased()).font(.capsLabel).tracking(0.85).foregroundStyle(GoblinBrand.plateDetail)
     }
 }
 
@@ -84,8 +84,8 @@ struct InfoButton<Content: View>: View {
 
     var body: some View {
         Button { shown.toggle() } label: {
-            Image(systemName: "info.circle").font(.system(size: 12)).foregroundStyle(.secondary)
-                .frame(width: 18, height: 18).contentShape(.rect)
+            Image(systemName: "info.circle").font(.system(size: 12)).foregroundStyle(GoblinBrand.plateDetail)
+                .frame(width: 22, height: 22).contentShape(.rect)
         }
         .buttonStyle(.plain)
         .accessibilityLabel("More information")
@@ -377,7 +377,7 @@ private struct RowTitle: View {
                     if let title = lines.first { title }
                     if !notes.isEmpty { InfoButton { ForEach(notes) { $0 } } }
                 }
-                ForEach(rest.filter { $0.containerValues.rowDetail }) { $0.font(.meta).foregroundStyle(.secondary) }
+                ForEach(rest.filter { $0.containerValues.rowDetail }) { $0.font(.meta).foregroundStyle(GoblinBrand.plateDetail) }
             }
             .fixedSize(horizontal: false, vertical: true)
         }

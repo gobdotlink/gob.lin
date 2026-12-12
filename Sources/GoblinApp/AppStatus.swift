@@ -85,6 +85,7 @@ extension DiagnosticFailure {
         case .microphoneMuted: ("The microphone is silent", "Unmute it or raise its input volume, then try again.")
         case .requiredPermissionsMissing, .insertionPermissionMissing: ("Accessibility is off", "I can't type for you or notice the talk key until you allow it.")
         case .hotkeyUnavailable: ("The talk key isn't working", "Check it in General settings.")
+        case .pasteShortcutUnavailable: ("Paste Last Dictation shortcut isn't working", "Use Paste Last Dictation in the menu bar instead.")
         case .secureInputEnabled: ("Secure Input is on", "An app is guarding a password field, so modifier-only talk keys wait until it's done.")
         case .modelUnavailable, .modelLoadFailed: ("The speech model isn't ready", "Retry it in Model settings.")
         case .transcriptionFailed: ("A dictation couldn't be transcribed", "The recording is in History.")

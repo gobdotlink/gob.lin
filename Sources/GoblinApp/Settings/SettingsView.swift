@@ -87,7 +87,9 @@ struct SettingsView: View {
     @ViewBuilder
     private var sectionContents: some View {
         switch section {
-        case .general: GeneralSettingsView(model: model)
+        case .general:
+            let cleanup = RewriteSettingsStore.load(defaults: model.defaults)
+            GeneralSettingsView(model: model, cleanup: cleanup, cleanupProblem: model.commandCleanupProblem(cleanup))
         case .audio: AudioSettingsView(permissions: model.permissions, preview: model.audioPreview, microphones: model.microphones)
         case .model:
             if let speechModels { ModelSettingsView(service: speechModels) }
@@ -204,7 +206,10 @@ private struct StatusFooter: View {
 
 private struct GeneralSettingsView: View {
     let model: AppModel
+    let cleanup: RewriteSettings
+    let cleanupProblem: String?
     @ObservedObject private var hotkeys: HotkeyService
+    @ObservedObject private var speechModels: SpeechModelService
     @ObservedObject private var insertion: TextInsertionService
     @ObservedObject private var permissions: PermissionModel
     @ObservedObject private var dictionary: DictionaryModel
@@ -218,9 +223,12 @@ private struct GeneralSettingsView: View {
     @State private var loginStatus = GeneralSettingsView.loginStatus
     @State private var loginError: String?
 
-    init(model: AppModel) {
+    init(model: AppModel, cleanup: RewriteSettings, cleanupProblem: String?) {
         self.model = model
+        self.cleanup = cleanup
+        self.cleanupProblem = cleanupProblem
         _hotkeys = ObservedObject(wrappedValue: model.hotkeys)
+        _speechModels = ObservedObject(wrappedValue: model.speechModels)
         _insertion = ObservedObject(wrappedValue: model.insertion)
         _permissions = ObservedObject(wrappedValue: model.permissions)
         _dictionary = ObservedObject(wrappedValue: model.dictionary)
@@ -239,7 +247,7 @@ private struct GeneralSettingsView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(hotkeys.shortcut.title).font(.cardTitle)
                         Text("Hold to talk, let go to type. Tap once to keep listening hands-free, and tap again to finish.")
-                            .font(.status).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            .font(.status).foregroundStyle(GoblinBrand.plateDetail).fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 12)
                     ShortcutRecorder(service: hotkeys, showsCurrent: false)
@@ -253,12 +261,14 @@ private struct GeneralSettingsView: View {
                     Text("⌥ Space").tag(HotkeyShortcut.optionSpace)
                 }
                 .pickerStyle(.segmented).labelsHidden().fixedSize().tint(GoblinBrand.moss)
+                .disabled(hotkeys.recorderActive)
             }
             LabeledContent("Cancel a take") {
                 if hotkeys.shortcut.keyCode == 53 { Text("× on the overlay").foregroundStyle(.secondary) } else { KeyCap("esc") }
             }
             StatusRow(keyLight, Text(keyStatus))
         } header: { CapsHeader("Talk key") }
+        commandMode
         Section {
             Toggle("Open at login", isOn: Binding(get: { loginStatus == .enabled }, set: { value in
                 Task { @MainActor in
@@ -349,7 +359,7 @@ private struct GeneralSettingsView: View {
             }
             StatusRow(insertionLight, Text(insertion.status))
             if insertion.hasRecoveryClipboard {
-                StatusRow(.waiting, Text("Your last dictation is on the clipboard.")) {
+                StatusRow(.waiting, Text("I kept a copy of your previous clipboard.")) {
                     Button("Restore Previous Clipboard") { insertion.restorePreviousClipboard() }.disabled(insertion.busy)
                 }
             }
@@ -363,6 +373,77 @@ private struct GeneralSettingsView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refreshLoginStatus() }
     }
 
+
+    private var commandMode: some View {
+        let disclosure: String
+        if !cleanup.enabled {
+            disclosure = "When you use a command, Cleanup gets your full selection and instruction."
+        } else if cleanup.provider.runsOnDevice {
+            disclosure = "Apple Intelligence uses your full selection and command on this Mac."
+        } else {
+            disclosure = "I send your full selection and command to \(cleanup.providerDisplayName)."
+        }
+        return Section {
+            LabeledContent {
+                ShortcutRecorder(service: hotkeys, command: true)
+            } label: {
+                Text("Edit Selected Text")
+                Text(disclosure).rowDetail()
+                Text("Try “Remove every space”, “Translate to German” or “Insert a poem between every word”.")
+                Text("I replace the selection when you let go. Press Esc to cancel, or use Undo in your app after the edit.")
+                Text("This includes the full selection even with “Send text near the cursor” off. Commands stay out of History.")
+            }
+            commandStatus(cleanup)
+        } header: { CapsHeader("Command Mode") } footer: {
+            Text("Select text, hold the shortcut and say “Make it rhyme.” Let go to apply.")
+                .foregroundStyle(GoblinBrand.plateDetail)
+        }
+        .containerValue(\.footerShown, true)
+    }
+
+    @ViewBuilder private func commandStatus(_ cleanup: RewriteSettings) -> some View {
+        let assigned = hotkeys.commandShortcut != nil
+        if let conflict = hotkeys.commandLayoutConflict {
+            StatusRow(.waiting, Text(conflict))
+        } else if !cleanup.enabled {
+            StatusRow(assigned ? .waiting : .off, Text("Turn on AI cleanup to use Command Mode.")) {
+                Button("Cleanup Settings…") { model.openSettings(.cleanup) }
+            }
+        } else if !assigned {
+            StatusRow(.off, Text("Off. Set a shortcut to turn on Command Mode."))
+        } else if !permissions.snapshot.ready || permissions.tapFailure != nil {
+            let message = switch (permissions.snapshot.isGranted(.microphone), permissions.snapshot.accessibility) {
+            case (false, false): "I need Microphone and Accessibility access to edit text."
+            case (false, true): "I need Microphone access to hear commands."
+            case (true, false): "I need Accessibility access to edit selected text."
+            case (true, true): "I can’t detect the shortcut. Check Accessibility access."
+            }
+            StatusRow(.waiting, Text(message)) {
+                Button("Open Setup…") { permissions.showOnboarding() }
+            }
+        } else if hotkeys.secureInput {
+            StatusRow(.waiting, Text("Command Mode pauses while Secure Input is on."))
+        } else if !hotkeys.tapReady {
+            StatusRow(.waiting, Text("I’m getting the shortcut ready."))
+        } else if let problem = cleanupProblem {
+            StatusRow(.waiting, Text(problem)) {
+                Button("Cleanup Settings…") { model.openSettings(.cleanup) }
+            }
+        } else {
+            switch speechModels.state {
+            case .notPrepared, .failed, .cancelled, .stopped:
+                StatusRow(.waiting, Text("I need a speech model to hear commands.")) {
+                    Button("Model Settings…") { model.openSettings(.model) }
+                }
+            case .unloaded where speechModels.pendingModel != nil:
+                StatusRow(.waiting, Text("I’m switching speech models."))
+            case .preparing, .cancelling, .unloading:
+                StatusRow(.waiting, Text("I’m getting the speech model ready."))
+            case .ready, .unloaded:
+                StatusRow(.ready, Text("Ready to edit selected text."))
+            }
+        }
+    }
 
     @ViewBuilder private var historySyncStatus: some View {
         switch historySync.status {

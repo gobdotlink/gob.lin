@@ -168,6 +168,8 @@ final class OverlayModel: ObservableObject {
     @Published var committedText = ""
     @Published var tentativeText = ""
     @Published var handsFree = false
+    @Published var commandMode = false
+    @Published var commandSent = false
     /// The talk key from Settings, named in the hands-free hint.
     @Published var talkKey = HotkeyShortcut.fn
     private(set) var deliveryApplication: String?
@@ -221,6 +223,8 @@ final class OverlayModel: ObservableObject {
         microphoneLine = nil
         listeningStarted = nil
         audioSeconds = nil
+        commandMode = false
+        commandSent = false
         cleanupLabel = ""
         deliveryApplication = nil
         mirrored = false
@@ -266,7 +270,7 @@ final class OverlayController {
     }
 
     @discardableResult
-    func begin(onCancel: @escaping () -> Void) -> UUID {
+    func begin(commandMode: Bool = false, onCancel: @escaping () -> Void) -> UUID {
         // An unanswered question comes back after the take instead of being lost to it.
         if model.phase.isQuestion { completionNotices.append(model.phase) }
         hideTask?.cancel()
@@ -274,6 +278,7 @@ final class OverlayController {
         sessionID = UUID()
         screen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) } ?? NSScreen.main
         model.resetForSession()
+        model.commandMode = commandMode
         model.cancel = onCancel
         model.phase = .arming
         // Render the collapsed frame first so the entrance has somewhere to start from.

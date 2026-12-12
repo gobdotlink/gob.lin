@@ -31,10 +31,14 @@ extension AppModel {
         ]
     }
 
-    /// The right-click menu: the ⋯ menu under the daily actions, and a way out of a recording.
+    /// The right-click menu offers cancellation until the edit goes to the host app.
     var statusMenu: [[MenuCommand]] {
-        let cancel = MenuCommand(title: "Cancel Dictation", shortcut: KeyboardShortcut(.escape, modifiers: [])) { self.cancelRecording() }
-        return (isRecording ? [[cancel]] : []) + meetingMenu + [[
+        var sections: [[MenuCommand]] = []
+        if let take = cancellableTake {
+            sections.append([MenuCommand(title: take.command ? "Cancel Command" : "Cancel Dictation",
+                                         shortcut: KeyboardShortcut(.escape, modifiers: [])) { self.cancelTake(take.id) }])
+        }
+        return sections + meetingMenu + [[
             MenuCommand(title: "Paste Last Dictation", shortcut: KeyboardShortcut("v", modifiers: [.option, .shift, .command]),
                         enabled: canPasteLastTranscript) { self.pasteLastTranscript() },
             MenuCommand(title: "Settings…", shortcut: KeyboardShortcut(",")) { self.openSettings(.general) },

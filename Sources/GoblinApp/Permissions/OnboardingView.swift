@@ -194,6 +194,7 @@ struct OnboardingView: View {
                         Text("⌥ Space").tag(HotkeyShortcut.optionSpace)
                     }
                     .pickerStyle(.segmented).fixedSize().tint(GoblinBrand.moss)
+                    .disabled(hotkeys.recorderActive)
                     Divider()
                     StatusRow(keyChecked ? .ready : .off, Text(keyChecked ? "Got it. That's your talk key." : "Press it now to check it works."))
                 }

@@ -48,3 +48,37 @@ import Testing
     #expect(state.release(at: 2.4) == [.beginRecording(.hold), .finishRecording(queueForProcessing: false)],
             "a release after a missed threshold still begins, without abandoning")
 }
+
+@Test func commandsRequireAHoldAndCannotTakeOverDictation() {
+    var state = HotkeyStateMachine()
+    #expect(state.press(at: 1, command: true) == [.prepareCommand])
+    #expect(state.release(at: 1.1) == [.abandonPreparation])
+    #expect(state.recording == nil)
+    #expect(state.press(at: 2, command: true) == [.prepareCommand])
+    #expect(state.press(at: 2.1).isEmpty)
+    #expect(state.tick(at: 2.31) == [.beginRecording(.command)])
+    #expect(state.cancel() == [.cancelRecording])
+    #expect(state.release(at: 2.7).isEmpty)
+    #expect(state.press(at: 3, command: true) == [.prepareCommand])
+    #expect(state.tick(at: 3.31) == [.beginRecording(.command)])
+    #expect(state.release(at: 4) == [.finishRecording(queueForProcessing: false)])
+    #expect(state.press(at: 5) == [.prepareRecording])
+    #expect(state.release(at: 5.1) == [.beginRecording(.handsFree)])
+    #expect(state.press(at: 6, command: true).isEmpty)
+    #expect(state.release(at: 6.6).isEmpty)
+    #expect(state.recording == .handsFree)
+    #expect(state.processingCount == 1)
+}
+
+@Test func commandChordsDoNotDebounceTheTalkKey() {
+    var keys = HotkeyStateMachine()
+    #expect(keys.press(at: 1, command: true) == [.prepareCommand])
+    #expect(keys.chord() == [.abandonPreparation])
+    #expect(keys.release(at: 1.1).isEmpty)
+    #expect(keys.press(at: 1.15) == [.prepareRecording])
+    #expect(keys.tick(at: 1.46) == [.beginRecording(.hold)])
+    #expect(keys.release(at: 1.5) == [.finishRecording(queueForProcessing: false)])
+    #expect(keys.press(at: 1.54, command: true) == [.prepareCommand])
+    #expect(keys.release(at: 1.55) == [.abandonPreparation])
+    #expect(keys.press(at: 1.57, command: true).isEmpty)
+}
