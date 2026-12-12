@@ -121,7 +121,7 @@ struct MeetingRecordingSettingsView: View {
             })) {
                 Text("Remember voices")
                 Text(MeetingCopy.rememberVoices).rowDetail()
-                Text("I learn your voice from your mic and recognize speakers you name in calls and in the room. Turning this off forgets every voiceprint on this Mac. Existing copies in iCloud and on other devices stay.")
+                Text("Local voiceprints can stay on this Mac after meeting audio is deleted. People stores voiceprints for your voice, speakers you name, and automatically identified speakers. Turning this off forgets every voiceprint on this Mac. Existing copies in iCloud and on other devices stay.")
             }
             .confirmationDialog("Forget every voice?", isPresented: $confirmingForget) {
                 Button("Turn Off and Forget", role: .destructive) { meetings.setRememberVoices(false) }
@@ -403,11 +403,12 @@ struct MeetingsSetupSheet: View {
         .task {
             await meetings.refreshNotificationStatus()
             systemAudio.refresh()
-            if notes.tools.isEmpty, !notes.scanning { notes.refresh() }
+            notes.refresh()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             systemAudio.cameForward()
             if systemAudio.status == .granted { waitingForSystemAudio = false }
+            notes.refresh()
             Task { await meetings.refreshNotificationStatus() }
         }
         // A quit from here saves the switches for the sheet the next launch opens.

@@ -59,9 +59,10 @@ struct OnboardingView: View {
             case .firstTake:
                 if hotkeys.recording != nil && practice.state != .listening {
                     headline("Dictation is still recording.", hotkeys.shortcut.keyCode == 53
-                             ? Text("Finish your dictation or click × on the overlay to cancel it before you practice.")
-                             : Text("Finish your dictation or press Escape to cancel it before you practice."))
+                             ? Text("Finish your dictation or choose Cancel Dictation below before you practice.")
+                             : Text("Finish your dictation, press Escape, or choose Cancel Dictation below before you practice."))
                     footer("Your usual dictation settings still apply.") {
+                        Button("Cancel Dictation") { model.cancelRecording() }
                         Button("Close") { permissions.closeOnboarding() }
                     }
                 } else { firstTakeStep }
@@ -161,11 +162,16 @@ struct OnboardingView: View {
     }
 
     private func recoveryStatus(_ message: String) -> Text {
-        guard speech.selectionFailure != nil else { return Text(message) }
-        if let failed = speech.models.first(where: { $0.id == speech.selectionFailureModelID }) {
-            return Text("Couldn’t switch to \(failed.name). \(speech.selectedModel.name) is still selected. Retry \(failed.name) in Advanced → Speech Models.")
+        guard let fallback = speech.switchFallback else { return Text(message) }
+        switch fallback {
+        case .failed(let modelID):
+            if let failed = speech.models.first(where: { $0.id == modelID }) {
+                return Text("Couldn’t switch to \(failed.name). \(speech.selectedModel.name) is still selected. See \(failed.name)’s Details in Advanced → Speech Models.")
+            }
+            return Text("Couldn’t switch models. \(speech.selectedModel.name) is still selected. Check Details in Advanced → Speech Models.")
+        case .cancelled:
+            return Text("Switch cancelled. \(speech.selectedModel.name) is still selected. Choose another model anytime in Advanced → Speech Models.")
         }
-        return Text("Switch cancelled. \(speech.selectedModel.name) is still selected. Retry the other model in Advanced → Speech Models.")
     }
 
     @ViewBuilder private var preparation: some View {

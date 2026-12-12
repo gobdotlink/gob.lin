@@ -163,10 +163,10 @@ final class MeetingNotesModel: ObservableObject {
     var setupNotesDetail: String {
         guard let notesRecipient else { return "Choose a notes model in Meeting Recording after setup." }
         let sharing = Self.sharingDescription(to: notesRecipient)
-        if let settings { return "\(sharing) Currently using \(describe(settings))." }
         let selected: NotesTool? = if case .model(let tool, _) = choice { tool } else { nil }
         let required = selected?.title ?? "Codex or Claude Code"
         if scanning || (discovers && tools.isEmpty) { return "\(sharing) Looking for \(required)…" }
+        if let settings { return "\(sharing) Currently using \(describe(settings))." }
         if let tool = unlistedTool, selected == nil || selected == tool {
             return "\(sharing) I couldn’t load the models for \(tool.title). Check again in Meeting Recording."
         }

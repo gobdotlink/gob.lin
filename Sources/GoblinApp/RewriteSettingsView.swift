@@ -48,6 +48,7 @@ struct RewriteSettingsView: View {
     @State private var deleting: CleanupProfile?
     @State private var choosingApp = false
     @State private var showsPrompt = false
+    @State private var availabilityRefresh = 0
 
     init(page: SettingsSection = .writing, defaults: UserDefaults = .standard, inspectCredentials: Bool = true, profile: String = CleanupProfile.everywhereID,
          onSelect: @escaping (String) -> Void = { _ in }, onSaved: @escaping () -> Void = {}, onFailure: @escaping (DiagnosticFailure) -> Void = { _ in }) {
@@ -85,6 +86,9 @@ struct RewriteSettingsView: View {
         .onAppear {
             if profiles.profile(selectedID) == nil { selectedID = profile.id }
             refreshKeyStatus()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            availabilityRefresh &+= 1
         }
         .onChange(of: savedSettings) { settings = RewriteSettingsStore.load(defaults: defaults); refreshKeyStatus(); resetTest() }
         .onChange(of: selectedID) { onSelect($1) }
@@ -319,7 +323,8 @@ struct RewriteSettingsView: View {
     }
 
     private func sorterProblem(_ chosen: ProfileSorter) -> String {
-        switch chosen {
+        _ = availabilityRefresh
+        return switch chosen {
         case .appleIntelligence: OnDeviceCleanup.availability.problem ?? "Apple Intelligence is unavailable right now."
         case .typeSafe: "Add a TypeSafe key to sort apps."
         case .openAI, .openRouter: "Save an \(chosen.title) key to sort apps."
@@ -328,9 +333,10 @@ struct RewriteSettingsView: View {
     }
 
     private func resolvedSorter(_ selection: ProfileSorter) -> ProfileSorter? {
-        selection.resolved(cleanup: settings.provider,
-                           hasKey: { sorter in inspectCredentials && sorter.keyAccount.map { !RewriteKeyStore.load(account: $0, defaults: defaults).isEmpty } == true },
-                           onDevice: OnDeviceCleanup.availability == .available)
+        _ = availabilityRefresh
+        return selection.resolved(cleanup: settings.provider,
+                                  hasKey: { sorter in inspectCredentials && sorter.keyAccount.map { !RewriteKeyStore.load(account: $0, defaults: defaults).isEmpty } == true },
+                                  onDevice: OnDeviceCleanup.availability == .available)
     }
 
     private func saveTypeSafeKey() {

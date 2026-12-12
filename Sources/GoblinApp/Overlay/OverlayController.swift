@@ -78,7 +78,7 @@ enum OverlayPhase: Equatable {
 enum MeetingCopy {
     /// The consent reminder, said wherever a recording is offered or starts.
     static let consent = "Let people know you're recording."
-    static let rememberVoices = "I keep voiceprints on this Mac for speakers you name and learn yours from your mic on calls. Sync Meetings saves both in iCloud."
+    static let rememberVoices = "I keep local voiceprints for eligible speakers, including from retained recordings. Sync Meetings syncs People voiceprints (yours, named, and automatically identified) to iCloud."
 }
 
 struct MeetingOffer: Equatable {
