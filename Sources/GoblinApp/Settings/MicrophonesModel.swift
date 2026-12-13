@@ -29,7 +29,7 @@ final class MicrophonesModel: ObservableObject {
         self.defaults = defaults
         self.diagnostics = diagnostics
         monitorSystem = devices == nil
-        let loaded = MicrophoneRanking.load(defaults: defaults)
+        let loaded = MicrophoneRanking.load(defaults: defaults, persistCleanup: true)
         ranking = loaded ?? .migrating(defaults: defaults)
         saved = loaded != nil
         if let devices {

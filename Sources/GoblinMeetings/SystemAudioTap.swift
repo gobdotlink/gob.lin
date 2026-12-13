@@ -2,6 +2,7 @@
 import AudioToolbox
 import CoreAudio
 import Foundation
+import GoblinCore
 import Synchronization
 
 /// What the system-audio track hears.
@@ -218,8 +219,8 @@ public final class SystemAudioTap: @unchecked Sendable {
         let deviceInputStreams = builtInputStreams
         let tapUID = description.uuid.uuidString
         let aggregate: [String: Any] = [
-            kAudioAggregateDeviceNameKey: "gob.lin meeting capture",
-            kAudioAggregateDeviceUIDKey: UUID().uuidString,
+            kAudioAggregateDeviceNameKey: MeetingCaptureDevice.name,
+            kAudioAggregateDeviceUIDKey: MeetingCaptureDevice.makeUID(),
             kAudioAggregateDeviceMainSubDeviceKey: outputUID,
             kAudioAggregateDeviceIsPrivateKey: true,
             kAudioAggregateDeviceIsStackedKey: false,

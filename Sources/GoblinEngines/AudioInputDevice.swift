@@ -66,6 +66,7 @@ public enum AudioInputDevices {
                   let uid = string(id, selector: kAudioDevicePropertyDeviceUID),
                   let name = string(id, selector: kAudioObjectPropertyName) else { return nil }
             let kind = Self.kind(transport: number(id, selector: kAudioDevicePropertyTransportType) ?? 0)
+            guard !MeetingCaptureDevice.matches(uid: uid, name: name, kind: kind) else { return nil }
             // A headset in the headphone jack shows as the built-in device's external source and still hears.
             let jack = number(id, selector: kAudioDevicePropertyDataSource, scope: kAudioDevicePropertyScopeInput) == 0x656D_6963 // 'emic'
             return AudioInputDevice(id: id, uid: uid, name: name, model: string(id, selector: kAudioDevicePropertyModelUID),
