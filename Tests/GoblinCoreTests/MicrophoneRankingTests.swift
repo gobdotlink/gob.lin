@@ -99,3 +99,18 @@ private func defaults(legacy: String?) -> UserDefaults {
     store.set(try JSONEncoder().encode(["entries": [MicrophoneRanking.Entry(webcam)]]), forKey: MicrophoneRanking.preferenceKey)
     #expect(MicrophoneRanking.load(defaults: store)?.entries.map(\.uid) == [webcam.uid, ""])
 }
+
+@Test func meetingCaptureDevicesStayOutOfMicrophonePreferences() throws {
+    let store = defaults(legacy: nil)
+    let name = "gob.lin meeting capture"
+    let legacy = MicrophoneRanking.Entry(uid: UUID().uuidString, name: name, kind: .virtual)
+    let current = MicrophoneRanking.Entry(uid: MeetingCaptureDevice.makeUID(), name: "Temporary", kind: .other)
+    let sameName = MicrophoneRanking.Entry(uid: "custom", name: name, kind: .virtual)
+    let other = MicrophoneRanking.Entry(uid: UUID().uuidString, name: "Loopback", kind: .virtual)
+    let expected = MicrophoneRanking(entries: [.init(lavalier), .systemDefault, sameName, other])
+    MicrophoneRanking(entries: [legacy, .init(lavalier), .systemDefault, sameName, current, other]).save(defaults: store)
+
+    #expect(MicrophoneRanking.load(defaults: store, persistCleanup: true) == expected)
+    let data = try #require(store.data(forKey: MicrophoneRanking.preferenceKey))
+    #expect(try JSONDecoder().decode(MicrophoneRanking.self, from: data) == expected)
+}

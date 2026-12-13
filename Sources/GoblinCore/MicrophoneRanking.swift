@@ -17,6 +17,19 @@ public enum MicrophoneKind: String, Codable, Sendable {
     }
 }
 
+/// Private CoreAudio aggregates are visible to the process that created them.
+public enum MeetingCaptureDevice {
+    public static let name = "gob.lin meeting capture"
+    private static let prefix = "app.goblin.meeting-capture."
+
+    public static func makeUID() -> String { prefix + UUID().uuidString }
+
+    public static func matches(uid: String, name: String, kind: MicrophoneKind?) -> Bool {
+        // Older recordings used a bare UUID for each new aggregate.
+        uid.hasPrefix(prefix) || (kind == .virtual && name == Self.name && UUID(uuidString: uid) != nil)
+    }
+}
+
 /// A connected microphone, as far as choosing one is concerned.
 public struct MicrophoneFacts: Equatable, Sendable {
     public var uid: String
@@ -75,10 +88,13 @@ public struct MicrophoneRanking: Codable, Equatable, Sendable {
     }
 
     /// The saved ranking, or nil before the first one is saved.
-    public static func load(defaults: UserDefaults) -> MicrophoneRanking? {
+    public static func load(defaults: UserDefaults, persistCleanup: Bool = false) -> MicrophoneRanking? {
         guard let data = defaults.data(forKey: preferenceKey),
               let saved = try? JSONDecoder().decode(MicrophoneRanking.self, from: data) else { return nil }
-        return MicrophoneRanking(entries: saved.entries)
+        var ranking = MicrophoneRanking(entries: saved.entries)
+        ranking.entries.removeAll { MeetingCaptureDevice.matches(uid: $0.uid, name: $0.name, kind: $0.kind) }
+        if persistCleanup, ranking != saved { ranking.save(defaults: defaults) }
+        return ranking
     }
 
     /// What a launch starts from before any device is listed: the earlier single choice, then the line.
