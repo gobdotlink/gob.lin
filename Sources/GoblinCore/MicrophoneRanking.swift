@@ -18,13 +18,13 @@ public enum MicrophoneKind: String, Codable, Sendable {
 }
 
 /// Private CoreAudio aggregates are visible to the process that created them.
-package enum MeetingCaptureDevice {
-    package static let name = "gob.lin meeting capture"
+public enum MeetingCaptureDevice {
+    public static let name = "gob.lin meeting capture"
     private static let prefix = "app.goblin.meeting-capture."
 
-    package static func makeUID() -> String { prefix + UUID().uuidString }
+    public static func makeUID() -> String { prefix + UUID().uuidString }
 
-    package static func matches(uid: String, name: String, kind: MicrophoneKind?) -> Bool {
+    public static func matches(uid: String, name: String, kind: MicrophoneKind?) -> Bool {
         // Older recordings used a bare UUID for each new aggregate.
         uid.hasPrefix(prefix) || (kind == .virtual && name == Self.name && UUID(uuidString: uid) != nil)
     }
