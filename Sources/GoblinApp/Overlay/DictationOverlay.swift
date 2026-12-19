@@ -516,7 +516,7 @@ private struct NoticeCopy {
                 sentence = "Focus an editable field, then hold the Paste Last shortcut to open History."
                 detail = "Choose Final or Raw before pasting"
             } else {
-                sentence = "Check the original field first. If the text is missing, focus an editable field and choose your dictation from History."
+                sentence = "Check the original field if you can. If the field or text is missing, focus an editable field and choose your dictation from History."
                 detail = notice.pasteRecovery == .pasteSelection
                     ? "Hold the Paste Last shortcut to choose Final or Raw"
                     : "Paste Last uses the latest dictation"
