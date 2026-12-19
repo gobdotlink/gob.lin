@@ -323,7 +323,8 @@ final class OverlayController {
     func confirmDiscard(until deadline: ContinuousClock.Instant, session: UUID) {
         guard session == sessionID, deadline > .now else { return }
         model.discardDeadline = deadline
-        let action = model.talkKey.keyCode == 53 ? "Choose Discard Dictation to cancel." : "Press Escape to discard."
+        let action = model.talkKey.keyCode == 53 ? "Choose Cancel Dictation again in the menu to discard."
+            : "Press Escape or choose Cancel Dictation again in the menu to discard."
         AccessibilityNotification.Announcement("Still recording. " + action).post()
         Task { [weak self] in
             try? await Task.sleep(until: deadline, clock: .continuous)

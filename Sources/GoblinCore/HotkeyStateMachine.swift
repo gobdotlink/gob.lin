@@ -11,11 +11,11 @@ public struct DictationCancellation: Sendable {
     public init() {}
 
     public mutating func request(_ input: Input, startedAt start: ContinuousClock.Instant,
-                                 at time: ContinuousClock.Instant) -> Decision {
+                                 at time: ContinuousClock.Instant, recorded: Duration = .zero) -> Decision {
         guard time >= start else { return .keepRecording }
         // Ignore reordered events and the rapid up/down pairs sent by some remappers.
         if let requestedAt, time - requestedAt < .milliseconds(80) { return .keepRecording }
-        guard time - start >= .seconds(10) else { return .discard }
+        guard max(time - start, recorded) >= .seconds(10) else { return .discard }
         // Another key alongside a held modifier is never a second discard gesture.
         guard input != .chord else { return .keepRecording }
         let window = Duration.seconds(3)

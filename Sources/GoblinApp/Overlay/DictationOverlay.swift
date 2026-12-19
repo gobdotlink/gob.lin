@@ -146,6 +146,8 @@ private struct OverlayBubble: View {
             }
         case .listening:
             VStack(alignment: .leading, spacing: 5) {
+                // Grow away from the anchored edge so the × stays under the pointer.
+                if model.edge == .bottom { discardHint }
                 HStack(spacing: 10) {
                     Meter(levels: model.levels, idle: false)
                     HStack(spacing: 6) {
@@ -156,8 +158,6 @@ private struct OverlayBubble: View {
                     Spacer(minLength: 8)
                     if model.commandMode {
                         Text("Let go to apply").font(.status).foregroundStyle(commandDetail)
-                    } else if model.discardDeadline != nil {
-                        Text(model.discardPrompt).font(.status.weight(.semibold)).foregroundStyle(.white)
                     } else if model.handsFree {
                         HStack(spacing: 6) {
                             Text("tap")
@@ -170,6 +170,7 @@ private struct OverlayBubble: View {
                     cancelButton
                 }
                 .frame(height: 24)
+                if model.edge == .top { discardHint }
                 if let notice = model.microphoneNotice {
                     HStack(spacing: 6) {
                         Image(systemName: "mic.slash.fill").foregroundStyle(Color(red: 1, green: 0.48, blue: 0.43))
@@ -393,6 +394,12 @@ private struct OverlayBubble: View {
                     }
                 }
             }
+        }
+    }
+
+    @ViewBuilder private var discardHint: some View {
+        if model.discardDeadline != nil {
+            Text(model.discardPrompt).font(.status.weight(.semibold)).foregroundStyle(.white)
         }
     }
 

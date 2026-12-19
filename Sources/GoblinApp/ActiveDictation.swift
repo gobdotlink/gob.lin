@@ -1,6 +1,7 @@
 import Foundation
 import GoblinCore
 import GoblinEngines
+import os
 
 @MainActor
 final class ActiveDictation {
@@ -18,6 +19,9 @@ final class ActiveDictation {
     var captureID: UUID?
     var captureReadyAt: ContinuousClock.Instant?
     var cancellation = DictationCancellation()
+    // File positions include pre-roll and advance even if the live preview drops frames.
+    private let recordedSamples = OSAllocatedUnfairLock(initialState: Int64(0))
+    var recordedDuration: Duration { .seconds(Double(recordedSamples.withLock { $0 }) / 16_000) }
     var commandReleasedAt: ContinuousClock.Instant?
     var audioReduction: AudioReductionSession?
     var sounds: FeedbackSounds?
@@ -53,9 +57,11 @@ final class ActiveDictation {
         (levels, levelContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
         (events, eventContinuation) = AsyncStream.makeStream()
         let control = eventContinuation, audio = frameContinuation, meter = levelContinuation
-        onEvent = { event in
+        onEvent = { [recordedSamples] event in
             switch event {
-            case .frame(let frame): audio.yield(frame)
+            case .frame(let frame):
+                recordedSamples.withLock { $0 = frame.samplePosition + Int64(frame.samples.count) }
+                audio.yield(frame)
             case .level(_, let rms): meter.yield(rms)
             default:
                 control.yield(event)

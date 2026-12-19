@@ -331,7 +331,7 @@ private struct GeneralSettingsView: View {
         } header: { CapsHeader("Behaviour") }
         .onAppear { refreshLoginStatus() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refreshLoginStatus() }
-        OverlaySettingsView(overlay: model.overlay)
+        OverlaySettingsView(overlay: model.overlay, hotkeys: hotkeys)
     }
 
     private var keyLight: LightState {

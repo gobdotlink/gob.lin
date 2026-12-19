@@ -56,7 +56,7 @@ struct CleanupProfilesTests {
         #expect(!result.polished && result.warning == nil && result.screenContext?.delivery == .local)
     }
 
-    @Test func cleanupMinimumAppliesToEachDraftAndFinalButNotExplicitRewritesOrCustomPrompts() throws {
+    @Test func cleanupSettingsApplyWordCutoffUnlessOffOrGivenAPromptOrNoTranscript() throws {
         let defaults = defaults()
         try RewriteSettingsStore.save(RewriteSettings(enabled: true), defaults: defaults)
         var profile = CleanupProfile.everywhere(cleanup: .medium)

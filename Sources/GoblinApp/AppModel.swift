@@ -668,7 +668,8 @@ final class AppModel: ObservableObject {
     private func allowsCancellation(_ input: DictationCancellation.Input, at time: ContinuousClock.Instant) -> Bool {
         guard let active = activeCapture, active.session.practice == nil, active.session.commandSettings == nil,
               let start = active.captureReadyAt, let id = active.session.overlayID else { return true }
-        switch active.cancellation.request(input, startedAt: start, at: time) {
+        guard overlay.owns(id) else { return false }
+        switch active.cancellation.request(input, startedAt: start, at: time, recorded: active.recordedDuration) {
         case .discard: return true
         case .keepRecording: return false
         case .confirm(let deadline):

@@ -12,7 +12,15 @@ import Testing
     #expect(cancel.request(.button, startedAt: start, at: threshold + .seconds(2)) == .discard)
 }
 
-@Test func expiredAndPreviousTakeConfirmationsCannotDiscardANewTake() {
+@Test func retainedPreRollCountsTowardDiscardProtection() {
+    let start = ContinuousClock.now
+    let time = start + .milliseconds(9_700)
+    var cancel = DictationCancellation()
+    #expect(cancel.request(.chord, startedAt: start, at: time, recorded: .seconds(10)) == .keepRecording)
+    #expect(cancel.request(.escape, startedAt: start, at: time, recorded: .milliseconds(10_200)) == .confirm(until: time + .seconds(3)))
+}
+
+@Test func cancellationRearmsAtExpiryAndIgnoresStaleRequestsAndChords() {
     let start = ContinuousClock.now
     var first = DictationCancellation()
     #expect(first.request(.button, startedAt: start, at: start + .seconds(12)) == .confirm(until: start + .seconds(15)))
