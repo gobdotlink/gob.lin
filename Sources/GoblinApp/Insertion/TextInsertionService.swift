@@ -45,8 +45,9 @@ final class TextInsertionService: ObservableObject {
     /// Why `safety` last found the target unsafe.
     private var unsafeReason: String?
     @Published private(set) var shortcutFailure: DiagnosticFailure?
-    var lastTranscript: (() -> String?)?
-    var onPasteRequested: (() -> Void)?
+    var onPasteRequested: ((PasteShortcut.Action) -> Void)?
+    private var pasteShortcut = PasteShortcut()
+    private var pasteHold: Task<Void, Never>?
     private var recovery: ClipboardSnapshot?
     private var unverifiedChangeCount: Int?
     /// The clipboard saved ahead of a paste, valid while its change count still matches.
@@ -61,7 +62,7 @@ final class TextInsertionService: ObservableObject {
     var shortcutsSuspended = false {
         didSet {
             if shortcutsSuspended {
-                if let pasteHotkey { UnregisterEventHotKey(pasteHotkey); self.pasteHotkey = nil }
+                unregisterPasteHotkey()
             } else { registerPasteHotkey(resuming: true) }
         }
     }
@@ -89,15 +90,15 @@ final class TextInsertionService: ObservableObject {
         layoutObserver = DistributedNotificationCenter.default().addObserver(forName: Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String), object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                if let pasteHotkey = self.pasteHotkey { UnregisterEventHotKey(pasteHotkey); self.pasteHotkey = nil }
+                self.unregisterPasteHotkey()
                 self.registerPasteHotkey()
             }
         }
     }
 
-    func insert(_ transcript: String, onPasteSent: (() -> Void)? = nil) async {
+    func insert(_ transcript: String, requiring target: FocusedText? = nil, onPasteSent: (() -> Void)? = nil) async {
         lastTake = nil
-        await insert(transcript, originalTarget: nil, automatic: false, after: nil, fit: nil, onPasteSent: onPasteSent)
+        await insert(transcript, originalTarget: target, automatic: false, after: nil, fit: nil, onPasteSent: onPasteSent)
     }
 
     /// Finalize local punctuation at the same range used for spacing and verification.
@@ -129,7 +130,7 @@ final class TextInsertionService: ObservableObject {
         lastAnchor = nil
         inserting = nil
         defer { busy = false }
-        if !automatic, NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() {
+        if !automatic, originalTarget == nil, NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() {
             guard let previousApplication, !previousApplication.isTerminated else {
                 setStatus("Focus the app you want to paste into first", outcome: .failure(.insertionTargetChanged)); return
             }
@@ -159,6 +160,14 @@ final class TextInsertionService: ObservableObject {
                 guard originalTarget.hasSameContext(as: target) else { readyToPaste(); return }
             }
         } else if let focused = FocusedText.capture(), focused.pid != getpid(), !focused.secure {
+            // The chooser is nonactivating. Never redirect its selection or restore an old caret
+            // if the user moved to a different field while the panel was open.
+            if let originalTarget {
+                guard !focused.applicationFallback, originalTarget.hasSameContext(as: focused),
+                      originalTarget.selection == focused.selection, originalTarget.value == focused.value else {
+                    setStatus("The original field changed; nothing was inserted", outcome: .failure(.insertionTargetChanged)); return
+                }
+            }
             target = focused
         } else {
             setStatus("No accessible focused text target; nothing was inserted", outcome: .failure(.insertionFailed)); return
@@ -642,7 +651,7 @@ final class TextInsertionService: ObservableObject {
         }
         if let activationObserver { NSWorkspace.shared.notificationCenter.removeObserver(activationObserver); self.activationObserver = nil }
         if let layoutObserver { DistributedNotificationCenter.default().removeObserver(layoutObserver); self.layoutObserver = nil }
-        if let pasteHotkey { UnregisterEventHotKey(pasteHotkey); self.pasteHotkey = nil }
+        unregisterPasteHotkey()
         if let carbonHandler { RemoveEventHandler(carbonHandler); self.carbonHandler = nil }
     }
 
@@ -709,6 +718,31 @@ final class TextInsertionService: ObservableObject {
         return true
     }
 
+    private func unregisterPasteHotkey() {
+        pasteHold?.cancel()
+        pasteHold = nil
+        pasteShortcut = PasteShortcut()
+        if let pasteHotkey { UnregisterEventHotKey(pasteHotkey); self.pasteHotkey = nil }
+    }
+
+    private func pasteKey(pressed: Bool, time: TimeInterval) {
+        guard !shortcutsSuspended, pasteHotkey != nil else { return }
+        let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+        if pressed {
+            guard pasteShortcut.press(at: time, pid: pid) else { return }
+            pasteHold = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(PasteShortcut.holdDuration))
+                guard !Task.isCancelled, let self else { return }
+                let front = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+                if let action = self.pasteShortcut.hold(pid: front) { self.onPasteRequested?(action) }
+            }
+        } else {
+            pasteHold?.cancel()
+            pasteHold = nil
+            if let action = pasteShortcut.release(at: time, pid: pid) { onPasteRequested?(action) }
+        }
+    }
+
     private func registerPasteHotkey(resuming: Bool = false) {
         guard registerShortcuts, !shortcutsSuspended, pasteHotkey == nil else { return }
         let unchangedFailure = resuming && shortcutFailure == .pasteShortcutUnavailable
@@ -717,7 +751,8 @@ final class TextInsertionService: ObservableObject {
             shortcutFailure = .pasteShortcutUnavailable
             setStatus(message, outcome: .failure(.pasteShortcutUnavailable))
         }
-        var event = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        var events = [EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
+                      EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased))]
         let callback: EventHandlerUPP = { _, event, context in
             guard let event, let context else { return OSStatus(eventNotHandledErr) }
             var id = EventHotKeyID()
@@ -725,18 +760,13 @@ final class TextInsertionService: ObservableObject {
                                     MemoryLayout<EventHotKeyID>.size, nil, &id) == noErr,
                   id.signature == 0x474F4250 else { return OSStatus(eventNotHandledErr) }
             let service = Unmanaged<TextInsertionService>.fromOpaque(context).takeUnretainedValue()
-            MainActor.assumeIsolated {
-                guard !service.shortcutsSuspended else { return }
-                if let onPasteRequested = service.onPasteRequested { onPasteRequested(); return }
-                guard let text = service.lastTranscript?(), !text.isEmpty else {
-                    service.setStatus("No transcript to paste", outcome: .failure(.noTranscriptAvailable)); return
-                }
-                Task { @MainActor in await service.insert(text) }
-            }
+            let pressed = GetEventKind(event) == UInt32(kEventHotKeyPressed)
+            let time = GetEventTime(event)
+            MainActor.assumeIsolated { service.pasteKey(pressed: pressed, time: time) }
             return noErr
         }
         if carbonHandler == nil {
-            let handlerResult = InstallEventHandler(GetApplicationEventTarget(), callback, 1, &event, Unmanaged.passUnretained(self).toOpaque(), &carbonHandler)
+            let handlerResult = InstallEventHandler(GetApplicationEventTarget(), callback, events.count, &events, Unmanaged.passUnretained(self).toOpaque(), &carbonHandler)
             guard handlerResult == noErr else { fail("Paste-last shortcut unavailable (\(handlerResult))"); return }
         }
         guard let keyCode = KeyboardLayout.pasteKeyCode() else { fail("Paste-last shortcut could not resolve V in this layout"); return }

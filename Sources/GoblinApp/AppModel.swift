@@ -53,6 +53,7 @@ final class AppModel: ObservableObject {
     weak var practice: DictationPractice?
     private var pressedInSetup = false
     private var subscriptions: Set<AnyCancellable> = []
+    private var pastePanel: PasteHistoryPanel?
     private var insertionTask: Task<Void, Never>?
     private let processingQueue = DictationProcessingQueue()
     /// Counts insertions, so a take can tell whether an earlier one pasted after it read its field.
@@ -258,8 +259,13 @@ final class AppModel: ObservableObject {
             self.insertion.shortcutsSuspended = suspended
             self.meetingSurfaces?.shortcutsSuspended = suspended
         }
-        insertion.lastTranscript = { [weak self] in self?.lastTranscript }
-        insertion.onPasteRequested = { [weak self] in self?.pasteLastTranscript() }
+        insertion.onPasteRequested = { [weak self] action in
+            guard let self, self.pastePanel == nil else { return }
+            switch action {
+            case .pasteLast: self.pasteLastTranscript()
+            case .browse: self.browseDictations()
+            }
+        }
         history.onRecorded = { [weak self] entry in
             if !entry.finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { self?.lastTranscript = entry.finalText }
             self?.diagnostics.recordTimings(entry.latencies)
@@ -299,9 +305,37 @@ final class AppModel: ObservableObject {
 
     var canPasteLastTranscript: Bool { lastTranscript.map { !$0.isEmpty } ?? false }
 
+    private func browseDictations() {
+        guard !shuttingDown, !hotkeys.recorderActive else { return }
+        guard activeCapture == nil, dictationSessions.isEmpty, hotkeys.pendingCommand == nil, hotkeys.recording == nil,
+              insertionTask == nil, !insertion.busy else {
+            overlay.showCompletion(.error(OverlayNotice(message: "Finish the current dictation before choosing another.")), session: UUID())
+            return
+        }
+        guard AXIsProcessTrusted() else { showFailure(.insertionPermissionMissing); return }
+        guard let target = FocusedText.capture(), target.pid != getpid(), !target.applicationFallback else {
+            showFailure(.insertionTargetChanged); return
+        }
+        guard !target.secure, !SecureInput.guards(target.pid) else { showFailure(.secureInputEnabled); return }
+        let panel = PasteHistoryPanel(history: history) { [weak self] text in
+            guard let self else { return }
+            self.pastePanel = nil
+            self.hotkeys.choosingPaste = false
+            if let text { self.pasteTranscript(text, requiring: target) }
+        }
+        pastePanel = panel
+        hotkeys.choosingPaste = true
+        panel.makeKeyAndOrderFront(nil)
+        if !panel.isKeyWindow { panel.dismiss() }
+    }
+
     func pasteLastTranscript() {
-        guard !shuttingDown else { return }
         guard let text = lastTranscript, !text.isEmpty else { showFailure(.noTranscriptAvailable); return }
+        pasteTranscript(text)
+    }
+
+    private func pasteTranscript(_ text: String, requiring target: FocusedText? = nil) {
+        guard !shuttingDown else { return }
         if insertion.replacingSelection {
             overlay.showCompletion(.error(OverlayNotice(message: "I skipped Paste Last Dictation while finishing a command.")), session: UUID())
             return
@@ -313,7 +347,7 @@ final class AppModel: ObservableObject {
             let operation = UUID()
             self.diagnostics.developmentLog.record(.insertionStarted, area: .insertion, operation: operation)
             self.finishEditObservation()
-            await self.insertion.insert(text)
+            await self.insertion.insert(text, requiring: target)
             var details = DevelopmentDetails()
             if case .failure(let failure) = self.insertion.outcome { details.failure = failure; details.succeeded = false }
             else if case .success = self.insertion.outcome { details.succeeded = true }
@@ -1245,6 +1279,7 @@ final class AppModel: ObservableObject {
     func shutdown() async {
         guard !shuttingDown else { return }
         shuttingDown = true
+        pastePanel?.dismiss()
         updates.stop()
         diagnostics.developmentLog.record(.shutdownRequested, area: .application)
         hotkeys.shutdown()

@@ -541,6 +541,7 @@ private struct PasteLastButton: View {
             .font(.status).frame(maxHeight: .infinity).contentShape(Rectangle())
         }
         .buttonStyle(.plain).disabled(!model.canPasteLastTranscript)
+        .help("Hold ⌥⇧⌘V to choose a dictation from History.")
     }
 
     /// Hands focus back to the app the person was in first, so the paste lands there rather than in gob.lin.

@@ -450,7 +450,7 @@ private struct InsertionPreferences: View {
             }
             LabeledContent { KeyCombo(label: "⌥⇧⌘V") } label: {
                 Text("Paste last dictation again")
-                Text("Click into a text field, then press the shortcut.")
+                Text("Press to paste the last dictation. Hold to choose one from History.").rowDetail()
             }
             StatusRow(insertionLight, Text(insertion.status))
             if insertion.hasRecoveryClipboard {

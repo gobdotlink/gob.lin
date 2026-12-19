@@ -17,6 +17,18 @@ final class HotkeyService: ObservableObject {
     @Published private(set) var processingCount = 0
     @Published private(set) var recorderActive = false
     @Published private(set) var lastFailure: DiagnosticFailure?
+    /// A plain key (even Escape) can be the talk key. Leave it to the search field while choosing.
+    var choosingPaste = false {
+        didSet {
+            if choosingPaste {
+                // A talk modifier may still be down. Suspending the tap loses its paired release.
+                carbonPressed = false
+                cancelRecording()
+            } else {
+                configureTap()
+            }
+        }
+    }
     var onAction: ((HotkeyStateMachine.Action) -> Void)?
     /// Suspends other exclusive Carbon shortcuts while recording, and resumes them only after the talk key re-registers.
     var onShortcutsSuspendedChange: ((Bool) -> Void)?
@@ -260,7 +272,7 @@ final class HotkeyService: ObservableObject {
     }
 
     private func receive(_ input: HotkeyEventTap.Input, at timestamp: ContinuousClock.Instant = .now) {
-        guard tap != nil, !recorderActive, permissions.snapshot.accessibility else { return }
+        guard tap != nil, !recorderActive, !choosingPaste, permissions.snapshot.accessibility else { return }
         let eventTime = seconds(at: timestamp)
         switch input {
         case .press, .commandPress:
@@ -340,7 +352,7 @@ final class HotkeyService: ObservableObject {
         let capturesEscape = state.commandPressed || pendingCommand != nil || (recording != nil && shortcut.keyCode != 53)
         tap?.configure(command: commandLayoutConflict == nil ? commandShortcut : nil,
                        capturesEscape: capturesEscape,
-                       suspended: recorderActive || (secureInput && !shortcut.worksUnderSecureInput), keyedFallback: secureInput,
+                       suspended: recorderActive || choosingPaste || (secureInput && !shortcut.worksUnderSecureInput), keyedFallback: secureInput,
                        pendingCommand: pendingCommand?.id)
     }
 
