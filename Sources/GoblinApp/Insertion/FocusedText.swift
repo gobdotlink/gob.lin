@@ -183,6 +183,47 @@ struct FocusedText: @unchecked Sendable {
         return raw as? String
     }
 
+    /// Count only the captured selection, once. Read-only selections can lack a matching value and range.
+    @concurrent func commandSummary(source: String) async -> (words: Int, replacementRange: NSRange?, fieldLength: Int?) {
+        let words = source.split(whereSeparator: \.isWhitespace).count
+        let matches = InsertionPolicy.selectedText(in: value, range: selection)?.utf16.elementsEqual(source.utf16) == true
+        return (words, matches ? selection : nil, matches ? value?.utf16.count : nil)
+    }
+
+    struct CommandFocus: Sendable {
+        let range: NSRange
+        let originalField: Bool
+    }
+
+    /// A listening hint needs only the range and editability. Never fetch a field's text or window title for it.
+    @concurrent func commandFocus(pid: pid_t, originalLength: Int?) async -> CommandFocus? {
+        guard !Task.isCancelled, !SecureInput.guards(pid) else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.05)
+        guard let field = Self.elementAttribute(app, kAXFocusedUIElementAttribute) else { return nil }
+        var owner: pid_t = 0
+        guard AXUIElementGetPid(field, &owner) == .success, owner == pid, !Task.isCancelled else { return nil }
+        AXUIElementSetMessagingTimeout(field, 0.05)
+        let keys = [kAXRoleAttribute, kAXSubroleAttribute, kAXSelectedTextRangeAttribute,
+                    kAXNumberOfCharactersAttribute, "AXEditable", kAXEnabledAttribute]
+        var values: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(field, keys as CFArray, [], &values) == .success,
+              let items = values as? [AnyObject], items.count == keys.count else { return nil }
+        let attributes = Dictionary(uniqueKeysWithValues: zip(keys, items))
+        guard attributes[kAXSubroleAttribute] as? String != kAXSecureTextFieldSubrole,
+              attributes[kAXEnabledAttribute] as? Bool != false,
+              let raw = attributes[kAXSelectedTextRangeAttribute], let range = Self.selectionRange(raw),
+              range.location >= 0, range.length >= 0,
+              range.location < Int.max - range.length, !Task.isCancelled else { return nil }
+        let count = (attributes[kAXNumberOfCharactersAttribute] as? NSNumber)?.intValue
+        if let count, NSMaxRange(range) > count { return nil }
+        let role = attributes[kAXRoleAttribute] as? String
+        guard attributes["AXEditable"] as? Bool == true || Self.canSetTextAttribute(kAXSelectedTextAttribute, on: field, role: role)
+                || Self.canSetTextAttribute(kAXValueAttribute, on: field, role: role) else { return nil }
+        let same = pid == self.pid && CFEqual(field, element) && role == self.role && (count == nil || count == originalLength)
+        return CommandFocus(range: range, originalField: same)
+    }
+
     /// A new destination needs an insertion point. Only the exact original selection can be overwritten.
     func acceptsCommand(from original: FocusedText, source: String) -> Bool {
         guard !secure, !applicationFallback, !SecureInput.guards(pid), let selection, let value, editable else { return false }
@@ -202,7 +243,12 @@ struct FocusedText: @unchecked Sendable {
     func liveSelectionRange() -> NSRange? {
         var raw: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &raw) == .success,
-              let raw, CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+              let raw else { return nil }
+        return Self.selectionRange(raw)
+    }
+
+    private static func selectionRange(_ raw: CFTypeRef) -> NSRange? {
+        guard CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
         let ax = unsafeDowncast(raw, to: AXValue.self)
         var range = CFRange()
         return AXValueGetValue(ax, .cfRange, &range) ? NSRange(location: range.location, length: range.length) : nil
@@ -228,8 +274,12 @@ struct FocusedText: @unchecked Sendable {
     }
 
     private func canSetTextAttribute(_ attribute: String) -> Bool {
-        guard !applicationFallback, !secure, value != nil, selection != nil,
-              role == "AXTextField" || role == "AXTextArea" || role == "AXComboBox" else { return false }
+        guard !applicationFallback, !secure, value != nil, selection != nil else { return false }
+        return Self.canSetTextAttribute(attribute, on: element, role: role)
+    }
+
+    private static func canSetTextAttribute(_ attribute: String, on element: AXUIElement, role: String?) -> Bool {
+        guard role == "AXTextField" || role == "AXTextArea" || role == "AXComboBox" else { return false }
         var settable = DarwinBoolean(false)
         return AXUIElementIsAttributeSettable(element, attribute as CFString, &settable) == .success && settable.boolValue
     }

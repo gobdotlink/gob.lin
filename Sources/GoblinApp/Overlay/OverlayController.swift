@@ -177,6 +177,8 @@ final class OverlayModel: ObservableObject {
     @Published var tentativeText = ""
     @Published var handsFree = false
     @Published var commandMode = false
+    @Published var commandSelectionWords: Int?
+    @Published var commandDestination: CommandDestinationHint?
     @Published var commandSent = false
     @Published var discardDeadline: ContinuousClock.Instant?
     var discardPrompt: String { talkKey.keyCode == 53 ? "Click × again to discard" : "Esc or × again to discard" }
@@ -237,6 +239,8 @@ final class OverlayModel: ObservableObject {
         listeningStarted = nil
         audioSeconds = nil
         commandMode = false
+        commandSelectionWords = nil
+        commandDestination = nil
         commandSent = false
         discardDeadline = nil
         cleanupLabel = ""

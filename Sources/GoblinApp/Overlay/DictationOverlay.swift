@@ -142,7 +142,10 @@ private struct OverlayBubble: View {
         case .hidden, .arming:
             HStack(spacing: 10) {
                 Meter(levels: model.levels, idle: true)
-                Text("Warming up the mic…").font(.row)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Warming up the mic…").font(.row)
+                    if model.commandMode { commandSelection }
+                }
                 if model.commandMode || model.talkKey.keyCode != 53 { DarkKey("esc").padding(.leading, 2) }
                 else { cancelButton }
             }
@@ -176,16 +179,28 @@ private struct OverlayBubble: View {
                 if let notice = model.microphoneNotice {
                     HStack(spacing: 6) {
                         Image(systemName: "mic.slash.fill").foregroundStyle(Color(red: 1, green: 0.48, blue: 0.43))
-                        Text(notice).fontWeight(.semibold)
+                        Text(notice).fontWeight(.semibold).lineLimit(model.commandMode ? 2 : nil)
                     }
                     .font(.status).foregroundStyle(.white.opacity(0.9))
                     .fixedSize(horizontal: false, vertical: true)
                 } else if let line = model.microphoneLine {
                     Label(line, systemImage: "mic.fill").labelStyle(OverlayLineLabelStyle())
                         .font(.status).foregroundStyle(.white.opacity(0.5))
+                        .lineLimit(model.commandMode ? 2 : nil)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 words(caret: true)
+                if model.commandMode {
+                    Subline {
+                        commandSelection
+                        Spacer(minLength: 4)
+                        if let hint = model.commandDestination {
+                            Text(hint.label).lineLimit(1).foregroundStyle(commandDetail)
+                                .accessibilityLabel("Expected destination, \(hint.label)")
+                        }
+                    }
+                    .accessibilityElement(children: .combine)
+                }
             }
         case .transcribing:
             VStack(alignment: .leading, spacing: 0) {
@@ -455,6 +470,12 @@ private struct OverlayBubble: View {
 
     private var commandDetail: Color { .white.opacity(contrast == .increased ? 0.8 : 0.56) }
 
+    private var commandSelection: some View {
+        let count = model.commandSelectionWords.map { " · \($0.formatted()) \($0 == 1 ? "word" : "words")" } ?? ""
+        return Text("\(Text("Selection captured").fontWeight(.semibold))\(count)")
+            .font(.status).monospacedDigit().foregroundStyle(commandDetail).fixedSize()
+    }
+
     /// Up to four lines; older ones scroll under a top fade.
     private func words(caret: Bool) -> some View {
         let empty = model.committedText.isEmpty && model.tentativeText.isEmpty
@@ -463,7 +484,10 @@ private struct OverlayBubble: View {
         let text: Text = empty
             ? Text(model.previewUnavailable ? "Recording · live preview unavailable" : prompt).foregroundStyle(model.commandMode ? commandDetail : .white.opacity(0.35))
             : Text("\(Text(model.committedText).foregroundStyle(.white.opacity(0.94)))\(Text(model.tentativeText).foregroundStyle(tentative))\(Text(caret ? "▎" : "").foregroundStyle(GoblinBrand.neon))")
-        let overflow = textHeight > 84
+        // A microphone warning and the destination must both fit inside the anchored panel.
+        let hasMicrophoneLine = model.microphoneNotice != nil || model.microphoneLine != nil
+        let limit: CGFloat = caret && model.commandMode && hasMicrophoneLine ? 42 : 84
+        let overflow = textHeight > limit
         return ScrollView(.vertical) {
             text.font(.overlayWords).lineSpacing(3)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -473,10 +497,10 @@ private struct OverlayBubble: View {
         .scrollIndicators(.never)
         .defaultScrollAnchor(.bottom, for: .initialOffset)
         .defaultScrollAnchor(.bottom, for: .sizeChanges)
-        .frame(height: min(max(textHeight, 21), 84))
+        .frame(height: min(max(textHeight, 21), limit))
         .mask(LinearGradient(stops: [.init(color: overflow ? .clear : .black, location: 0), .init(color: .black, location: overflow ? 0.17 : 0)],
                              startPoint: .top, endPoint: .bottom))
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: min(textHeight, 84))
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: min(textHeight, limit))
         .accessibilityLabel(empty ? (model.commandMode ? prompt : "Listening") : model.committedText + model.tentativeText)
     }
 }

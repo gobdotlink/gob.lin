@@ -712,12 +712,12 @@ final class AppModel: ObservableObject {
         return SecureInput.guards(pid) || FocusedText.capture(timeout: 0.1)?.secure == true
     }
 
-    private func commandApplication() -> NSRunningApplication? {
+    private func commandApplication(prepareTree: Bool = true) -> NSRunningApplication? {
         guard permissions.snapshot.accessibility, let app = NSWorkspace.shared.frontmostApplication,
               app.processIdentifier != getpid(), !SecureInput.guards(app.processIdentifier) else { return nil }
-        let quirks = AppInsertionQuirks.forBundle(app.bundleIdentifier ?? "", at: app.bundleURL)
+        let quirks = AppInsertionQuirks.forBundle(app.bundleIdentifier ?? "", at: prepareTree ? app.bundleURL : nil)
         guard !quirks.credentialManager, !quirks.remoteDesktop else { return nil }
-        if quirks.requestsAccessibilityTree { _ = FocusedText.requestAccessibilityTree(pid: app.processIdentifier) }
+        if prepareTree, quirks.requestsAccessibilityTree { _ = FocusedText.requestAccessibilityTree(pid: app.processIdentifier) }
         return app
     }
 
@@ -886,6 +886,31 @@ final class AppModel: ObservableObject {
                 if !active.stopping && !session.cancelled { self.suspendDictation(active) }
             }
         }
+        if let source = session.commandSource, let original = session.originalText, let id = session.overlayID {
+            active.commandHintTask = Task { [weak self] in
+                await self?.showCommandHint(source: source, original: original, overlayID: id)
+            }
+        }
+    }
+
+    private func showCommandHint(source: String, original: FocusedText, overlayID: UUID) async {
+        let summary = await original.commandSummary(source: source)
+        guard !Task.isCancelled, overlay.owns(overlayID) else { return }
+        overlay.model.commandSelectionWords = summary.words
+        // Focus and the selection can change within the same app. Keep at most one metadata read in flight.
+        while !Task.isCancelled, overlay.owns(overlayID) {
+            let app = commandApplication(prepareTree: false)
+            var focus: FocusedText.CommandFocus?
+            if let app {
+                focus = await original.commandFocus(pid: app.processIdentifier, originalLength: summary.fieldLength)
+                guard !Task.isCancelled, overlay.owns(overlayID) else { return }
+                if commandApplication(prepareTree: false)?.processIdentifier != app.processIdentifier { focus = nil }
+            }
+            let hint = CommandDestinationHint(focus: focus, application: app?.localizedName,
+                replacementRange: summary.replacementRange, savesCommands: history.retention.maximumUnstarredCount != 0)
+            if overlay.model.commandDestination != hint { overlay.model.commandDestination = hint }
+            do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
+        }
     }
 
     private func consume(_ event: AudioCaptureEvent, for active: ActiveDictation) async {
@@ -949,6 +974,7 @@ final class AppModel: ObservableObject {
     private func finishDictation(_ active: ActiveDictation, counted: Bool) {
         guard !active.stopping else { return }
         active.stopping = true
+        active.commandHintTask?.cancel()
         active.session.practice?.state = .transcribing
         active.countedForProcessing = counted
         // Startup can be waiting for the preceding take's media helper. The key
@@ -1195,6 +1221,7 @@ final class AppModel: ObservableObject {
 
     private func cancelDictation(_ active: ActiveDictation) {
         guard !active.session.cancelled else { return }
+        active.commandHintTask?.cancel()
         // Cancelling closes the take's mic now; what a meeting hears after it is the meeting's, even while the take
         // still waits for a loading model before it ends.
         meetings.dictationCaptureEnded(active.session.id)

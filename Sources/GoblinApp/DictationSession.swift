@@ -6,6 +6,30 @@ enum DictationDestination: String {
     case currentField, originalField
 }
 
+/// An estimate while listening. Only the full field check at key-up can authorize an edit.
+enum CommandDestinationHint: Equatable {
+    case replaceSelection, insert(String), save, copy
+
+    init(focus: FocusedText.CommandFocus?, application: String?, replacementRange: NSRange?, savesCommands: Bool) {
+        if let focus, focus.range.length == 0 {
+            self = .insert(application ?? "current field")
+        } else if let focus, focus.originalField, focus.range == replacementRange {
+            self = .replaceSelection
+        } else {
+            self = savesCommands ? .save : .copy
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .replaceSelection: "Replace selection"
+        case .insert(let app): "Insert in \(app)"
+        case .save: "Save to Commands"
+        case .copy: "Copy from menu bar"
+        }
+    }
+}
+
 /// Owned by one practice screen. A take keeps its original destination even after the window closes.
 @MainActor
 final class DictationPractice: ObservableObject {

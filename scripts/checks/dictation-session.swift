@@ -4,7 +4,28 @@ import GoblinCore
 
 @main
 struct DictationSessionCheck {
+    /// Local snapshots only. The handle stands in for an editor and is never queried.
+    private static func commandHints() async {
+        let range = NSRange(location: 3, length: 7)
+        let field = FocusedText(pid: getpid(), element: AXUIElementCreateApplication(getpid()),
+            value: "🌙 one\ntwo three", selection: range, secure: false, applicationFallback: false)
+        let summary = await field.commandSummary(source: "one\ntwo")
+        precondition(summary.words == 2 && summary.replacementRange == range)
+        let mismatch = await field.commandSummary(source: "outside")
+        precondition(mismatch.words == 1 && mismatch.replacementRange == nil)
+        func hint(_ selection: NSRange?, same: Bool = true, save: Bool = true) -> CommandDestinationHint {
+            CommandDestinationHint(focus: selection.map { .init(range: $0, originalField: same) },
+                application: "Notes", replacementRange: summary.replacementRange, savesCommands: save)
+        }
+        precondition(hint(range) == .replaceSelection)
+        precondition(hint(range, same: false) == .save)
+        precondition(hint(NSRange(location: 4, length: 7)) == .save)
+        precondition(hint(NSRange(location: 0, length: 0), same: false) == .insert("Notes"))
+        precondition(hint(nil) == .save && hint(nil, save: false) == .copy)
+    }
+
     @MainActor static func main() async throws {
+        await commandHints()
         let practice = DictationPractice()
         precondition(!practice.accepts(.handsFree), "Practice must never start hands-free")
         guard case .hint = practice.state else { preconditionFailure("Explain how to hold the talk key") }
