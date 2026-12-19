@@ -16,7 +16,7 @@ struct HistoryRetentionView: View {
                     TextField("Delete after (days)", text: $age, prompt: Text("Never"))
                     if let error { StatusRow(.problem, Text(error)) }
                 } header: { CapsHeader("Keep") } footer: {
-                    Text("Starred dictations are always kept. Applying a limit deletes older unstarred dictations and their audio.")
+                    Text("Limits apply separately to dictations and command results on this Mac. Older items and their audio are deleted. Starred dictations are always kept.")
                 }
             }
             .formStyle(.grouped).frame(height: 230)

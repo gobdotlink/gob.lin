@@ -62,7 +62,7 @@ private struct OverlayGoblin: View {
         case .listening: model.mouthOpen ? .yap : .shut
         case .transcribing: .look
         case .polishing: .squint
-        case .inserted: .closed
+        case .inserted, .commandSaved, .commandUnsaved: .closed
         case .treasure: .cackle
         case .readyToPaste, .newMicrophone, .profileQuestion: .side
         case .termSuggestion: .look
@@ -95,7 +95,7 @@ private struct OverlayBubble: View {
         switch model.visiblePhase {
         case .arming: true
         case .inserted(let result): result.notice == nil
-        case .termAdded, .meetingRecording, .meetingReady: true
+        case .commandSaved, .commandUnsaved, .termAdded, .meetingRecording, .meetingReady: true
         default: false
         }
     }
@@ -158,7 +158,7 @@ private struct OverlayBubble: View {
                     }
                     .font(.status)
                     Spacer(minLength: 8)
-                    if model.commandMode {
+                    if model.commandMode && !model.handsFree {
                         Text("Let go to apply").font(.status).foregroundStyle(commandDetail)
                     } else if model.handsFree {
                         HStack(spacing: 6) {
@@ -167,7 +167,7 @@ private struct OverlayBubble: View {
                             Text("to finish")
                         }
                         .font(.status).foregroundStyle(.white.opacity(0.5)).fixedSize()
-                        .accessibilityElement(children: .ignore).accessibilityLabel("Tap \(model.talkKey.title) to finish")
+                        .accessibilityElement(children: .ignore).accessibilityLabel("Tap \(model.listeningKey.title) to finish")
                     }
                     cancelButton
                 }
@@ -214,7 +214,7 @@ private struct OverlayBubble: View {
                 HStack(spacing: 9) {
                     Image(systemName: "checkmark.circle.fill").font(.system(size: 15)).foregroundStyle(GoblinBrand.neon)
                     Group {
-                        if model.commandMode { Text(model.commandSent ? "Selection replaced" : "Selection unchanged") }
+                        if model.commandMode { Text(model.commandSent ? "Command applied" : "Text unchanged") }
                         else if let application = result.application { Text("Text landed in \(Text(application).fontWeight(.semibold))") }
                         else { Text("Text delivered") }
                     }
@@ -225,6 +225,20 @@ private struct OverlayBubble: View {
                 if let notice = result.notice {
                     Subline { Text(NoticeCopy(notice).sentence).fixedSize(horizontal: false, vertical: true) }
                 }
+            }
+        case .commandSaved(let id):
+            HStack(spacing: 9) {
+                Image(systemName: "clock").foregroundStyle(GoblinBrand.neon)
+                Text("Saved to History → Commands").font(.row.weight(.semibold))
+                Button("Open") { model.perform(.openCommand(id)) }
+                    .buttonStyle(OverlayPillStyle()).accessibilityLabel("Open command result")
+            }
+        case .commandUnsaved(let text):
+            HStack(spacing: 9) {
+                Image(systemName: "doc.on.doc").foregroundStyle(GoblinBrand.neon)
+                Text("Result ready · Not saved").font(.row.weight(.semibold))
+                Button("Copy") { model.perform(.copyCommand(text)) }
+                    .buttonStyle(OverlayPillStyle()).accessibilityLabel("Copy command result")
             }
         case .readyToPaste(let application, let shortcut):
             VStack(alignment: .leading, spacing: 0) {
@@ -415,7 +429,7 @@ private struct OverlayBubble: View {
 
     /// One cap per key, as the popover draws the talk key: fn, Right Option, or ⌥ then Space.
     private var talkKeys: [String] {
-        let shortcut = model.talkKey
+        let shortcut = model.listeningKey
         if shortcut == .fn { return ["fn"] }
         return shortcut.keyCode == nil && shortcut.keys.count == 1 ? [shortcut.keyLabel] : shortcut.keys.map(\.symbol)
     }

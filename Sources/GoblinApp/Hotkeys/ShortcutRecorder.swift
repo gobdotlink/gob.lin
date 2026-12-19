@@ -7,15 +7,15 @@ struct ShortcutRecorder: View {
     @State private var capture = ShortcutCapture()
     /// Off when a big keycap beside the recorder already shows the key.
     var showsCurrent = true
-    enum Purpose { case talk, command, paste }
-    var purpose: Purpose = .talk
+    enum Purpose { case talk, command, paste, practice }
+    let purpose: Purpose
     private var command: Bool { purpose == .command }
     private var paste: Bool { purpose == .paste }
 
     private var recording: Bool { monitor != nil && service.recorderActive }
     private var current: HotkeyShortcut? {
         switch purpose {
-        case .talk: service.shortcut
+        case .talk, .practice: service.shortcut
         case .command: service.commandShortcut
         case .paste: service.insertion.pasteBinding
         }
@@ -23,7 +23,7 @@ struct ShortcutRecorder: View {
 
     private var conflict: String? {
         switch purpose {
-        case .talk: service.talkConflict
+        case .talk, .practice: service.talkConflict
         case .command: service.commandConflict
         case .paste: service.pasteConflict
         }
@@ -31,14 +31,13 @@ struct ShortcutRecorder: View {
 
     private var buttonTitle: String {
         if recording { return "Cancel" }
-        if paste { return "Change…" }
-        if command { return current == nil ? "Set Shortcut…" : "Change…" }
-        return "Record New Key…"
+        if purpose == .practice { return "Record New Key…" }
+        return current == nil ? "Set Shortcut…" : "Change…"
     }
 
     private var buttonLabel: String {
         if paste { return recording ? "Cancel recording the Paste Last Dictation shortcut" : "Change Paste Last Dictation shortcut" }
-        guard command else { return buttonTitle }
+        guard command else { return recording ? "Cancel recording the talk key" : "Change talk key" }
         if recording { return "Cancel recording the Command Mode shortcut" }
         return current == nil ? "Set Command Mode shortcut" : "Change Command Mode shortcut"
     }
@@ -47,33 +46,23 @@ struct ShortcutRecorder: View {
         VStack(alignment: .trailing, spacing: 6) {
             HStack(spacing: 10) {
                 if recording {
-                    if let preview = capture.preview { KeyCombo(label: preview.label) }
+                    if let preview = capture.preview { keyCaps(preview) }
                     else { Text("press keys…").font(.status.monospaced()).foregroundStyle(GoblinBrand.mossText) }
-                } else if showsCurrent, let current, current.keyCode != nil || current.keys.count == 1 {
-                    KeyCombo(label: current.label)
+                } else if showsCurrent, let current {
+                    keyCaps(current)
                 }
                 Button(buttonTitle) {
                     if recording { end() } else { begin() }
                 }
                 .accessibilityLabel(buttonLabel)
                 .disabled(service.recorderActive && !recording)
-                if paste, !recording, service.insertion.customPasteKey != nil {
-                    Button("Reset") { service.setPasteShortcut(nil) }
-                        .disabled(service.recorderActive)
-                        .accessibilityLabel("Reset Paste Last Dictation shortcut to \(HotkeyShortcut.defaultPasteLabel)")
-                }
-                if command, !recording, current != nil {
-                    Button("Clear") { service.setCommandShortcut(nil) }
-                        .disabled(service.recorderActive)
-                        .accessibilityLabel("Clear Command Mode shortcut")
+                if !recording && purpose != .practice {
+                    secondaryAction.disabled(service.recorderActive)
                 }
             }
             Group {
-                if showsCurrent, !recording, let current, current.keyCode == nil, current.keys.count > 1 {
-                    Text(current.title).foregroundStyle(.primary)
-                }
                 if recording {
-                    Text(purpose != .talk ? "Press and release the keys. Press Esc to cancel."
+                    Text(command || paste ? "Press and release the keys. Press Esc to cancel."
                                  : "Press any key or combination, then let go. If nothing shows up, the keyboard isn't sending that key to the Mac.")
                         .foregroundStyle(GoblinBrand.plateDetail)
                 } else {
@@ -94,6 +83,41 @@ struct ShortcutRecorder: View {
             if !active { removeMonitor() }
         }
         .onDisappear { if monitor != nil { end() } }
+    }
+
+    private func keyCaps(_ shortcut: HotkeyShortcut) -> some View {
+        HStack(spacing: 3) {
+            ForEach(Array(shortcut.keys.enumerated()), id: \.offset) { _, key in
+                let side = key.word == "left" || key.word == "right" ? key.word.capitalized + " " : ""
+                KeyCap(side + key.symbol)
+            }
+        }
+        .help(shortcut.title)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(shortcut.title)
+    }
+
+    @ViewBuilder private var secondaryAction: some View {
+        switch purpose {
+        case .talk:
+            Menu("Presets") {
+                Button("fn / Globe") { service.setShortcut(.fn) }
+                Button("Right Option") { service.setShortcut(.rightOption) }
+                Button("Option + Space") { service.setShortcut(.optionSpace) }
+            }
+            .fixedSize()
+            .accessibilityLabel("Talk key presets")
+        case .command:
+            Button { service.setCommandShortcut(nil) } label: { Text("Clear").frame(width: 70) }
+                .disabled(current == nil)
+                .accessibilityLabel("Clear Command Mode shortcut")
+        case .paste:
+            Button { service.setPasteShortcut(nil) } label: { Text("Reset").frame(width: 70) }
+                .disabled(service.insertion.customPasteKey == nil)
+                .accessibilityLabel("Reset Paste Last Dictation shortcut to \(HotkeyShortcut.defaultPasteLabel)")
+        case .practice:
+            EmptyView()
+        }
     }
 
     private func begin() {
@@ -120,7 +144,7 @@ struct ShortcutRecorder: View {
         let flags = event.cgEvent?.flags.rawValue ?? 0
         switch event.type {
         case .keyDown:
-            if purpose != .talk && event.keyCode == 53 { end(); return }
+            if (command || paste) && event.keyCode == 53 { end(); return }
             let label = HotkeyShortcut.keyName(event.keyCode, characters: event.characters(byApplyingModifiers: []))
             capture.keyDown(code: event.keyCode, flags: flags, label: label, isRepeat: event.isARepeat)
         case .keyUp:

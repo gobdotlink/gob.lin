@@ -116,7 +116,9 @@ struct SettingsCapture {
                         try await shoot("settings-command-off" + (dark ? "-dark" : ""), SettingsView(model: model, speechModels: model.speechModels),
                                         size: NSSize(width: 970, height: 620), dark: dark)
                     }
-                    model.hotkeys.setCommandShortcut(.optionSpace)
+                    let option = CGEventFlags.maskAlternate.rawValue
+                    model.hotkeys.setShortcut(HotkeyShortcut(keyCode: 30, modifiers: option, keyLabel: "]"))
+                    model.hotkeys.setCommandShortcut(HotkeyShortcut(keyCode: 33, modifiers: option, keyLabel: "["))
                     for dark in [false, true] {
                         let suffix = dark ? "-dark" : ""
                         try await shoot("settings-command" + suffix, SettingsView(model: model, speechModels: model.speechModels),
@@ -126,6 +128,20 @@ struct SettingsCapture {
                                             size: DictationOverlay.panelSize, dark: dark)
                         }
                     }
+                    model.settingsSelection = .history
+                    model.history.section = .commands
+                    let size = NSSize(width: 970, height: 620)
+                    try await shoot("commands-empty", SettingsView(model: model, speechModels: model.speechModels), size: size)
+                    for text in ["The meeting starts at noon.", "Could we move the design review to Thursday? That gives us time to try the new shortcuts."] {
+                        guard await model.history.saveCommand(CommandResult(text: text)) else { throw CaptureError.seed }
+                    }
+                    for dark in [false, true] {
+                        try await shoot("commands" + (dark ? "-dark" : ""), SettingsView(model: model, speechModels: model.speechModels),
+                                        size: size, dark: dark)
+                    }
+                    model.settingsSelection = .general
+                    model.hotkeys.setShortcut(.fn)
+                    model.hotkeys.setCommandShortcut(.optionSpace)
                     model.hotkeys.setShortcut(.optionSpace)
                     for dark in [false, true] {
                         try await shoot("onboarding-command-conflict" + (dark ? "-dark" : ""), OnboardingView(model: model, startAt: .firstTake),
@@ -795,6 +811,13 @@ struct SettingsCapture {
         let long = "so the build goes out tonight. Keep the onboarding, it's what people see first, and we'll move export to next week, because the copy pass on the menu still needs a day"
         return [
             ("arming", make(.arming)),
+            ("command-hands-free", make(.listening) {
+                $0.commandMode = true
+                $0.handsFree = true
+                $0.commandKey = HotkeyShortcut(keyCode: 33, modifiers: CGEventFlags.maskAlternate.rawValue, keyLabel: "[")
+            }),
+            ("command-saved", make(.commandSaved(UUID()))),
+            ("command-copy", make(.commandUnsaved("Command result"))),
             ("command-prompt", make(.listening) { $0.commandMode = true }),
             ("command-listening", make(.listening, committed: "Insert a poem", tentative: " between every word") { $0.commandMode = true }),
             ("command-applying", make(.polishing, committed: "Insert a poem between every word.") { $0.commandMode = true; $0.cleanupLabel = "Cerebras" }),

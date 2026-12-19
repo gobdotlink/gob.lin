@@ -236,7 +236,7 @@ Right-clicking or Control-clicking the menu-bar icon opens a native menu instead
 - **Status rows:** a group may end with one status row: a light, a sentence, and either a right-aligned detail or one button.
 - **Sidebar** groups History, Dictionary, Meetings, People, Insights and Hoard under Library. Meetings and People appear when recording or meeting sync is on. Settings contains General, Audio, Writing, Meeting Recording, Privacy & Data and Advanced. Writing and Advanced use segmented controls with the parent row selected throughout.
 - **General:**
-  - Talk key: a big keycap card with the key, one sentence on how it works, and Record New Key…. Quick picks: fn / Globe, Right ⌥, ⌥ Space. Cancel a take: esc, or the overlay's × when esc is the talk key. A status row for the Globe key setting.
+  - Keyboard Shortcuts groups Talk Key, Command Mode and Paste Last Dictation with the same compact keycaps and Change… button. Talk Key offers presets, Command Mode can be cleared and Paste Last Dictation can be reset. Show the tap and hold gestures, command provider and how to choose a destination. The cancel key and shortcut status finish the group.
   - Behaviour includes Open at login and Click sounds. Overlay position, preview and expandable suggestions follow.
 - **Privacy & Data** groups permission checks, dictation retention, Watch edits after paste, processing and sharing summaries and iCloud.
   - iCloud: Sync Dictionary, Sync History and Sync Meetings switches, off by default, each with a line under it saying what syncs and the rest behind its ⓘ. Sync History carries the Hoard too, and its line says so. Each shows only in builds signed for it, and the group only when one does. A red status row appears while the last dictionary sync failed. Sync History ends with one status row: green while syncing; amber with the one button that fixes it while waiting for iCloud, while iCloud is full, or while dictations from a newer gob.lin are left out; hollow when sync turned itself off because gob.lin's iCloud data was deleted or a different account signed in. Sync Meetings ends with a status row of its own, with the same lights and buttons and its own sentences.
@@ -280,7 +280,8 @@ Right-clicking or Control-clicking the menu-bar icon opens a native menu instead
 
 `Sources/GoblinApp/History/`. History is a page in the Settings window (about 1100 × 720), opened from "All History" in the popover. It draws its own toolbar title and buttons over a list beside a detail; the window's sidebar stays.
 
-- **Filter:** a menu at the top of the list: All Dictations, Starred and Warnings, each with a count, then Apps with counts. The filters run in the store query, not on the loaded page. The list's footer holds retention with Change….
+- **Dictations and Commands** share a segmented control above the list. Commands holds local results that couldn’t be pasted, with a searchable list, selectable text, Copy and Delete. Open on the completion overlay selects the saved result.
+- **Filter:** a menu above the dictation list: All Dictations, Starred and Warnings, each with a count, then Apps with counts. The filters run in the store query, not on the loaded page. The list's footer holds retention with Change….
 - **List:** grouped by day. The selected row is a moss tint. A row is the app icon, app name, time, a two-line preview, the length, a star, and "Not inserted" when it failed.
 - **Detail:**
   - The app and title, then the time and length.

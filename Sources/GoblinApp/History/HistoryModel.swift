@@ -33,6 +33,12 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published private(set) var pending: [PendingHistoryEntry] = []
     @Published private(set) var isLoading = false
     @Published private(set) var hasMore = false
+    enum Section { case dictations, commands }
+    @Published var section: Section = .dictations
+    @Published var commandSearch = ""
+    @Published var commandFocus: UUID?
+    @Published private(set) var commands: [CommandResult] = []
+    @Published private(set) var moreCommands = false
     @Published var searchText = ""
     @Published var filter: HistoryFilter = .all
     @Published private(set) var counts = HistoryCounts()
@@ -111,6 +117,39 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
         }
     }
 
+    func saveCommand(_ result: CommandResult) async -> Bool {
+        do {
+            if store == nil { store = try HistoryStore(directory: directory) }
+            guard let store, try await store.saveCommand(result, retention: retention) else { return false }
+            if section == .commands { await reloadCommands() }
+            return true
+        } catch {
+            lastFailure = .historySaveFailed
+            errorMessage = "I couldn’t save the command result. " + error.localizedDescription
+            return false
+        }
+    }
+
+    func deleteCommand(_ result: CommandResult) async {
+        do {
+            try await store?.deleteCommand(result.id)
+            await reloadCommands()
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    private var commandRequest = UUID()
+    func reloadCommands(limit: Int = 200) async {
+        let request = UUID()
+        commandRequest = request
+        do {
+            let rows = try await store?.commands(matching: commandSearch, limit: limit + 1) ?? []
+            guard request == commandRequest else { return }
+            commands = Array(rows.prefix(limit))
+            moreCommands = rows.count > limit
+            if !commands.contains(where: { $0.id == commandFocus }) { commandFocus = commands.first?.id }
+        } catch { errorMessage = error.localizedDescription }
+    }
+
     func reload() async {
         let id = UUID()
         requestID = id
@@ -123,6 +162,7 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
             entries = result
             hasMore = result.count == 200
             self.counts = counts
+            if section == .commands { await reloadCommands() }
         } catch {
             guard id == requestID else { return }
             errorMessage = error.localizedDescription

@@ -81,10 +81,16 @@ import Testing
             "a release after a missed threshold still begins, without abandoning")
 }
 
-@Test func commandsRequireAHoldAndCannotTakeOverDictation() {
+@Test func commandsTapOrHoldAndCannotTakeOverDictation() {
     var state = HotkeyStateMachine()
     #expect(state.press(at: 1, command: true) == [.prepareCommand])
-    #expect(state.release(at: 1.1) == [.abandonPreparation])
+    #expect(state.release(at: 1.1) == [.beginRecording(.commandHandsFree)])
+    #expect(state.press(at: 1.3).isEmpty)
+    #expect(state.release(at: 1.4).isEmpty)
+    #expect(state.recording == .commandHandsFree)
+    #expect(state.press(at: 1.6, command: true).isEmpty)
+    #expect(state.release(at: 1.7) == [.finishRecording(queueForProcessing: false)])
+    state.processingCompleted()
     #expect(state.recording == nil)
     #expect(state.press(at: 2, command: true) == [.prepareCommand])
     #expect(state.press(at: 2.1).isEmpty)
@@ -111,6 +117,9 @@ import Testing
     #expect(keys.tick(at: 1.46) == [.beginRecording(.hold)])
     #expect(keys.release(at: 1.5) == [.finishRecording(queueForProcessing: false)])
     #expect(keys.press(at: 1.54, command: true) == [.prepareCommand])
-    #expect(keys.release(at: 1.55) == [.abandonPreparation])
+    #expect(keys.release(at: 1.55) == [.beginRecording(.commandHandsFree)])
     #expect(keys.press(at: 1.57, command: true).isEmpty)
+    #expect(keys.cancel() == [.cancelRecording])
+    #expect(keys.press(at: 2, command: true) == [.prepareCommand])
+    #expect(keys.release(at: 2.4) == [.abandonPreparation])
 }

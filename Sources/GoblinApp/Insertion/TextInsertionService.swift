@@ -30,7 +30,7 @@ final class TextInsertionService: ObservableObject {
     @Published private(set) var busy = false
     private(set) var pastingFromHistory = false
     private var commandAllowed: (() -> Bool)?
-    var replacingSelection: Bool { commandAllowed != nil }
+    var insertingCommand: Bool { commandAllowed != nil }
     @Published private(set) var hasRecoveryClipboard = false
     @Published private(set) var outcome: InsertionOutcome = .idle
     /// The paste went to an app that doesn't expose its text, so there was nothing to check, rather than one whose check
@@ -169,7 +169,7 @@ final class TextInsertionService: ObservableObject {
             // The chooser is nonactivating. Never redirect its selection or restore an old caret
             // if the user moved to a different field while the panel was open.
             if let originalTarget {
-                guard focused.canPasteFromHistory, originalTarget.hasSameContext(as: focused),
+                guard focused.hasEditableRange, originalTarget.hasSameContext(as: focused),
                       originalTarget.selection == focused.selection, originalTarget.value == focused.value else {
                     setStatus("The original field changed; nothing was inserted", outcome: .failure(.insertionTargetChanged)); return
                 }
@@ -313,7 +313,7 @@ final class TextInsertionService: ObservableObject {
 
     /// Use the editor's own Paste action for Undo. Never restore a moved selection, type
     /// into the background, add a trailing space or make this the previous dictation.
-    func replaceSelection(_ selection: String, in field: FocusedText, with text: String,
+    func insertCommand(_ text: String, in field: FocusedText,
                           whileAllowed: @escaping () -> Bool,
                           onPasteSent: @escaping () -> Void) async -> InsertionOutcome {
         guard !busy, !Task.isCancelled, !text.isEmpty, field.pid != getpid(),
@@ -326,14 +326,14 @@ final class TextInsertionService: ObservableObject {
         busy = true
         commandAllowed = whileAllowed
         defer { busy = false; commandAllowed = nil; lastAnchor = nil }
-        guard await field.stillSelects(selection), whileAllowed() else { return .failure(.insertionTargetChanged) }
+        guard await field.commandTargetUnchanged(), whileAllowed() else { return .failure(.insertionTargetChanged) }
         if expected.utf16.elementsEqual(value.utf16) { return .success }
         lastAnchor = nil
         seenClasses = nil
         seenField = field.shape()
         await paste(text, lead: 0, target: field, expected: expected, quirks: quirks, onPasteSent: onPasteSent)
         // Leave the replacement selected for a follow-up command, but don't move a caret the user moved.
-        if outcome == .success, !Task.isCancelled, !SecureInput.guards(field.pid), field.isStillFocused() {
+        if range.length > 0, outcome == .success, !Task.isCancelled, !SecureInput.guards(field.pid), field.isStillFocused() {
             let now = FocusedText.read(pid: field.pid, element: field.element)
             if field.hasSameContext(as: now),
                let span = InsertionPolicy.replacementRange(text, at: range.location, expected: expected,
@@ -382,7 +382,7 @@ final class TextInsertionService: ObservableObject {
         hasRecoveryClipboard = true
         unverifiedChangeCount = ownedCount
         guard await sendPaste(code: code, target: target, quirks: quirks) else {
-            if replacingSelection || pastingFromHistory {
+            if insertingCommand || pastingFromHistory {
                 // No paste was sent. Give back only a clipboard we still own.
                 if pasteboard.changeCount != ownedCount {
                     setStatus("Paste cancelled. I kept the newer clipboard.", outcome: .failure(.insertionTargetChanged))
@@ -398,7 +398,7 @@ final class TextInsertionService: ObservableObject {
                       outcome: .failure(.insertionTargetChanged), detail: "paste:cancelled")
             return
         }
-        if replacingSelection { lastTake = nil }
+        if insertingCommand { lastTake = nil }
         setStatus("Waiting for the focused app to read the text", outcome: .pending)
         onPasteSent?()
         guard expected != nil, !quirks.remoteDesktop else {
@@ -442,13 +442,13 @@ final class TextInsertionService: ObservableObject {
                 continue
             }
             let observed = FocusedText.read(pid: target.pid, element: target.element)
-            if !quirks.remoteDesktop, !replacingSelection || target.hasSameContext(as: observed),
+            if !quirks.remoteDesktop, !insertingCommand || target.hasSameContext(as: observed),
                InsertionPolicy.mayRestoreClipboard(providerRead: provider.hasBeenRead, targetPID: target.pid, focusedPID: observed.pid,
                                                     before: target.value, expected: expected, observed: observed.value, inserted: text,
                                                     ownedChangeCount: ownedCount, currentChangeCount: pasteboard.changeCount,
-                                                    replacingSelection: replacingSelection),
-               !replacingSelection || (target.isStillFocused() && pasteboard.changeCount == ownedCount) {
-                if replacingSelection {
+                                                    replacingSelection: insertingCommand),
+               !insertingCommand || (target.isStillFocused() && pasteboard.changeCount == ownedCount) {
+                if insertingCommand {
                     finishVerifiedPaste(restoring: snapshot, ownedCount: ownedCount)
                     return
                 }
@@ -486,7 +486,7 @@ final class TextInsertionService: ObservableObject {
         let sameApp = NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid
         var secure = !withinApp, forwarded: (field: FocusedText, value: String, landed: (text: String, range: NSRange))?
         // The app has the transcript, so asking it about its focus can't keep it waiting.
-        if !replacingSelection, withinApp, provider.hasBeenRead, sameApp, let field = FocusedText.capture(timeout: 0.05), field.pid == target.pid {
+        if !insertingCommand, withinApp, provider.hasBeenRead, sameApp, let field = FocusedText.capture(timeout: 0.05), field.pid == target.pid {
             secure = field.secure
             if !field.secure, let value = field.value {
                 // In the same field the text before is known; elsewhere the paste must be the field's only copy.
@@ -557,7 +557,7 @@ final class TextInsertionService: ObservableObject {
             setStatus("Paste verified in the focused app · clipboard restored", outcome: .success)
         } else {
             setStatus("I verified the paste. Try Restore Previous Clipboard to get your clipboard back.",
-                      outcome: replacingSelection ? .replacedWithClipboardRecovery : .failure(.insertionClipboardBusy),
+                      outcome: insertingCommand ? .replacedWithClipboardRecovery : .failure(.insertionClipboardBusy),
                       detail: "restore:failed")
         }
     }
@@ -615,7 +615,7 @@ final class TextInsertionService: ObservableObject {
         if fresh.secure { return .unsafe("secure") }
         if beforeWrite {
             guard fresh.value == target.value, fresh.selection == target.selection else { return .unsafe("value") }
-            if pastingFromHistory, !fresh.canPasteFromHistory { return .unsafe("context") }
+            if pastingFromHistory, !fresh.hasEditableRange { return .unsafe("context") }
         }
         guard target.hasSameContext(as: fresh) else { return .unsafe("context") }
         guard target.window == nil || target.hasLiveWindow else { return .unsafe("window") }
@@ -632,9 +632,8 @@ final class TextInsertionService: ObservableObject {
     }
 
     private func pasteTargetIsUnchanged(_ target: FocusedText) async -> Bool {
-        if replacingSelection {
-            guard let selected = InsertionPolicy.selectedText(in: target.value, range: target.selection) else { return false }
-            return await target.stillSelects(selected)
+        if insertingCommand {
+            return await target.commandTargetUnchanged()
         }
         guard target.isStillFocused() else { return false }
         if target.applicationFallback { return true }
@@ -642,7 +641,7 @@ final class TextInsertionService: ObservableObject {
         guard target.hasSameContext(as: fresh), fresh.value == target.value, fresh.selection == target.selection,
               target.window == nil || target.hasLiveWindow else { return false }
         // AX reads can block while focus moves. Check the field and frontmost process after them.
-        return !pastingFromHistory || (fresh.canPasteFromHistory && target.isStillFocused())
+        return !pastingFromHistory || (fresh.hasEditableRange && target.isStillFocused())
     }
 
     func restorePreviousClipboard() {
@@ -831,9 +830,9 @@ final class TextInsertionService: ObservableObject {
             guard handlerResult == noErr else { fail("Paste-last shortcut unavailable (\(handlerResult))"); return }
         }
         guard let key = pasteBinding else { fail("Could not find V on this keyboard layout."); return }
-        if talk.overlapsPaste(key, custom: customPasteKey != nil) { fail("The talk key uses this shortcut. Choose another in Writing."); return }
+        if talk.overlapsPaste(key, custom: customPasteKey != nil) { fail("The talk key uses this shortcut. Choose another in General."); return }
         if let issue = key.reservedConflict(keyFor: KeyboardLayout.keyCode) { fail(issue); return }
-        if !bindPasteKey(key) { fail("Paste Last Dictation shortcut unavailable. Choose another in Writing.") }
+        if !bindPasteKey(key) { fail("Paste Last Dictation shortcut unavailable. Choose another in General.") }
     }
 
     /// `detail`: which step ended a failed or unconfirmed insertion and why, for the development log; fixed words and

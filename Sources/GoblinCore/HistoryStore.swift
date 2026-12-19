@@ -44,6 +44,19 @@ public enum HistoryDevice {
     }
 }
 
+/// An undelivered command. Intentionally has no input text, prompt, audio or sync metadata.
+public struct CommandResult: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let createdAt: Date
+    public let text: String
+
+    public init(id: UUID = UUID(), createdAt: Date = Date(), text: String) {
+        self.id = id
+        self.createdAt = createdAt
+        self.text = text
+    }
+}
+
 public actor HistoryStore {
     public nonisolated let directory: URL
     /// This install's device, made once and kept in History's database. Entries saved here carry it.
@@ -123,6 +136,43 @@ public actor HistoryStore {
         } catch {
             if let copiedAudio { try? FileManager.default.removeItem(at: copiedAudio) }
             throw error
+        }
+    }
+
+    /// Separate storage keeps these local and out of Insights, Paste Last and dictation search.
+    public func saveCommand(_ result: CommandResult, retention: HistoryRetention, now: Date = Date()) throws -> Bool {
+        try validate(retention)
+        guard retention.maximumUnstarredCount != 0 else { return false }
+        try database.transaction {
+            try database.run("INSERT INTO commands (id, created_at, result) VALUES (?, ?, ?)",
+                             [.text(result.id.uuidString), .number(result.createdAt.timeIntervalSince1970), .text(result.text)])
+            try trimCommands(retention, now: now)
+        }
+        return try !database.query("SELECT 1 FROM commands WHERE id = ?", [.text(result.id.uuidString)]).isEmpty
+    }
+
+    public func commands(matching query: String = "", limit: Int = 200) throws -> [CommandResult] {
+        try database.query("""
+            SELECT id, created_at, result FROM commands WHERE instr(lower(result), lower(?)) > 0
+            ORDER BY created_at DESC, id DESC LIMIT ?
+            """, [.text(query), .number(Double(max(1, limit)))]).compactMap { row in
+            guard let id = row[0].flatMap(UUID.init(uuidString:)), let date = row[1].flatMap(Double.init),
+                  let text = row[2] else { return nil }
+            return CommandResult(id: id, createdAt: Date(timeIntervalSince1970: date), text: text)
+        }
+    }
+
+    public func deleteCommand(_ id: UUID) throws {
+        try database.run("DELETE FROM commands WHERE id = ?", [.text(id.uuidString)])
+    }
+
+    private func trimCommands(_ policy: HistoryRetention, now: Date) throws {
+        if let days = policy.maximumAgeDays {
+            try database.run("DELETE FROM commands WHERE created_at < ?", [.number(now.timeIntervalSince1970 - Double(days) * 86400)])
+        }
+        if let count = policy.maximumUnstarredCount {
+            try database.run("DELETE FROM commands WHERE id IN (SELECT id FROM commands ORDER BY created_at DESC, id DESC LIMIT -1 OFFSET ?)",
+                             [.number(Double(count))])
         }
     }
 
@@ -405,6 +455,7 @@ public actor HistoryStore {
 
     private func trim(_ policy: HistoryRetention, now: Date) throws -> Int {
         guard policy.maximumUnstarredCount != nil || policy.maximumAgeDays != nil else { return 0 }
+        try trimCommands(policy, now: now)
         try countForHoardQuietly()
         let cutoff = policy.maximumAgeDays.map { now.addingTimeInterval(-Double($0) * 86400) }
         let syncing = try syncEnabled()
@@ -584,6 +635,7 @@ public actor HistoryStore {
                 if let filename = row[0] { try removeAudioIfPresent(try audioURL(filename: filename)) }
             }
             try database.run("DELETE FROM entries")
+            try database.run("DELETE FROM commands")
             try database.run("DELETE FROM sync")
             guard synced else { return }
             try database.setMeta(MetaKey.clearedThrough, String(now.timeIntervalSince1970))
@@ -828,6 +880,8 @@ private final class HistoryDatabase {
                     try run("PRAGMA user_version = 1")
                 }
                 // Added tables leave user_version at 1, so older builds still open History and ignore them.
+                try run("CREATE TABLE IF NOT EXISTS commands (id TEXT PRIMARY KEY NOT NULL, created_at REAL NOT NULL, result TEXT NOT NULL)")
+                try run("CREATE INDEX IF NOT EXISTS commands_date ON commands(created_at DESC, id DESC)")
                 try run("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)")
                 try run("CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL)")
                 // Keep screen text out of synced metadata. The trigger also runs when an older build trims History.

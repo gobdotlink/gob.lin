@@ -230,7 +230,7 @@ final class HotkeyService: ObservableObject {
         guard commandConflict == nil else { return }
         talkConflict = nil
         pendingCommand?.cancel()
-        if recording == .command || state.commandPressed { cancelRecording() }
+        if recording?.isCommand == true || state.commandPressed { cancelRecording() }
         commandShortcut = value
         commandLayoutConflict = nil
         if let value { defaults.set(try? JSONEncoder().encode(value), forKey: "goblin.commandShortcut") }
@@ -337,7 +337,7 @@ final class HotkeyService: ObservableObject {
                 holdTimer?.invalidate()
                 apply(state.release(at: released.seconds))
             }
-            guard state.pressedIsCommand == nil, !command || (!secureInput && recording == nil) else { return }
+            guard state.pressedIsCommand == nil, !command || !secureInput else { return }
             let accepted = state.press(at: eventTime, command: command)
             guard state.pressedIsCommand == command else { return }
             let remaining = max(0, seconds(at: timestamp.advanced(by: .milliseconds(300))) - seconds(at: .now))
@@ -352,7 +352,7 @@ final class HotkeyService: ObservableObject {
             if !accepted.isEmpty { apply(accepted) }
         case .release, .commandRelease:
             guard state.pressedIsCommand == (input == .commandRelease), pendingRelease == nil else { return }
-            if input == .commandRelease { commandReleasedAt = timestamp }
+            if input == .commandRelease { commandReleasedAt = recording?.isCommand == true ? timestamp : nil }
             pendingRelease = (timestamp, eventTime)
             let graceDeadline = timestamp.advanced(by: .milliseconds(15))
             releaseTask = Task { @MainActor [weak self] in
@@ -399,7 +399,7 @@ final class HotkeyService: ObservableObject {
 
     private func configureTap() {
         // Esc can itself be the talk key. It still cancels an edit while its model is working.
-        let capturesEscape = state.commandPressed || pendingCommand != nil || (recording != nil && shortcut.keyCode != 53)
+        let capturesEscape = state.commandPressed || recording?.isCommand == true || pendingCommand != nil || (recording != nil && shortcut.keyCode != 53)
         tap?.configure(command: commandLayoutConflict == nil ? commandShortcut : nil,
                        capturesEscape: capturesEscape,
                        suspended: recorderActive || choosingPaste || (secureInput && !shortcut.worksUnderSecureInput), keyedFallback: secureInput,

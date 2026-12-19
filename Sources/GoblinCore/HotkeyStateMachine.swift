@@ -27,7 +27,12 @@ public struct DictationCancellation: Sendable {
 
 /// Capture may overlap a previous transcription; only processing is queued.
 public struct HotkeyStateMachine: Sendable {
-    public enum Recording: Equatable, Sendable { case hold, handsFree, command }
+    public enum Recording: Equatable, Sendable {
+        case hold, handsFree, command, commandHandsFree
+
+        public var isCommand: Bool { self == .command || self == .commandHandsFree }
+        public var isHandsFree: Bool { self == .handsFree || self == .commandHandsFree }
+    }
     public enum Action: Equatable, Sendable {
         case beginRecording(Recording)
         case finishRecording(queueForProcessing: Bool)
@@ -52,8 +57,8 @@ public struct HotkeyStateMachine: Sendable {
 
     @discardableResult
     public mutating func press(at time: TimeInterval, command: Bool = false) -> [Action] {
-        // A command never ends a hands-free dictation.
-        guard !command || recording == nil else { return [] }
+        // Only the binding that started a hands-free take can finish it.
+        if let recording, recording.isCommand != command { return [] }
         guard pressedAt == nil, time - (command ? lastCommandRelease : lastTalkRelease) >= 0.08 else { return [] }
         pressedAt = time
         self.command = command
@@ -78,16 +83,17 @@ public struct HotkeyStateMachine: Sendable {
         if command { lastCommandRelease = time } else { lastTalkRelease = time }
         guard !chorded else { chorded = false; return [] }
         if recording != nil { return finish() }
-        // Commands only run while held. A quick tap or a delayed timer must never arm hands-free mode.
-        if command { return abandon() }
+        // A late timer mustn't start a command after its physical release.
+        if command && time - pressedAt >= 0.3 { return abandon() }
         prepared = false
         // If the run loop was busy at the threshold, preserve the hold's start/stop.
         if time - pressedAt >= 0.3 {
             recording = .hold
             return [.beginRecording(.hold)] + finish()
         }
-        recording = .handsFree
-        return [.beginRecording(.handsFree)]
+        let mode: Recording = command ? .commandHandsFree : .handsFree
+        recording = mode
+        return [.beginRecording(mode)]
     }
 
     public mutating func chord() -> [Action] {

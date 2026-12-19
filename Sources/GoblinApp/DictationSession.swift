@@ -59,6 +59,9 @@ final class DictationSession {
         let credentialRevision: UUID
     }
     let commandSettings: CommandSettings?
+    /// At key-down the source can be read-only. At finish the user may have picked a different editor.
+    let commandSource: String?
+    var commandDestination: FocusedText?
     /// Selects app-scoped dictionary terms for the whole dictation, including later History reprocessing.
     /// "" matches no app, so dictating from gob.lin itself uses only terms for every app.
     var dictionaryScope: String { target?.bundleIdentifier ?? "" }
@@ -120,6 +123,7 @@ final class DictationSession {
         self.target = practice != nil || target?.processIdentifier == getpid() ? nil : target
         let focused = self.target == nil || destination == .currentField ? nil : FocusedText.capture(timeout: 0.05)
         originalText = focused?.pid == self.target?.processIdentifier ? focused : nil
+        commandSource = commandSettings == nil ? nil : originalText?.commandSource
     }
 
     /// Where the text will land, read just before processing the same way insertion reads it, so an earlier take typed

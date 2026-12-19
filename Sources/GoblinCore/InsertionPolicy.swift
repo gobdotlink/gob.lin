@@ -1,14 +1,27 @@
 import Foundation
 
 public enum InsertionPolicy {
-    /// Accessibility ranges are UTF-16 offsets. A missing range or an offset inside a composed
-    /// character can't safely identify text to send to a model.
-    public static func selectedText(in value: String?, range: NSRange?) -> String? {
-        guard let value, let range, range.location >= 0, range.length > 0,
-              range.location <= value.utf16.count, range.length <= value.utf16.count - range.location,
-              let indices = Range(range, in: value),
+    /// AX uses UTF-16. Even a zero-length range can fall inside a surrogate pair or composed character.
+    public static func textRange(_ range: NSRange, in value: String) -> Range<String.Index>? {
+        guard range.location >= 0, range.length >= 0, range.location <= value.utf16.count,
+              range.length <= value.utf16.count - range.location, let indices = Range(range, in: value),
               indices.lowerBound.samePosition(in: value) != nil, indices.upperBound.samePosition(in: value) != nil else { return nil }
+        return indices
+    }
+
+    public static func selectedText(in value: String?, range: NSRange?) -> String? {
+        guard let value, let range, range.length > 0, let indices = textRange(range, in: value) else { return nil }
         return String(value[indices])
+    }
+
+    /// Authorize an editable destination at the end of a command. A caret can receive the result
+    /// anywhere. Selecting something else, even a second occurrence of the same words, never replaces it.
+    public static func allowsCommand(in value: String, range: NSRange, sameField: Bool,
+                                     originalValue: String?, originalRange: NSRange?, source: String) -> Bool {
+        guard !source.isEmpty, let indices = textRange(range, in: value) else { return false }
+        if indices.isEmpty { return true }
+        return sameField && originalRange == range && originalValue?.utf16.elementsEqual(value.utf16) == true
+            && value[indices].utf16.elementsEqual(source.utf16)
     }
 
     /// Re-select only a verified replacement whose caret is still at the end of the paste.

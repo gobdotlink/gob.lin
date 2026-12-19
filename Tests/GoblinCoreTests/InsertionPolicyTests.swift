@@ -239,6 +239,22 @@ private func pasted(_ before: String, _ observed: String, _ inserted: String) ->
     #expect(InsertionPolicy.selectedText(in: nil, range: range) == nil)
 }
 
+@Test func commandsMayMoveToACaretButNeverOverwriteAnotherSelection() {
+    let document = "one one", first = NSRange(location: 0, length: 3)
+    func allowed(_ value: String, _ range: NSRange, same: Bool = true, original: String? = document) -> Bool {
+        InsertionPolicy.allowsCommand(in: value, range: range, sameField: same, originalValue: original,
+                                      originalRange: first, source: "one")
+    }
+    #expect(allowed(document, first))
+    #expect(allowed("", NSRange(location: 0, length: 0), same: false, original: nil))
+    #expect(allowed("Reply ", NSRange(location: 6, length: 0), same: false))
+    #expect(!allowed(document, first, same: false))
+    #expect(!allowed(document, NSRange(location: 4, length: 3)))
+    #expect(!allowed("one two", first))
+    #expect(!allowed("🌙", NSRange(location: 1, length: 0)))
+    #expect(!allowed("", NSRange(location: NSNotFound, length: 0)))
+}
+
 @Test func commandRecoveryRequiresTheExactEditAndClipboardHandoff() {
     func verifies(_ before: String, _ expected: String, _ observed: String, _ inserted: String,
                   read: Bool = true, count: Int = 3) -> Bool {

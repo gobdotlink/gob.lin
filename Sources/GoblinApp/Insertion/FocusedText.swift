@@ -139,28 +139,60 @@ struct FocusedText: @unchecked Sendable {
         supportsDirectInsertion || supportsValueInsertion || Self.attribute(element, "AXEditable") as? Bool == true
     }
 
-    /// A page that forwards Paste to another control isn't a specific History destination.
-    var canPasteFromHistory: Bool {
+    /// A page that forwards Paste to another control isn't a specific paste destination.
+    var hasEditableRange: Bool {
         guard !secure, !applicationFallback, let value, let selection,
-              selection.location >= 0, selection.length >= 0, selection.location <= value.utf16.count,
-              selection.length <= value.utf16.count - selection.location, Range(selection, in: value) != nil else { return false }
+              InsertionPolicy.textRange(selection, in: value) != nil else { return false }
         return editable
     }
 
-    /// Only editable fields with a verifiable range can be command targets. When the app
-    /// exposes the selected string too, make sure its offsets refer to the same text.
-    var commandSelection: String? {
-        guard !secure, !applicationFallback, !SecureInput.guards(pid),
-              let text = InsertionPolicy.selectedText(in: value, range: selection), editable
-        else { return nil }
-        if let selected = Self.attribute(element, kAXSelectedTextAttribute) as? String,
-           !selected.utf16.elementsEqual(text.utf16) { return nil }
+    /// A browser or document viewer can expose the selection without an editable value.
+    /// Only read the focused selection. Never use the whole document or simulate Copy.
+    @MainActor var commandSource: String? {
+        guard !secure, !applicationFallback, !SecureInput.guards(pid) else { return nil }
+        let selected = Self.attribute(element, kAXSelectedTextAttribute) as? String
+        let text: String?
+        if let selected, !selected.isEmpty { text = selected }
+        else if role == "AXWebArea", let marked = webSelection() { text = marked }
+        else if selected != nil { return nil }
+        else if let value { text = InsertionPolicy.selectedText(in: value, range: selection) }
+        else { text = stringForSelection() }
+        guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !SecureInput.guards(pid), NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return nil }
         return text
     }
 
-    @MainActor func stillSelects(_ text: String) async -> Bool {
+    /// A document may offer a selected range without making the entire text available.
+    private func stringForSelection() -> String? {
+        guard let selection, selection.location >= 0, selection.length > 0,
+              selection.location < Int.max - selection.length else { return nil }
+        var range = CFRange(location: selection.location, length: selection.length)
+        var raw: CFTypeRef?
+        guard let parameter = AXValueCreate(.cfRange, &range),
+              AXUIElementCopyParameterizedAttributeValue(element, kAXStringForRangeParameterizedAttribute as CFString,
+                                                         parameter, &raw) == .success else { return nil }
+        return raw as? String
+    }
+
+    /// Some web views expose selections spanning multiple nodes as AX text markers only.
+    private func webSelection() -> String? {
+        guard let markers = Self.attribute(element, "AXSelectedTextMarkerRange") else { return nil }
+        var raw: CFTypeRef?
+        guard AXUIElementCopyParameterizedAttributeValue(element, "AXStringForTextMarkerRange" as CFString,
+                                                         markers, &raw) == .success else { return nil }
+        return raw as? String
+    }
+
+    /// A new destination needs an insertion point. Only the exact original selection can be overwritten.
+    func acceptsCommand(from original: FocusedText, source: String) -> Bool {
+        guard !secure, !applicationFallback, !SecureInput.guards(pid), let selection, let value, editable else { return false }
+        return InsertionPolicy.allowsCommand(in: value, range: selection, sameField: original.hasSameContext(as: self),
+                                              originalValue: original.value, originalRange: original.selection, source: source)
+    }
+
+    @MainActor func commandTargetUnchanged() async -> Bool {
         guard AXIsProcessTrusted(), !SecureInput.guards(pid), !Task.isCancelled,
-              await matchesSelection(text), !Task.isCancelled, !SecureInput.guards(pid),
+              await matchesCommandTarget(), !Task.isCancelled, !SecureInput.guards(pid),
               isStillFocused(), let selection, liveSelectionRange() == selection,
               !Task.isCancelled, !SecureInput.guards(pid) else { return false }
         return NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
@@ -176,10 +208,14 @@ struct FocusedText: @unchecked Sendable {
         return AXValueGetValue(ax, .cfRange, &range) ? NSRange(location: range.location, length: range.length) : nil
     }
 
-    @concurrent private func matchesSelection(_ text: String) async -> Bool {
+    @concurrent private func matchesCommandTarget() async -> Bool {
         let now = Self.read(pid: pid, element: element)
         guard hasSameContext(as: now), selection == now.selection, let value, let observed = now.value,
-              value.utf16.elementsEqual(observed.utf16), now.commandSelection?.utf16.elementsEqual(text.utf16) == true else { return false }
+              value.utf16.elementsEqual(observed.utf16), now.hasEditableRange else { return false }
+        if let selected = Self.attribute(element, kAXSelectedTextAttribute) as? String {
+            let expected = InsertionPolicy.selectedText(in: value, range: selection) ?? ""
+            guard selected.utf16.elementsEqual(expected.utf16) else { return false }
+        }
         return window == nil || hasLiveWindow
     }
 

@@ -64,6 +64,31 @@ final class HistorySyncTests {
         return store
     }
 
+    @Test func undeliveredCommandsAreLocalAndHaveSeparateRetention() async throws {
+        let store = try await makeStore()
+        let dictation = try await add(store)
+        let older = CommandResult(createdAt: daysAgo(2), text: "Older result")
+        let newer = CommandResult(createdAt: start, text: "100% ready")
+        #expect(try await store.saveCommand(older, retention: .init(), now: start))
+        #expect(try await store.saveCommand(newer, retention: .init(), now: start))
+        #expect(try await store.commands(matching: "% Ready") == [newer])
+        #expect(try await store.commands(limit: 1) == [newer])
+        #expect(try await ids(store) == [dictation])
+        #expect(try await store.counts().total == 1)
+        #expect(try await store.pendingChanges().saves == [dictation])
+        try await store.applyRetention(.init(maximumAgeDays: 1), now: start)
+        #expect(try await store.commands() == [newer])
+        try await store.deleteCommand(newer.id)
+        #expect(try await store.commands().isEmpty)
+        #expect(try await store.saveCommand(older, retention: .init(), now: start))
+        #expect(try await store.saveCommand(newer, retention: .init(maximumUnstarredCount: 1), now: start))
+        #expect(try await store.commands() == [newer])
+        #expect(try await ids(store) == [dictation])
+        try await store.deleteAll(now: start)
+        #expect(try await !store.saveCommand(older, retention: .init(maximumUnstarredCount: 0), now: start))
+        #expect(try await store.commands().isEmpty)
+    }
+
     @Test func screenContextStaysLocalAndLeavesWithItsDictation() async throws {
         var cloud = Cloud()
         let mac = try await makeStore(), phone = try await makeStore()

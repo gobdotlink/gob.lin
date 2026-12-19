@@ -68,6 +68,7 @@ extension AppModel {
     }
 
     func openHistory(_ filter: HistoryFilter = .all, focus: UUID? = nil) {
+        history.section = .dictations
         history.filter = filter
         if focus != nil { history.searchText = "" }
         historyFocus = focus
