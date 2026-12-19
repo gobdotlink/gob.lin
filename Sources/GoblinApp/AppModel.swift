@@ -67,7 +67,7 @@ final class AppModel: ObservableObject {
     private let captureDirectory: URL?
     private let feedback: FeedbackSounds?
     private var activeCapture: ActiveDictation?
-    /// Selection at command key-down, discarded if the hold becomes a chord or tap.
+    /// Selection at command key-down, shared by tap and hold until recording starts.
     private var commandAtKeyDown: DictationSession?
     private var liveSessions: [UUID: ActiveDictation] = [:]
     private var captureDrainTask: Task<Void, Never>?

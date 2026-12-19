@@ -659,7 +659,7 @@ private struct AboutSettingsView: View {
         .containerValue(\.plateless, true)
         // One column, like every other page: the lore and its numbers, then the specs as plain rows.
         Section {
-            Text("Lives in your menu bar. Listens only while you hold the key. Turns speech into text on this Mac, and only sends text out if you turn on Cleanup. Has strong opinions about “um”.")
+            Text("Lives in your menu bar. Hold to speak or tap to start and stop. Turns speech into text on this Mac, and only sends text out if you turn on Cleanup. Has strong opinions about “um”.")
                 .lineSpacing(2).fixedSize(horizontal: false, vertical: true).padding(.vertical, 3)
             HStack(alignment: .top) {
                 stat(totalWords.map { $0.formatted() } ?? "—", "words yapped")
