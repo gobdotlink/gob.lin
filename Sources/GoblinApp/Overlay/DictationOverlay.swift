@@ -564,11 +564,11 @@ private struct NoticeCopy {
         case .insertionTargetChanged:
             if notice.pasteRecovery == .openPicker {
                 sentence = "Focus an editable field, then hold the Paste Last shortcut to open History."
-                detail = "Choose Final or Raw before pasting"
+                detail = "Choose a dictation or command result"
             } else {
-                sentence = "Check the original field if you can. If the field or text is missing, focus an editable field and choose your dictation from History."
+                sentence = "Check the original field. If the text is missing, click in an editable field and choose the text again from History."
                 detail = notice.pasteRecovery == .pasteSelection
-                    ? "Hold the Paste Last shortcut to choose Final or Raw"
+                    ? "Hold the Paste Last shortcut to reopen History"
                     : "Paste Last uses the latest dictation"
             }
         case .insertionClipboardBusy:

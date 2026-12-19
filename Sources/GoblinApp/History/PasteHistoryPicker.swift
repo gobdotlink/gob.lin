@@ -222,7 +222,7 @@ struct PasteHistoryPicker: View {
                 }
                 if let entry = selected {
                     Text(entry.createdAt, format: .dateTime.day().month().year().hour().minute())
-                        .font(.status).monospacedDigit().foregroundStyle(.secondary)
+                        .font(.status).monospacedDigit().foregroundStyle(GoblinBrand.plateDetail)
                 }
                 Spacer()
                 Button("Cancel", action: cancel).keyboardShortcut(.cancelAction)

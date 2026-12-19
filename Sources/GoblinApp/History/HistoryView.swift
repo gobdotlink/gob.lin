@@ -164,7 +164,7 @@ struct HistoryView: View {
     private var retentionFooter: some View {
         Button { showingRetention = true } label: {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(history.retentionSummary(for: history.section)).font(.meta).foregroundStyle(.secondary)
+                Text(history.retentionSummary(for: history.section)).font(.meta).foregroundStyle(GoblinBrand.plateDetail)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
                 Text("Change…").font(.meta).foregroundStyle(GoblinBrand.caseLink)
@@ -275,7 +275,7 @@ struct HistoryView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(result.applicationName.map { "From \($0)" } ?? "Command result").font(.cardTitle)
                             Text(result.createdAt, format: .dateTime.weekday(.wide).month().day().hour().minute())
-                                .font(.status).foregroundStyle(.secondary)
+                                .font(.status).foregroundStyle(GoblinBrand.plateDetail)
                         }
                     }
                     Text(result.text).font(.body).lineSpacing(4).textSelection(.enabled)
@@ -370,7 +370,7 @@ struct CommandResultRow: View {
                     Text(result.applicationName ?? "Command result").font(.status.weight(.semibold)).lineLimit(1)
                     Spacer(minLength: 6)
                     Text(result.createdAt, format: .dateTime.month().day().hour().minute())
-                        .font(.meta).foregroundStyle(.secondary).monospacedDigit().fixedSize()
+                        .font(.meta).foregroundStyle(GoblinBrand.plateDetail).monospacedDigit().fixedSize()
                 }
                 Text(result.text).font(.status).lineLimit(2)
             }

@@ -87,7 +87,7 @@ struct SettingsCapture {
                         styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
                     last = window
                     window.isReleasedWhenClosed = false
-                    window.title = "gob.lin — \(name)"
+                    window.title = name.hasPrefix("paste-") ? "Paste from History" : "gob.lin — \(name)"
                     window.setContentSize(size)
                     install(view, in: window, dark: dark)
                     window.park()
@@ -132,12 +132,25 @@ struct SettingsCapture {
                     model.history.section = .commands
                     let size = NSSize(width: 970, height: 620)
                     try await shoot("commands-empty", SettingsView(model: model, speechModels: model.speechModels), size: size)
-                    for text in ["The meeting starts at noon.", "Could we move the design review to Thursday? That gives us time to try the new shortcuts."] {
-                        guard await model.history.saveCommand(CommandResult(text: text)) else { throw CaptureError.seed }
-                    }
+                    let sample = CommandResult(text: "Could we move the design review to Thursday? That gives us time to try the new shortcuts.",
+                                               applicationName: "Mail", bundleIdentifier: "com.apple.mail")
+                    let older = CommandResult(createdAt: Date().addingTimeInterval(-7200), text: "The meeting starts at noon.",
+                                              applicationName: "Safari", bundleIdentifier: "com.apple.Safari")
+                    guard await model.history.saveCommand(older), await model.history.saveCommand(sample) else { throw CaptureError.seed }
+                    model.history.commandFocus = sample.id
+                    model.keepUnsavedCommand(CommandResult(text: "A result available until copied or discarded."))
                     for dark in [false, true] {
-                        try await shoot("commands" + (dark ? "-dark" : ""), SettingsView(model: model, speechModels: model.speechModels),
+                        let suffix = dark ? "-dark" : ""
+                        try await shoot("commands" + suffix, SettingsView(model: model, speechModels: model.speechModels),
                                         size: size, dark: dark)
+                        for section in [HistoryModel.Section.dictations, .commands] {
+                            let results = PasteHistoryResults()
+                            results.section = section
+                            let name = section == .commands ? "paste-commands" : "paste-dictations"
+                            try await shoot(name + suffix, PasteHistoryPicker(history: model.history, results: results,
+                                            paste: { _ in }, cancel: {}), size: NSSize(width: 700, height: 420), dark: dark)
+                        }
+                        try await shoot("popover-command" + suffix, popover(model), size: NSSize(width: 420, height: 900), dark: dark)
                     }
                     model.settingsSelection = .general
                     model.hotkeys.setShortcut(.fn)
@@ -813,13 +826,28 @@ struct SettingsCapture {
             ("arming", make(.arming)),
             ("command-hands-free", make(.listening) {
                 $0.commandMode = true
+                $0.commandSelectionWords = 42
+                $0.commandDestination = .save
                 $0.handsFree = true
                 $0.commandKey = HotkeyShortcut(keyCode: 33, modifiers: CGEventFlags.maskAlternate.rawValue, keyLabel: "[")
             }),
             ("command-saved", make(.commandSaved(UUID()))),
-            ("command-copy", make(.commandUnsaved("Command result"))),
-            ("command-prompt", make(.listening) { $0.commandMode = true }),
-            ("command-listening", make(.listening, committed: "Insert a poem", tentative: " between every word") { $0.commandMode = true }),
+            ("command-copy", make(.commandUnsaved(UUID()))),
+            ("command-prompt", make(.listening) {
+                $0.commandMode = true
+                $0.commandSelectionWords = 42
+                $0.commandDestination = .replaceSelection
+            }),
+            ("command-listening", make(.listening, committed: "Rewrite this as", tentative: " a short invitation") {
+                $0.commandMode = true
+                $0.commandSelectionWords = 42
+                $0.commandDestination = .insert("Notes")
+            }),
+            ("command-no-history", make(.listening) {
+                $0.commandMode = true
+                $0.commandSelectionWords = 1
+                $0.commandDestination = .copy
+            }),
             ("command-applying", make(.polishing, committed: "Insert a poem between every word.") { $0.commandMode = true; $0.cleanupLabel = "Cerebras" }),
             ("command-replaced", make(.inserted(OverlayResult(application: "Notes", words: 28, seconds: 0.9))) { $0.commandMode = true; $0.commandSent = true }),
             ("listening", make(.listening, committed: words, tentative: " see first")),
