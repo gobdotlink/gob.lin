@@ -16,8 +16,6 @@ struct DictationOverlay: View {
         HStack(alignment: .bottom, spacing: 12) {
             if model.mirrored { OverlayGoblin(model: model) }
             OverlayBubble(model: model, reduceMotion: reduceMotion)
-                // A short bubble would otherwise rise against the taller sprite when the prompt appears.
-                .frame(minHeight: model.edge == .top && model.visiblePhase == .listening ? 128 : nil, alignment: .top)
             if !model.mirrored { OverlayGoblin(model: model) }
         }
         .frame(width: Self.contentSize.width, height: Self.contentSize.height,
@@ -107,6 +105,8 @@ private struct OverlayBubble: View {
             .padding(compact ? EdgeInsets(top: 0, leading: 14, bottom: 0, trailing: 12) : EdgeInsets(top: 11, leading: 16, bottom: 13, trailing: 12))
             .frame(width: compact ? nil : DictationOverlay.bubbleWidth, height: compact ? 42 : nil, alignment: .leading)
             .fixedSize(horizontal: compact, vertical: true)
+            // Keep the header fixed and the tail beside the mouth even for a single line of text.
+            .frame(minHeight: model.edge == .top && model.visiblePhase == .listening ? 128 : nil, alignment: .top)
             .background {
                 shape.fill(.ultraThinMaterial)
                     .overlay(shape.fill(GoblinBrand.bubble))
