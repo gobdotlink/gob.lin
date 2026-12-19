@@ -368,6 +368,10 @@ final class AppModel: ObservableObject {
             self.diagnostics.developmentLog.record(.insertionStarted, area: .insertion, operation: operation)
             self.finishEditObservation()
             await self.insertion.insert(text, requiring: target, verbatim: verbatim)
+            if verbatim, case .unverified = self.insertion.outcome, !self.shuttingDown {
+                // The picker has already closed. Never retry an edit the app may have accepted.
+                self.overlay.showCompletion(.error(OverlayNotice(.insertionNotAcknowledged)), session: UUID())
+            }
             var details = DevelopmentDetails()
             if case .failure(let failure) = self.insertion.outcome { details.failure = failure; details.succeeded = false }
             else if case .success = self.insertion.outcome { details.succeeded = true }

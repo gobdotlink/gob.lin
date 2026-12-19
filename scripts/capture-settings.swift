@@ -843,6 +843,7 @@ struct SettingsCapture {
                 $0.commandKey = HotkeyShortcut(keyCode: 33, modifiers: CGEventFlags.maskAlternate.rawValue, keyLabel: "[")
             }),
             ("command-saved", make(.commandSaved(UUID()))),
+            ("command-unconfirmed", make(.error(OverlayNotice(.insertionNotAcknowledged)))),
             ("command-copy", make(.commandUnsaved(UUID()))),
             ("command-prompt", make(.listening) {
                 $0.commandMode = true
