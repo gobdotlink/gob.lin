@@ -8,7 +8,7 @@ enum OverlayPhase: Equatable {
     case hidden, arming, listening, transcribing, polishing
     case inserted(OverlayResult)
     case commandSaved(UUID)
-    case commandUnsaved(String)
+    case commandUnsaved(UUID)
     case readyToPaste(application: String?, shortcut: Bool = true)
     /// A treasure just found for the Hoard, at most one a day.
     case treasure(Treasure)
@@ -144,7 +144,7 @@ struct OverlayNotice: Equatable {
 
 /// Buttons the overlay can offer; the app decides where each one goes.
 enum OverlayAction {
-    case openCommand(UUID), copyCommand(String)
+    case openCommand(UUID), copyCommand(UUID)
     case setup, audioSettings, cleanupSettings, useMicrophone(uid: String), dismiss
     case addTerm(TermSuggestion), dismissTerm(TermSuggestion)
     /// Puts the question's app in a profile; nil leaves it for now.

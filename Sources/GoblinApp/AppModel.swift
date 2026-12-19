@@ -24,6 +24,7 @@ final class AppModel: ObservableObject {
     let permissions: PermissionModel
     let hotkeys: HotkeyService
     let insertion: TextInsertionService
+    let pasteboard: NSPasteboard
     private let editWatcher = PostPasteWatcher()
     private var pendingEditObservationID: UUID?
     let audioPreview: AudioPreviewModel
@@ -44,6 +45,9 @@ final class AppModel: ObservableObject {
     /// New for each request, so asking for the same profile again reopens it on that profile.
     @Published var cleanupProfileRequest = UUID()
     @Published var lastTranscript: String?
+    /// Keep the output out of Paste Last, menu snapshots and the overlay's notice queue.
+    @Published private var unsavedCommand: CommandResult?
+    var unsavedCommandID: UUID? { unsavedCommand?.id }
     /// A dictation History should select when it opens, e.g. from a popover row.
     @Published var historyFocus: UUID?
     /// Set by the app scene: opens a window by id and brings gob.lin forward.
@@ -104,7 +108,8 @@ final class AppModel: ObservableObject {
         MeetingVocabulary.dictionary = { (try? dictionaryRepository.load()) ?? [] }
         meetings.vocabulary = { [dictionary] in dictionary.entries.map(\.spelling) }
         permissions = PermissionModel(snapshot: servicesEnabled ? nil : .init(microphone: .notDetermined, accessibility: false, inputMonitoring: false), monitorSystem: servicesEnabled, diagnostics: diagnostics)
-        insertion = TextInsertionService(pasteboard: servicesEnabled ? .general : .withUniqueName(), defaults: defaults, registerShortcuts: servicesEnabled)
+        pasteboard = servicesEnabled ? .general : .withUniqueName()
+        insertion = TextInsertionService(pasteboard: pasteboard, defaults: defaults, registerShortcuts: servicesEnabled)
         hotkeys = HotkeyService(permissions: permissions, insertion: insertion, defaults: defaults, monitorSystem: servicesEnabled, diagnostics: diagnostics)
         audioPreview = AudioPreviewModel(monitorSystem: servicesEnabled, diagnostics: diagnostics)
         microphones = servicesEnabled ? MicrophonesModel(defaults: defaults, diagnostics: diagnostics)
@@ -227,15 +232,13 @@ final class AppModel: ObservableObject {
             guard let self else { return }
             switch action {
             case .openCommand(let id):
-                self.overlay.hide()
+                self.overlay.withdraw { $0 == .commandSaved(id) }
                 self.historyFocus = nil
                 self.history.section = .commands
                 self.history.commandSearch = ""
                 self.history.commandFocus = id
                 self.openSettings(.history)
-            case .copyCommand(let text):
-                NSPasteboard.general.clearContents()
-                if NSPasteboard.general.setString(text, forType: .string) { self.overlay.hide() }
+            case .copyCommand(let id): self.copyCommandResult(id)
             case .setup: self.permissions.showOnboarding()
             case .audioSettings: self.openSettings(.audio)
             case .cleanupSettings: self.openSettings(.cleanup)
@@ -1320,6 +1323,7 @@ final class AppModel: ObservableObject {
     func shutdown() async {
         guard !shuttingDown else { return }
         shuttingDown = true
+        unsavedCommand = nil
         pastePanel?.dismiss()
         updates.stop()
         diagnostics.developmentLog.record(.shutdownRequested, area: .application)
@@ -1354,6 +1358,37 @@ final class AppModel: ObservableObject {
         let buffer = max(120, bufferMilliseconds ?? 120)
         let limit = Duration.milliseconds(15 + Int(buffer.rounded(.up)))
         return cutoff >= released && released.duration(to: cutoff) <= limit
+    }
+
+    func storeCommandResult(_ result: CommandResult) async -> OverlayPhase? {
+        let saved = await history.saveCommand(result)
+        guard !shuttingDown else { return nil }
+        if saved { return .commandSaved(result.id) }
+        keepUnsavedCommand(result)
+        return .commandUnsaved(result.id)
+    }
+
+    func keepUnsavedCommand(_ result: CommandResult) {
+        if let previous = unsavedCommandID { overlay.withdraw { $0 == .commandUnsaved(previous) } }
+        unsavedCommand = result
+    }
+
+    func discardCommandResult(_ id: UUID) {
+        guard unsavedCommandID == id else { return }
+        unsavedCommand = nil
+        overlay.withdraw { $0 == .commandUnsaved(id) }
+    }
+
+    func copyCommandResult(_ id: UUID) {
+        guard let result = unsavedCommand, result.id == id, !insertion.busy, insertionTask == nil else { return }
+        pasteboard.clearContents()
+        guard pasteboard.setString(result.text, forType: .string) else {
+            overlay.withdraw { $0 == .commandUnsaved(id) }
+            let notice = OverlayNotice(message: "I couldn’t copy the command result. Try again from the menu bar.")
+            overlay.showCompletion(.error(notice), session: UUID())
+            return
+        }
+        discardCommandResult(id)
     }
 
     /// Only an undelivered result can enter Commands. Never record the selection, instruction or audio.
@@ -1397,11 +1432,7 @@ final class AppModel: ObservableObject {
             hotkeys.commandFinished(session.id)
             let result = CommandResult(text: replacement, applicationName: session.target?.localizedName,
                                        bundleIdentifier: session.target?.bundleIdentifier)
-            if await history.saveCommand(result) {
-                overlay.showCompletion(.commandSaved(result.id), session: id)
-            } else {
-                overlay.showCompletion(.commandUnsaved(replacement), session: id)
-            }
+            if let notice = await storeCommandResult(result) { overlay.showCompletion(notice, session: id) }
         }
         guard let field = session.commandDestination, insertionTask == nil, !insertion.busy else {
             await keepResult()

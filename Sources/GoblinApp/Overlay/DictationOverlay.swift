@@ -233,11 +233,11 @@ private struct OverlayBubble: View {
                 Button("Open") { model.perform(.openCommand(id)) }
                     .buttonStyle(OverlayPillStyle()).accessibilityLabel("Open command result")
             }
-        case .commandUnsaved(let text):
+        case .commandUnsaved(let id):
             HStack(spacing: 9) {
                 Image(systemName: "doc.on.doc").foregroundStyle(GoblinBrand.neon)
-                Text("Result ready · Not saved").font(.row.weight(.semibold))
-                Button("Copy") { model.perform(.copyCommand(text)) }
+                Text("Unsaved result · Also in the menu bar").font(.row.weight(.semibold))
+                Button("Copy") { model.perform(.copyCommand(id)) }
                     .buttonStyle(OverlayPillStyle()).accessibilityLabel("Copy command result")
             }
         case .readyToPaste(let application, let shortcut):

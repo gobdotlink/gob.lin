@@ -38,12 +38,29 @@ extension AppModel {
             sections.append([MenuCommand(title: take.command ? "Cancel Command" : "Cancel Dictation",
                                          shortcut: KeyboardShortcut(.escape, modifiers: [])) { self.cancelTake(take.id) }])
         }
+        if let id = unsavedCommandID {
+            sections.append([
+                MenuCommand(title: "Copy Command Result", enabled: !insertion.busy) { self.copyCommandResult(id) },
+                MenuCommand(title: "Discard Command Result…") { self.confirmDiscardCommandResult(id) },
+            ])
+        }
         // Only Carbon can distinguish tap from hold. A menu key equivalent would paste on key-down.
         return sections + meetingMenu + [[
             MenuCommand(title: "Paste Last Dictation", enabled: canPasteLastTranscript,
                         subtitle: insertion.shortcutFailure == nil ? insertion.pasteLabel : nil) { self.pasteLastTranscript() },
             MenuCommand(title: "Settings…", shortcut: KeyboardShortcut(",")) { self.openSettings(.general) },
         ]] + moreMenu
+    }
+
+    func confirmDiscardCommandResult(_ id: UUID) {
+        guard unsavedCommandID == id else { return }
+        let alert = NSAlert()
+        alert.messageText = "Discard the command result?"
+        alert.informativeText = "I haven’t saved it to History. You won’t be able to get it back."
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Discard").hasDestructiveAction = true
+        NSApp.activate()
+        if alert.runModal() == .alertSecondButtonReturn { discardCommandResult(id) }
     }
 }
 

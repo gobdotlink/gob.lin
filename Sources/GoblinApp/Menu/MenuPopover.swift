@@ -157,6 +157,18 @@ private struct PopoverNotices: View {
                       detail: "I can't update from where I'm running. Quit, move gob.lin to Applications, and open it from there.") { EmptyView() }
             .moduleBackground(attention: true)
         }
+        if let id = model.unsavedCommandID {
+            moduleRow(symbol: "doc.on.doc", attention: true, title: "Unsaved command result",
+                      detail: "I’ll keep only the latest one until I quit.") {
+                HStack {
+                    Button("Copy Command Result") { model.copyCommandResult(id) }
+                        .prominent().disabled(insertion.busy)
+                    Button("Discard…") { dismiss.then { model.confirmDiscardCommandResult(id) } }
+                        .accessibilityLabel("Discard command result")
+                }
+            }
+            .moduleBackground(attention: true)
+        }
         if insertion.hasRecoveryClipboard {
             moduleRow(symbol: "doc.on.clipboard", attention: true, title: "Previous clipboard saved",
                       detail: "I kept a copy of what you had on the clipboard.") {
@@ -466,9 +478,10 @@ private struct PopoverProfile: View {
 
 // MARK: Recents
 
-/// Four rows' worth of space whatever the search finds, so typing never resizes the popover.
+/// Leave room for the command recovery notice. Typing in Search never resizes the popover.
 private struct PopoverRecents: View {
-    let model: AppModel
+    @ObservedObject var model: AppModel
+    private var rows: Int { model.unsavedCommandID == nil ? 4 : 2 }
     @ObservedObject private var history: HistoryModel
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
@@ -506,13 +519,13 @@ private struct PopoverRecents: View {
                         .font(.status).foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 6).padding(.horizontal, PopoverModule.bleed)
                 }
-                ForEach(recent) { entry in
+                ForEach(recent.prefix(rows)) { entry in
                     RecentRow(entry: entry, open: { dismiss.then { model.openHistory(.all, focus: entry.id) } }, star: {
                         Task { await history.setStarred(!entry.starred, entry: entry); await reload() }
                     })
                 }
             }
-            .frame(height: 4 * 42, alignment: .top)
+            .frame(height: CGFloat(rows) * 42, alignment: .top)
             menuItem("All History", chevron: true, inset: PopoverModule.bleed) { dismiss.then { model.openHistory() } }
         }
         // Every row's words start 12 pt in, like the other modules; hover fills bleed 6 pt past them.
@@ -548,7 +561,7 @@ private struct PasteLastButton: View {
             .font(.status).frame(maxHeight: .infinity).contentShape(Rectangle())
         }
         .buttonStyle(.plain).disabled(!model.canPasteLastTranscript)
-        .help(insertion.shortcutFailure == nil ? "Hold \(insertion.pasteLabel) to choose a dictation from History." : "Paste Last Dictation")
+        .help(insertion.shortcutFailure == nil ? "Hold \(insertion.pasteLabel) to choose a dictation or command result from History." : "Paste Last Dictation")
     }
 
     /// Hands focus back to the app the person was in first, so the paste lands there rather than in gob.lin.
