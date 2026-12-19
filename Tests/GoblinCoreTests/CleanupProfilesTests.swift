@@ -42,6 +42,43 @@ struct CleanupProfilesTests {
         #expect(profiles.profiles.map(\.id) == ["everywhere"] && profiles.apps.isEmpty && profiles.placedProfile(for: "a") == nil)
     }
 
+    @Test func shortDictationsUseLocalCorrectionsAndToneWithoutAProvider() async throws {
+        let defaults = defaults()
+        try RewriteSettingsStore.save(RewriteSettings(enabled: true), defaults: defaults)
+        let profile = CleanupProfile.everywhere(cleanup: .medium)
+        let text = "find my eye phone"
+        let settings = RewriteSettingsStore.load(for: profile, dictation: text, defaults: defaults)
+        #expect(settings.cleanup == .none)
+        let result = await TranscriptPostprocessor().process(text,
+            dictionaryEntries: [DictionaryEntry(spelling: "iPhone", aliases: ["eye phone"])], tone: profile.tone,
+            rewriteSettings: settings, context: DictationContext(application: "Mail", windowTitle: nil))
+        #expect(result.rawText == text && result.finalText == "Find my iPhone.")
+        #expect(!result.polished && result.warning == nil && result.screenContext?.delivery == .local)
+    }
+
+    @Test func cleanupMinimumAppliesToEachDraftAndFinalButNotExplicitRewritesOrCustomPrompts() throws {
+        let defaults = defaults()
+        try RewriteSettingsStore.save(RewriteSettings(enabled: true), defaults: defaults)
+        var profile = CleanupProfile.everywhere(cleanup: .medium)
+        func level(_ text: String?) -> RewriteCleanup {
+            RewriteSettingsStore.load(for: profile, dictation: text, defaults: defaults).cleanup
+        }
+        #expect(level("Okay") == .none)
+        #expect(level(" yes,  that\nsounds good !") == .none)
+        #expect(level("yes, that sounds good today") == .medium)
+        #expect(level("你好，明天下午我们一起去公园散步吧。") == .medium)
+        #expect(level(nil) == .medium)
+        defaults.set(3, forKey: RewriteSettingsStore.minimumWordsKey)
+        #expect(level("sounds good") == .none)
+        #expect(level("that sounds good") == .medium)
+        profile.customPrompt = "Translate to French."
+        #expect(level("hello") != .none)
+        profile.customPrompt = " "
+        #expect(level("hello") == .none)
+        defaults.set(0, forKey: RewriteSettingsStore.minimumWordsKey)
+        #expect(level("hello") == .medium)
+    }
+
     @Test func aCustomPromptReplacesTheInstructionsButNeverThePayload() throws {
         var profile = CleanupProfile.starters[0]
         profile.cleanup = .none

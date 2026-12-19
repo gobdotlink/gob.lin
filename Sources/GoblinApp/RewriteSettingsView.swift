@@ -26,6 +26,7 @@ struct RewriteSettingsView: View {
     private let page: SettingsSection
     private let onSelect: (String) -> Void
     @AppStorage private var savedSettings: Data
+    @AppStorage private var minimumWords: Int
     @State private var settings: RewriteSettings
     @AppStorage private var profilesData: Data
     private let defaults: UserDefaults
@@ -55,6 +56,7 @@ struct RewriteSettingsView: View {
         self.page = page
         self.onSelect = onSelect
         _savedSettings = AppStorage(wrappedValue: Data(), RewriteSettingsStore.preferenceKey, store: defaults)
+        _minimumWords = AppStorage(wrappedValue: RewriteSettingsStore.defaultMinimumWords, RewriteSettingsStore.minimumWordsKey, store: defaults)
         self.defaults = defaults; self.inspectCredentials = inspectCredentials
         self.onSaved = onSaved; self.onFailure = onFailure
         _settings = State(initialValue: RewriteSettingsStore.load(defaults: defaults))
@@ -138,6 +140,19 @@ struct RewriteSettingsView: View {
             Toggle(isOn: Binding(get: { settings.enabled }, set: { setEnabled($0) })) {
                 Text("AI cleanup")
                 Text("Removes fillers and false starts. Tone works even when cleanup is off.").rowDetail()
+            }
+            if page == .cleanup, settings.enabled {
+                LabeledContent {
+                    Picker("Skip cleanup for short dictations", selection: $minimumWords) {
+                        Text("Off").tag(0)
+                        ForEach(2...10, id: \.self) { Text("Under \($0) words").tag($0) }
+                    }
+                    .pickerStyle(.menu).labelsHidden().fixedSize()
+                } label: {
+                    Text("Skip cleanup for short dictations")
+                    Text("Your dictionary and tone still apply.").rowDetail()
+                    Text("Applies to Light and Medium in every profile. Custom prompts, Command Mode and rewrites from History still run.")
+                }
             }
             StatusRow(settings.enabled ? (setupProblem == nil ? .ready : .waiting) : .off, cleanupStatus(profiles))
         }

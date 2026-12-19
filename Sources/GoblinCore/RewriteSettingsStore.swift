@@ -2,6 +2,26 @@ import Foundation
 
 public enum RewriteSettingsStore {
     public static let preferenceKey = "rewriteSettings"
+    public static let minimumWordsKey = "cleanupMinimumWords"
+    public static let defaultMinimumWords = 5
+
+    /// Only automatic dictations use the cutoff. Explicit rewrites and custom prompts (e.g. translation)
+    /// can be useful even for a single word. Decide before reading credentials or showing cleanup progress.
+    public static func load(for profile: CleanupProfile, dictation: String? = nil, defaults: UserDefaults = .standard) -> RewriteSettings {
+        var settings = profile.applied(to: load(defaults: defaults))
+        guard let dictation, settings.enabled, settings.cleanup != .none, profile.prompt == nil else { return settings }
+        let minimum = defaults.object(forKey: minimumWordsKey) as? Int ?? defaultMinimumWords
+        guard minimum > 0 else { return settings }
+
+        // Count the recognizer's words before dictionary expansion, including in languages without spaces.
+        var count = 0
+        dictation.enumerateSubstrings(in: dictation.startIndex..<dictation.endIndex, options: [.byWords, .substringNotRequired]) { _, _, _, stop in
+            count += 1
+            if count == minimum { stop = true }
+        }
+        if count < minimum { settings.cleanup = .none }
+        return settings
+    }
 
     public static func load(defaults: UserDefaults = .standard) -> RewriteSettings {
         guard let data = defaults.data(forKey: preferenceKey), let settings = try? JSONDecoder().decode(RewriteSettings.self, from: data) else {
