@@ -46,6 +46,14 @@ final class TextInsertionService: ObservableObject {
     private var unsafeReason: String?
     @Published private(set) var shortcutFailure: DiagnosticFailure?
     var onPasteRequested: ((PasteShortcut.Action) -> Void)?
+    private static let pastePreference = "goblin.pasteShortcut"
+    @Published private(set) var customPasteKey: HotkeyShortcut?
+    static var defaultPasteBinding: HotkeyShortcut? {
+        KeyboardLayout.pasteKeyCode().map(HotkeyShortcut.defaultPaste(code:))
+    }
+    var pasteBinding: HotkeyShortcut? { customPasteKey ?? Self.defaultPasteBinding }
+    var pasteLabel: String { customPasteKey?.label ?? HotkeyShortcut.defaultPasteLabel }
+    private var pasteID: UInt32 = 0
     private var pasteShortcut = PasteShortcut()
     private var pasteHold: Task<Void, Never>?
     private var recovery: ClipboardSnapshot?
@@ -78,6 +86,10 @@ final class TextInsertionService: ObservableObject {
         destination = defaults.string(forKey: "goblin.dictationDestination").flatMap(DictationDestination.init(rawValue:)) ?? .originalField
         trailingSpace = defaults.object(forKey: "goblin.trailingSpace") as? Bool ?? true
         watchEdits = defaults.object(forKey: "goblin.watchEditsAfterPaste") as? Bool ?? true
+        if let data = defaults.data(forKey: Self.pastePreference),
+           let saved = try? JSONDecoder().decode(HotkeyShortcut.self, from: data), saved.supportsPaste {
+            customPasteKey = saved
+        }
         guard registerShortcuts else { return }
         if let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid() { previousApplication = app }
         activationObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] notification in
@@ -569,7 +581,7 @@ final class TextInsertionService: ObservableObject {
     }
 
     private func readyToPaste() {
-        setStatus("Ready to paste. Focus a text field and press ⌥⇧⌘V, or use Paste Last Dictation.", outcome: .readyToPaste)
+        setStatus("Ready to paste. Focus a text field and use Paste Last Dictation.", outcome: .readyToPaste)
     }
 
     private func isSafe(_ target: FocusedText, background: Bool, quirks: AppInsertionQuirks, valueInsertion: Bool = false) -> Bool {
@@ -743,6 +755,36 @@ final class TextInsertionService: ObservableObject {
         }
     }
 
+    /// The recorder resumes the old shortcut before we try the replacement. Keep it until Carbon accepts the new one.
+    func setPasteBinding(_ key: HotkeyShortcut) -> String? {
+        guard key.supportsPaste else { return "Use a function key or a key with ⌃, ⌥ or ⌘." }
+        if let issue = key.reservedConflict(keyFor: KeyboardLayout.keyCode) { return issue }
+        if registerShortcuts {
+            guard !shortcutsSuspended, carbonHandler != nil else { return "I can’t change the shortcut right now." }
+            if pasteHotkey == nil || pasteBinding?.conflicts(with: key) != true {
+                guard bindPasteKey(key) else { return "That shortcut is already in use. Choose another." }
+            }
+        }
+        customPasteKey = Self.defaultPasteBinding?.conflicts(with: key) == true ? nil : key
+        if let customPasteKey { defaults.set(try? JSONEncoder().encode(customPasteKey), forKey: Self.pastePreference) }
+        else { defaults.removeObject(forKey: Self.pastePreference) }
+        return nil
+    }
+
+    private func bindPasteKey(_ key: HotkeyShortcut) -> Bool {
+        guard let code = key.keyCode else { return false }
+        let id = pasteID &+ 1
+        var replacement: EventHotKeyRef?
+        guard RegisterEventHotKey(UInt32(code), key.carbonModifiers, EventHotKeyID(signature: 0x474F4250, id: id),
+                                  GetApplicationEventTarget(), OptionBits(kEventHotKeyExclusive), &replacement) == noErr else { return false }
+        unregisterPasteHotkey()
+        pasteHotkey = replacement
+        pasteID = id
+        if shortcutFailure != nil { shortcutFailure = nil }
+        if outcome == .failure(.pasteShortcutUnavailable) { setStatus("Ready to insert your dictation", outcome: .idle) }
+        return true
+    }
+
     private func registerPasteHotkey(resuming: Bool = false) {
         guard registerShortcuts, !shortcutsSuspended, pasteHotkey == nil else { return }
         let unchangedFailure = resuming && shortcutFailure == .pasteShortcutUnavailable
@@ -762,22 +804,19 @@ final class TextInsertionService: ObservableObject {
             let service = Unmanaged<TextInsertionService>.fromOpaque(context).takeUnretainedValue()
             let pressed = GetEventKind(event) == UInt32(kEventHotKeyPressed)
             let time = GetEventTime(event)
-            MainActor.assumeIsolated { service.pasteKey(pressed: pressed, time: time) }
+            let binding = id.id
+            MainActor.assumeIsolated {
+                if service.pasteID == binding { service.pasteKey(pressed: pressed, time: time) }
+            }
             return noErr
         }
         if carbonHandler == nil {
             let handlerResult = InstallEventHandler(GetApplicationEventTarget(), callback, events.count, &events, Unmanaged.passUnretained(self).toOpaque(), &carbonHandler)
             guard handlerResult == noErr else { fail("Paste-last shortcut unavailable (\(handlerResult))"); return }
         }
-        guard let keyCode = KeyboardLayout.pasteKeyCode() else { fail("Paste-last shortcut could not resolve V in this layout"); return }
-        let result = RegisterEventHotKey(UInt32(keyCode), UInt32(cmdKey | optionKey | shiftKey), EventHotKeyID(signature: 0x474F4250, id: 1),
-                                         GetApplicationEventTarget(), OptionBits(kEventHotKeyExclusive), &pasteHotkey)
-        if result == noErr {
-            if shortcutFailure != nil { shortcutFailure = nil }
-            if outcome == .failure(.pasteShortcutUnavailable) { setStatus("Ready to insert your dictation", outcome: .idle) }
-        } else {
-            fail("Paste-last shortcut is already in use; use the menu item")
-        }
+        guard let key = pasteBinding else { fail("Could not find V on this keyboard layout."); return }
+        if let issue = key.reservedConflict(keyFor: KeyboardLayout.keyCode) { fail(issue); return }
+        if !bindPasteKey(key) { fail("Paste Last Dictation shortcut unavailable. Choose another in Writing.") }
     }
 
     /// `detail`: which step ended a failed or unconfirmed insertion and why, for the development log; fixed words and

@@ -32,8 +32,8 @@ struct HotkeyShortcut: Hashable, Sendable {
     ]
     /// macOS sets the Fn flag itself on these keys (F-keys, Insert/Help, Home, End, Page Up/Down, Forward Delete, arrows).
     // ponytail: so Fn+F5 reads as F5; track the physical Fn key if someone needs the two apart.
-    static let fnFlagKeys: Set<UInt16> = [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, 105, 107, 113, 106, 64, 79, 80, 90,
-                                          114, 115, 116, 117, 119, 121, 123, 124, 125, 126]
+    static let functionKeys: Set<UInt16> = [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, 105, 107, 113, 106, 64, 79, 80, 90]
+    static let fnFlagKeys = functionKeys.union([114, 115, 116, 117, 119, 121, 123, 124, 125, 126])
     static let keyNames: [UInt16: String] = [
         49: "Space", 36: "Return", 48: "Tab", 51: "Delete", 53: "Esc", 117: "Forward Delete", 114: "Insert",
         115: "Home", 119: "End", 116: "Page Up", 121: "Page Down", 123: "←", 124: "→", 125: "↓", 126: "↑", 76: "Enter", 71: "Clear",
@@ -61,11 +61,30 @@ struct HotkeyShortcut: Hashable, Sendable {
             (longer.keyCode != nil || sides == 0 || longer.sides == 0 || sides & longer.sides == sides)
     }
 
+    static let defaultPasteLabel = defaultPaste(code: UInt16(kVK_ANSI_V)).label
+    static func defaultPaste(code: UInt16) -> Self {
+        let flags: CGEventFlags = [.maskAlternate, .maskShift, .maskCommand]
+        return Self(keyCode: code, modifiers: flags.rawValue, keyLabel: "V")
+    }
+
+    /// The global paste shortcut uses Carbon, which can't distinguish sides or handle Fn.
+    var supportsPaste: Bool {
+        guard isValid, worksUnderSecureInput, let keyCode, keyCode < 128, keyCode != 53 else { return false }
+        let flags = CGEventFlags(rawValue: modifiers)
+        return !flags.intersection([.maskCommand, .maskAlternate, .maskControl]).isEmpty
+            || Self.functionKeys.contains(keyCode)
+    }
+
     /// An edit must leave the host app's editing shortcuts available, especially Undo.
     /// Resolve letters with Command held because some layouts switch keys for shortcuts.
-    func commandConflict(with talkKey: Self, keyFor: (String, UInt32) -> UInt16?) -> String? {
+    func commandConflict(with talkKey: Self, paste: Self?, keyFor: (String, UInt32) -> UInt16?) -> String? {
         guard isValid else { return "Choose a different shortcut." }
         if conflicts(with: talkKey) { return "Choose a shortcut that doesn’t overlap the talk key." }
+        if let paste, keyCode != nil, conflicts(with: paste) { return "That shortcut is for Paste Last Dictation." }
+        return reservedConflict(keyFor: keyFor)
+    }
+
+    func reservedConflict(keyFor: (String, UInt32) -> UInt16?) -> String? {
         guard let keyCode else { return nil }
         let flags = CGEventFlags(rawValue: modifiers)
         func matches(_ letter: String) -> Bool {
@@ -83,8 +102,7 @@ struct HotkeyShortcut: Hashable, Sendable {
             return "⇧⌘Z is for Redo. Choose another shortcut."
         }
         // Meetings registers the ANSI key when the layout can't produce its letter.
-        if (flags == [.maskAlternate, .maskShift, .maskCommand] && matches("v"))
-            || (flags == [.maskControl, .maskAlternate] && (keyCode == (keyFor("m", 0) ?? 46) || keyCode == (keyFor("r", 0) ?? 15))) {
+        if flags == [.maskControl, .maskAlternate], keyCode == (keyFor("m", 0) ?? 46) || keyCode == (keyFor("r", 0) ?? 15) {
             return "I already use that shortcut. Choose another."
         }
         return nil

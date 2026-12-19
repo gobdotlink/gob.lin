@@ -229,7 +229,8 @@ private struct OverlayBubble: View {
                         .font(.row.weight(.semibold))
                 }
                 Subline {
-                    Text(shortcut ? "Focus a text field, then press ⌥⇧⌘V. Your words are in History." : "Your words are in History.")
+                    let label = shortcut ? model.pasteLabel : nil
+                    Text(label.map { "Focus a text field, then press \($0). Your words are in History." } ?? "Your words are in History.")
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -511,7 +512,7 @@ private struct NoticeCopy {
             sentence = "I can't type for you until Accessibility is allowed."
             detail = "Permissions › Accessibility"; hand = .palm; action = ("Open Setup…", .setup)
         case .insertionTargetChanged:
-            sentence = "The original field is unavailable. Focus a text field and press ⌥⇧⌘V."
+            sentence = "The original field is unavailable. Focus a text field and use Paste Last Dictation."
             detail = "Your words are in History"
         case .insertionClipboardBusy:
             sentence = "The clipboard changed, so I didn't type it. It's in History."

@@ -104,8 +104,8 @@ final class AppModel: ObservableObject {
         MeetingVocabulary.dictionary = { (try? dictionaryRepository.load()) ?? [] }
         meetings.vocabulary = { [dictionary] in dictionary.entries.map(\.spelling) }
         permissions = PermissionModel(snapshot: servicesEnabled ? nil : .init(microphone: .notDetermined, accessibility: false, inputMonitoring: false), monitorSystem: servicesEnabled, diagnostics: diagnostics)
-        hotkeys = HotkeyService(permissions: permissions, defaults: defaults, monitorSystem: servicesEnabled, diagnostics: diagnostics)
         insertion = TextInsertionService(pasteboard: servicesEnabled ? .general : .withUniqueName(), defaults: defaults, registerShortcuts: servicesEnabled)
+        hotkeys = HotkeyService(permissions: permissions, insertion: insertion, defaults: defaults, monitorSystem: servicesEnabled, diagnostics: diagnostics)
         audioPreview = AudioPreviewModel(monitorSystem: servicesEnabled, diagnostics: diagnostics)
         microphones = servicesEnabled ? MicrophonesModel(defaults: defaults, diagnostics: diagnostics)
             : MicrophonesModel(devices: [InputDevice(id: 0, uid: "preview-input", name: "MacBook Pro Microphone", kind: .builtIn),
@@ -199,6 +199,9 @@ final class AppModel: ObservableObject {
         }.store(in: &subscriptions)
         hotkeys.$recording.sink { [weak self] recording in
             Task { @MainActor in self?.overlay.model.handsFree = recording == .handsFree }
+        }.store(in: &subscriptions)
+        insertion.$customPasteKey.combineLatest(insertion.$shortcutFailure).sink { [weak self] binding, failure in
+            self?.overlay.model.pasteLabel = failure == nil ? (binding?.label ?? HotkeyShortcut.defaultPasteLabel) : nil
         }.store(in: &subscriptions)
         hotkeys.$shortcut.sink { [weak self] shortcut in
             self?.overlay.model.talkKey = shortcut

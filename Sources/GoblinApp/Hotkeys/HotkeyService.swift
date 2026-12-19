@@ -9,6 +9,8 @@ final class HotkeyService: ObservableObject {
     @Published private(set) var commandShortcut: HotkeyShortcut?
     @Published private(set) var commandLayoutConflict: String?
     @Published private(set) var commandConflict: String?
+    let insertion: TextInsertionService
+    @Published private(set) var pasteConflict: String?
     @Published private(set) var talkConflict: String?
     @Published private(set) var tapReady = false
     @Published private(set) var secureInput = false
@@ -68,9 +70,10 @@ final class HotkeyService: ObservableObject {
     private let defaults: UserDefaults
     private weak var diagnostics: DiagnosticsModel?
 
-    init(permissions: PermissionModel, defaults: UserDefaults = .standard, monitorSystem: Bool = true, diagnostics: DiagnosticsModel? = nil) {
+    init(permissions: PermissionModel, insertion: TextInsertionService, defaults: UserDefaults = .standard, monitorSystem: Bool = true, diagnostics: DiagnosticsModel? = nil) {
         self.diagnostics = diagnostics
         self.permissions = permissions
+        self.insertion = insertion
         self.defaults = defaults
         self.monitorSystem = monitorSystem
         if let data = defaults.data(forKey: "goblin.dictationShortcut"),
@@ -184,12 +187,27 @@ final class HotkeyService: ObservableObject {
     /// Pause a saved binding on layouts where it would take over an editing shortcut.
     /// Leave the talk key and any recording already in progress alone.
     private func checkCommandLayout() {
-        commandLayoutConflict = commandShortcut?.commandConflict(with: shortcut, keyFor: KeyboardLayout.keyCode)
+        commandLayoutConflict = commandShortcut?.commandConflict(with: shortcut, paste: insertion.pasteBinding, keyFor: KeyboardLayout.keyCode)
         configureTap()
     }
 
+    func setPasteShortcut(_ choice: HotkeyShortcut?) {
+        guard let key = choice ?? TextInsertionService.defaultPasteBinding else {
+            pasteConflict = "Could not find V on this keyboard layout."
+            return
+        }
+        if shortcut.keyCode != nil, key.conflicts(with: shortcut) {
+            pasteConflict = "That shortcut is the talk key."
+        } else if let commandShortcut, commandShortcut.keyCode != nil, key.conflicts(with: commandShortcut) {
+            pasteConflict = "That shortcut is for Command Mode."
+        } else {
+            pasteConflict = insertion.setPasteBinding(key)
+            if pasteConflict == nil { checkCommandLayout() }
+        }
+    }
+
     func setCommandShortcut(_ value: HotkeyShortcut?) {
-        commandConflict = value?.commandConflict(with: shortcut, keyFor: KeyboardLayout.keyCode)
+        commandConflict = value?.commandConflict(with: shortcut, paste: insertion.pasteBinding, keyFor: KeyboardLayout.keyCode)
         guard commandConflict == nil else { return }
         talkConflict = nil
         pendingCommand?.cancel()
@@ -203,6 +221,10 @@ final class HotkeyService: ObservableObject {
 
     func setShortcut(_ value: HotkeyShortcut) {
         talkConflict = nil
+        if value.keyCode != nil, let paste = insertion.pasteBinding, value.conflicts(with: paste) {
+            talkConflict = "That shortcut is for Paste Last Dictation."
+            return
+        }
         if let commandShortcut, value.conflicts(with: commandShortcut) {
             talkConflict = "Choose a talk key that doesn’t overlap the Command Mode shortcut."
             return
@@ -223,6 +245,7 @@ final class HotkeyService: ObservableObject {
     func setRecorderActive(_ active: Bool) {
         recorderActive = active
         if active {
+            pasteConflict = nil
             talkConflict = nil
             commandConflict = nil
             pendingCommand?.cancel()

@@ -38,9 +38,11 @@ extension AppModel {
             sections.append([MenuCommand(title: take.command ? "Cancel Command" : "Cancel Dictation",
                                          shortcut: KeyboardShortcut(.escape, modifiers: [])) { self.cancelTake(take.id) }])
         }
+        let paste = insertion.shortcutFailure == nil ? insertion.pasteBinding : nil
+        let equivalent = paste?.menuShortcut
         return sections + meetingMenu + [[
-            MenuCommand(title: "Paste Last Dictation", shortcut: KeyboardShortcut("v", modifiers: [.option, .shift, .command]),
-                        enabled: canPasteLastTranscript) { self.pasteLastTranscript() },
+            MenuCommand(title: "Paste Last Dictation", shortcut: equivalent, enabled: canPasteLastTranscript,
+                        subtitle: equivalent == nil ? paste?.label : nil) { self.pasteLastTranscript() },
             MenuCommand(title: "Settings…", shortcut: KeyboardShortcut(",")) { self.openSettings(.general) },
         ]] + moreMenu
     }
@@ -135,6 +137,21 @@ private extension NSMenu {
                 }
             }
         }
+    }
+}
+
+private extension HotkeyShortcut {
+    /// Show named keys such as F17 and Space in the subtitle when there’s no single printable character.
+    var menuShortcut: KeyboardShortcut? {
+        let name = keyLabel.lowercased()
+        guard name.count == 1, let character = name.first else { return nil }
+        let flags = CGEventFlags(rawValue: modifiers)
+        var held: EventModifiers = []
+        if flags.contains(.maskControl) { held.insert(.control) }
+        if flags.contains(.maskAlternate) { held.insert(.option) }
+        if flags.contains(.maskShift) { held.insert(.shift) }
+        if flags.contains(.maskCommand) { held.insert(.command) }
+        return KeyboardShortcut(KeyEquivalent(character), modifiers: held)
     }
 }
 

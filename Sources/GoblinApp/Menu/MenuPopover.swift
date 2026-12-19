@@ -529,6 +529,13 @@ private struct PopoverRecents: View {
 /// The last dictation again, beside the list it comes from. The shortcut works from anywhere.
 private struct PasteLastButton: View {
     @ObservedObject var model: AppModel
+    @ObservedObject private var insertion: TextInsertionService
+
+    init(model: AppModel) {
+        self.model = model
+        self.insertion = model.insertion
+    }
+
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -536,12 +543,12 @@ private struct PasteLastButton: View {
             HStack(spacing: 5) {
                 Text("Paste Last Dictation")
                     .foregroundStyle(model.canPasteLastTranscript ? AnyShapeStyle(GoblinBrand.mossText) : AnyShapeStyle(.tertiary))
-                Text("⌥⇧⌘V").foregroundStyle(.tertiary)
+                if insertion.shortcutFailure == nil { Text(insertion.pasteLabel).foregroundStyle(.tertiary) }
             }
             .font(.status).frame(maxHeight: .infinity).contentShape(Rectangle())
         }
         .buttonStyle(.plain).disabled(!model.canPasteLastTranscript)
-        .help("Hold ⌥⇧⌘V to choose a dictation from History.")
+        .help(insertion.shortcutFailure == nil ? "Hold \(insertion.pasteLabel) to choose a dictation from History." : "Paste Last Dictation")
     }
 
     /// Hands focus back to the app the person was in first, so the paste lands there rather than in gob.lin.
