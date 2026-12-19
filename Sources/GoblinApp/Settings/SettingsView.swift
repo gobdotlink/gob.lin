@@ -140,7 +140,7 @@ struct SettingsView: View {
                                 onSelect: { model.cleanupProfileFocus = $0 },
                                 onSaved: { model.reloadRewriteCredentials(); model.diagnostics.resolve(.settings) },
                                 onFailure: { model.showFailure($0) })
-            if section == .writing { InsertionPreferences(insertion: model.insertion) }
+            if section == .writing { InsertionPreferences(insertion: model.insertion, hotkeys: model.hotkeys) }
         case .history, .insights, .hoard, .meetings: EmptyView()
         case .privacy: PrivacySettingsView(model: model)
         case .meetingRecording: MeetingRecordingSettingsView(meetings: model.meetings,
@@ -366,7 +366,7 @@ private struct GeneralSettingsView: View {
         }
         return Section {
             LabeledContent {
-                ShortcutRecorder(service: hotkeys, command: true)
+                ShortcutRecorder(service: hotkeys, purpose: .command)
             } label: {
                 Text("Edit Selected Text")
                 Text(disclosure).rowDetail()
@@ -429,6 +429,7 @@ private struct GeneralSettingsView: View {
 
 private struct InsertionPreferences: View {
     @ObservedObject var insertion: TextInsertionService
+    let hotkeys: HotkeyService
 
     var body: some View {
         Section {
@@ -448,9 +449,13 @@ private struct InsertionPreferences: View {
                 Text("Add a space after each take")
                 Text("So the next take doesn't run into this one.")
             }
-            LabeledContent { KeyCombo(label: "⌥⇧⌘V") } label: {
+            LabeledContent { ShortcutRecorder(service: hotkeys, purpose: .paste) } label: {
                 Text("Paste last dictation again")
-                Text("Click into a text field, then press the shortcut.")
+                if insertion.shortcutFailure != nil {
+                    Text("Shortcut unavailable. Choose another or use Paste Last Dictation in the menu bar.").rowDetail()
+                } else {
+                    Text("Press to paste the last dictation. Hold to choose one from History.").rowDetail()
+                }
             }
             StatusRow(insertionLight, Text(insertion.status))
             if insertion.hasRecoveryClipboard {

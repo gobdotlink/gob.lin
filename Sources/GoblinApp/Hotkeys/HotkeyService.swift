@@ -9,6 +9,8 @@ final class HotkeyService: ObservableObject {
     @Published private(set) var commandShortcut: HotkeyShortcut?
     @Published private(set) var commandLayoutConflict: String?
     @Published private(set) var commandConflict: String?
+    let insertion: TextInsertionService
+    @Published private(set) var pasteConflict: String?
     @Published private(set) var talkConflict: String?
     @Published private(set) var tapReady = false
     @Published private(set) var secureInput = false
@@ -17,6 +19,22 @@ final class HotkeyService: ObservableObject {
     @Published private(set) var processingCount = 0
     @Published private(set) var recorderActive = false
     @Published private(set) var lastFailure: DiagnosticFailure?
+    /// A plain key (even Escape) can be the talk key. Leave it to the search field while choosing.
+    var choosingPaste = false {
+        didSet {
+            if choosingPaste {
+                // A talk modifier may still be down. Suspending the tap loses its paired release.
+                carbonPressed = false
+                cancelRecording()
+                unregisterCarbonShortcut()
+                insertion.suspendPaste()
+            } else if !recorderActive {
+                // A layout change may have moved a meeting shortcut onto the released talk key.
+                setOtherShortcutsSuspended(true)
+                resumeShortcuts()
+            }
+        }
+    }
     var onAction: ((HotkeyStateMachine.Action) -> Void)?
     /// Suspends other exclusive Carbon shortcuts while recording, and resumes them only after the talk key re-registers.
     var onShortcutsSuspendedChange: ((Bool) -> Void)?
@@ -56,9 +74,10 @@ final class HotkeyService: ObservableObject {
     private let defaults: UserDefaults
     private weak var diagnostics: DiagnosticsModel?
 
-    init(permissions: PermissionModel, defaults: UserDefaults = .standard, monitorSystem: Bool = true, diagnostics: DiagnosticsModel? = nil) {
+    init(permissions: PermissionModel, insertion: TextInsertionService, defaults: UserDefaults = .standard, monitorSystem: Bool = true, diagnostics: DiagnosticsModel? = nil) {
         self.diagnostics = diagnostics
         self.permissions = permissions
+        self.insertion = insertion
         self.defaults = defaults
         self.monitorSystem = monitorSystem
         if let data = defaults.data(forKey: "goblin.dictationShortcut"),
@@ -79,7 +98,7 @@ final class HotkeyService: ObservableObject {
         layoutObserver = DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String), object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.checkCommandLayout() }
+            Task { @MainActor in self?.layoutChanged() }
         }
         secureTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.checkSecureInput() }
@@ -95,6 +114,16 @@ final class HotkeyService: ObservableObject {
             })
         }
         start()
+        insertion.resumePaste(after: shortcut)
+    }
+
+    /// Move both meeting shortcuts before Paste Last tries to claim a key from the old layout.
+    private func layoutChanged() {
+        insertion.refreshPasteLabel()
+        checkCommandLayout()
+        guard !otherShortcutsSuspended else { return }
+        setOtherShortcutsSuspended(true)
+        setOtherShortcutsSuspended(false)
     }
 
     func start() {
@@ -172,12 +201,30 @@ final class HotkeyService: ObservableObject {
     /// Pause a saved binding on layouts where it would take over an editing shortcut.
     /// Leave the talk key and any recording already in progress alone.
     private func checkCommandLayout() {
-        commandLayoutConflict = commandShortcut?.commandConflict(with: shortcut, keyFor: KeyboardLayout.keyCode)
+        commandLayoutConflict = commandShortcut?.commandConflict(with: shortcut, paste: insertion.pasteBinding,
+            customPaste: insertion.customPasteKey != nil, keyFor: KeyboardLayout.keyCode)
         configureTap()
     }
 
+    func setPasteShortcut(_ choice: HotkeyShortcut?) {
+        guard let key = choice ?? TextInsertionService.defaultPasteBinding else {
+            pasteConflict = "Could not find V on this keyboard layout."
+            return
+        }
+        let custom = TextInsertionService.defaultPasteBinding?.conflicts(with: key) != true
+        if shortcut.overlapsPaste(key, custom: custom) {
+            pasteConflict = "That shortcut is the talk key."
+        } else if let commandShortcut, commandShortcut.overlapsPaste(key, custom: custom) {
+            pasteConflict = "That shortcut is for Command Mode."
+        } else {
+            pasteConflict = insertion.setPasteBinding(key)
+            if pasteConflict == nil { checkCommandLayout() }
+        }
+    }
+
     func setCommandShortcut(_ value: HotkeyShortcut?) {
-        commandConflict = value?.commandConflict(with: shortcut, keyFor: KeyboardLayout.keyCode)
+        commandConflict = value?.commandConflict(with: shortcut, paste: insertion.pasteBinding,
+            customPaste: insertion.customPasteKey != nil, keyFor: KeyboardLayout.keyCode)
         guard commandConflict == nil else { return }
         talkConflict = nil
         pendingCommand?.cancel()
@@ -191,6 +238,10 @@ final class HotkeyService: ObservableObject {
 
     func setShortcut(_ value: HotkeyShortcut) {
         talkConflict = nil
+        if let paste = insertion.pasteBinding, value.overlapsPaste(paste, custom: insertion.customPasteKey != nil) {
+            talkConflict = "That shortcut is for Paste Last Dictation."
+            return
+        }
         if let commandShortcut, value.conflicts(with: commandShortcut) {
             talkConflict = "Choose a talk key that doesn’t overlap the Command Mode shortcut."
             return
@@ -211,6 +262,7 @@ final class HotkeyService: ObservableObject {
     func setRecorderActive(_ active: Bool) {
         recorderActive = active
         if active {
+            pasteConflict = nil
             talkConflict = nil
             commandConflict = nil
             pendingCommand?.cancel()
@@ -220,16 +272,22 @@ final class HotkeyService: ObservableObject {
             configureTap()
             setOtherShortcutsSuspended(true)
         } else {
-            registerCarbonShortcut()
-            configureTap()
-            setOtherShortcutsSuspended(false)
+            resumeShortcuts()
         }
+    }
+
+    private func resumeShortcuts() {
+        registerCarbonShortcut()
+        configureTap()
+        setOtherShortcutsSuspended(false)
     }
 
     private func setOtherShortcutsSuspended(_ suspended: Bool) {
         guard suspended != otherShortcutsSuspended else { return }
         otherShortcutsSuspended = suspended
+        if suspended { insertion.suspendPaste() }
         onShortcutsSuspendedChange?(suspended)
+        if !suspended, !choosingPaste { insertion.resumePaste(after: shortcut) }
     }
 
     func processingCompleted() {
@@ -260,7 +318,7 @@ final class HotkeyService: ObservableObject {
     }
 
     private func receive(_ input: HotkeyEventTap.Input, at timestamp: ContinuousClock.Instant = .now) {
-        guard tap != nil, !recorderActive, permissions.snapshot.accessibility else { return }
+        guard tap != nil, !recorderActive, !choosingPaste, permissions.snapshot.accessibility else { return }
         let eventTime = seconds(at: timestamp)
         switch input {
         case .press, .commandPress:
@@ -340,7 +398,7 @@ final class HotkeyService: ObservableObject {
         let capturesEscape = state.commandPressed || pendingCommand != nil || (recording != nil && shortcut.keyCode != 53)
         tap?.configure(command: commandLayoutConflict == nil ? commandShortcut : nil,
                        capturesEscape: capturesEscape,
-                       suspended: recorderActive || (secureInput && !shortcut.worksUnderSecureInput), keyedFallback: secureInput,
+                       suspended: recorderActive || choosingPaste || (secureInput && !shortcut.worksUnderSecureInput), keyedFallback: secureInput,
                        pendingCommand: pendingCommand?.id)
     }
 
@@ -380,7 +438,7 @@ final class HotkeyService: ObservableObject {
         guard id == 1 else { return }
         // Keep accepting the paired release if Secure Input turns off during a hold.
         if pressed {
-            guard IsSecureEventInputEnabled(), !recorderActive else { return }
+            guard IsSecureEventInputEnabled(), !recorderActive, !choosingPaste else { return }
             checkSecureInput()
             carbonPressed = true
             receive(.press)
@@ -388,7 +446,7 @@ final class HotkeyService: ObservableObject {
     }
 
     private func registerCarbonShortcut() {
-        guard monitorSystem, carbonShortcut == nil, !recorderActive, shortcut.worksUnderSecureInput, let code = shortcut.keyCode,
+        guard monitorSystem, carbonShortcut == nil, !recorderActive, !choosingPaste, shortcut.worksUnderSecureInput, let code = shortcut.keyCode,
               permissions.snapshot.accessibility else { return }
         let id = EventHotKeyID(signature: 0x474F424C, id: 1)
         let result = RegisterEventHotKey(UInt32(code), shortcut.carbonModifiers, id, GetApplicationEventTarget(), OptionBits(kEventHotKeyExclusive), &carbonShortcut)

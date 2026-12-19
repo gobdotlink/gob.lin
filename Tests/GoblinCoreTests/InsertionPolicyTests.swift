@@ -267,3 +267,29 @@ private func pasted(_ before: String, _ observed: String, _ inserted: String) ->
     #expect(range(expected, NSRange(location: 7, length: 1)) == nil)
     #expect(range(nil, end) == nil)
 }
+
+@Test func pasteShortcutChoosesOneActionPerPress() {
+    var shortcut = PasteShortcut()
+    #expect(shortcut.press(at: 1, pid: 7) == true)
+    #expect(shortcut.press(at: 1.2, pid: 7) == false)
+    #expect(shortcut.release(at: 1.29, pid: 7) == .pasteLast)
+    #expect(shortcut.hold(pid: 7) == nil)
+    #expect(shortcut.press(at: 2, pid: 7) == true)
+    #expect(shortcut.hold(pid: 7) == .browse)
+    #expect(shortcut.press(at: 2.4, pid: 7) == false)
+    #expect(shortcut.hold(pid: 7) == nil)
+    #expect(shortcut.release(at: 2.5, pid: 7) == nil)
+    #expect(shortcut.press(at: 3, pid: 7) == true)
+    #expect(shortcut.press(at: 3.2, pid: 7) == false)
+    #expect(shortcut.release(at: 3.3, pid: 7) == .browse)
+}
+
+@Test func pasteShortcutRejectsStrayReleasesAndAppSwitches() {
+    var shortcut = PasteShortcut()
+    #expect(shortcut.release(at: 0, pid: 7) == nil)
+    #expect(shortcut.press(at: 1, pid: 7) == true)
+    #expect(shortcut.release(at: 1.1, pid: 8) == nil)
+    #expect(shortcut.press(at: 2, pid: 7) == true)
+    #expect(shortcut.hold(pid: 8) == nil)
+    #expect(shortcut.release(at: 2.4, pid: 7) == nil)
+}

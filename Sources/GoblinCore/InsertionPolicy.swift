@@ -202,3 +202,33 @@ public enum InsertionPolicy {
         return info["ElectronAsarIntegrity"] != nil
     }
 }
+
+/// A hold consumes its release. Repeated presses, stale timers and releases from another app
+/// must never turn a request to browse History into a paste.
+public struct PasteShortcut {
+    public enum Action { case pasteLast, browse }
+    public static let holdDuration: TimeInterval = 0.3
+    private var press: (time: TimeInterval, pid: Int32)?
+    private var held = false
+
+    public init() {}
+
+    public mutating func press(at time: TimeInterval, pid: Int32) -> Bool {
+        guard press == nil else { return false }
+        press = (time, pid)
+        return true
+    }
+
+    public mutating func hold(pid: Int32) -> Action? {
+        guard let press, !held else { return nil }
+        held = true
+        return pid == press.pid ? .browse : nil
+    }
+
+    public mutating func release(at time: TimeInterval, pid: Int32) -> Action? {
+        defer { self = Self() }
+        guard let press, !held, pid == press.pid, time >= press.time else { return nil }
+        // A busy run loop can deliver the release before the hold timer.
+        return time >= press.time + Self.holdDuration ? .browse : .pasteLast
+    }
+}

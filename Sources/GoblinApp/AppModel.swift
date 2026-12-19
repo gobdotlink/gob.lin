@@ -53,6 +53,7 @@ final class AppModel: ObservableObject {
     weak var practice: DictationPractice?
     private var pressedInSetup = false
     private var subscriptions: Set<AnyCancellable> = []
+    private var pastePanel: PasteHistoryPanel?
     private var insertionTask: Task<Void, Never>?
     private let processingQueue = DictationProcessingQueue()
     /// Counts insertions, so a take can tell whether an earlier one pasted after it read its field.
@@ -103,8 +104,8 @@ final class AppModel: ObservableObject {
         MeetingVocabulary.dictionary = { (try? dictionaryRepository.load()) ?? [] }
         meetings.vocabulary = { [dictionary] in dictionary.entries.map(\.spelling) }
         permissions = PermissionModel(snapshot: servicesEnabled ? nil : .init(microphone: .notDetermined, accessibility: false, inputMonitoring: false), monitorSystem: servicesEnabled, diagnostics: diagnostics)
-        hotkeys = HotkeyService(permissions: permissions, defaults: defaults, monitorSystem: servicesEnabled, diagnostics: diagnostics)
         insertion = TextInsertionService(pasteboard: servicesEnabled ? .general : .withUniqueName(), defaults: defaults, registerShortcuts: servicesEnabled)
+        hotkeys = HotkeyService(permissions: permissions, insertion: insertion, defaults: defaults, monitorSystem: servicesEnabled, diagnostics: diagnostics)
         audioPreview = AudioPreviewModel(monitorSystem: servicesEnabled, diagnostics: diagnostics)
         microphones = servicesEnabled ? MicrophonesModel(defaults: defaults, diagnostics: diagnostics)
             : MicrophonesModel(devices: [InputDevice(id: 0, uid: "preview-input", name: "MacBook Pro Microphone", kind: .builtIn),
@@ -168,11 +169,12 @@ final class AppModel: ObservableObject {
         insertion.$outcome.sink { [weak self] outcome in
             // Command Mode reports its own errors. Dictation recovery would point at unrelated History.
             guard self?.insertion.replacingSelection != true else { return }
+            let recovery: OverlayNotice.PasteRecovery = self?.insertion.pastingFromHistory == true ? .pasteSelection : .pasteLast
             Task { @MainActor in
                 guard let self, !self.shuttingDown else { return }
                 switch outcome {
                 case .failure(.pasteShortcutUnavailable): break
-                case .failure(let failure): self.showFailure(failure)
+                case .failure(let failure): self.showFailure(failure, pasteRecovery: recovery)
                 case .success, .unverified, .readyToPaste, .replacedWithClipboardRecovery: self.diagnostics.resolve(.insertion)
                 case .idle, .pending: break
                 }
@@ -198,6 +200,9 @@ final class AppModel: ObservableObject {
         }.store(in: &subscriptions)
         hotkeys.$recording.sink { [weak self] recording in
             Task { @MainActor in self?.overlay.model.handsFree = recording == .handsFree }
+        }.store(in: &subscriptions)
+        insertion.$customPasteKey.combineLatest(insertion.$shortcutFailure).sink { [weak self] binding, failure in
+            self?.overlay.model.pasteLabel = failure == nil ? (binding?.label ?? HotkeyShortcut.defaultPasteLabel) : nil
         }.store(in: &subscriptions)
         hotkeys.$shortcut.sink { [weak self] shortcut in
             self?.overlay.model.talkKey = shortcut
@@ -255,11 +260,15 @@ final class AppModel: ObservableObject {
         hotkeys.onAction = { [weak self] action in self?.handleHotkey(action) }
         hotkeys.onShortcutsSuspendedChange = { [weak self] suspended in
             guard let self, !self.shuttingDown else { return }
-            self.insertion.shortcutsSuspended = suspended
             self.meetingSurfaces?.shortcutsSuspended = suspended
         }
-        insertion.lastTranscript = { [weak self] in self?.lastTranscript }
-        insertion.onPasteRequested = { [weak self] in self?.pasteLastTranscript() }
+        insertion.onPasteRequested = { [weak self] action in
+            guard let self, self.pastePanel == nil else { return }
+            switch action {
+            case .pasteLast: self.pasteLastTranscript()
+            case .browse: self.browseDictations()
+            }
+        }
         history.onRecorded = { [weak self] entry in
             if !entry.finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { self?.lastTranscript = entry.finalText }
             self?.diagnostics.recordTimings(entry.latencies)
@@ -299,9 +308,38 @@ final class AppModel: ObservableObject {
 
     var canPasteLastTranscript: Bool { lastTranscript.map { !$0.isEmpty } ?? false }
 
+    private func browseDictations() {
+        guard !shuttingDown, !hotkeys.recorderActive else { return }
+        guard activeCapture == nil, dictationSessions.isEmpty, hotkeys.pendingCommand == nil, hotkeys.recording == nil,
+              insertionTask == nil, !insertion.busy else {
+            overlay.showCompletion(.error(OverlayNotice(message: "Finish the current dictation before choosing another.")), session: UUID())
+            return
+        }
+        guard AXIsProcessTrusted() else { showFailure(.insertionPermissionMissing); return }
+        guard let target = FocusedText.capture(), target.pid != getpid(), !target.applicationFallback else {
+            showFailure(.insertionTargetChanged, pasteRecovery: .openPicker); return
+        }
+        guard !target.secure, !SecureInput.guards(target.pid) else { showFailure(.secureInputEnabled); return }
+        guard target.canPasteFromHistory, target.isStillFocused() else { showFailure(.insertionTargetChanged, pasteRecovery: .openPicker); return }
+        let panel = PasteHistoryPanel(history: history) { [weak self] text in
+            guard let self else { return }
+            self.pastePanel = nil
+            self.hotkeys.choosingPaste = false
+            if let text { self.pasteTranscript(text, requiring: target) }
+        }
+        pastePanel = panel
+        hotkeys.choosingPaste = true
+        panel.makeKeyAndOrderFront(nil)
+        if !panel.isKeyWindow { panel.dismiss() }
+    }
+
     func pasteLastTranscript() {
-        guard !shuttingDown else { return }
         guard let text = lastTranscript, !text.isEmpty else { showFailure(.noTranscriptAvailable); return }
+        pasteTranscript(text)
+    }
+
+    private func pasteTranscript(_ text: String, requiring target: FocusedText? = nil) {
+        guard !shuttingDown else { return }
         if insertion.replacingSelection {
             overlay.showCompletion(.error(OverlayNotice(message: "I skipped Paste Last Dictation while finishing a command.")), session: UUID())
             return
@@ -313,7 +351,7 @@ final class AppModel: ObservableObject {
             let operation = UUID()
             self.diagnostics.developmentLog.record(.insertionStarted, area: .insertion, operation: operation)
             self.finishEditObservation()
-            await self.insertion.insert(text)
+            await self.insertion.insert(text, requiring: target)
             var details = DevelopmentDetails()
             if case .failure(let failure) = self.insertion.outcome { details.failure = failure; details.succeeded = false }
             else if case .success = self.insertion.outcome { details.succeeded = true }
@@ -1214,14 +1252,16 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func showFailure(_ failure: DiagnosticFailure) {
+    func showFailure(_ failure: DiagnosticFailure, pasteRecovery: OverlayNotice.PasteRecovery = .pasteLast) {
         guard !shuttingDown else { return }
         diagnostics.report(failure)
         mascotState = .warning
         // A background operation must not replace the current dictation's text.
         guard dictationSessions.isEmpty else { return }
         let session = overlay.begin { [weak self] in self?.overlay.hide() }
-        overlay.update(.error(OverlayNotice(failure)), session: session)
+        var notice = OverlayNotice(failure)
+        notice.pasteRecovery = pasteRecovery
+        overlay.update(.error(notice), session: session)
         overlay.hide(after: 4, session: session)
     }
 
@@ -1245,6 +1285,7 @@ final class AppModel: ObservableObject {
     func shutdown() async {
         guard !shuttingDown else { return }
         shuttingDown = true
+        pastePanel?.dismiss()
         updates.stop()
         diagnostics.developmentLog.record(.shutdownRequested, area: .application)
         hotkeys.shutdown()

@@ -10,7 +10,9 @@ struct InsertionSettingsView: View {
             Toggle("Watch edits after paste", isOn: $service.watchEdits)
             Text("For 30 seconds after a verified paste, gob.lin checks whether you kept, edited, or replaced the text and shows it in History. Heavily rewritten text is counted but never saved. Secure fields and password managers are never watched.")
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            Text("Paste last transcript: ⌘⌥⇧V, or the menu bar item.").foregroundStyle(.secondary)
+            Text(service.shortcutFailure == nil
+                 ? "Press \(service.pasteLabel) to paste the last dictation. Hold to choose one from History."
+                 : "Shortcut unavailable. Use Paste Last Dictation in the menu bar.").foregroundStyle(.secondary)
             Label(service.status, systemImage: service.busy ? "arrow.down.doc" : "text.cursor")
                 .fixedSize(horizontal: false, vertical: true)
             if service.hasRecoveryClipboard {

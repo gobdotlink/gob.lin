@@ -28,6 +28,7 @@ final class TextInsertionService: ObservableObject {
     private var inserting: (pid: pid_t, text: String)?
     @Published private(set) var status = "Ready to insert your dictation"
     @Published private(set) var busy = false
+    private(set) var pastingFromHistory = false
     private var commandAllowed: (() -> Bool)?
     var replacingSelection: Bool { commandAllowed != nil }
     @Published private(set) var hasRecoveryClipboard = false
@@ -45,8 +46,17 @@ final class TextInsertionService: ObservableObject {
     /// Why `safety` last found the target unsafe.
     private var unsafeReason: String?
     @Published private(set) var shortcutFailure: DiagnosticFailure?
-    var lastTranscript: (() -> String?)?
-    var onPasteRequested: (() -> Void)?
+    var onPasteRequested: ((PasteShortcut.Action) -> Void)?
+    private static let pastePreference = "goblin.pasteShortcut"
+    @Published private(set) var customPasteKey: HotkeyShortcut?
+    static var defaultPasteBinding: HotkeyShortcut? {
+        KeyboardLayout.pasteKeyCode().map(HotkeyShortcut.defaultPaste(code:))
+    }
+    var pasteBinding: HotkeyShortcut? { customPasteKey ?? Self.defaultPasteBinding }
+    var pasteLabel: String { customPasteKey?.label ?? HotkeyShortcut.defaultPasteLabel }
+    private var pasteID: UInt32 = 0
+    private var pasteShortcut = PasteShortcut()
+    private var pasteHold: Task<Void, Never>?
     private var recovery: ClipboardSnapshot?
     private var unverifiedChangeCount: Int?
     /// The clipboard saved ahead of a paste, valid while its change count still matches.
@@ -55,16 +65,9 @@ final class TextInsertionService: ObservableObject {
     /// The last app in front other than gob.lin: the one the menu bar's profile row is about.
     private(set) var previousApplication: NSRunningApplication?
     private var activationObserver: NSObjectProtocol?
-    private var layoutObserver: NSObjectProtocol?
     private var carbonHandler: EventHandlerRef?
     private var pasteHotkey: EventHotKeyRef?
-    var shortcutsSuspended = false {
-        didSet {
-            if shortcutsSuspended {
-                if let pasteHotkey { UnregisterEventHotKey(pasteHotkey); self.pasteHotkey = nil }
-            } else { registerPasteHotkey(resuming: true) }
-        }
-    }
+    private var shortcutsSuspended = true
     private let pasteboard: NSPasteboard
     private let defaults: UserDefaults
     private let registerShortcuts: Bool
@@ -77,6 +80,11 @@ final class TextInsertionService: ObservableObject {
         destination = defaults.string(forKey: "goblin.dictationDestination").flatMap(DictationDestination.init(rawValue:)) ?? .originalField
         trailingSpace = defaults.object(forKey: "goblin.trailingSpace") as? Bool ?? true
         watchEdits = defaults.object(forKey: "goblin.watchEditsAfterPaste") as? Bool ?? true
+        if let data = defaults.data(forKey: Self.pastePreference),
+           let saved = try? JSONDecoder().decode(HotkeyShortcut.self, from: data), saved.supportsPaste {
+            customPasteKey = saved
+            refreshPasteLabel()
+        }
         guard registerShortcuts else { return }
         if let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid() { previousApplication = app }
         activationObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] notification in
@@ -85,19 +93,17 @@ final class TextInsertionService: ObservableObject {
                 if app.processIdentifier != getpid() { self?.previousApplication = app }
             }
         }
-        registerPasteHotkey()
-        layoutObserver = DistributedNotificationCenter.default().addObserver(forName: Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String), object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
-                if let pasteHotkey = self.pasteHotkey { UnregisterEventHotKey(pasteHotkey); self.pasteHotkey = nil }
-                self.registerPasteHotkey()
-            }
-        }
     }
 
-    func insert(_ transcript: String, onPasteSent: (() -> Void)? = nil) async {
+    func refreshPasteLabel() {
+        guard var key = customPasteKey, let code = key.keyCode else { return }
+        key.keyLabel = HotkeyShortcut.keyName(code, characters: KeyboardLayout.keyLabel(for: code))
+        if customPasteKey != key { customPasteKey = key }
+    }
+
+    func insert(_ transcript: String, requiring target: FocusedText? = nil, onPasteSent: (() -> Void)? = nil) async {
         lastTake = nil
-        await insert(transcript, originalTarget: nil, automatic: false, after: nil, fit: nil, onPasteSent: onPasteSent)
+        await insert(transcript, originalTarget: target, automatic: false, after: nil, fit: nil, onPasteSent: onPasteSent)
     }
 
     /// Finalize local punctuation at the same range used for spacing and verification.
@@ -128,8 +134,9 @@ final class TextInsertionService: ObservableObject {
         busy = true
         lastAnchor = nil
         inserting = nil
-        defer { busy = false }
-        if !automatic, NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() {
+        pastingFromHistory = !automatic && originalTarget != nil
+        defer { pastingFromHistory = false; busy = false }
+        if !automatic, originalTarget == nil, NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() {
             guard let previousApplication, !previousApplication.isTerminated else {
                 setStatus("Focus the app you want to paste into first", outcome: .failure(.insertionTargetChanged)); return
             }
@@ -159,6 +166,14 @@ final class TextInsertionService: ObservableObject {
                 guard originalTarget.hasSameContext(as: target) else { readyToPaste(); return }
             }
         } else if let focused = FocusedText.capture(), focused.pid != getpid(), !focused.secure {
+            // The chooser is nonactivating. Never redirect its selection or restore an old caret
+            // if the user moved to a different field while the panel was open.
+            if let originalTarget {
+                guard focused.canPasteFromHistory, originalTarget.hasSameContext(as: focused),
+                      originalTarget.selection == focused.selection, originalTarget.value == focused.value else {
+                    setStatus("The original field changed; nothing was inserted", outcome: .failure(.insertionTargetChanged)); return
+                }
+            }
             target = focused
         } else {
             setStatus("No accessible focused text target; nothing was inserted", outcome: .failure(.insertionFailed)); return
@@ -225,9 +240,7 @@ final class TextInsertionService: ObservableObject {
                                                                      replacesEmptyLineBreak: quirks.emptyEditorLineBreak) }
         }
         if !quirks.remoteDesktop, let expected, expected == target.value, let selection = target.selection {
-            let fresh = FocusedText.read(pid: target.pid, element: target.element)
-            guard fresh.value == expected, fresh.selection == selection, !fresh.secure,
-                  isSafe(target, background: background, quirks: quirks) else {
+            guard safety(target, background: background, quirks: quirks, beforeWrite: true) == .safe else {
                 setStatus("The target changed before confirming the matching text; clipboard preserved", outcome: .failure(.insertionTargetChanged),
                           detail: "matched:before"); return
             }
@@ -253,10 +266,7 @@ final class TextInsertionService: ObservableObject {
             var settable = DarwinBoolean(false)
             let attribute = valueInsertion ? kAXValueAttribute : kAXSelectedTextAttribute
             if AXUIElementIsAttributeSettable(target.element, attribute as CFString, &settable) == .success, settable.boolValue {
-                unsafeReason = nil
-                let fresh = FocusedText.read(pid: target.pid, element: target.element)
-                guard target.hasSameContext(as: fresh), fresh.value == target.value, fresh.selection == target.selection,
-                      isSafe(target, background: background, quirks: quirks, valueInsertion: valueInsertion) else {
+                guard safety(target, background: background, quirks: quirks, valueInsertion: valueInsertion, beforeWrite: true) == .safe else {
                     setStatus("Focus or Secure Input changed before insertion", outcome: .failure(.insertionTargetChanged),
                               detail: "write:before:" + (unsafeReason ?? "value")); return
                 }
@@ -372,10 +382,16 @@ final class TextInsertionService: ObservableObject {
         hasRecoveryClipboard = true
         unverifiedChangeCount = ownedCount
         guard await sendPaste(code: code, target: target, quirks: quirks) else {
-            if replacingSelection, pasteboard.changeCount == ownedCount {
-                // No paste was sent, so this clipboard was never handed to the editor.
-                restoreSnapshot(snapshot)
-                setStatus("Command cancelled before paste", outcome: .failure(.insertionTargetChanged))
+            if replacingSelection || pastingFromHistory {
+                // No paste was sent. Give back only a clipboard we still own.
+                if pasteboard.changeCount != ownedCount {
+                    setStatus("Paste cancelled. I kept the newer clipboard.", outcome: .failure(.insertionTargetChanged))
+                } else if restoreSnapshot(snapshot) {
+                    setStatus("Paste cancelled. I restored the previous clipboard.", outcome: .failure(.insertionTargetChanged))
+                } else {
+                    setStatus("Paste cancelled. Try Restore Previous Clipboard.", outcome: .failure(.insertionClipboardBusy),
+                              detail: "restore:failed")
+                }
                 return
             }
             setStatus("Focus changed, so I cancelled the paste. The text is on the clipboard. You can restore the previous clipboard.",
@@ -560,9 +576,14 @@ final class TextInsertionService: ObservableObject {
     }
 
     private func readyToPaste() {
-        setStatus("Ready to paste. Focus a text field and press ⌥⇧⌘V, or use Paste Last Dictation.", outcome: .readyToPaste)
+        if pastingFromHistory {
+            setStatus("The field changed. Choose the text again in History.", outcome: .failure(.insertionTargetChanged))
+            return
+        }
+        setStatus("Ready to paste. Focus a text field and use Paste Last Dictation.", outcome: .readyToPaste)
     }
 
+    /// This also runs after edits. Only the pre-write checks can require the original value and selection.
     private func isSafe(_ target: FocusedText, background: Bool, quirks: AppInsertionQuirks, valueInsertion: Bool = false) -> Bool {
         safety(target, background: background, quirks: quirks, valueInsertion: valueInsertion) == .safe
     }
@@ -571,8 +592,9 @@ final class TextInsertionService: ObservableObject {
     /// app didn't say in time where its focus is.
     private enum Safety: Equatable { case safe, unsafe(String), focusUnreadable }
 
-    private func safety(_ target: FocusedText, background: Bool, quirks: AppInsertionQuirks, valueInsertion: Bool = false) -> Safety {
-        let result = check(target, background: background, quirks: quirks, valueInsertion: valueInsertion)
+    private func safety(_ target: FocusedText, background: Bool, quirks: AppInsertionQuirks,
+                        valueInsertion: Bool = false, beforeWrite: Bool = false) -> Safety {
+        let result = check(target, background: background, quirks: quirks, valueInsertion: valueInsertion, beforeWrite: beforeWrite)
         switch result {
         case .safe: unsafeReason = nil
         case .unsafe(let reason): unsafeReason = reason
@@ -581,7 +603,8 @@ final class TextInsertionService: ObservableObject {
         return result
     }
 
-    private func check(_ target: FocusedText, background: Bool, quirks: AppInsertionQuirks, valueInsertion: Bool) -> Safety {
+    private func check(_ target: FocusedText, background: Bool, quirks: AppInsertionQuirks,
+                       valueInsertion: Bool, beforeWrite: Bool) -> Safety {
         if Task.isCancelled { return .unsafe("cancelled") }
         if !AXIsProcessTrusted() { return .unsafe("untrusted") }
         if SecureInput.guards(target.pid) { return .unsafe("secureInput") }
@@ -590,6 +613,10 @@ final class TextInsertionService: ObservableObject {
         let fresh = FocusedText.read(pid: target.pid, element: target.element)
         seenField = fresh.shape(domClass: seenClasses)
         if fresh.secure { return .unsafe("secure") }
+        if beforeWrite {
+            guard fresh.value == target.value, fresh.selection == target.selection else { return .unsafe("value") }
+            if pastingFromHistory, !fresh.canPasteFromHistory { return .unsafe("context") }
+        }
         guard target.hasSameContext(as: fresh) else { return .unsafe("context") }
         guard target.window == nil || target.hasLiveWindow else { return .unsafe("window") }
         if !background {
@@ -612,8 +639,10 @@ final class TextInsertionService: ObservableObject {
         guard target.isStillFocused() else { return false }
         if target.applicationFallback { return true }
         let fresh = FocusedText.read(pid: target.pid, element: target.element)
-        return target.hasSameContext(as: fresh) && fresh.value == target.value && fresh.selection == target.selection
-            && (target.window == nil || target.hasLiveWindow)
+        guard target.hasSameContext(as: fresh), fresh.value == target.value, fresh.selection == target.selection,
+              target.window == nil || target.hasLiveWindow else { return false }
+        // AX reads can block while focus moves. Check the field and frontmost process after them.
+        return !pastingFromHistory || (fresh.canPasteFromHistory && target.isStillFocused())
     }
 
     func restorePreviousClipboard() {
@@ -641,8 +670,7 @@ final class TextInsertionService: ObservableObject {
             _ = pasteboard.string(forType: .string)
         }
         if let activationObserver { NSWorkspace.shared.notificationCenter.removeObserver(activationObserver); self.activationObserver = nil }
-        if let layoutObserver { DistributedNotificationCenter.default().removeObserver(layoutObserver); self.layoutObserver = nil }
-        if let pasteHotkey { UnregisterEventHotKey(pasteHotkey); self.pasteHotkey = nil }
+        unregisterPasteHotkey()
         if let carbonHandler { RemoveEventHandler(carbonHandler); self.carbonHandler = nil }
     }
 
@@ -709,15 +737,80 @@ final class TextInsertionService: ObservableObject {
         return true
     }
 
-    private func registerPasteHotkey(resuming: Bool = false) {
-        guard registerShortcuts, !shortcutsSuspended, pasteHotkey == nil else { return }
-        let unchangedFailure = resuming && shortcutFailure == .pasteShortcutUnavailable
+    private func unregisterPasteHotkey() {
+        pasteHold?.cancel()
+        pasteHold = nil
+        pasteShortcut = PasteShortcut()
+        if let pasteHotkey { UnregisterEventHotKey(pasteHotkey); self.pasteHotkey = nil }
+    }
+
+    private func pasteKey(pressed: Bool, time: TimeInterval) {
+        guard !shortcutsSuspended, pasteHotkey != nil, let code = pasteBinding?.keyCode else { return }
+        let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+        if pressed {
+            guard pasteShortcut.press(at: time, pid: pid) else { return }
+            pasteHold = Task { @MainActor [weak self] in
+                let remaining = time + PasteShortcut.holdDuration - GetCurrentEventTime()
+                if remaining > 0 { try? await Task.sleep(for: .seconds(remaining)) }
+                // A release may already be queued. Its timestamp decides whether that was a tap.
+                guard !Task.isCancelled, let self,
+                      CGEventSource.keyState(.combinedSessionState, key: code) else { return }
+                let front = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+                if let action = self.pasteShortcut.hold(pid: front) { self.onPasteRequested?(action) }
+            }
+        } else {
+            pasteHold?.cancel()
+            pasteHold = nil
+            if let action = pasteShortcut.release(at: time, pid: pid) { onPasteRequested?(action) }
+        }
+    }
+
+    /// The recorder resumes the old shortcut before we try the replacement. Keep it until Carbon accepts the new one.
+    func setPasteBinding(_ key: HotkeyShortcut) -> String? {
+        guard key.supportsPaste else { return "Use a function key or a key with ⌃, ⌥ or ⌘." }
+        if let issue = key.reservedConflict(keyFor: KeyboardLayout.keyCode) { return issue }
+        if registerShortcuts {
+            guard !shortcutsSuspended, carbonHandler != nil else { return "I can’t change the shortcut right now." }
+            if pasteHotkey == nil || pasteBinding?.conflicts(with: key) != true {
+                guard bindPasteKey(key) else { return "That shortcut is already in use. Choose another." }
+            }
+        }
+        customPasteKey = Self.defaultPasteBinding?.conflicts(with: key) == true ? nil : key
+        if let customPasteKey { defaults.set(try? JSONEncoder().encode(customPasteKey), forKey: Self.pastePreference) }
+        else { defaults.removeObject(forKey: Self.pastePreference) }
+        return nil
+    }
+
+    private func bindPasteKey(_ key: HotkeyShortcut) -> Bool {
+        guard let code = key.keyCode else { return false }
+        let id = pasteID &+ 1
+        var replacement: EventHotKeyRef?
+        guard RegisterEventHotKey(UInt32(code), key.carbonModifiers, EventHotKeyID(signature: 0x474F4250, id: id),
+                                  GetApplicationEventTarget(), OptionBits(kEventHotKeyExclusive), &replacement) == noErr else { return false }
+        unregisterPasteHotkey()
+        pasteHotkey = replacement
+        pasteID = id
+        if shortcutFailure != nil { shortcutFailure = nil }
+        if outcome == .failure(.pasteShortcutUnavailable) { setStatus("Ready to insert your dictation", outcome: .idle) }
+        return true
+    }
+
+    func suspendPaste() {
+        shortcutsSuspended = true
+        unregisterPasteHotkey()
+    }
+
+    func resumePaste(after talk: HotkeyShortcut) {
+        shortcutsSuspended = false
+        guard registerShortcuts, pasteHotkey == nil else { return }
+        let unchangedFailure = shortcutFailure == .pasteShortcutUnavailable
         func fail(_ message: String) {
             guard !unchangedFailure else { return }
             shortcutFailure = .pasteShortcutUnavailable
             setStatus(message, outcome: .failure(.pasteShortcutUnavailable))
         }
-        var event = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        var events = [EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
+                      EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased))]
         let callback: EventHandlerUPP = { _, event, context in
             guard let event, let context else { return OSStatus(eventNotHandledErr) }
             var id = EventHotKeyID()
@@ -725,29 +818,22 @@ final class TextInsertionService: ObservableObject {
                                     MemoryLayout<EventHotKeyID>.size, nil, &id) == noErr,
                   id.signature == 0x474F4250 else { return OSStatus(eventNotHandledErr) }
             let service = Unmanaged<TextInsertionService>.fromOpaque(context).takeUnretainedValue()
+            let pressed = GetEventKind(event) == UInt32(kEventHotKeyPressed)
+            let time = GetEventTime(event)
+            let binding = id.id
             MainActor.assumeIsolated {
-                guard !service.shortcutsSuspended else { return }
-                if let onPasteRequested = service.onPasteRequested { onPasteRequested(); return }
-                guard let text = service.lastTranscript?(), !text.isEmpty else {
-                    service.setStatus("No transcript to paste", outcome: .failure(.noTranscriptAvailable)); return
-                }
-                Task { @MainActor in await service.insert(text) }
+                if service.pasteID == binding { service.pasteKey(pressed: pressed, time: time) }
             }
             return noErr
         }
         if carbonHandler == nil {
-            let handlerResult = InstallEventHandler(GetApplicationEventTarget(), callback, 1, &event, Unmanaged.passUnretained(self).toOpaque(), &carbonHandler)
+            let handlerResult = InstallEventHandler(GetApplicationEventTarget(), callback, events.count, &events, Unmanaged.passUnretained(self).toOpaque(), &carbonHandler)
             guard handlerResult == noErr else { fail("Paste-last shortcut unavailable (\(handlerResult))"); return }
         }
-        guard let keyCode = KeyboardLayout.pasteKeyCode() else { fail("Paste-last shortcut could not resolve V in this layout"); return }
-        let result = RegisterEventHotKey(UInt32(keyCode), UInt32(cmdKey | optionKey | shiftKey), EventHotKeyID(signature: 0x474F4250, id: 1),
-                                         GetApplicationEventTarget(), OptionBits(kEventHotKeyExclusive), &pasteHotkey)
-        if result == noErr {
-            if shortcutFailure != nil { shortcutFailure = nil }
-            if outcome == .failure(.pasteShortcutUnavailable) { setStatus("Ready to insert your dictation", outcome: .idle) }
-        } else {
-            fail("Paste-last shortcut is already in use; use the menu item")
-        }
+        guard let key = pasteBinding else { fail("Could not find V on this keyboard layout."); return }
+        if talk.overlapsPaste(key, custom: customPasteKey != nil) { fail("The talk key uses this shortcut. Choose another in Writing."); return }
+        if let issue = key.reservedConflict(keyFor: KeyboardLayout.keyCode) { fail(issue); return }
+        if !bindPasteKey(key) { fail("Paste Last Dictation shortcut unavailable. Choose another in Writing.") }
     }
 
     /// `detail`: which step ended a failed or unconfirmed insertion and why, for the development log; fixed words and

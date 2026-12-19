@@ -275,7 +275,7 @@ struct HistoryView: View {
     }
 }
 
-private struct EntryRow: View {
+struct EntryRow: View {
     let entry: HistoryEntry
     var selected = false
 

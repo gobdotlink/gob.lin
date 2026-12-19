@@ -135,12 +135,23 @@ struct FocusedText: @unchecked Sendable {
                           milliseconds: Double(elapsed.seconds) * 1000 + Double(elapsed.attoseconds) / 1e15)
     }
 
+    private var editable: Bool {
+        supportsDirectInsertion || supportsValueInsertion || Self.attribute(element, "AXEditable") as? Bool == true
+    }
+
+    /// A page that forwards Paste to another control isn't a specific History destination.
+    var canPasteFromHistory: Bool {
+        guard !secure, !applicationFallback, let value, let selection,
+              selection.location >= 0, selection.length >= 0, selection.location <= value.utf16.count,
+              selection.length <= value.utf16.count - selection.location, Range(selection, in: value) != nil else { return false }
+        return editable
+    }
+
     /// Only editable fields with a verifiable range can be command targets. When the app
     /// exposes the selected string too, make sure its offsets refer to the same text.
     var commandSelection: String? {
         guard !secure, !applicationFallback, !SecureInput.guards(pid),
-              let text = InsertionPolicy.selectedText(in: value, range: selection),
-              supportsDirectInsertion || supportsValueInsertion || Self.attribute(element, "AXEditable") as? Bool == true
+              let text = InsertionPolicy.selectedText(in: value, range: selection), editable
         else { return nil }
         if let selected = Self.attribute(element, kAXSelectedTextAttribute) as? String,
            !selected.utf16.elementsEqual(text.utf16) { return nil }

@@ -35,7 +35,6 @@ final class MeetingHotkey {
     private var hotkey: EventHotKeyRef?
     private var localMonitor: Any?
     private var globalMonitor: Any?
-    private var layoutObserver: NSObjectProtocol?
     private var keyCode: UInt16
     private let onPress: () -> Void
     private let logger = Logger(subsystem: "app.goblin.dictation", category: "meetings")
@@ -67,23 +66,6 @@ final class MeetingHotkey {
             }
             return handled ? nil : event
         }
-        reportRegistration()
-        // Another layout can put the letter on another key: the hot key follows it, as the paste shortcut does.
-        layoutObserver = DistributedNotificationCenter.default().addObserver(
-            forName: Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String), object: nil, queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in self?.layoutChanged() }
-        }
-    }
-
-    private func layoutChanged() {
-        guard isRegistered else { return }
-        let code = KeyboardLayout.keyCode(producing: shortcut.letter) ?? shortcut.ansiKeyCode
-        guard code != keyCode else { return }
-        keyCode = code
-        if let hotkey { UnregisterEventHotKey(hotkey) }
-        hotkey = nil
-        registrationStatus = registerHotKey()
         reportRegistration()
     }
 
@@ -120,8 +102,6 @@ final class MeetingHotkey {
         localMonitor = nil
         if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
         globalMonitor = nil
-        if let layoutObserver { DistributedNotificationCenter.default().removeObserver(layoutObserver) }
-        layoutObserver = nil
     }
 
     /// What the monitors need from a key event, read where the event arrives.

@@ -67,7 +67,7 @@ func checkShortcuts() {
     let editorKeys: [String: UInt16] = ["z": 6, "v": 9, "x": 7, "c": 8, "a": 0]
     func conflict(_ code: UInt16, _ flags: UInt64) -> String? {
         let shortcut = HotkeyShortcut(keyCode: code, modifiers: flags, keyLabel: "Other")
-        return shortcut.commandConflict(with: .fn) { letter, modifiers in
+        return shortcut.commandConflict(with: .fn, paste: .defaultPaste(code: 9)) { letter, modifiers in
             modifiers == 0 ? ["m": 46, "r": 15][letter] : editorKeys[letter]
         }
     }
@@ -80,10 +80,26 @@ func checkShortcuts() {
     expect(conflict(46, control | option) != nil && conflict(15, control | option) != nil, "meeting keys remain available")
     for code: UInt16 in [46, 15] {
         let key = HotkeyShortcut(keyCode: code, modifiers: control | option, keyLabel: "Other")
-        expect(key.commandConflict(with: .fn) { _, _ in nil } != nil, "meetings keep their fallback key on non-Latin layouts")
+        expect(key.commandConflict(with: .fn, paste: .defaultPaste(code: 9)) { _, _ in nil } != nil, "meetings keep their fallback key on non-Latin layouts")
     }
     expect(conflict(53, 0) != nil, "Esc stays available for cancellation")
     expect(conflict(49, option) == nil && conflict(49, fn) != nil, "only the combination overlapping the talk key is refused")
+
+    let defaultPaste = HotkeyShortcut.defaultPaste(code: 9)
+    let customPaste = record([.modifier(59, true), .modifier(58, true), .down(35, label: "P"), .up(35)])!
+    expect(defaultPaste.supportsPaste && defaultPaste.label == "⌥⇧⌘V", "default Paste Last Dictation shortcut")
+    expect(customPaste.supportsPaste && customPaste.label == "⌃⌥P", "a recorded key with modifiers can paste")
+    expect(defaultPaste.commandConflict(with: .fn, paste: customPaste) { _, _ in nil } == nil, "moving Paste Last frees the old combination")
+    expect(customPaste.commandConflict(with: .fn, paste: customPaste) { _, _ in nil } != nil, "Command Mode respects the new paste key")
+    expect(HotkeyShortcut.rightOption.overlapsPaste(customPaste, custom: true), "a talk modifier can start recording before the custom paste key")
+    expect(!HotkeyShortcut.rightOption.overlapsPaste(defaultPaste, custom: false), "the built-in paste shortcut still works with Right Option")
+    expect(HotkeyShortcut.rightOption.commandConflict(with: .fn, paste: customPaste, customPaste: true) { _, _ in nil } != nil,
+           "a modifier-only command cannot start while a custom paste shortcut is being pressed")
+    expect(HotkeyShortcut(keyCode: 96, modifiers: 0, keyLabel: "F5").supportsPaste, "a function key can paste on its own")
+    expect(!HotkeyShortcut.rightOption.supportsPaste && !fnSpace.supportsPaste, "paste requires a Carbon-compatible key")
+    for modifiers: UInt64 in [0, shift] {
+        expect(!HotkeyShortcut(keyCode: 35, modifiers: modifiers, keyLabel: "P").supportsPaste, "paste leaves typing alone")
+    }
 
     // Measured on an external keyboard. Mac mode: physical Right Ctrl sends Right Option.
     expect(record(tapped(61)) == .rightOption, "Mac-mode Right Ctrl records as the Right Option preset")

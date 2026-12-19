@@ -38,9 +38,10 @@ extension AppModel {
             sections.append([MenuCommand(title: take.command ? "Cancel Command" : "Cancel Dictation",
                                          shortcut: KeyboardShortcut(.escape, modifiers: [])) { self.cancelTake(take.id) }])
         }
+        // Only Carbon can distinguish tap from hold. A menu key equivalent would paste on key-down.
         return sections + meetingMenu + [[
-            MenuCommand(title: "Paste Last Dictation", shortcut: KeyboardShortcut("v", modifiers: [.option, .shift, .command]),
-                        enabled: canPasteLastTranscript) { self.pasteLastTranscript() },
+            MenuCommand(title: "Paste Last Dictation", enabled: canPasteLastTranscript,
+                        subtitle: insertion.shortcutFailure == nil ? insertion.pasteLabel : nil) { self.pasteLastTranscript() },
             MenuCommand(title: "Settings…", shortcut: KeyboardShortcut(",")) { self.openSettings(.general) },
         ]] + moreMenu
     }

@@ -129,6 +129,8 @@ struct OverlayResult: Equatable {
 }
 
 struct OverlayNotice: Equatable {
+    enum PasteRecovery { case openPicker, pasteSelection, pasteLast }
+    var pasteRecovery: PasteRecovery = .pasteLast
     var failure: DiagnosticFailure?
     var message: String
 
@@ -173,6 +175,7 @@ final class OverlayModel: ObservableObject {
     @Published var commandSent = false
     /// The talk key from Settings, named in the hands-free hint.
     @Published var talkKey = HotkeyShortcut.fn
+    @Published var pasteLabel: String? = HotkeyShortcut.defaultPasteLabel
     private(set) var deliveryApplication: String?
     @Published var listeningStarted: Date?
     /// Seconds of audio, frozen when listening ends.
