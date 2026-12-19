@@ -512,10 +512,8 @@ private struct NoticeCopy {
             sentence = "I can't type for you until Accessibility is allowed."
             detail = "Permissions › Accessibility"; hand = .palm; action = ("Open Setup…", .setup)
         case .insertionTargetChanged:
-            sentence = notice.fromHistory
-                ? "Focus an editable field, then choose the text again from History."
-                : "Focus the text field, then try Paste Last Dictation again."
-            detail = "Your words are in History"
+            sentence = "Check the text field. If your words are missing, choose them from History."
+            detail = notice.fromHistory ? "Choose the version you want, Final or Raw" : "Paste Last uses the latest dictation"
         case .insertionClipboardBusy:
             sentence = "The clipboard changed, so I didn't type it. It's in History."
             detail = "Insert › clipboard busy"
