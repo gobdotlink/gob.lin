@@ -16,6 +16,8 @@ enum GoblinBrand {
     static let candle = Color(nsColor: .dynamic(light: 0xB26B0F, dark: 0xF2A93B))
     /// Candle for small text: a step darker in light mode, so an 11 pt label still reads at 5.8:1 on the plate.
     static let candleText = Color(nsColor: .dynamic(light: 0x8F5409, dark: 0xF2A93B))
+    /// Small text over the warmer window background needs a darker green than text on a plate.
+    static let caseLink = Color(nsColor: .dynamic(light: 0x276F47, dark: 0x62C78A))
     /// Window background for Settings and History.
     static let caseBackground = Color(nsColor: .dynamic(light: 0xEDECE9, dark: 0x1E1F21))
     static let plate = Color(nsColor: .dynamic(light: 0xFBFAF8, dark: 0x2A2B2E))

@@ -23,6 +23,7 @@ final class ActiveDictation {
     private let recordedSamples = OSAllocatedUnfairLock(initialState: Int64(0))
     var recordedDuration: Duration { .seconds(Double(recordedSamples.withLock { $0 }) / 16_000) }
     var commandReleasedAt: ContinuousClock.Instant?
+    var commandHintTask: Task<Void, Never>?
     var audioReduction: AudioReductionSession?
     var sounds: FeedbackSounds?
     var startTask: Task<Void, Never>?

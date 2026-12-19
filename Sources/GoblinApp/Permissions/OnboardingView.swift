@@ -289,7 +289,7 @@ struct OnboardingView: View {
                 }
             }.padding(.top, 12)
             HStack(spacing: 10) {
-                ShortcutRecorder(service: hotkeys, showsCurrent: modelState != .ready && hotkeys.shortcut.keys.count > 2)
+                ShortcutRecorder(service: hotkeys, showsCurrent: modelState != .ready && hotkeys.shortcut.keys.count > 2, purpose: .practice)
                     .disabled(practice.state.busy)
                 Spacer()
                 Group {

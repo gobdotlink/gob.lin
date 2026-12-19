@@ -6,6 +6,30 @@ enum DictationDestination: String {
     case currentField, originalField
 }
 
+/// An estimate while listening. Only the full field check at key-up can authorize an edit.
+enum CommandDestinationHint: Equatable {
+    case replaceSelection, insert(String), save, copy
+
+    init(focus: FocusedText.CommandFocus?, application: String?, replacementRange: NSRange?, savesCommands: Bool) {
+        if let focus, focus.range.length == 0 {
+            self = .insert(application ?? "current field")
+        } else if let focus, focus.originalField, focus.range == replacementRange {
+            self = .replaceSelection
+        } else {
+            self = savesCommands ? .save : .copy
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .replaceSelection: "Replace selection"
+        case .insert(let app): "Insert in \(app)"
+        case .save: "Save to Commands"
+        case .copy: "Copy from menu bar"
+        }
+    }
+}
+
 /// Owned by one practice screen. A take keeps its original destination even after the window closes.
 @MainActor
 final class DictationPractice: ObservableObject {
@@ -59,6 +83,9 @@ final class DictationSession {
         let credentialRevision: UUID
     }
     let commandSettings: CommandSettings?
+    /// At key-down the source can be read-only. At finish the user may have picked a different editor.
+    let commandSource: String?
+    var commandDestination: FocusedText?
     /// Selects app-scoped dictionary terms for the whole dictation, including later History reprocessing.
     /// "" matches no app, so dictating from gob.lin itself uses only terms for every app.
     var dictionaryScope: String { target?.bundleIdentifier ?? "" }
@@ -120,6 +147,7 @@ final class DictationSession {
         self.target = practice != nil || target?.processIdentifier == getpid() ? nil : target
         let focused = self.target == nil || destination == .currentField ? nil : FocusedText.capture(timeout: 0.05)
         originalText = focused?.pid == self.target?.processIdentifier ? focused : nil
+        commandSource = commandSettings == nil ? nil : originalText?.commandSource
     }
 
     /// Where the text will land, read just before processing the same way insertion reads it, so an earlier take typed

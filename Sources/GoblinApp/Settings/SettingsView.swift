@@ -274,32 +274,15 @@ private struct GeneralSettingsView: View {
 
     var body: some View {
         Section {
-            // Three or more caps get their own row instead of squeezing the text.
-            let stacked = hotkeys.shortcut.keys.count > 2
-            VStack(alignment: .leading, spacing: 14) {
-                if stacked { TalkKeyCaps(shortcut: hotkeys.shortcut, light: keyLight) }
-                HStack(spacing: 16) {
-                    if !stacked { TalkKeyCaps(shortcut: hotkeys.shortcut, light: keyLight) }
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(hotkeys.shortcut.title).font(.cardTitle)
-                        Text("Hold to talk, let go to type. Tap once to keep listening hands-free, and tap again to finish.")
-                            .font(.status).foregroundStyle(GoblinBrand.plateDetail).fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer(minLength: 12)
-                    ShortcutRecorder(service: hotkeys, showsCurrent: false)
-                }
+            LabeledContent {
+                ShortcutRecorder(service: hotkeys, purpose: .talk)
+            } label: {
+                Text("Talk Key")
+                Text("Hold to dictate. Tap to start or finish hands-free.").rowDetail()
             }
-            .padding(.vertical, 6)
-            LabeledContent("Quick picks") {
-                Picker("Quick picks", selection: Binding(get: { hotkeys.shortcut }, set: { hotkeys.setShortcut($0) })) {
-                    Text("fn / Globe").tag(HotkeyShortcut.fn)
-                    Text("Right ⌥").tag(HotkeyShortcut.rightOption)
-                    Text("⌥ Space").tag(HotkeyShortcut.optionSpace)
-                }
-                .pickerStyle(.segmented).labelsHidden().fixedSize().tint(GoblinBrand.moss)
-                .disabled(hotkeys.recorderActive)
-            }
-            LabeledContent("Cancel a take") {
+            commandMode
+            PasteShortcutRow(hotkeys: hotkeys, insertion: model.insertion)
+            LabeledContent("Cancel Dictation") {
                 if hotkeys.shortcut.keyCode == 53 { Text("× on the overlay").foregroundStyle(.secondary) } else { KeyCap("esc") }
             }
             StatusRow(keyLight, Text(keyStatus)) {
@@ -307,8 +290,7 @@ private struct GeneralSettingsView: View {
                     Button("Open Setup…") { permissions.showOnboarding() }
                 }
             }
-        } header: { CapsHeader("Talk key") }
-        commandMode
+        } header: { CapsHeader("Keyboard Shortcuts") }
         Section {
             Toggle("Open at login", isOn: Binding(get: { loginStatus == .enabled }, set: { value in
                 Task { @MainActor in
@@ -335,12 +317,16 @@ private struct GeneralSettingsView: View {
     }
 
     private var keyLight: LightState {
-        if hotkeys.secureInput || hotkeys.status == "Waiting for permissions" { return .waiting }
+        if !permissions.snapshot.ready || hotkeys.secureInput || hotkeys.status == "Waiting for permissions" { return .waiting }
         if hotkeys.status.hasPrefix("Shortcut unavailable") || hotkeys.status.hasPrefix("Choose") { return .problem }
         return .ready
     }
 
     private var keyStatus: String {
+        if permissions.snapshot.microphone != .authorized {
+            return permissions.snapshot.accessibility ? "Waiting for Microphone access." : "Waiting for Microphone and Accessibility access."
+        }
+        if !permissions.snapshot.accessibility { return "Waiting for Accessibility access." }
         guard hotkeys.shortcut == .fn, keyLight == .ready else { return hotkeys.status + "." }
         return hotkeys.status + ". Set the Globe key to Do Nothing in Keyboard settings, so I hear it first."
     }
@@ -364,44 +350,31 @@ private struct GeneralSettingsView: View {
         } else {
             disclosure = "I send your full selection and command to \(cleanup.providerDisplayName)."
         }
-        return Section {
+        return Group {
             LabeledContent {
                 ShortcutRecorder(service: hotkeys, purpose: .command)
             } label: {
-                Text("Edit Selected Text")
+                Text("Command Mode")
+                Text("Select text. Hold to speak or tap to start and stop.").rowDetail()
                 Text(disclosure).rowDetail()
-                Text("Try “Remove every space”, “Translate to German” or “Insert a poem between every word”.")
-                Text("I replace the selection when you let go. Press Esc to cancel, or use Undo in your app after the edit.")
-                Text("This includes the full selection even with “Send text near the cursor” off. Commands stay out of History.")
+                Text("Try “Make it shorter.” Keep the selection to replace it, or click another field before you finish. Press Esc to cancel.")
+                Text("The full selection goes to Cleanup even when “Send text near the cursor” is off.")
+                Text("If I can’t safely send Paste, I save the result and source app in History → Commands on this Mac. If saving is off or fails, use Copy Command Result in the menu bar. If I send Paste but can’t confirm it, check the field before trying again.")
             }
-            commandStatus(cleanup)
-        } header: { CapsHeader("Command Mode") } footer: {
-            Text("Select text, hold the shortcut and say “Make it rhyme.” Let go to apply.")
-                .foregroundStyle(GoblinBrand.plateDetail)
+            if hotkeys.commandShortcut != nil { commandStatus(cleanup) }
         }
-        .containerValue(\.footerShown, true)
     }
 
     @ViewBuilder private func commandStatus(_ cleanup: RewriteSettings) -> some View {
-        let assigned = hotkeys.commandShortcut != nil
         if let conflict = hotkeys.commandLayoutConflict {
             StatusRow(.waiting, Text(conflict))
         } else if !cleanup.enabled {
-            StatusRow(assigned ? .waiting : .off, Text("Turn on AI cleanup to use Command Mode.")) {
+            StatusRow(.waiting, Text("Turn on AI cleanup to use Command Mode.")) {
                 Button("Cleanup Settings…") { model.openSettings(.cleanup) }
             }
-        } else if !assigned {
-            StatusRow(.off, Text("Off. Set a shortcut to turn on Command Mode."))
         } else if !permissions.snapshot.ready || permissions.tapFailure != nil {
-            let message = switch (permissions.snapshot.isGranted(.microphone), permissions.snapshot.accessibility) {
-            case (false, false): "I need Microphone and Accessibility access to edit text."
-            case (false, true): "I need Microphone access to hear commands."
-            case (true, false): "I need Accessibility access to edit selected text."
-            case (true, true): "I can’t detect the shortcut. Check Accessibility access."
-            }
-            StatusRow(.waiting, Text(message)) {
-                Button("Open Setup…") { permissions.showOnboarding() }
-            }
+            // The shared setup action at the bottom of the shortcuts group covers both bindings.
+            EmptyView()
         } else if hotkeys.secureInput {
             StatusRow(.waiting, Text("Command Mode pauses while Secure Input is on."))
         } else if !hotkeys.tapReady {
@@ -421,7 +394,24 @@ private struct GeneralSettingsView: View {
             case .preparing, .cancelling, .unloading:
                 StatusRow(.waiting, Text("I’m getting the speech model ready."))
             case .ready, .unloaded:
-                StatusRow(.ready, Text("Ready to edit selected text."))
+                EmptyView()
+            }
+        }
+    }
+}
+
+private struct PasteShortcutRow: View {
+    let hotkeys: HotkeyService
+    @ObservedObject var insertion: TextInsertionService
+
+    var body: some View {
+        LabeledContent { ShortcutRecorder(service: hotkeys, purpose: .paste) } label: {
+            Text("Paste Last Dictation")
+            if insertion.shortcutFailure != nil {
+                Text("Shortcut unavailable. Choose another or use the menu bar.").rowDetail()
+            } else {
+                Text("Tap to paste the last dictation. Hold in a text field in another app to browse History.").rowDetail()
+                Text("To view or copy a saved result without a text field, open History → Commands.")
             }
         }
     }
@@ -449,14 +439,7 @@ private struct InsertionPreferences: View {
                 Text("Add a space after each take")
                 Text("So the next take doesn't run into this one.")
             }
-            LabeledContent { ShortcutRecorder(service: hotkeys, purpose: .paste) } label: {
-                Text("Paste last dictation again")
-                if insertion.shortcutFailure != nil {
-                    Text("Shortcut unavailable. Choose another or use Paste Last Dictation in the menu bar.").rowDetail()
-                } else {
-                    Text("Press to paste the last dictation. Hold to choose one from History.").rowDetail()
-                }
-            }
+            PasteShortcutRow(hotkeys: hotkeys, insertion: insertion)
             StatusRow(insertionLight, Text(insertion.status))
             if insertion.hasRecoveryClipboard {
                 StatusRow(.waiting, Text("I kept a copy of your previous clipboard.")) {
@@ -509,9 +492,9 @@ private struct PrivacySettingsView: View {
         Section {
             LabeledContent {
                 Button("Change…") { showingRetention = true }
-                    .accessibilityLabel("Change dictation retention")
+                    .accessibilityLabel("Change history retention")
             } label: {
-                Text("Dictations and audio")
+                Text("Dictations, audio and command results")
                 Text(history.retentionSummary).rowDetail()
             }
             Toggle(isOn: $insertion.watchEdits) {
@@ -681,7 +664,7 @@ private struct AboutSettingsView: View {
         .containerValue(\.plateless, true)
         // One column, like every other page: the lore and its numbers, then the specs as plain rows.
         Section {
-            Text("Lives in your menu bar. Listens only while you hold the key. Turns speech into text on this Mac, and only sends text out if you turn on Cleanup. Has strong opinions about “um”.")
+            Text("Lives in your menu bar. Hold to speak or tap to start and stop. Turns speech into text on this Mac, and only sends text out if you turn on Cleanup. Has strong opinions about “um”.")
                 .lineSpacing(2).fixedSize(horizontal: false, vertical: true).padding(.vertical, 3)
             HStack(alignment: .top) {
                 stat(totalWords.map { $0.formatted() } ?? "—", "words yapped")

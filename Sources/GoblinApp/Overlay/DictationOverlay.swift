@@ -62,7 +62,7 @@ private struct OverlayGoblin: View {
         case .listening: model.mouthOpen ? .yap : .shut
         case .transcribing: .look
         case .polishing: .squint
-        case .inserted: .closed
+        case .inserted, .commandSaved, .commandUnsaved: .closed
         case .treasure: .cackle
         case .readyToPaste, .newMicrophone, .profileQuestion: .side
         case .termSuggestion: .look
@@ -95,7 +95,7 @@ private struct OverlayBubble: View {
         switch model.visiblePhase {
         case .arming: true
         case .inserted(let result): result.notice == nil
-        case .termAdded, .meetingRecording, .meetingReady: true
+        case .commandSaved, .commandUnsaved, .termAdded, .meetingRecording, .meetingReady: true
         default: false
         }
     }
@@ -142,7 +142,10 @@ private struct OverlayBubble: View {
         case .hidden, .arming:
             HStack(spacing: 10) {
                 Meter(levels: model.levels, idle: true)
-                Text("Warming up the mic…").font(.row)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Warming up the mic…").font(.row)
+                    if model.commandMode { commandSelection }
+                }
                 if model.commandMode || model.talkKey.keyCode != 53 { DarkKey("esc").padding(.leading, 2) }
                 else { cancelButton }
             }
@@ -158,7 +161,7 @@ private struct OverlayBubble: View {
                     }
                     .font(.status)
                     Spacer(minLength: 8)
-                    if model.commandMode {
+                    if model.commandMode && !model.handsFree {
                         Text("Let go to apply").font(.status).foregroundStyle(commandDetail)
                     } else if model.handsFree {
                         HStack(spacing: 6) {
@@ -167,7 +170,7 @@ private struct OverlayBubble: View {
                             Text("to finish")
                         }
                         .font(.status).foregroundStyle(.white.opacity(0.5)).fixedSize()
-                        .accessibilityElement(children: .ignore).accessibilityLabel("Tap \(model.talkKey.title) to finish")
+                        .accessibilityElement(children: .ignore).accessibilityLabel("Tap \(model.listeningKey.title) to finish")
                     }
                     cancelButton
                 }
@@ -176,16 +179,28 @@ private struct OverlayBubble: View {
                 if let notice = model.microphoneNotice {
                     HStack(spacing: 6) {
                         Image(systemName: "mic.slash.fill").foregroundStyle(Color(red: 1, green: 0.48, blue: 0.43))
-                        Text(notice).fontWeight(.semibold)
+                        Text(notice).fontWeight(.semibold).lineLimit(model.commandMode ? 2 : nil)
                     }
                     .font(.status).foregroundStyle(.white.opacity(0.9))
                     .fixedSize(horizontal: false, vertical: true)
                 } else if let line = model.microphoneLine {
                     Label(line, systemImage: "mic.fill").labelStyle(OverlayLineLabelStyle())
                         .font(.status).foregroundStyle(.white.opacity(0.5))
+                        .lineLimit(model.commandMode ? 2 : nil)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 words(caret: true)
+                if model.commandMode {
+                    Subline {
+                        commandSelection
+                        Spacer(minLength: 4)
+                        if let hint = model.commandDestination {
+                            Text(hint.label).lineLimit(1).foregroundStyle(commandDetail)
+                                .accessibilityLabel("Expected destination, \(hint.label)")
+                        }
+                    }
+                    .accessibilityElement(children: .combine)
+                }
             }
         case .transcribing:
             VStack(alignment: .leading, spacing: 0) {
@@ -214,7 +229,7 @@ private struct OverlayBubble: View {
                 HStack(spacing: 9) {
                     Image(systemName: "checkmark.circle.fill").font(.system(size: 15)).foregroundStyle(GoblinBrand.neon)
                     Group {
-                        if model.commandMode { Text(model.commandSent ? "Selection replaced" : "Selection unchanged") }
+                        if model.commandMode { Text(model.commandSent ? "Command applied" : "Text unchanged") }
                         else if let application = result.application { Text("Text landed in \(Text(application).fontWeight(.semibold))") }
                         else { Text("Text delivered") }
                     }
@@ -225,6 +240,20 @@ private struct OverlayBubble: View {
                 if let notice = result.notice {
                     Subline { Text(NoticeCopy(notice).sentence).fixedSize(horizontal: false, vertical: true) }
                 }
+            }
+        case .commandSaved(let id):
+            HStack(spacing: 9) {
+                Image(systemName: "clock").foregroundStyle(GoblinBrand.neon)
+                Text("Saved to History → Commands").font(.row.weight(.semibold))
+                Button("Open") { model.perform(.openCommand(id)) }
+                    .buttonStyle(OverlayPillStyle()).accessibilityLabel("Open command result")
+            }
+        case .commandUnsaved(let id):
+            HStack(spacing: 9) {
+                Image(systemName: "doc.on.doc").foregroundStyle(GoblinBrand.neon)
+                Text("Unsaved result · Also in the menu bar").font(.row.weight(.semibold))
+                Button("Copy") { model.perform(.copyCommand(id)) }
+                    .buttonStyle(OverlayPillStyle()).accessibilityLabel("Copy command result")
             }
         case .readyToPaste(let application, let shortcut):
             VStack(alignment: .leading, spacing: 0) {
@@ -415,7 +444,7 @@ private struct OverlayBubble: View {
 
     /// One cap per key, as the popover draws the talk key: fn, Right Option, or ⌥ then Space.
     private var talkKeys: [String] {
-        let shortcut = model.talkKey
+        let shortcut = model.listeningKey
         if shortcut == .fn { return ["fn"] }
         return shortcut.keyCode == nil && shortcut.keys.count == 1 ? [shortcut.keyLabel] : shortcut.keys.map(\.symbol)
     }
@@ -441,6 +470,12 @@ private struct OverlayBubble: View {
 
     private var commandDetail: Color { .white.opacity(contrast == .increased ? 0.8 : 0.56) }
 
+    private var commandSelection: some View {
+        let count = model.commandSelectionWords.map { " · \($0.formatted()) \($0 == 1 ? "word" : "words")" } ?? ""
+        return Text("\(Text("Selection captured").fontWeight(.semibold))\(count)")
+            .font(.status).monospacedDigit().foregroundStyle(commandDetail).fixedSize()
+    }
+
     /// Up to four lines; older ones scroll under a top fade.
     private func words(caret: Bool) -> some View {
         let empty = model.committedText.isEmpty && model.tentativeText.isEmpty
@@ -449,7 +484,10 @@ private struct OverlayBubble: View {
         let text: Text = empty
             ? Text(model.previewUnavailable ? "Recording · live preview unavailable" : prompt).foregroundStyle(model.commandMode ? commandDetail : .white.opacity(0.35))
             : Text("\(Text(model.committedText).foregroundStyle(.white.opacity(0.94)))\(Text(model.tentativeText).foregroundStyle(tentative))\(Text(caret ? "▎" : "").foregroundStyle(GoblinBrand.neon))")
-        let overflow = textHeight > 84
+        // A microphone warning and the destination must both fit inside the anchored panel.
+        let hasMicrophoneLine = model.microphoneNotice != nil || model.microphoneLine != nil
+        let limit: CGFloat = caret && model.commandMode && hasMicrophoneLine ? 42 : 84
+        let overflow = textHeight > limit
         return ScrollView(.vertical) {
             text.font(.overlayWords).lineSpacing(3)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -459,10 +497,10 @@ private struct OverlayBubble: View {
         .scrollIndicators(.never)
         .defaultScrollAnchor(.bottom, for: .initialOffset)
         .defaultScrollAnchor(.bottom, for: .sizeChanges)
-        .frame(height: min(max(textHeight, 21), 84))
+        .frame(height: min(max(textHeight, 21), limit))
         .mask(LinearGradient(stops: [.init(color: overflow ? .clear : .black, location: 0), .init(color: .black, location: overflow ? 0.17 : 0)],
                              startPoint: .top, endPoint: .bottom))
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: min(textHeight, 84))
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: min(textHeight, limit))
         .accessibilityLabel(empty ? (model.commandMode ? prompt : "Listening") : model.committedText + model.tentativeText)
     }
 }
@@ -526,11 +564,11 @@ private struct NoticeCopy {
         case .insertionTargetChanged:
             if notice.pasteRecovery == .openPicker {
                 sentence = "Focus an editable field, then hold the Paste Last shortcut to open History."
-                detail = "Choose Final or Raw before pasting"
+                detail = "Choose a dictation or command result"
             } else {
-                sentence = "Check the original field if you can. If the field or text is missing, focus an editable field and choose your dictation from History."
+                sentence = "Check the original field. If the text is missing, click in an editable field and choose the text again from History."
                 detail = notice.pasteRecovery == .pasteSelection
-                    ? "Hold the Paste Last shortcut to choose Final or Raw"
+                    ? "Hold the Paste Last shortcut to reopen History"
                     : "Paste Last uses the latest dictation"
             }
         case .insertionClipboardBusy:

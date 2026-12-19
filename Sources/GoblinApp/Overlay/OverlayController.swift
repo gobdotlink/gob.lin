@@ -7,6 +7,8 @@ import SwiftUI
 enum OverlayPhase: Equatable {
     case hidden, arming, listening, transcribing, polishing
     case inserted(OverlayResult)
+    case commandSaved(UUID)
+    case commandUnsaved(UUID)
     case readyToPaste(application: String?, shortcut: Bool = true)
     /// A treasure just found for the Hoard, at most one a day.
     case treasure(Treasure)
@@ -38,6 +40,8 @@ enum OverlayPhase: Equatable {
         case .transcribing: "Transcribing"
         case .polishing: "Cleaning up"
         case .inserted: "Typed"
+        case .commandSaved: "Saved to Commands"
+        case .commandUnsaved: "Command ready to copy"
         case .readyToPaste: "Ready to paste"
         case .treasure: "New treasure"
         case .newMicrophone: "New microphone"
@@ -68,7 +72,7 @@ enum OverlayPhase: Equatable {
     /// Asks something, so a take that interrupts it brings it back afterwards and hovering holds it.
     var isQuestion: Bool {
         switch self {
-        case .newMicrophone, .termSuggestion, .profileQuestion, .meetingOffer, .meetingReady, .meetingInterrupted, .meetingQuiet: true
+        case .commandSaved, .commandUnsaved, .newMicrophone, .termSuggestion, .profileQuestion, .meetingOffer, .meetingReady, .meetingInterrupted, .meetingQuiet: true
         default: false
         }
     }
@@ -140,6 +144,7 @@ struct OverlayNotice: Equatable {
 
 /// Buttons the overlay can offer; the app decides where each one goes.
 enum OverlayAction {
+    case openCommand(UUID), copyCommand(UUID)
     case setup, audioSettings, cleanupSettings, useMicrophone(uid: String), dismiss
     case addTerm(TermSuggestion), dismissTerm(TermSuggestion)
     /// Puts the question's app in a profile; nil leaves it for now.
@@ -172,11 +177,15 @@ final class OverlayModel: ObservableObject {
     @Published var tentativeText = ""
     @Published var handsFree = false
     @Published var commandMode = false
+    @Published var commandSelectionWords: Int?
+    @Published var commandDestination: CommandDestinationHint?
     @Published var commandSent = false
     @Published var discardDeadline: ContinuousClock.Instant?
     var discardPrompt: String { talkKey.keyCode == 53 ? "Click × again to discard" : "Esc or × again to discard" }
     /// The talk key from Settings, named in the hands-free hint.
     @Published var talkKey = HotkeyShortcut.fn
+    @Published var commandKey: HotkeyShortcut?
+    var listeningKey: HotkeyShortcut { commandMode ? commandKey ?? talkKey : talkKey }
     @Published var pasteLabel: String? = HotkeyShortcut.defaultPasteLabel
     private(set) var deliveryApplication: String?
     @Published var listeningStarted: Date?
@@ -230,6 +239,8 @@ final class OverlayModel: ObservableObject {
         listeningStarted = nil
         audioSeconds = nil
         commandMode = false
+        commandSelectionWords = nil
+        commandDestination = nil
         commandSent = false
         discardDeadline = nil
         cleanupLabel = ""
@@ -407,7 +418,8 @@ final class OverlayController {
     /// How long a late result stays: questions need time to read and answer.
     private static func lingers(_ phase: OverlayPhase) -> Double {
         switch phase {
-        case .newMicrophone, .meetingOffer, .meetingInterrupted: 12
+        case .commandUnsaved, .newMicrophone, .meetingOffer, .meetingInterrupted: 12
+        case .commandSaved: 6
         case .meetingQuiet: 20
         case .meetingReady: 4
         case .meetingRecording, .treasure: 2.5

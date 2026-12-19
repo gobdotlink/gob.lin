@@ -87,7 +87,7 @@ struct SettingsCapture {
                         styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
                     last = window
                     window.isReleasedWhenClosed = false
-                    window.title = "gob.lin — \(name)"
+                    window.title = name.hasPrefix("paste-") ? "Paste from History" : "gob.lin — \(name)"
                     window.setContentSize(size)
                     install(view, in: window, dark: dark)
                     window.park()
@@ -102,6 +102,17 @@ struct SettingsCapture {
                 }
                 func wanted(_ group: String) -> Bool { only == nil || only == group }
 
+                if only == "long-shortcut" {
+                    model.hotkeys.setShortcut(HotkeyShortcut(modifierKeys: [59, 62, 58, 61, 56, 60, 55, 54]))
+                    model.settingsSelection = .general
+                    for dark in [false, true] {
+                        let suffix = dark ? "-dark" : ""
+                        try await shoot("long-shortcut" + suffix, SettingsView(model: model, speechModels: model.speechModels),
+                                        size: NSSize(width: 970, height: 620), dark: dark)
+                        try await shoot("long-setup" + suffix, OnboardingView(model: model, startAt: .firstTake),
+                                        size: NSSize(width: 660, height: 516), dark: dark)
+                    }
+                }
                 if only == "command" {
                     model.settingsSelection = .general
                     for dark in [false, true] {
@@ -116,7 +127,9 @@ struct SettingsCapture {
                         try await shoot("settings-command-off" + (dark ? "-dark" : ""), SettingsView(model: model, speechModels: model.speechModels),
                                         size: NSSize(width: 970, height: 620), dark: dark)
                     }
-                    model.hotkeys.setCommandShortcut(.optionSpace)
+                    let option = CGEventFlags.maskAlternate.rawValue
+                    model.hotkeys.setShortcut(HotkeyShortcut(keyCode: 30, modifiers: option, keyLabel: "]"))
+                    model.hotkeys.setCommandShortcut(HotkeyShortcut(keyCode: 33, modifiers: option, keyLabel: "["))
                     for dark in [false, true] {
                         let suffix = dark ? "-dark" : ""
                         try await shoot("settings-command" + suffix, SettingsView(model: model, speechModels: model.speechModels),
@@ -126,6 +139,33 @@ struct SettingsCapture {
                                             size: DictationOverlay.panelSize, dark: dark)
                         }
                     }
+                    model.settingsSelection = .history
+                    model.history.section = .commands
+                    let size = NSSize(width: 970, height: 620)
+                    try await shoot("commands-empty", SettingsView(model: model, speechModels: model.speechModels), size: size)
+                    let sample = CommandResult(text: "Could we move the design review to Thursday? That gives us time to try the new shortcuts.",
+                                               applicationName: "Mail", bundleIdentifier: "com.apple.mail")
+                    let older = CommandResult(createdAt: Date().addingTimeInterval(-7200), text: "The meeting starts at noon.",
+                                              applicationName: "Safari", bundleIdentifier: "com.apple.Safari")
+                    guard await model.history.saveCommand(older), await model.history.saveCommand(sample) else { throw CaptureError.seed }
+                    model.history.commandFocus = sample.id
+                    model.keepUnsavedCommand(CommandResult(text: "A result available until copied or discarded."))
+                    for dark in [false, true] {
+                        let suffix = dark ? "-dark" : ""
+                        try await shoot("commands" + suffix, SettingsView(model: model, speechModels: model.speechModels),
+                                        size: size, dark: dark)
+                        for section in [HistoryModel.Section.dictations, .commands] {
+                            let results = PasteHistoryResults()
+                            results.section = section
+                            let name = section == .commands ? "paste-commands" : "paste-dictations"
+                            try await shoot(name + suffix, PasteHistoryPicker(history: model.history, results: results,
+                                            paste: { _ in }, cancel: {}), size: NSSize(width: 700, height: 420), dark: dark)
+                        }
+                        try await shoot("popover-command" + suffix, popover(model), size: NSSize(width: 420, height: 900), dark: dark)
+                    }
+                    model.settingsSelection = .general
+                    model.hotkeys.setShortcut(.fn)
+                    model.hotkeys.setCommandShortcut(.optionSpace)
                     model.hotkeys.setShortcut(.optionSpace)
                     for dark in [false, true] {
                         try await shoot("onboarding-command-conflict" + (dark ? "-dark" : ""), OnboardingView(model: model, startAt: .firstTake),
@@ -795,8 +835,31 @@ struct SettingsCapture {
         let long = "so the build goes out tonight. Keep the onboarding, it's what people see first, and we'll move export to next week, because the copy pass on the menu still needs a day"
         return [
             ("arming", make(.arming)),
-            ("command-prompt", make(.listening) { $0.commandMode = true }),
-            ("command-listening", make(.listening, committed: "Insert a poem", tentative: " between every word") { $0.commandMode = true }),
+            ("command-hands-free", make(.listening) {
+                $0.commandMode = true
+                $0.commandSelectionWords = 42
+                $0.commandDestination = .save
+                $0.handsFree = true
+                $0.commandKey = HotkeyShortcut(keyCode: 33, modifiers: CGEventFlags.maskAlternate.rawValue, keyLabel: "[")
+            }),
+            ("command-saved", make(.commandSaved(UUID()))),
+            ("command-unconfirmed", make(.error(OverlayNotice(.insertionNotAcknowledged)))),
+            ("command-copy", make(.commandUnsaved(UUID()))),
+            ("command-prompt", make(.listening) {
+                $0.commandMode = true
+                $0.commandSelectionWords = 42
+                $0.commandDestination = .replaceSelection
+            }),
+            ("command-listening", make(.listening, committed: "Rewrite this as", tentative: " a short invitation") {
+                $0.commandMode = true
+                $0.commandSelectionWords = 42
+                $0.commandDestination = .insert("Notes")
+            }),
+            ("command-no-history", make(.listening) {
+                $0.commandMode = true
+                $0.commandSelectionWords = 1
+                $0.commandDestination = .copy
+            }),
             ("command-applying", make(.polishing, committed: "Insert a poem between every word.") { $0.commandMode = true; $0.cleanupLabel = "Cerebras" }),
             ("command-replaced", make(.inserted(OverlayResult(application: "Notes", words: 28, seconds: 0.9))) { $0.commandMode = true; $0.commandSent = true }),
             ("listening", make(.listening, committed: words, tentative: " see first")),

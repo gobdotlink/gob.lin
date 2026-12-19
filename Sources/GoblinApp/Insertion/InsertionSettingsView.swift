@@ -11,7 +11,7 @@ struct InsertionSettingsView: View {
             Text("For 30 seconds after a verified paste, gob.lin checks whether you kept, edited, or replaced the text and shows it in History. Heavily rewritten text is counted but never saved. Secure fields and password managers are never watched.")
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Text(service.shortcutFailure == nil
-                 ? "Press \(service.pasteLabel) to paste the last dictation. Hold to choose one from History."
+                 ? "Press \(service.pasteLabel) to paste the last dictation. Hold in a text field in another app to browse History. To view or copy results without a field, open History → Commands."
                  : "Shortcut unavailable. Use Paste Last Dictation in the menu bar.").foregroundStyle(.secondary)
             Label(service.status, systemImage: service.busy ? "arrow.down.doc" : "text.cursor")
                 .fixedSize(horizontal: false, vertical: true)

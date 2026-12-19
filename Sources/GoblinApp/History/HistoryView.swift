@@ -3,13 +3,17 @@ import GoblinCore
 import GoblinEngines
 import SwiftUI
 
-/// Dictations and their detail, inside the shared app window.
+/// Dictations and undelivered command results share navigation, with independent search and selection.
 struct HistoryView: View {
     @ObservedObject var model: AppModel
     @ObservedObject private var history: HistoryModel
     @State private var selectedID: UUID?
     @State private var deleteCandidate: HistoryEntry?
     @State private var showingRetention = false
+    @State private var commandToDelete: CommandResult?
+
+    private var showingCommands: Bool { history.section == .commands }
+    private var selectedCommand: CommandResult? { history.commands.first { $0.id == history.commandFocus } }
 
     init(model: AppModel) {
         self.model = model
@@ -21,8 +25,14 @@ struct HistoryView: View {
     var body: some View {
         entriesPane
             .toolbar {
-                ToolbarTitle(title: "History", subtitle: subtitle, leading: 16)
-                if let entry = selectedEntry {
+                ToolbarTitle(title: "History", subtitle: showingCommands ? "Commands on this Mac" : subtitle, leading: 16)
+                if showingCommands, let result = selectedCommand {
+                    ToolbarSpacer(.flexible)
+                    ToolbarItemGroup {
+                        Button("Copy", systemImage: "doc.on.doc") { copy(result.text) }
+                        Button("Delete", systemImage: "trash") { commandToDelete = result }
+                    }
+                } else if !showingCommands, let entry = selectedEntry {
                     ToolbarSpacer(.flexible)
                     ToolbarItemGroup {
                         Button(entry.starred ? "Unstar" : "Star", systemImage: entry.starred ? "star.fill" : "star") {
@@ -33,10 +43,17 @@ struct HistoryView: View {
                     }
                 }
             }
-        .searchable(text: $history.searchText, placement: .toolbar, prompt: "Search dictations")
+        .searchable(text: showingCommands ? $history.commandSearch : $history.searchText, placement: .toolbar,
+                    prompt: showingCommands ? "Search results or apps" : "Search dictations")
         // Scrolled rows stop at the toolbar rather than showing through the title (see Settings).
         .scrollEdgeEffectStyle(.hard, for: .top)
-        .task(id: Query(search: history.searchText, filter: history.filter)) {
+        .onChange(of: history.section) { _, _ in history.stopAudio() }
+        .task(id: showingCommands ? history.commandSearch : nil) {
+            guard showingCommands else { return }
+            await history.reloadCommands()
+        }
+        .task(id: showingCommands ? nil : Query(search: history.searchText, filter: history.filter)) {
+            guard !showingCommands else { return }
             await history.reload()
             await revealFocus()
         }
@@ -55,6 +72,12 @@ struct HistoryView: View {
             Button("Cancel", role: .cancel) { deleteCandidate = nil }
         } message: {
             if model.historySync.isOn { Text("It's deleted from iCloud and your other devices too.") }
+        }
+        .alert("Delete this command result?", isPresented: Binding(get: { commandToDelete != nil }, set: { if !$0 { commandToDelete = nil } })) {
+            Button("Delete", role: .destructive) {
+                if let result = commandToDelete { Task { await history.deleteCommand(result) } }
+            }
+            Button("Cancel", role: .cancel) { commandToDelete = nil }
         }
         .onDisappear { history.stopAudio() }
         .sheet(isPresented: $showingRetention) { HistoryRetentionView(model: history) }
@@ -141,17 +164,17 @@ struct HistoryView: View {
     private var retentionFooter: some View {
         Button { showingRetention = true } label: {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(history.retentionSummary).font(.meta).foregroundStyle(.secondary)
+                Text(history.retentionSummary(for: history.section)).font(.meta).foregroundStyle(GoblinBrand.plateDetail)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
-                Text("Change…").font(.meta).foregroundStyle(GoblinBrand.moss)
+                Text("Change…").font(.meta).foregroundStyle(GoblinBrand.caseLink)
             }
             .padding(.horizontal, 16).padding(.vertical, 12)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .help("Change history retention. Starred dictations are always kept.")
-        .accessibilityLabel("History retention: \(history.retentionSummary). Change retention")
+        .accessibilityLabel("History retention: \(history.retentionSummary(for: history.section)). Change retention")
         .overlay(alignment: .top) { Divider() }
     }
 
@@ -162,9 +185,16 @@ struct HistoryView: View {
             banners
             HStack(spacing: 0) {
                 VStack(spacing: 0) {
-                    filters
+                    Picker("History", selection: $history.section) {
+                        Text("Dictations").tag(HistoryModel.Section.dictations)
+                        Text("Commands").tag(HistoryModel.Section.commands)
+                    }
+                    .pickerStyle(.segmented).labelsHidden().tint(GoblinBrand.moss)
+                    .padding(.horizontal, 14).padding(.top, 12).padding(.bottom, showingCommands ? 10 : 0)
+                    if !showingCommands { filters }
                     Group {
-                        if history.entries.isEmpty, !history.isLoading {
+                        if showingCommands { commandList }
+                        else if history.entries.isEmpty, !history.isLoading {
                             if !history.searchText.isEmpty { ContentUnavailableView.search(text: history.searchText) }
                             else { ContentUnavailableView("Nothing here yet", systemImage: "tray") }
                         } else { entryList }
@@ -175,7 +205,8 @@ struct HistoryView: View {
                 .frame(width: 330)
                 Rectangle().fill(.primary.opacity(0.1)).frame(width: 1)
                 Group {
-                    if let entry = selectedEntry { EntryDetail(entry: entry, history: history).id(entry.id) }
+                    if showingCommands { commandDetail }
+                    else if let entry = selectedEntry { EntryDetail(entry: entry, history: history).id(entry.id) }
                     else if history.counts.total == 0, !history.isLoading, history.searchText.isEmpty {
                         EmptyHistoryView(hotkeys: model.hotkeys)
                     } else { ContentUnavailableView("Pick a dictation", systemImage: "text.alignleft") }
@@ -195,7 +226,7 @@ struct HistoryView: View {
             }
             .padding(.horizontal, 16).padding(.top, 12)
         }
-        if !history.pending.isEmpty {
+        if !showingCommands, !history.pending.isEmpty {
             Plate {
                 VStack(alignment: .leading, spacing: 8) {
                     StatusRow(.waiting, Text("Not saved yet. Copy these, or try saving again before you quit.")) {
@@ -215,6 +246,62 @@ struct HistoryView: View {
     }
 
     /// The selected row is a moss tint; its text, star and time keep their own colours.
+    private var commandList: some View {
+        List(selection: $history.commandFocus) {
+            ForEach(history.commands) { result in
+                CommandResultRow(result: result)
+                    .padding(.vertical, 5)
+                    .contentShape(Rectangle())
+                    .contextMenu {
+                        Button("Copy") { copy(result.text) }
+                        Button("Delete…", role: .destructive) { commandToDelete = result }
+                    }
+                    .tag(result.id)
+            }
+            if history.moreCommands {
+                Button("Load Older Commands") { Task { await history.reloadCommands(limit: history.commands.count + 200) } }
+            }
+        }
+        .listStyle(.inset)
+        .accessibilityLabel("Command results")
+    }
+
+    @ViewBuilder private var commandDetail: some View {
+        if let result = selectedCommand {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    HStack(spacing: 12) {
+                        AppIcon(bundleIdentifier: result.bundleIdentifier, size: 36, symbol: "text.cursor")
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(result.applicationName.map { "From \($0)" } ?? "Command result").font(.cardTitle)
+                            Text(result.createdAt, format: .dateTime.weekday(.wide).month().day().hour().minute())
+                                .font(.status).foregroundStyle(GoblinBrand.plateDetail)
+                        }
+                    }
+                    Text(result.text).font(.body).lineSpacing(4).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(GoblinBrand.pagePadding)
+            }
+            .id(result.id)
+        } else if history.commandUnavailable {
+            ContentUnavailableView("Command result unavailable", systemImage: "clock",
+                description: Text("This result is no longer in History."))
+        } else if !history.commands.isEmpty {
+            ContentUnavailableView("Select a command result", systemImage: "text.alignleft")
+        } else if !history.commandSearch.isEmpty {
+            ContentUnavailableView.search(text: history.commandSearch)
+        } else {
+            if history.retention.maximumUnstarredCount == 0 {
+                ContentUnavailableView("Command history is off", systemImage: "clock",
+                    description: Text("Use the menu bar to copy an unpasted result, or change the History limit to keep results here."))
+            } else {
+                ContentUnavailableView("No command results yet", systemImage: "text.cursor",
+                    description: Text("When I can’t paste a command result, I keep it here on this Mac. You can copy it later."))
+            }
+        }
+    }
+
     private var entryList: some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -272,6 +359,26 @@ struct HistoryView: View {
     private func copy(_ text: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+    }
+}
+
+struct CommandResultRow: View {
+    let result: CommandResult
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            AppIcon(bundleIdentifier: result.bundleIdentifier, symbol: "text.cursor").padding(.top, 1)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack {
+                    Text(result.applicationName ?? "Command result").font(.status.weight(.semibold)).lineLimit(1)
+                    Spacer(minLength: 6)
+                    Text(result.createdAt, format: .dateTime.month().day().hour().minute())
+                        .font(.meta).foregroundStyle(GoblinBrand.plateDetail).monospacedDigit().fixedSize()
+                }
+                Text(result.text).font(.status).lineLimit(2)
+            }
+        }
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -613,11 +720,14 @@ struct AppIcon: View {
 }
 
 extension HistoryModel {
-    var retentionSummary: String {
+    var retentionSummary: String { retentionSummary(for: .dictations) }
+
+    func retentionSummary(for section: Section) -> String {
         let policy = retention
         var limits: [String] = []
-        if let count = policy.maximumUnstarredCount { limits.append("Keep \(count.formatted()) unstarred") }
+        if let count = policy.maximumUnstarredCount { limits.append(section == .commands ? "Keep \(count.formatted()) results" : "Keep \(count.formatted()) unstarred") }
         if let days = policy.maximumAgeDays { limits.append("Delete after \(days.formatted()) \(days == 1 ? "day" : "days")") }
-        return limits.isEmpty ? "Keeping all dictations" : limits.joined(separator: " · ")
+        if limits.isEmpty { return section == .commands ? "Keeping all command results" : "Keeping all dictations" }
+        return limits.joined(separator: " · ")
     }
 }

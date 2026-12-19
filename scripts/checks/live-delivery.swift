@@ -73,7 +73,7 @@ struct LiveDeliveryCheck {
     }
 
     @MainActor private static func checkEmptyCleanupCompletion() async throws {
-        _ = NSApplication.shared
+        NSApplication.shared.setActivationPolicy(.prohibited)
         let suite = "app.goblin.empty-cleanup-check." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite, isDirectory: true)
@@ -107,7 +107,74 @@ struct LiveDeliveryCheck {
             precondition(savedBytes == syntheticBytes, "Empty cleanup lost the original audio")
             precondition(session.audioOwnedByHistory && !FileManager.default.fileExists(atPath: audio.path), "Capture ownership was not transferred")
         }
-        await model.shutdown()
         print("Empty cleanup completion passed: no insertion or failure; original text/audio retained; missing ASR and provider errors still warn.")
+        try await checkCommandRecovery(model)
+        await model.shutdown()
+        precondition(model.unsavedCommandID == nil, "Quitting retained a command result")
+    }
+
+    @MainActor private static func checkCommandRecovery(_ model: AppModel) async throws {
+        precondition(model.pasteboard.name != .general)
+        let originalCount = model.pasteboard.changeCount
+        let first = CommandResult(text: "Synthetic first result")
+        let second = CommandResult(text: "Synthetic second result")
+        await model.history.saveRetention(.init(maximumUnstarredCount: 0))
+        guard let notice = await model.storeCommandResult(first), notice == .commandUnsaved(first.id) else {
+            preconditionFailure("Zero retention lost the command result")
+        }
+        model.overlay.model.phase = notice
+        model.overlay.hide()
+        let items = model.statusMenu.flatMap { $0 }
+        guard let staleCopy = items.first(where: { $0.title == "Copy Command Result" }) else {
+            preconditionFailure("The copy action vanished with the overlay")
+        }
+        precondition(items.contains { $0.title == "Discard Command Result…" })
+        precondition(!items.contains { $0.title.contains(first.text) || $0.subtitle?.contains(first.text) == true })
+
+        model.keepUnsavedCommand(second)
+        staleCopy.perform()
+        model.overlay.model.perform(.copyCommand(first.id))
+        model.discardCommandResult(first.id)
+        precondition(model.unsavedCommandID == second.id && model.pasteboard.changeCount == originalCount,
+                     "A stale action handled a different result")
+        model.overlay.model.phase = .listening
+        model.statusMenu.flatMap { $0 }.first { $0.title == "Copy Command Result" }?.perform()
+        precondition(model.pasteboard.string(forType: .string) == second.text && model.unsavedCommandID == nil)
+        precondition(model.overlay.model.phase == .listening && model.lastTranscript == "Previous transcript.",
+                     "Command recovery changed a later recording or Paste Last")
+
+        model.keepUnsavedCommand(first)
+        model.discardCommandResult(first.id)
+        precondition(model.unsavedCommandID == nil && model.pasteboard.string(forType: .string) == second.text)
+        model.keepUnsavedCommand(first)
+        model.overlay.model.perform(.copyCommand(first.id))
+        precondition(model.pasteboard.string(forType: .string) == first.text && model.unsavedCommandID == nil)
+        let commands = try await model.history.store?.commands()
+        precondition(commands?.isEmpty == true, "Recovery wrote to History")
+        model.keepUnsavedCommand(second)
+        await model.history.saveRetention(.init())
+        let saved = await model.storeCommandResult(first)
+        precondition(saved == .commandSaved(first.id) && model.unsavedCommandID == second.id,
+                     "A saved command displaced an unsaved result")
+        print("Unsaved commands remain available after the overlay is hidden. Stale actions, explicit copy and discard passed.")
+
+        let history = model.history
+        guard let store = history.store else { preconditionFailure("Missing command store") }
+        for index in 1...200 {
+            _ = try await store.saveCommand(CommandResult(createdAt: first.createdAt.addingTimeInterval(Double(index)), text: "Row \(index)"))
+        }
+        history.section = .commands
+        await history.reloadCommands(limit: 400)
+        history.commandFocus = first.id
+        await history.remoteChanged()
+        precondition(history.commandFocus == first.id && history.commands.count == 201, "Refresh displaced an older selection")
+        history.commandSearch = "Row"
+        await history.reloadCommands()
+        precondition(history.commands.count == 200 && history.commandFocus != first.id)
+        await history.saveRetention(.init(maximumUnstarredCount: 1))
+        history.requestCommand(first.id)
+        await history.reloadCommands()
+        precondition(history.commandFocus == nil && history.commandUnavailable && history.commands.count == 1,
+                     "Opening an expired command selected another result")
     }
 }
