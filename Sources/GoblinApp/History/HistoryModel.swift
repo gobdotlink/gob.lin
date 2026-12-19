@@ -121,10 +121,11 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
         do {
             if store == nil { store = try HistoryStore(directory: directory) }
             guard let store, try await store.saveCommand(result, retention: retention) else { return false }
+            revision += 1
             if section == .commands { await reloadCommands() }
             return true
         } catch {
-            lastFailure = .historySaveFailed
+            // The command overlay offers Copy. A dictation failure would point to unrelated pending audio.
             errorMessage = "I couldn’t save the command result. " + error.localizedDescription
             return false
         }
@@ -132,7 +133,9 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     func deleteCommand(_ result: CommandResult) async {
         do {
-            try await store?.deleteCommand(result.id)
+            guard let store else { throw HistoryError.database("History is unavailable") }
+            try await store.deleteCommand(result.id)
+            revision += 1
             await reloadCommands()
         } catch { errorMessage = error.localizedDescription }
     }

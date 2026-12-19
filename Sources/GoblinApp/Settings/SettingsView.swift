@@ -351,12 +351,11 @@ private struct GeneralSettingsView: View {
                 ShortcutRecorder(service: hotkeys, purpose: .command)
             } label: {
                 Text("Command Mode")
-                Text("Select text. Tap to start or finish, or hold to speak.").rowDetail()
-                Text("To insert elsewhere, click a field before you finish.").rowDetail()
+                Text("Select text. Hold to speak or tap to start and stop.").rowDetail()
                 Text(disclosure).rowDetail()
-                Text("Try “Make it shorter” or “Translate to German”. The full selection is included even when “Send text near the cursor” is off.")
-                Text("Keep the selection to replace it, or click in a text field before you finish. Press Esc to cancel.")
-                Text("If I can’t paste, I save only the result in History → Commands on this Mac.")
+                Text("Try “Make it shorter.” Keep the selection to replace it, or click another field before you finish. Press Esc to cancel.")
+                Text("The full selection goes to Cleanup even when “Send text near the cursor” is off.")
+                Text("If I can’t paste, I keep the result and source app in History → Commands on this Mac. If saving is off, use Copy Command Result in the menu bar.")
             }
             if hotkeys.commandShortcut != nil { commandStatus(cleanup) }
         }

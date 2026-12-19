@@ -44,7 +44,7 @@ struct HistoryView: View {
                 }
             }
         .searchable(text: showingCommands ? $history.commandSearch : $history.searchText, placement: .toolbar,
-                    prompt: showingCommands ? "Search commands" : "Search dictations")
+                    prompt: showingCommands ? "Search results or apps" : "Search dictations")
         // Scrolled rows stop at the toolbar rather than showing through the title (see Settings).
         .scrollEdgeEffectStyle(.hard, for: .top)
         .onChange(of: history.section) { _, _ in history.stopAudio() }
@@ -167,7 +167,7 @@ struct HistoryView: View {
                 Text(history.retentionSummary(for: history.section)).font(.meta).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
-                Text("Change…").font(.meta).foregroundStyle(GoblinBrand.moss)
+                Text("Change…").font(.meta).foregroundStyle(GoblinBrand.caseLink)
             }
             .padding(.horizontal, 16).padding(.vertical, 12)
             .contentShape(Rectangle())
@@ -249,19 +249,14 @@ struct HistoryView: View {
     private var commandList: some View {
         List(selection: $history.commandFocus) {
             ForEach(history.commands) { result in
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(result.createdAt, format: .dateTime.month().day().hour().minute())
-                        .font(.meta).foregroundStyle(.secondary)
-                    Text(result.text).font(.row).lineLimit(2)
-                }
-                .padding(.vertical, 5)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-                .contextMenu {
-                    Button("Copy") { copy(result.text) }
-                    Button("Delete…", role: .destructive) { commandToDelete = result }
-                }
-                .tag(result.id)
+                CommandResultRow(result: result)
+                    .padding(.vertical, 5)
+                    .contentShape(Rectangle())
+                    .contextMenu {
+                        Button("Copy") { copy(result.text) }
+                        Button("Delete…", role: .destructive) { commandToDelete = result }
+                    }
+                    .tag(result.id)
             }
             if history.moreCommands {
                 Button("Load Older Commands") { Task { await history.reloadCommands(limit: history.commands.count + 200) } }
@@ -275,8 +270,14 @@ struct HistoryView: View {
         if let result = selectedCommand {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    Text(result.createdAt, format: .dateTime.weekday(.wide).month().day().hour().minute())
-                        .font(.cardTitle)
+                    HStack(spacing: 12) {
+                        AppIcon(bundleIdentifier: result.bundleIdentifier, size: 36, symbol: "text.cursor")
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(result.applicationName.map { "From \($0)" } ?? "Command result").font(.cardTitle)
+                            Text(result.createdAt, format: .dateTime.weekday(.wide).month().day().hour().minute())
+                                .font(.status).foregroundStyle(.secondary)
+                        }
+                    }
                     Text(result.text).font(.body).lineSpacing(4).textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -288,8 +289,13 @@ struct HistoryView: View {
         } else if !history.commandSearch.isEmpty {
             ContentUnavailableView.search(text: history.commandSearch)
         } else {
-            ContentUnavailableView("No command results yet", systemImage: "text.cursor",
-                description: Text("When I can’t paste a command result, I keep it here on this Mac. You can copy it later."))
+            if history.retention.maximumUnstarredCount == 0 {
+                ContentUnavailableView("Command history is off", systemImage: "clock",
+                    description: Text("Use the menu bar to copy an unpasted result, or change the History limit to keep results here."))
+            } else {
+                ContentUnavailableView("No command results yet", systemImage: "text.cursor",
+                    description: Text("When I can’t paste a command result, I keep it here on this Mac. You can copy it later."))
+            }
         }
     }
 
@@ -350,6 +356,26 @@ struct HistoryView: View {
     private func copy(_ text: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+    }
+}
+
+struct CommandResultRow: View {
+    let result: CommandResult
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            AppIcon(bundleIdentifier: result.bundleIdentifier, symbol: "text.cursor").padding(.top, 1)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack {
+                    Text(result.applicationName ?? "Command result").font(.status.weight(.semibold)).lineLimit(1)
+                    Spacer(minLength: 6)
+                    Text(result.createdAt, format: .dateTime.month().day().hour().minute())
+                        .font(.meta).foregroundStyle(.secondary).monospacedDigit().fixedSize()
+                }
+                Text(result.text).font(.status).lineLimit(2)
+            }
+        }
+        .accessibilityElement(children: .combine)
     }
 }
 

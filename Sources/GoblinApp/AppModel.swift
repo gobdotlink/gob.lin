@@ -1395,7 +1395,8 @@ final class AppModel: ObservableObject {
             guard !session.cancelled, !Task.isCancelled, hotkeys.permitsCommand(session.id) else { return }
             guard settingsUnchanged() else { refuse(changed); return }
             hotkeys.commandFinished(session.id)
-            let result = CommandResult(text: replacement)
+            let result = CommandResult(text: replacement, applicationName: session.target?.localizedName,
+                                       bundleIdentifier: session.target?.bundleIdentifier)
             if await history.saveCommand(result) {
                 overlay.showCompletion(.commandSaved(result.id), session: id)
             } else {

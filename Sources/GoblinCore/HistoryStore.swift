@@ -49,11 +49,17 @@ public struct CommandResult: Identifiable, Equatable, Sendable {
     public let id: UUID
     public let createdAt: Date
     public let text: String
+    /// The app that supplied the selection. The destination may be a different app.
+    public let applicationName: String?
+    public let bundleIdentifier: String?
 
-    public init(id: UUID = UUID(), createdAt: Date = Date(), text: String) {
+    public init(id: UUID = UUID(), createdAt: Date = Date(), text: String,
+                applicationName: String? = nil, bundleIdentifier: String? = nil) {
         self.id = id
         self.createdAt = createdAt
         self.text = text
+        self.applicationName = applicationName
+        self.bundleIdentifier = bundleIdentifier
     }
 }
 
@@ -144,21 +150,24 @@ public actor HistoryStore {
         try validate(retention)
         guard retention.maximumUnstarredCount != 0 else { return false }
         try database.transaction {
-            try database.run("INSERT INTO commands (id, created_at, result) VALUES (?, ?, ?)",
-                             [.text(result.id.uuidString), .number(result.createdAt.timeIntervalSince1970), .text(result.text)])
+            try database.run("INSERT INTO commands (id, created_at, result, app_name, bundle_id) VALUES (?, ?, ?, ?, ?)",
+                             [.text(result.id.uuidString), .number(result.createdAt.timeIntervalSince1970), .text(result.text),
+                              result.applicationName.map(SQLValue.text) ?? .null, result.bundleIdentifier.map(SQLValue.text) ?? .null])
             try trimCommands(retention, now: now)
         }
         return try !database.query("SELECT 1 FROM commands WHERE id = ?", [.text(result.id.uuidString)]).isEmpty
     }
 
-    public func commands(matching query: String = "", limit: Int = 200) throws -> [CommandResult] {
+    public func commands(matching query: String = "", limit: Int = 200, offset: Int = 0) throws -> [CommandResult] {
         try database.query("""
-            SELECT id, created_at, result FROM commands WHERE instr(lower(result), lower(?)) > 0
-            ORDER BY created_at DESC, id DESC LIMIT ?
-            """, [.text(query), .number(Double(max(1, limit)))]).compactMap { row in
+            SELECT id, created_at, result, app_name, bundle_id FROM commands
+            WHERE ? = '' OR instr(lower(result), lower(?)) > 0 OR instr(lower(app_name), lower(?)) > 0
+            ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?
+            """, [.text(query), .text(query), .text(query), .number(Double(max(1, limit))), .number(Double(max(0, offset)))]).compactMap { row in
             guard let id = row[0].flatMap(UUID.init(uuidString:)), let date = row[1].flatMap(Double.init),
                   let text = row[2] else { return nil }
-            return CommandResult(id: id, createdAt: Date(timeIntervalSince1970: date), text: text)
+            return CommandResult(id: id, createdAt: Date(timeIntervalSince1970: date), text: text,
+                                 applicationName: row[3], bundleIdentifier: row[4])
         }
     }
 
@@ -880,7 +889,10 @@ private final class HistoryDatabase {
                     try run("PRAGMA user_version = 1")
                 }
                 // Added tables leave user_version at 1, so older builds still open History and ignore them.
-                try run("CREATE TABLE IF NOT EXISTS commands (id TEXT PRIMARY KEY NOT NULL, created_at REAL NOT NULL, result TEXT NOT NULL)")
+                try run("CREATE TABLE IF NOT EXISTS commands (id TEXT PRIMARY KEY NOT NULL, created_at REAL NOT NULL, result TEXT NOT NULL, app_name TEXT, bundle_id TEXT)")
+                let commandColumns = try query("PRAGMA table_info(commands)").compactMap { $0[1] }
+                if !commandColumns.contains("app_name") { try run("ALTER TABLE commands ADD COLUMN app_name TEXT") }
+                if !commandColumns.contains("bundle_id") { try run("ALTER TABLE commands ADD COLUMN bundle_id TEXT") }
                 try run("CREATE INDEX IF NOT EXISTS commands_date ON commands(created_at DESC, id DESC)")
                 try run("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)")
                 try run("CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL)")
