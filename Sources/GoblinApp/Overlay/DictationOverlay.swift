@@ -105,6 +105,8 @@ private struct OverlayBubble: View {
             .padding(compact ? EdgeInsets(top: 0, leading: 14, bottom: 0, trailing: 12) : EdgeInsets(top: 11, leading: 16, bottom: 13, trailing: 12))
             .frame(width: compact ? nil : DictationOverlay.bubbleWidth, height: compact ? 42 : nil, alignment: .leading)
             .fixedSize(horizontal: compact, vertical: true)
+            // Keep the header fixed and the tail beside the mouth even for a single line of text.
+            .frame(minHeight: model.edge == .top && model.visiblePhase == .listening ? 128 : nil, alignment: .top)
             .background {
                 shape.fill(.ultraThinMaterial)
                     .overlay(shape.fill(GoblinBrand.bubble))
@@ -146,6 +148,8 @@ private struct OverlayBubble: View {
             }
         case .listening:
             VStack(alignment: .leading, spacing: 5) {
+                // Grow away from the anchored edge so the × stays under the pointer.
+                if model.edge == .bottom { discardHint }
                 HStack(spacing: 10) {
                     Meter(levels: model.levels, idle: false)
                     HStack(spacing: 6) {
@@ -168,6 +172,7 @@ private struct OverlayBubble: View {
                     cancelButton
                 }
                 .frame(height: 24)
+                if model.edge == .top { discardHint }
                 if let notice = model.microphoneNotice {
                     HStack(spacing: 6) {
                         Image(systemName: "mic.slash.fill").foregroundStyle(Color(red: 1, green: 0.48, blue: 0.43))
@@ -394,11 +399,18 @@ private struct OverlayBubble: View {
         }
     }
 
+    @ViewBuilder private var discardHint: some View {
+        if model.discardDeadline != nil {
+            Text(model.discardPrompt).font(.status.weight(.semibold)).foregroundStyle(.white)
+        }
+    }
+
     private var cancelButton: some View {
-        Button(action: model.cancel) { Image(systemName: "xmark").font(.system(size: 10, weight: .bold)) }
+        let label = model.commandMode ? "Cancel command" : model.discardDeadline == nil ? "Cancel dictation" : "Discard dictation"
+        return Button(action: model.cancel) { Image(systemName: "xmark").font(.system(size: 10, weight: .bold)) }
             .buttonStyle(OverlayIconButtonStyle())
-            .accessibilityLabel(model.commandMode ? "Cancel command" : "Cancel dictation")
-            .help(model.commandMode ? "Cancel command (Esc)" : model.talkKey.keyCode == 53 ? "Cancel dictation" : "Cancel dictation (Esc)")
+            .accessibilityLabel(label)
+            .help(model.commandMode || model.talkKey.keyCode != 53 ? "\(label) (Esc)" : label)
     }
 
     /// One cap per key, as the popover draws the talk key: fn, Right Option, or ⌥ then Space.

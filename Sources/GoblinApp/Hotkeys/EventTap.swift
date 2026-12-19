@@ -116,7 +116,7 @@ final class HotkeyEventTap: @unchecked Sendable {
             return nil
         }
         if code == 53, capturesEscape {
-            if type == .keyDown {
+            if type == .keyDown, event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
                 cancelledCommand = pendingCommand
                 input(.escape)
             }

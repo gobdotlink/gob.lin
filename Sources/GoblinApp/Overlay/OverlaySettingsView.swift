@@ -2,6 +2,7 @@ import SwiftUI
 
 struct OverlaySettingsView: View {
     let overlay: OverlayController
+    @ObservedObject var hotkeys: HotkeyService
     @AppStorage("overlayPosition") private var position = OverlayPosition.bottom.rawValue
     @AppStorage("overlay.milestones") private var milestones = true
     @AppStorage("overlay.termSuggestions") private var termSuggestions = true
@@ -21,11 +22,13 @@ struct OverlaySettingsView: View {
             }
             LabeledContent("Preview the overlay") {
                 Button("Preview") {
+                    guard hotkeys.recording == nil else { return }
                     overlay.position = OverlayPosition(rawValue: position) ?? .bottom
                     let session = overlay.begin { overlay.hide() }
                     overlay.update(.listening, committed: "Your words show up here as you talk.", level: 0.45, session: session)
                     overlay.hide(after: 4, session: session)
                 }
+                .disabled(hotkeys.recording != nil)
             }
         } header: { Text("Dictation overlay") }
         Section {

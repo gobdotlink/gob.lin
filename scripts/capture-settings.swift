@@ -801,6 +801,11 @@ struct SettingsCapture {
             ("command-replaced", make(.inserted(OverlayResult(application: "Notes", words: 28, seconds: 0.9))) { $0.commandMode = true; $0.commandSent = true }),
             ("listening", make(.listening, committed: words, tentative: " see first")),
             ("listening-long", make(.listening, committed: long, tentative: " or two")),
+            ("listening-confirm-discard", make(.listening, committed: long, tentative: " or two") {
+                $0.handsFree = true
+                $0.listeningStarted = Date().addingTimeInterval(-45)
+                $0.discardDeadline = .now + .seconds(3)
+            }),
             ("listening-dark", make(.listening, committed: words, tentative: " see first")),
             ("handsfree", make(.listening, committed: "Second point: the overlay copy needs one more pass", tentative: " before anyone sees it") { $0.handsFree = true }),
             ("handsfree-keyed", make(.listening, committed: "Second point: the overlay copy needs one more pass") { $0.handsFree = true; $0.talkKey = .optionSpace }),

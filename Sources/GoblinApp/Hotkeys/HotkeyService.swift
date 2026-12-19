@@ -36,6 +36,7 @@ final class HotkeyService: ObservableObject {
         }
     }
     var onAction: ((HotkeyStateMachine.Action) -> Void)?
+    var allowsCancellation: ((DictationCancellation.Input, ContinuousClock.Instant) -> Bool)?
     /// Suspends other exclusive Carbon shortcuts while recording, and resumes them only after the talk key re-registers.
     var onShortcutsSuspendedChange: ((Bool) -> Void)?
     /// While the model works, Escape still cancels the edit.
@@ -68,6 +69,7 @@ final class HotkeyService: ObservableObject {
     private var carbonEscape: EventHotKeyRef?
     private var carbonModifiedEscape: EventHotKeyRef?
     private var carbonPressed = false
+    private var carbonEscapePressed = false
     private var sessionObservers: [NSObjectProtocol] = []
     private var layoutObserver: NSObjectProtocol?
     private let monitorSystem: Bool
@@ -363,8 +365,10 @@ final class HotkeyService: ObservableObject {
             }
         case .chord, .commandChord:
             guard state.pressedIsCommand == (input == .commandChord), pendingRelease == nil else { return }
+            if state.recording == .hold, allowsCancellation?(.chord, timestamp) == false { return }
             apply(state.chord())
         case .escape:
+            guard allowsCancellation?(.escape, timestamp) != false else { return }
             if recording == nil { pendingCommand?.cancel() }
             cancelRecording()
         case .reset: suspendRecording()
@@ -432,6 +436,8 @@ final class HotkeyService: ObservableObject {
 
     private func receiveCarbon(id: UInt32, pressed: Bool) {
         if id == 2 {
+            guard pressed != carbonEscapePressed else { return }
+            carbonEscapePressed = pressed
             if pressed, recording != nil { receive(.escape) }
             return
         }
@@ -462,6 +468,7 @@ final class HotkeyService: ObservableObject {
     private func setCarbonEscape(_ wanted: Bool) {
         // A keyed shortcut without fn is what Carbon delivers; an Esc talk key keeps Esc for itself.
         let enabled = wanted && shortcut.worksUnderSecureInput && shortcut.keyCode != 53
+        if !enabled { carbonEscapePressed = false }
         if !enabled, let carbonEscape { UnregisterEventHotKey(carbonEscape); self.carbonEscape = nil }
         if !enabled, let carbonModifiedEscape { UnregisterEventHotKey(carbonModifiedEscape); self.carbonModifiedEscape = nil }
         if enabled, carbonEscape == nil {

@@ -1,5 +1,30 @@
 import Foundation
 
+/// Belongs to one live dictation. Check before clearing the hotkey state or closing the mic.
+public struct DictationCancellation: Sendable {
+    public enum Input: Sendable { case escape, button, chord }
+    public enum Decision: Equatable, Sendable {
+        case discard, keepRecording, confirm(until: ContinuousClock.Instant)
+    }
+
+    private var requestedAt: ContinuousClock.Instant?
+    public init() {}
+
+    public mutating func request(_ input: Input, startedAt start: ContinuousClock.Instant,
+                                 at time: ContinuousClock.Instant, recorded: Duration = .zero) -> Decision {
+        guard time >= start else { return .keepRecording }
+        // Ignore reordered events and the rapid up/down pairs sent by some remappers.
+        if let requestedAt, time - requestedAt < .milliseconds(80) { return .keepRecording }
+        guard max(time - start, recorded) >= .seconds(10) else { return .discard }
+        // Another key alongside a held modifier is never a second discard gesture.
+        guard input != .chord else { return .keepRecording }
+        let window = Duration.seconds(3)
+        if let requestedAt, time < requestedAt + window { return .discard }
+        requestedAt = time
+        return .confirm(until: time + window)
+    }
+}
+
 /// Capture may overlap a previous transcription; only processing is queued.
 public struct HotkeyStateMachine: Sendable {
     public enum Recording: Equatable, Sendable { case hold, handsFree, command }

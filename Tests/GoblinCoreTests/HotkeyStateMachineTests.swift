@@ -1,6 +1,38 @@
 import Testing
 @testable import GoblinCore
 
+@Test func longDictationRequiresAnotherDeliberateCancelWithinThreeSeconds() {
+    let start = ContinuousClock.now
+    let threshold = start + .seconds(10)
+    var cancel = DictationCancellation()
+    #expect(cancel.request(.escape, startedAt: start, at: threshold - .milliseconds(1)) == .discard)
+    #expect(cancel.request(.escape, startedAt: start, at: threshold) == .confirm(until: threshold + .seconds(3)))
+    #expect(cancel.request(.escape, startedAt: start, at: threshold + .milliseconds(10)) == .keepRecording)
+    #expect(cancel.request(.chord, startedAt: start, at: threshold + .seconds(1)) == .keepRecording)
+    #expect(cancel.request(.button, startedAt: start, at: threshold + .seconds(2)) == .discard)
+}
+
+@Test func retainedPreRollCountsTowardDiscardProtection() {
+    let start = ContinuousClock.now
+    let time = start + .milliseconds(9_700)
+    var cancel = DictationCancellation()
+    #expect(cancel.request(.chord, startedAt: start, at: time, recorded: .seconds(10)) == .keepRecording)
+    #expect(cancel.request(.escape, startedAt: start, at: time, recorded: .milliseconds(10_200)) == .confirm(until: time + .seconds(3)))
+}
+
+@Test func cancellationRearmsAtExpiryAndIgnoresStaleRequestsAndChords() {
+    let start = ContinuousClock.now
+    var first = DictationCancellation()
+    #expect(first.request(.button, startedAt: start, at: start + .seconds(12)) == .confirm(until: start + .seconds(15)))
+    #expect(first.request(.escape, startedAt: start, at: start + .seconds(15)) == .confirm(until: start + .seconds(18)))
+    var next = DictationCancellation()
+    let nextStart = start + .seconds(16)
+    #expect(next.request(.escape, startedAt: nextStart, at: start + .seconds(15)) == .keepRecording)
+    #expect(next.request(.chord, startedAt: nextStart, at: nextStart + .seconds(12)) == .keepRecording)
+    #expect(next.request(.escape, startedAt: nextStart, at: nextStart + .seconds(13)) == .confirm(until: nextStart + .seconds(16)))
+    #expect(next.request(.escape, startedAt: nextStart, at: nextStart + .seconds(14)) == .discard)
+}
+
 /// Each press that can start a take prepares it, and each preparation ends in exactly one take or one abandon, so
 /// the microphone opened at key-down always has an owner that closes it.
 @Test func pressPreparesAndEveryPreparationEndsOnce() {

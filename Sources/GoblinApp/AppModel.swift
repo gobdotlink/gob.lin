@@ -258,6 +258,7 @@ final class AppModel: ObservableObject {
             return AnyView(OnboardingView(model: self, repair: self.defaults.bool(forKey: "setup.permissionsGranted") || self.lastMicrophoneUID != nil))
         }
         hotkeys.onAction = { [weak self] action in self?.handleHotkey(action) }
+        hotkeys.allowsCancellation = { [weak self] input, time in self?.allowsCancellation(input, at: time) ?? true }
         hotkeys.onShortcutsSuspendedChange = { [weak self] suspended in
             guard let self, !self.shuttingDown else { return }
             self.meetingSurfaces?.shortcutsSuspended = suspended
@@ -452,7 +453,7 @@ final class AppModel: ObservableObject {
 
     /// `scope` is the app and project dictated into; it selects their dictionary terms. `context` is where the text lands.
     /// `reportsOutcome: false` leaves a provider failure unshown, for a draft cleanup that may be discarded.
-    /// `inputs` are the take's profile applied to the saved settings; see `processingInputs(_:)`.
+    /// `inputs` are the take's profile applied to the saved settings; see `processingInputs(_:dictation:)`.
     func processTranscript(_ raw: String, scope: DictionaryScope, context: DictationContext? = nil,
                            savedContext: Bool = false, reportsOutcome: Bool = true, inputs: ProcessingInputs) async -> TranscriptProcessingResult {
         let operation = UUID()
@@ -500,8 +501,8 @@ final class AppModel: ObservableObject {
     /// What processing reads besides the transcript and where it lands. A draft's cleanup stands only while these are
     /// unchanged, so changing Cleanup, the profile or the dictionary mid-take, or a take moving to an app with another
     /// profile, never pastes a result made with the old ones.
-    func processingInputs(_ profile: CleanupProfile) -> ProcessingInputs {
-        ProcessingInputs(settings: profile.applied(to: RewriteSettingsStore.load(defaults: defaults)), profile: profile,
+    func processingInputs(_ profile: CleanupProfile, dictation: String? = nil) -> ProcessingInputs {
+        ProcessingInputs(settings: RewriteSettingsStore.load(for: profile, dictation: dictation, defaults: defaults), profile: profile,
                          entries: dictionary.entries)
     }
 
@@ -654,13 +655,27 @@ final class AppModel: ObservableObject {
     }
 
     func cancelRecording() {
-        if let activeCapture { cancelDictation(activeCapture) }
-        else if let pending = hotkeys.pendingCommand { pending.cancel() }
+        if let take = cancellableTake { cancelTake(take.id) }
     }
 
     func cancelTake(_ id: UUID) {
-        if let activeCapture, activeCapture.session.id == id { cancelDictation(activeCapture) }
-        else if let pending = hotkeys.pendingCommand, pending.id == id { pending.cancel() }
+        if let activeCapture, activeCapture.session.id == id {
+            if allowsCancellation(.button, at: .now) { cancelDictation(activeCapture) }
+        } else if let pending = hotkeys.pendingCommand, pending.id == id { pending.cancel() }
+    }
+
+    /// Only user gestures go through confirmation. A forced stop must always close the mic.
+    private func allowsCancellation(_ input: DictationCancellation.Input, at time: ContinuousClock.Instant) -> Bool {
+        guard let active = activeCapture, active.session.practice == nil, active.session.commandSettings == nil,
+              let start = active.captureReadyAt, let id = active.session.overlayID else { return true }
+        guard overlay.owns(id) else { return false }
+        switch active.cancellation.request(input, startedAt: start, at: time, recorded: active.recordedDuration) {
+        case .discard: return true
+        case .keepRecording: return false
+        case .confirm(let deadline):
+            overlay.confirmDiscard(until: deadline, session: id)
+            return false
+        }
     }
 
     /// Include released takes still waiting for recognition, never an ordinary take in another app.
@@ -776,9 +791,8 @@ final class AppModel: ObservableObject {
         liveSessions[session.id] = active
         activeCapture = active
         session.practice?.state = .listening
-        session.overlayID = overlay.begin(commandMode: session.commandSettings != nil) { [weak self, weak active] in
-            guard let active else { return }
-            self?.cancelDictation(active)
+        session.overlayID = overlay.begin(commandMode: session.commandSettings != nil) { [weak self, id = session.id] in
+            self?.cancelTake(id)
         }
         active.textTask = Task { @MainActor [weak self] in
             var previousRecovery: LiveRecoveryReason?
@@ -1399,7 +1413,7 @@ final class AppModel: ObservableObject {
         // A draft whose words match, processed with the current settings and the profile for where the text lands now,
         // stands for the final transcript; exact matches are tried first.
         let route = await profileRoute(for: session)
-        let inputs = processingInputs(route.profile)
+        let inputs = processingInputs(route.profile, dictation: raw)
         var candidates: [(draft: DraftCleanup, match: DraftTranscriptMatch)] = []
         for draft in drafts {
             // Words first: a draft of other words is never waited for.
@@ -1443,7 +1457,7 @@ final class AppModel: ObservableObject {
     private func draftCleanup(_ text: String, session: DictationSession, showsProgress: Bool = true) -> DraftCleanup {
         let inputs = Task { @MainActor [weak self] () -> ProcessingInputs? in
             guard let self, !Task.isCancelled, !session.cancelled else { return nil }
-            return self.processingInputs(await self.profileRoute(for: session).profile)
+            return self.processingInputs(await self.profileRoute(for: session).profile, dictation: text)
         }
         return DraftCleanup(text: text, inputs: inputs, task: Task { @MainActor [weak self] in
             // A draft replaced or cancelled while its profile was being picked never starts cleanup.
