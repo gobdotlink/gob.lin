@@ -512,8 +512,15 @@ private struct NoticeCopy {
             sentence = "I can't type for you until Accessibility is allowed."
             detail = "Permissions › Accessibility"; hand = .palm; action = ("Open Setup…", .setup)
         case .insertionTargetChanged:
-            sentence = "Focus an editable field. If your words are missing, choose them from History."
-            detail = notice.fromHistory ? "Hold the Paste Last shortcut to choose Final or Raw" : "Paste Last uses the latest dictation"
+            if notice.pasteRecovery == .openPicker {
+                sentence = "Focus an editable field, then hold the Paste Last shortcut to open History."
+                detail = "Choose Final or Raw before pasting"
+            } else {
+                sentence = "Check the original field first. If the text is missing, focus an editable field and choose your dictation from History."
+                detail = notice.pasteRecovery == .pasteSelection
+                    ? "Hold the Paste Last shortcut to choose Final or Raw"
+                    : "Paste Last uses the latest dictation"
+            }
         case .insertionClipboardBusy:
             sentence = "The clipboard changed, so I didn't type it. It's in History."
             detail = "Insert › clipboard busy"

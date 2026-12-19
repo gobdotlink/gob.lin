@@ -169,12 +169,12 @@ final class AppModel: ObservableObject {
         insertion.$outcome.sink { [weak self] outcome in
             // Command Mode reports its own errors. Dictation recovery would point at unrelated History.
             guard self?.insertion.replacingSelection != true else { return }
-            let fromHistory = self?.insertion.pastingFromHistory == true
+            let recovery: OverlayNotice.PasteRecovery = self?.insertion.pastingFromHistory == true ? .pasteSelection : .pasteLast
             Task { @MainActor in
                 guard let self, !self.shuttingDown else { return }
                 switch outcome {
                 case .failure(.pasteShortcutUnavailable): break
-                case .failure(let failure): self.showFailure(failure, fromHistory: fromHistory)
+                case .failure(let failure): self.showFailure(failure, pasteRecovery: recovery)
                 case .success, .unverified, .readyToPaste, .replacedWithClipboardRecovery: self.diagnostics.resolve(.insertion)
                 case .idle, .pending: break
                 }
@@ -317,10 +317,10 @@ final class AppModel: ObservableObject {
         }
         guard AXIsProcessTrusted() else { showFailure(.insertionPermissionMissing); return }
         guard let target = FocusedText.capture(), target.pid != getpid(), !target.applicationFallback else {
-            showFailure(.insertionTargetChanged, fromHistory: true); return
+            showFailure(.insertionTargetChanged, pasteRecovery: .openPicker); return
         }
         guard !target.secure, !SecureInput.guards(target.pid) else { showFailure(.secureInputEnabled); return }
-        guard target.canPasteFromHistory, target.isStillFocused() else { showFailure(.insertionTargetChanged, fromHistory: true); return }
+        guard target.canPasteFromHistory, target.isStillFocused() else { showFailure(.insertionTargetChanged, pasteRecovery: .openPicker); return }
         let panel = PasteHistoryPanel(history: history) { [weak self] text in
             guard let self else { return }
             self.pastePanel = nil
@@ -1252,7 +1252,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func showFailure(_ failure: DiagnosticFailure, fromHistory: Bool = false) {
+    func showFailure(_ failure: DiagnosticFailure, pasteRecovery: OverlayNotice.PasteRecovery = .pasteLast) {
         guard !shuttingDown else { return }
         diagnostics.report(failure)
         mascotState = .warning
@@ -1260,7 +1260,7 @@ final class AppModel: ObservableObject {
         guard dictationSessions.isEmpty else { return }
         let session = overlay.begin { [weak self] in self?.overlay.hide() }
         var notice = OverlayNotice(failure)
-        notice.fromHistory = fromHistory
+        notice.pasteRecovery = pasteRecovery
         overlay.update(.error(notice), session: session)
         overlay.hide(after: 4, session: session)
     }

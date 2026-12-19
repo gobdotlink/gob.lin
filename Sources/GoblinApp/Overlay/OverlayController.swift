@@ -129,7 +129,8 @@ struct OverlayResult: Equatable {
 }
 
 struct OverlayNotice: Equatable {
-    var fromHistory = false
+    enum PasteRecovery { case openPicker, pasteSelection, pasteLast }
+    var pasteRecovery: PasteRecovery = .pasteLast
     var failure: DiagnosticFailure?
     var message: String
 
