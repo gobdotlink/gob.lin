@@ -26,8 +26,12 @@ final class HotkeyService: ObservableObject {
                 // A talk modifier may still be down. Suspending the tap loses its paired release.
                 carbonPressed = false
                 cancelRecording()
-            } else {
+                unregisterCarbonShortcut()
+                insertion.suspendPaste()
+            } else if !recorderActive {
+                registerCarbonShortcut()
                 configureTap()
+                insertion.resumePaste(after: shortcut)
             }
         }
     }
@@ -94,7 +98,7 @@ final class HotkeyService: ObservableObject {
         layoutObserver = DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String), object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.checkCommandLayout() }
+            Task { @MainActor in self?.layoutChanged() }
         }
         secureTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.checkSecureInput() }
@@ -110,6 +114,16 @@ final class HotkeyService: ObservableObject {
             })
         }
         start()
+        insertion.resumePaste(after: shortcut)
+    }
+
+    /// Move both meeting shortcuts before Paste Last tries to claim a key from the old layout.
+    private func layoutChanged() {
+        insertion.refreshPasteLabel()
+        checkCommandLayout()
+        guard !otherShortcutsSuspended else { return }
+        setOtherShortcutsSuspended(true)
+        setOtherShortcutsSuspended(false)
     }
 
     func start() {
@@ -187,7 +201,8 @@ final class HotkeyService: ObservableObject {
     /// Pause a saved binding on layouts where it would take over an editing shortcut.
     /// Leave the talk key and any recording already in progress alone.
     private func checkCommandLayout() {
-        commandLayoutConflict = commandShortcut?.commandConflict(with: shortcut, paste: insertion.pasteBinding, keyFor: KeyboardLayout.keyCode)
+        commandLayoutConflict = commandShortcut?.commandConflict(with: shortcut, paste: insertion.pasteBinding,
+            customPaste: insertion.customPasteKey != nil, keyFor: KeyboardLayout.keyCode)
         configureTap()
     }
 
@@ -196,9 +211,10 @@ final class HotkeyService: ObservableObject {
             pasteConflict = "Could not find V on this keyboard layout."
             return
         }
-        if shortcut.keyCode != nil, key.conflicts(with: shortcut) {
+        let custom = TextInsertionService.defaultPasteBinding?.conflicts(with: key) != true
+        if shortcut.overlapsPaste(key, custom: custom) {
             pasteConflict = "That shortcut is the talk key."
-        } else if let commandShortcut, commandShortcut.keyCode != nil, key.conflicts(with: commandShortcut) {
+        } else if let commandShortcut, commandShortcut.overlapsPaste(key, custom: custom) {
             pasteConflict = "That shortcut is for Command Mode."
         } else {
             pasteConflict = insertion.setPasteBinding(key)
@@ -207,7 +223,8 @@ final class HotkeyService: ObservableObject {
     }
 
     func setCommandShortcut(_ value: HotkeyShortcut?) {
-        commandConflict = value?.commandConflict(with: shortcut, paste: insertion.pasteBinding, keyFor: KeyboardLayout.keyCode)
+        commandConflict = value?.commandConflict(with: shortcut, paste: insertion.pasteBinding,
+            customPaste: insertion.customPasteKey != nil, keyFor: KeyboardLayout.keyCode)
         guard commandConflict == nil else { return }
         talkConflict = nil
         pendingCommand?.cancel()
@@ -221,7 +238,7 @@ final class HotkeyService: ObservableObject {
 
     func setShortcut(_ value: HotkeyShortcut) {
         talkConflict = nil
-        if value.keyCode != nil, let paste = insertion.pasteBinding, value.conflicts(with: paste) {
+        if let paste = insertion.pasteBinding, value.overlapsPaste(paste, custom: insertion.customPasteKey != nil) {
             talkConflict = "That shortcut is for Paste Last Dictation."
             return
         }
@@ -264,7 +281,9 @@ final class HotkeyService: ObservableObject {
     private func setOtherShortcutsSuspended(_ suspended: Bool) {
         guard suspended != otherShortcutsSuspended else { return }
         otherShortcutsSuspended = suspended
+        if suspended { insertion.suspendPaste() }
         onShortcutsSuspendedChange?(suspended)
+        if !suspended, !choosingPaste { insertion.resumePaste(after: shortcut) }
     }
 
     func processingCompleted() {
@@ -415,7 +434,7 @@ final class HotkeyService: ObservableObject {
         guard id == 1 else { return }
         // Keep accepting the paired release if Secure Input turns off during a hold.
         if pressed {
-            guard IsSecureEventInputEnabled(), !recorderActive else { return }
+            guard IsSecureEventInputEnabled(), !recorderActive, !choosingPaste else { return }
             checkSecureInput()
             carbonPressed = true
             receive(.press)
@@ -423,7 +442,7 @@ final class HotkeyService: ObservableObject {
     }
 
     private func registerCarbonShortcut() {
-        guard monitorSystem, carbonShortcut == nil, !recorderActive, shortcut.worksUnderSecureInput, let code = shortcut.keyCode,
+        guard monitorSystem, carbonShortcut == nil, !recorderActive, !choosingPaste, shortcut.worksUnderSecureInput, let code = shortcut.keyCode,
               permissions.snapshot.accessibility else { return }
         let id = EventHotKeyID(signature: 0x474F424C, id: 1)
         let result = RegisterEventHotKey(UInt32(code), shortcut.carbonModifiers, id, GetApplicationEventTarget(), OptionBits(kEventHotKeyExclusive), &carbonShortcut)

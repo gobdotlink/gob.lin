@@ -75,12 +75,17 @@ struct HotkeyShortcut: Hashable, Sendable {
             || Self.functionKeys.contains(keyCode)
     }
 
+    /// Keep existing modifier-only talk keys usable with the built-in shortcut.
+    func overlapsPaste(_ paste: Self, custom: Bool) -> Bool {
+        (custom || keyCode != nil) && conflicts(with: paste)
+    }
+
     /// An edit must leave the host app's editing shortcuts available, especially Undo.
     /// Resolve letters with Command held because some layouts switch keys for shortcuts.
-    func commandConflict(with talkKey: Self, paste: Self?, keyFor: (String, UInt32) -> UInt16?) -> String? {
+    func commandConflict(with talkKey: Self, paste: Self?, customPaste: Bool = false, keyFor: (String, UInt32) -> UInt16?) -> String? {
         guard isValid else { return "Choose a different shortcut." }
         if conflicts(with: talkKey) { return "Choose a shortcut that doesn’t overlap the talk key." }
-        if let paste, keyCode != nil, conflicts(with: paste) { return "That shortcut is for Paste Last Dictation." }
+        if let paste, overlapsPaste(paste, custom: customPaste) { return "That shortcut is for Paste Last Dictation." }
         return reservedConflict(keyFor: keyFor)
     }
 

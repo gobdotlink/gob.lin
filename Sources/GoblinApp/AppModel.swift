@@ -259,7 +259,6 @@ final class AppModel: ObservableObject {
         hotkeys.onAction = { [weak self] action in self?.handleHotkey(action) }
         hotkeys.onShortcutsSuspendedChange = { [weak self] suspended in
             guard let self, !self.shuttingDown else { return }
-            self.insertion.shortcutsSuspended = suspended
             self.meetingSurfaces?.shortcutsSuspended = suspended
         }
         insertion.onPasteRequested = { [weak self] action in
@@ -320,6 +319,7 @@ final class AppModel: ObservableObject {
             showFailure(.insertionTargetChanged); return
         }
         guard !target.secure, !SecureInput.guards(target.pid) else { showFailure(.secureInputEnabled); return }
+        guard target.canPasteFromHistory, target.isStillFocused() else { showFailure(.insertionTargetChanged); return }
         let panel = PasteHistoryPanel(history: history) { [weak self] text in
             guard let self else { return }
             self.pastePanel = nil

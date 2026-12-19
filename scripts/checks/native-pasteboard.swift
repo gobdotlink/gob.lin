@@ -34,5 +34,8 @@ expect(restored.count == 2, "all clipboard items restored")
 expect(restored[0].string(forType: .string) == "original", "plain text restored")
 expect(restored[0].string(forType: .html) == "<b>original</b>", "HTML preserved")
 expect(restored[1].data(forType: binaryType) == Data([0, 1, 255]), "binary data preserved")
+if let code = KeyboardLayout.keyCode(producing: "y") {
+    expect(KeyboardLayout.keyLabel(for: code)?.lowercased() == "y", "a shortcut label follows the physical key on the current layout")
+}
 expect(KeyboardLayout.pasteKeyCode() != nil, "current keyboard layout exposes Command+V")
 print("Native named-pasteboard and current-layout checks passed; general clipboard untouched")

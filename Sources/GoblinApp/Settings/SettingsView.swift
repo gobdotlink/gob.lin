@@ -451,7 +451,11 @@ private struct InsertionPreferences: View {
             }
             LabeledContent { ShortcutRecorder(service: hotkeys, purpose: .paste) } label: {
                 Text("Paste last dictation again")
-                Text("Press to paste the last dictation. Hold to choose one from History.").rowDetail()
+                if insertion.shortcutFailure != nil {
+                    Text("Shortcut unavailable. Choose another or use Paste Last Dictation in the menu bar.").rowDetail()
+                } else {
+                    Text("Press to paste the last dictation. Hold to choose one from History.").rowDetail()
+                }
             }
             StatusRow(insertionLight, Text(insertion.status))
             if insertion.hasRecoveryClipboard {

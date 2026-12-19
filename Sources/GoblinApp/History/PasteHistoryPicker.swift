@@ -77,7 +77,7 @@ final class PasteHistoryResults {
 
     func move(_ direction: Int) {
         guard !entries.isEmpty else { return }
-        let index = entries.firstIndex { $0.id == selection } ?? 0
+        let index = entries.firstIndex { $0.id == selection } ?? (direction > 0 ? -1 : entries.count)
         selection = entries[min(max(0, index + direction), entries.count - 1)].id
     }
 }
@@ -106,10 +106,13 @@ struct PasteHistoryPicker: View {
         return results.entries.first { $0.id == results.selection }
     }
 
+    private var selectedText: String? {
+        guard let entry = selected else { return nil }
+        return results.raw ? entry.rawText : entry.finalText
+    }
+
     private func submit() {
-        guard let entry = selected else { return }
-        let text = results.raw ? entry.rawText : entry.finalText
-        if !text.isEmpty { paste(text) }
+        if let text = selectedText, !text.isEmpty { paste(text) }
     }
 
     var body: some View {
@@ -130,10 +133,16 @@ struct PasteHistoryPicker: View {
                         Divider()
                         if let entry = selected {
                             ScrollView {
-                                Text(verbatim: results.raw ? entry.rawText : entry.finalText)
-                                    .font(.reading).textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(16)
+                                Group {
+                                    if let text = selectedText, !text.isEmpty {
+                                        Text(verbatim: text).textSelection(.enabled)
+                                    } else {
+                                        Text("No text").foregroundStyle(.secondary)
+                                    }
+                                }
+                                .font(.reading)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(16)
                             }
                             .id(entry.id)
                         } else {
@@ -157,7 +166,7 @@ struct PasteHistoryPicker: View {
                 Spacer()
                 Button("Cancel", action: cancel).keyboardShortcut(.cancelAction)
                 Button("Paste", action: submit).keyboardShortcut(.defaultAction).prominent()
-                    .disabled((results.raw ? selected?.rawText : selected?.finalText)?.isEmpty != false)
+                    .disabled(selectedText?.isEmpty != false)
             }
             .closingActions()
         }
@@ -166,7 +175,7 @@ struct PasteHistoryPicker: View {
         .frame(width: 700, height: 420)
         .background(GoblinBrand.caseBackground)
         .onAppear { searching = true }
-        .task(id: request) { await load(request) }
+        .task(id: request) { [request] in await load(request) }
     }
 
     private var list: some View {
@@ -178,28 +187,30 @@ struct PasteHistoryPicker: View {
                         .tag(entry.id)
                 }
                 if hasMore {
+                    let offset = results.entries.count
                     ProgressView().controlSize(.small)
-                        .task(id: results.entries.count) { await load(request, offset: results.entries.count) }
+                        .task(id: offset) { [request] in await load(request, offset: offset) }
                 }
             }
             .listStyle(.plain).scrollContentBackground(.hidden).tint(GoblinBrand.moss)
             .accessibilityLabel("Dictations")
-            .onChange(of: results.selection) { _, id in
+            .onChange(of: results.selection, initial: true) { _, id in
                 if let id { scroll.scrollTo(id) }
             }
         }
     }
 
     private func load(_ search: Request, offset: Int = 0) async {
-        let pageSize = 50
         do {
             guard let store = history.store else { throw HistoryError.database("History is unavailable") }
-            let page = try await store.entries(matching: search.text, limit: pageSize + 1, offset: offset)
+            let refreshing = offset == 0 && loaded?.text == search.text
+            let index = refreshing ? results.entries.firstIndex { $0.id == results.selection } : nil
+            let page = try await store.pastePage(matching: search.text, offset: offset, through: index)
             guard !Task.isCancelled, request == search else { return }
             failed = false
-            hasMore = page.count > pageSize
+            hasMore = page.hasMore
             if offset == 0 {
-                results.entries = Array(page.prefix(pageSize))
+                results.entries = page.entries
                 // A sync or deletion must not silently change what Return would paste.
                 if loaded?.text != search.text {
                     results.selection = results.entries.first?.id
@@ -207,14 +218,34 @@ struct PasteHistoryPicker: View {
                     results.selection = nil
                 }
             } else {
-                results.entries.append(contentsOf: page.prefix(pageSize))
+                results.entries.append(contentsOf: page.entries)
             }
         } catch {
             guard !Task.isCancelled, request == search else { return }
+            hasMore = false
             results.entries = []
             results.selection = nil
             failed = true
         }
         loaded = search
+    }
+}
+
+extension HistoryStore {
+    /// Refresh through the old selection in one actor turn, leaving room for new rows above it.
+    func pastePage(matching query: String, offset: Int, through index: Int?) throws -> (entries: [HistoryEntry], hasMore: Bool) {
+        let pageSize = 50
+        let count = (index ?? 0) + pageSize
+        var rows: [HistoryEntry] = []
+        while rows.count < count {
+            // A superseded query may have waited behind another search on the store.
+            try Task.checkCancellation()
+            // The store caps each query at 2,000 rows. Leave one for the pagination sentinel.
+            let limit = min(count - rows.count, 1_999)
+            let page = try entries(matching: query, limit: limit + 1, offset: offset + rows.count)
+            rows.append(contentsOf: page.prefix(limit))
+            if page.count <= limit { return (rows, false) }
+        }
+        return (rows, true)
     }
 }

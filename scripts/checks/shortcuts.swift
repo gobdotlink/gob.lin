@@ -91,6 +91,10 @@ func checkShortcuts() {
     expect(customPaste.supportsPaste && customPaste.label == "⌃⌥P", "a recorded key with modifiers can paste")
     expect(defaultPaste.commandConflict(with: .fn, paste: customPaste) { _, _ in nil } == nil, "moving Paste Last frees the old combination")
     expect(customPaste.commandConflict(with: .fn, paste: customPaste) { _, _ in nil } != nil, "Command Mode respects the new paste key")
+    expect(HotkeyShortcut.rightOption.overlapsPaste(customPaste, custom: true), "a talk modifier can start recording before the custom paste key")
+    expect(!HotkeyShortcut.rightOption.overlapsPaste(defaultPaste, custom: false), "the built-in paste shortcut still works with Right Option")
+    expect(HotkeyShortcut.rightOption.commandConflict(with: .fn, paste: customPaste, customPaste: true) { _, _ in nil } != nil,
+           "a modifier-only command cannot start while a custom paste shortcut is being pressed")
     expect(HotkeyShortcut(keyCode: 96, modifiers: 0, keyLabel: "F5").supportsPaste, "a function key can paste on its own")
     expect(!HotkeyShortcut.rightOption.supportsPaste && !fnSpace.supportsPaste, "paste requires a Carbon-compatible key")
     for modifiers: UInt64 in [0, shift] {
