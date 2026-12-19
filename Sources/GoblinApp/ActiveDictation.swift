@@ -1,4 +1,5 @@
 import Foundation
+import GoblinCore
 import GoblinEngines
 
 @MainActor
@@ -16,6 +17,7 @@ final class ActiveDictation {
     let onEvent: @Sendable (AudioCaptureEvent) -> Void
     var captureID: UUID?
     var captureReadyAt: ContinuousClock.Instant?
+    var cancellation = DictationCancellation()
     var commandReleasedAt: ContinuousClock.Instant?
     var audioReduction: AudioReductionSession?
     var sounds: FeedbackSounds?

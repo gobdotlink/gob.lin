@@ -258,6 +258,7 @@ final class AppModel: ObservableObject {
             return AnyView(OnboardingView(model: self, repair: self.defaults.bool(forKey: "setup.permissionsGranted") || self.lastMicrophoneUID != nil))
         }
         hotkeys.onAction = { [weak self] action in self?.handleHotkey(action) }
+        hotkeys.allowsCancellation = { [weak self] input, time in self?.allowsCancellation(input, at: time) ?? true }
         hotkeys.onShortcutsSuspendedChange = { [weak self] suspended in
             guard let self, !self.shuttingDown else { return }
             self.meetingSurfaces?.shortcutsSuspended = suspended
@@ -654,13 +655,26 @@ final class AppModel: ObservableObject {
     }
 
     func cancelRecording() {
-        if let activeCapture { cancelDictation(activeCapture) }
-        else if let pending = hotkeys.pendingCommand { pending.cancel() }
+        if let take = cancellableTake { cancelTake(take.id) }
     }
 
     func cancelTake(_ id: UUID) {
-        if let activeCapture, activeCapture.session.id == id { cancelDictation(activeCapture) }
-        else if let pending = hotkeys.pendingCommand, pending.id == id { pending.cancel() }
+        if let activeCapture, activeCapture.session.id == id {
+            if allowsCancellation(.button, at: .now) { cancelDictation(activeCapture) }
+        } else if let pending = hotkeys.pendingCommand, pending.id == id { pending.cancel() }
+    }
+
+    /// Only user gestures go through confirmation. A forced stop must always close the mic.
+    private func allowsCancellation(_ input: DictationCancellation.Input, at time: ContinuousClock.Instant) -> Bool {
+        guard let active = activeCapture, active.session.practice == nil, active.session.commandSettings == nil,
+              let start = active.captureReadyAt, let id = active.session.overlayID else { return true }
+        switch active.cancellation.request(input, startedAt: start, at: time) {
+        case .discard: return true
+        case .keepRecording: return false
+        case .confirm(let deadline):
+            overlay.confirmDiscard(until: deadline, session: id)
+            return false
+        }
     }
 
     /// Include released takes still waiting for recognition, never an ordinary take in another app.
@@ -776,9 +790,8 @@ final class AppModel: ObservableObject {
         liveSessions[session.id] = active
         activeCapture = active
         session.practice?.state = .listening
-        session.overlayID = overlay.begin(commandMode: session.commandSettings != nil) { [weak self, weak active] in
-            guard let active else { return }
-            self?.cancelDictation(active)
+        session.overlayID = overlay.begin(commandMode: session.commandSettings != nil) { [weak self, id = session.id] in
+            self?.cancelTake(id)
         }
         active.textTask = Task { @MainActor [weak self] in
             var previousRecovery: LiveRecoveryReason?

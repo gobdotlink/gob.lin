@@ -156,6 +156,8 @@ private struct OverlayBubble: View {
                     Spacer(minLength: 8)
                     if model.commandMode {
                         Text("Let go to apply").font(.status).foregroundStyle(commandDetail)
+                    } else if model.discardDeadline != nil {
+                        Text(model.discardPrompt).font(.status.weight(.semibold)).foregroundStyle(.white)
                     } else if model.handsFree {
                         HStack(spacing: 6) {
                             Text("tap")
@@ -395,10 +397,11 @@ private struct OverlayBubble: View {
     }
 
     private var cancelButton: some View {
-        Button(action: model.cancel) { Image(systemName: "xmark").font(.system(size: 10, weight: .bold)) }
+        let label = model.commandMode ? "Cancel command" : model.discardDeadline == nil ? "Cancel dictation" : "Discard dictation"
+        return Button(action: model.cancel) { Image(systemName: "xmark").font(.system(size: 10, weight: .bold)) }
             .buttonStyle(OverlayIconButtonStyle())
-            .accessibilityLabel(model.commandMode ? "Cancel command" : "Cancel dictation")
-            .help(model.commandMode ? "Cancel command (Esc)" : model.talkKey.keyCode == 53 ? "Cancel dictation" : "Cancel dictation (Esc)")
+            .accessibilityLabel(label)
+            .help(model.commandMode || model.talkKey.keyCode != 53 ? "\(label) (Esc)" : label)
     }
 
     /// One cap per key, as the popover draws the talk key: fn, Right Option, or ⌥ then Space.

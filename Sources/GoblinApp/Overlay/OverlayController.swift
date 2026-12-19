@@ -173,6 +173,8 @@ final class OverlayModel: ObservableObject {
     @Published var handsFree = false
     @Published var commandMode = false
     @Published var commandSent = false
+    @Published var discardDeadline: ContinuousClock.Instant?
+    var discardPrompt: String { talkKey.keyCode == 53 ? "Click × again to discard" : "Esc or × again to discard" }
     /// The talk key from Settings, named in the hands-free hint.
     @Published var talkKey = HotkeyShortcut.fn
     @Published var pasteLabel: String? = HotkeyShortcut.defaultPasteLabel
@@ -229,6 +231,7 @@ final class OverlayModel: ObservableObject {
         audioSeconds = nil
         commandMode = false
         commandSent = false
+        discardDeadline = nil
         cleanupLabel = ""
         deliveryApplication = nil
         mirrored = false
@@ -315,6 +318,18 @@ final class OverlayController {
         if let tentative, tentative != model.tentativeText { model.tentativeText = tentative }
         if previewUnavailable { model.previewUnavailable = true }
         if let level { model.audioLevel = level.isFinite ? min(1, max(0, level)) : 0 }
+    }
+
+    func confirmDiscard(until deadline: ContinuousClock.Instant, session: UUID) {
+        guard session == sessionID, deadline > .now else { return }
+        model.discardDeadline = deadline
+        let action = model.talkKey.keyCode == 53 ? "Choose Discard Dictation to cancel." : "Press Escape to discard."
+        AccessibilityNotification.Announcement("Still recording. " + action).post()
+        Task { [weak self] in
+            try? await Task.sleep(until: deadline, clock: .continuous)
+            guard let self, session == self.sessionID, self.model.discardDeadline == deadline else { return }
+            self.model.discardDeadline = nil
+        }
     }
 
     func setMicrophoneNotice(_ notice: String?, session: UUID) {
