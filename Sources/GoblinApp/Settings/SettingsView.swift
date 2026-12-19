@@ -317,12 +317,16 @@ private struct GeneralSettingsView: View {
     }
 
     private var keyLight: LightState {
-        if hotkeys.secureInput || hotkeys.status == "Waiting for permissions" { return .waiting }
+        if !permissions.snapshot.ready || hotkeys.secureInput || hotkeys.status == "Waiting for permissions" { return .waiting }
         if hotkeys.status.hasPrefix("Shortcut unavailable") || hotkeys.status.hasPrefix("Choose") { return .problem }
         return .ready
     }
 
     private var keyStatus: String {
+        if permissions.snapshot.microphone != .authorized {
+            return permissions.snapshot.accessibility ? "Waiting for Microphone access." : "Waiting for Microphone and Accessibility access."
+        }
+        if !permissions.snapshot.accessibility { return "Waiting for Accessibility access." }
         guard hotkeys.shortcut == .fn, keyLight == .ready else { return hotkeys.status + "." }
         return hotkeys.status + ". Set the Globe key to Do Nothing in Keyboard settings, so I hear it first."
     }
@@ -355,7 +359,7 @@ private struct GeneralSettingsView: View {
                 Text(disclosure).rowDetail()
                 Text("Try “Make it shorter.” Keep the selection to replace it, or click another field before you finish. Press Esc to cancel.")
                 Text("The full selection goes to Cleanup even when “Send text near the cursor” is off.")
-                Text("If I can’t paste, I keep the result and source app in History → Commands on this Mac. If saving is off, use Copy Command Result in the menu bar.")
+                Text("If I can’t safely send Paste, I save the result and source app in History → Commands on this Mac. If saving is off or fails, use Copy Command Result in the menu bar. If I send Paste but can’t confirm it, check the field before trying again.")
             }
             if hotkeys.commandShortcut != nil { commandStatus(cleanup) }
         }
@@ -406,7 +410,8 @@ private struct PasteShortcutRow: View {
             if insertion.shortcutFailure != nil {
                 Text("Shortcut unavailable. Choose another or use the menu bar.").rowDetail()
             } else {
-                Text("Tap to paste the last dictation. Hold to browse History.").rowDetail()
+                Text("Tap to paste the last dictation. Hold in a text field in another app to browse History.").rowDetail()
+                Text("To view or copy a saved result without a text field, open History → Commands.")
             }
         }
     }

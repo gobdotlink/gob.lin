@@ -4,10 +4,10 @@ import SwiftUI
 
 /// Takes keyboard input without activating gob.lin or switching away from the destination app.
 final class PasteHistoryPanel: NSPanel {
-    private var finish: ((String?) -> Void)?
+    private var finish: ((HistoryPaste?) -> Void)?
     private let results = PasteHistoryResults()
 
-    init(history: HistoryModel, finish: @escaping (String?) -> Void) {
+    init(history: HistoryModel, finish: @escaping (HistoryPaste?) -> Void) {
         super.init(contentRect: NSRect(x: 0, y: 0, width: 700, height: 420),
                    styleMask: [.titled, .closable, .nonactivatingPanel], backing: .buffered, defer: true)
         self.finish = finish
@@ -30,7 +30,7 @@ final class PasteHistoryPanel: NSPanel {
 
     @objc private func leave(_ notification: Notification) { dismiss() }
 
-    func dismiss(_ text: String? = nil) {
+    func dismiss(_ text: HistoryPaste? = nil) {
         guard let finish else { return }
         self.finish = nil
         NSWorkspace.shared.notificationCenter.removeObserver(self)
@@ -73,6 +73,11 @@ final class PasteHistoryPanel: NSPanel {
         }
         super.sendEvent(event)
     }
+}
+
+struct HistoryPaste {
+    let text: String
+    let verbatim: Bool
 }
 
 enum PasteHistoryItem: Identifiable, Sendable {
@@ -129,7 +134,7 @@ final class PasteHistoryResults {
 struct PasteHistoryPicker: View {
     @ObservedObject var history: HistoryModel
     @Bindable var results: PasteHistoryResults = PasteHistoryResults()
-    let paste: (String) -> Void
+    let paste: (HistoryPaste) -> Void
     let cancel: () -> Void
 
     @FocusState private var searching: Bool
@@ -154,7 +159,9 @@ struct PasteHistoryPicker: View {
     private var selectedText: String? { selected?.text(raw: results.raw) }
 
     private func submit() {
-        if let text = selectedText, !text.isEmpty { paste(text) }
+        if let text = selectedText, !text.isEmpty {
+            paste(HistoryPaste(text: text, verbatim: showingCommands))
+        }
     }
 
     private var emptyMessage: String {

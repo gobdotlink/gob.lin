@@ -561,7 +561,7 @@ private struct PasteLastButton: View {
             .font(.status).frame(maxHeight: .infinity).contentShape(Rectangle())
         }
         .buttonStyle(.plain).disabled(!model.canPasteLastTranscript)
-        .help(insertion.shortcutFailure == nil ? "Hold \(insertion.pasteLabel) to choose a dictation or command result from History." : "Paste Last Dictation")
+        .help(insertion.shortcutFailure == nil ? "In a text field in another app, hold \(insertion.pasteLabel) to browse History. To view or copy command results here, open History → Commands." : "Paste Last Dictation")
     }
 
     /// Hands focus back to the app the person was in first, so the paste lands there rather than in gob.lin.

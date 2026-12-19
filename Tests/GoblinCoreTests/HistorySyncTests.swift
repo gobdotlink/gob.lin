@@ -69,11 +69,13 @@ final class HistorySyncTests {
         let dictation = try await add(store)
         let older = CommandResult(createdAt: daysAgo(2), text: "Older result")
         let newer = CommandResult(createdAt: start, text: "100% ready", applicationName: "Notes", bundleIdentifier: "com.apple.Notes")
-        #expect(try await store.saveCommand(older, retention: .init(), now: start))
-        #expect(try await store.saveCommand(newer, retention: .init(), now: start))
+        #expect(try await store.saveCommand(older, now: start))
+        #expect(try await store.saveCommand(newer, now: start))
         #expect(try await store.commands(matching: "% Ready") == [newer])
         #expect(try await store.commands(limit: 1) == [newer])
         #expect(try await store.commands(limit: 1, offset: 1) == [older])
+        let refreshed = try await store.commandPage(matching: "", limit: 1, including: older.id)
+        #expect(refreshed.rows == [newer, older] && !refreshed.hasMore)
         #expect(try await store.commands(matching: "notes") == [newer])
         #expect(try await store.commands(matching: "_").isEmpty)
         #expect(try await store.entries(matching: "Notes").isEmpty)
@@ -83,16 +85,37 @@ final class HistorySyncTests {
         #expect(try await store.counts().total == 1)
         #expect(try await store.pendingChanges().saves == [dictation])
         try await store.applyRetention(.init(maximumAgeDays: 1), now: start)
-        #expect(try await store.commands() == [newer])
+        #expect(try await store.commands(now: start) == [newer])
         try await store.deleteCommand(newer.id)
-        #expect(try await store.commands().isEmpty)
-        #expect(try await store.saveCommand(older, retention: .init(), now: start))
-        #expect(try await store.saveCommand(newer, retention: .init(maximumUnstarredCount: 1), now: start))
+        #expect(try await store.commands(now: start).isEmpty)
+        try await store.applyRetention(.init(maximumUnstarredCount: 1), now: start)
+        #expect(try await store.saveCommand(older, now: start))
+        #expect(try await store.saveCommand(newer, now: start))
         #expect(try await store.commands() == [newer])
         #expect(try await ids(store) == [dictation])
         try await store.deleteAll(now: start)
-        #expect(try await !store.saveCommand(older, retention: .init(maximumUnstarredCount: 0), now: start))
+        try await store.applyRetention(.init(maximumUnstarredCount: 0), now: start)
+        #expect(try await !store.saveCommand(older, now: start))
         #expect(try await store.commands().isEmpty)
+    }
+
+    @Test func commandsExpireOnOpenReadAndSyncAndSearchBeforePaging() async throws {
+        let store = try await makeStore(syncing: false)
+        let policy = HistoryRetention(maximumAgeDays: 3)
+        let fromApp = CommandResult(createdAt: daysAgo(2), text: "First", applicationName: "École")
+        let fromText = CommandResult(createdAt: daysAgo(1), text: "ÉCOLE 100%")
+        for result in [CommandResult(createdAt: daysAgo(4), text: "Old"), fromApp, fromText,
+                       CommandResult(createdAt: start, text: "Other")] {
+            #expect(try await store.saveCommand(result, now: start))
+        }
+        let reopened = try HistoryStore(directory: store.directory, retention: policy, now: start)
+        #expect(try await store.commands().count == 3)
+        #expect(try await reopened.commands(matching: "école", limit: 1, now: start) == [fromText])
+        #expect(try await reopened.commands(matching: "école", limit: 1, offset: 1, now: start) == [fromApp])
+        #expect(try await reopened.commands(matching: "école", now: daysAgo(-2)) == [fromText])
+        let sync = try await reopened.applyRemote(retention: policy, now: daysAgo(-3))
+        #expect(sync.deleted == 1)
+        #expect(try await store.commands().count == 1)
     }
 
     @Test func screenContextStaysLocalAndLeavesWithItsDictation() async throws {

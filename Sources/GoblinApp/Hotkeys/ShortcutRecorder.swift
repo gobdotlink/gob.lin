@@ -36,6 +36,7 @@ struct ShortcutRecorder: View {
     }
 
     private var buttonLabel: String {
+        if purpose == .practice && !recording { return buttonTitle }
         if paste { return recording ? "Cancel recording the Paste Last Dictation shortcut" : "Change Paste Last Dictation shortcut" }
         guard command else { return recording ? "Cancel recording the talk key" : "Change talk key" }
         if recording { return "Cancel recording the Command Mode shortcut" }
@@ -86,15 +87,24 @@ struct ShortcutRecorder: View {
     }
 
     private func keyCaps(_ shortcut: HotkeyShortcut) -> some View {
-        HStack(spacing: 3) {
-            ForEach(Array(shortcut.keys.enumerated()), id: \.offset) { _, key in
-                let side = key.word == "left" || key.word == "right" ? key.word.capitalized + " " : ""
-                KeyCap(side + key.symbol)
-            }
+        ViewThatFits(in: .horizontal) {
+            keyRow(shortcut, compact: false)
+            keyRow(shortcut, compact: true)
         }
         .help(shortcut.title)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(shortcut.title)
+    }
+
+    private func keyRow(_ shortcut: HotkeyShortcut, compact: Bool) -> some View {
+        HStack(spacing: 3) {
+            ForEach(Array(shortcut.keys.enumerated()), id: \.offset) { _, key in
+                let sided = key.word == "left" || key.word == "right"
+                let side = compact ? key.word.prefix(1).uppercased() : key.word.capitalized + " "
+                KeyCap((sided ? side : "") + key.symbol, small: compact).fixedSize()
+            }
+        }
+        .fixedSize()
     }
 
     @ViewBuilder private var secondaryAction: some View {

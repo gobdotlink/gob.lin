@@ -3,6 +3,15 @@ import AppKit
 import GoblinCore
 import SwiftUI
 
+extension HotkeyShortcut {
+    @MainActor var onCurrentLayout: Self {
+        guard let keyCode else { return self }
+        var key = self
+        key.keyLabel = Self.keyName(keyCode, characters: KeyboardLayout.keyLabel(for: keyCode))
+        return key
+    }
+}
+
 @MainActor
 final class HotkeyService: ObservableObject {
     @Published private(set) var shortcut: HotkeyShortcut
@@ -203,6 +212,7 @@ final class HotkeyService: ObservableObject {
     /// Pause a saved binding on layouts where it would take over an editing shortcut.
     /// Leave the talk key and any recording already in progress alone.
     private func checkCommandLayout() {
+        if let key = commandShortcut?.onCurrentLayout, key != commandShortcut { commandShortcut = key }
         commandLayoutConflict = commandShortcut?.commandConflict(with: shortcut, paste: insertion.pasteBinding,
             customPaste: insertion.customPasteKey != nil, keyFor: KeyboardLayout.keyCode)
         configureTap()
@@ -400,7 +410,9 @@ final class HotkeyService: ObservableObject {
     private func configureTap() {
         // Esc can itself be the talk key. It still cancels an edit while its model is working.
         let capturesEscape = state.commandPressed || recording?.isCommand == true || pendingCommand != nil || (recording != nil && shortcut.keyCode != 53)
-        tap?.configure(command: commandLayoutConflict == nil ? commandShortcut : nil,
+        // A layout conflict blocks new commands, but must leave a way to finish this take.
+        let canUseCommand = commandLayoutConflict == nil || state.commandPressed || recording?.isCommand == true
+        tap?.configure(command: canUseCommand ? commandShortcut : nil,
                        capturesEscape: capturesEscape,
                        suspended: recorderActive || choosingPaste || (secureInput && !shortcut.worksUnderSecureInput), keyedFallback: secureInput,
                        pendingCommand: pendingCommand?.id)

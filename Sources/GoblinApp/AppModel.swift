@@ -203,6 +203,9 @@ final class AppModel: ObservableObject {
         NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification).receive(on: DispatchQueue.main).sink { [weak self] _ in
             self?.refreshConfiguration()
         }.store(in: &subscriptions)
+        hotkeys.$commandShortcut.sink { [weak self] shortcut in
+            self?.overlay.model.commandKey = shortcut
+        }.store(in: &subscriptions)
         hotkeys.$recording.sink { [weak self] recording in
             Task { @MainActor in self?.overlay.model.handsFree = recording?.isHandsFree == true }
         }.store(in: &subscriptions)
@@ -234,9 +237,8 @@ final class AppModel: ObservableObject {
             case .openCommand(let id):
                 self.overlay.withdraw { $0 == .commandSaved(id) }
                 self.historyFocus = nil
-                self.history.section = .commands
-                self.history.commandSearch = ""
-                self.history.commandFocus = id
+                self.history.requestCommand(id)
+                Task { await self.history.reloadCommands() }
                 self.openSettings(.history)
             case .copyCommand(let id): self.copyCommandResult(id)
             case .setup: self.permissions.showOnboarding()
@@ -335,11 +337,11 @@ final class AppModel: ObservableObject {
         }
         guard !target.secure, !SecureInput.guards(target.pid) else { showFailure(.secureInputEnabled); return }
         guard target.hasEditableRange, target.isStillFocused() else { showFailure(.insertionTargetChanged, pasteRecovery: .openPicker); return }
-        let panel = PasteHistoryPanel(history: history) { [weak self] text in
+        let panel = PasteHistoryPanel(history: history) { [weak self] selection in
             guard let self else { return }
             self.pastePanel = nil
             self.hotkeys.choosingPaste = false
-            if let text { self.pasteTranscript(text, requiring: target) }
+            if let selection { self.pasteTranscript(selection.text, requiring: target, verbatim: selection.verbatim) }
         }
         pastePanel = panel
         hotkeys.choosingPaste = true
@@ -352,7 +354,7 @@ final class AppModel: ObservableObject {
         pasteTranscript(text)
     }
 
-    private func pasteTranscript(_ text: String, requiring target: FocusedText? = nil) {
+    private func pasteTranscript(_ text: String, requiring target: FocusedText? = nil, verbatim: Bool = false) {
         guard !shuttingDown else { return }
         if insertion.insertingCommand {
             overlay.showCompletion(.error(OverlayNotice(message: "I skipped Paste Last Dictation while finishing a command.")), session: UUID())
@@ -365,7 +367,7 @@ final class AppModel: ObservableObject {
             let operation = UUID()
             self.diagnostics.developmentLog.record(.insertionStarted, area: .insertion, operation: operation)
             self.finishEditObservation()
-            await self.insertion.insert(text, requiring: target)
+            await self.insertion.insert(text, requiring: target, verbatim: verbatim)
             var details = DevelopmentDetails()
             if case .failure(let failure) = self.insertion.outcome { details.failure = failure; details.succeeded = false }
             else if case .success = self.insertion.outcome { details.succeeded = true }
@@ -808,7 +810,7 @@ final class AppModel: ObservableObject {
         liveSessions[session.id] = active
         activeCapture = active
         session.practice?.state = .listening
-        overlay.model.commandKey = hotkeys.commandShortcut
+        overlay.model.commandKey = hotkeys.commandShortcut?.onCurrentLayout
         session.overlayID = overlay.begin(commandMode: session.commandSettings != nil) { [weak self, id = session.id] in
             self?.cancelTake(id)
         }

@@ -280,7 +280,7 @@ Right-clicking or Control-clicking the menu-bar icon opens a native menu instead
 
 `Sources/GoblinApp/History/`. History is a page in the Settings window (about 1100 × 720), opened from "All History" in the popover. It draws its own toolbar title and buttons over a list beside a detail; the window's sidebar stays.
 
-- **Dictations and Commands** share a segmented control above the list. Commands holds local results that couldn’t be pasted, with a searchable list, selectable text, Copy and Delete. Show the source app icon and name when available. The floating History picker uses the same two sections. Only dictations have a Final or Raw choice. Open on the completion overlay selects the saved result.
+- **Dictations and Commands** share a segmented control above the list. When gob.lin can’t safely send Paste, Commands keeps the result locally with a searchable list, selectable text, Copy and Delete. If a sent paste can’t be verified, ask the user to check the destination. Show the source app icon and name when available. The floating History picker uses the same two sections. Only dictations have a Final or Raw choice. Open on the completion overlay selects the saved result.
 - **Filter:** a menu above the dictation list: All Dictations, Starred and Warnings, each with a count, then Apps with counts. The filters run in the store query, not on the loaded page. The list's footer holds retention with Change….
 - **List:** grouped by day. The selected row is a moss tint. A row is the app icon, app name, time, a two-line preview, the length, a star, and "Not inserted" when it failed.
 - **Detail:**

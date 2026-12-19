@@ -118,7 +118,7 @@ struct LiveDeliveryCheck {
         let originalCount = model.pasteboard.changeCount
         let first = CommandResult(text: "Synthetic first result")
         let second = CommandResult(text: "Synthetic second result")
-        model.history.retention = .init(maximumUnstarredCount: 0)
+        await model.history.saveRetention(.init(maximumUnstarredCount: 0))
         guard let notice = await model.storeCommandResult(first), notice == .commandUnsaved(first.id) else {
             preconditionFailure("Zero retention lost the command result")
         }
@@ -152,10 +152,29 @@ struct LiveDeliveryCheck {
         let commands = try await model.history.store?.commands()
         precondition(commands?.isEmpty == true, "Recovery wrote to History")
         model.keepUnsavedCommand(second)
-        model.history.retention = .init()
+        await model.history.saveRetention(.init())
         let saved = await model.storeCommandResult(first)
         precondition(saved == .commandSaved(first.id) && model.unsavedCommandID == second.id,
                      "A saved command displaced an unsaved result")
-        print("Unsaved commands remain available after timeout. Stale actions, explicit copy and discard passed.")
+        print("Unsaved commands remain available after the overlay is hidden. Stale actions, explicit copy and discard passed.")
+
+        let history = model.history
+        guard let store = history.store else { preconditionFailure("Missing command store") }
+        for index in 1...200 {
+            _ = try await store.saveCommand(CommandResult(createdAt: first.createdAt.addingTimeInterval(Double(index)), text: "Row \(index)"))
+        }
+        history.section = .commands
+        await history.reloadCommands(limit: 400)
+        history.commandFocus = first.id
+        await history.remoteChanged()
+        precondition(history.commandFocus == first.id && history.commands.count == 201, "Refresh displaced an older selection")
+        history.commandSearch = "Row"
+        await history.reloadCommands()
+        precondition(history.commands.count == 200 && history.commandFocus != first.id)
+        await history.saveRetention(.init(maximumUnstarredCount: 1))
+        history.requestCommand(first.id)
+        await history.reloadCommands()
+        precondition(history.commandFocus == nil && history.commandUnavailable && history.commands.count == 1,
+                     "Opening an expired command selected another result")
     }
 }

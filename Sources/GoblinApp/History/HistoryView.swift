@@ -284,6 +284,9 @@ struct HistoryView: View {
                 .padding(GoblinBrand.pagePadding)
             }
             .id(result.id)
+        } else if history.commandUnavailable {
+            ContentUnavailableView("Command result unavailable", systemImage: "clock",
+                description: Text("This result is no longer in History."))
         } else if !history.commands.isEmpty {
             ContentUnavailableView("Select a command result", systemImage: "text.alignleft")
         } else if !history.commandSearch.isEmpty {

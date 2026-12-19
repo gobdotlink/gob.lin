@@ -68,6 +68,9 @@ public actor HistoryStore {
     /// This install's device, made once and kept in History's database. Entries saved here carry it.
     public nonisolated let deviceID: String
     private let database: HistoryDatabase
+    // The same actor commits retention changes and command writes. A finishing command
+    // cannot submit a stale preference while Save and Apply is awaiting the database.
+    private var retention: HistoryRetention
 
     public static func defaultDirectory() throws -> URL {
         try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
@@ -75,7 +78,9 @@ public actor HistoryStore {
             .appendingPathComponent("gob.lin", isDirectory: true)
     }
 
-    public init(directory: URL? = nil) throws {
+    public init(directory: URL? = nil, retention: HistoryRetention = .init(), now: Date = Date()) throws {
+        try Self.validate(retention)
+        self.retention = retention
         let selectedDirectory = try directory ?? Self.defaultDirectory()
         try FileManager.default.createDirectory(at: selectedDirectory, withIntermediateDirectories: true)
         self.directory = selectedDirectory.resolvingSymlinksInPath().standardizedFileURL
@@ -87,6 +92,7 @@ public actor HistoryStore {
         }
         self.database = try HistoryDatabase(url: databaseURL)
         self.deviceID = database.deviceID
+        try database.trimCommands(retention, now: now)
     }
 
     /// Records a device's kind and name, so Insights can name the entries it made.
@@ -146,22 +152,23 @@ public actor HistoryStore {
     }
 
     /// Separate storage keeps these local and out of Insights, Paste Last and dictation search.
-    public func saveCommand(_ result: CommandResult, retention: HistoryRetention, now: Date = Date()) throws -> Bool {
-        try validate(retention)
+    public func saveCommand(_ result: CommandResult, now: Date = Date()) throws -> Bool {
         guard retention.maximumUnstarredCount != 0 else { return false }
         try database.transaction {
             try database.run("INSERT INTO commands (id, created_at, result, app_name, bundle_id) VALUES (?, ?, ?, ?, ?)",
                              [.text(result.id.uuidString), .number(result.createdAt.timeIntervalSince1970), .text(result.text),
                               result.applicationName.map(SQLValue.text) ?? .null, result.bundleIdentifier.map(SQLValue.text) ?? .null])
-            try trimCommands(retention, now: now)
+            try database.trimCommands(retention, now: now)
         }
         return try !database.query("SELECT 1 FROM commands WHERE id = ?", [.text(result.id.uuidString)]).isEmpty
     }
 
-    public func commands(matching query: String = "", limit: Int = 200, offset: Int = 0) throws -> [CommandResult] {
-        try database.query("""
+    public func commands(matching query: String = "", limit: Int = 200, offset: Int = 0,
+                         now: Date = Date()) throws -> [CommandResult] {
+        try database.expireCommands(retention, now: now)
+        return try database.query("""
             SELECT id, created_at, result, app_name, bundle_id FROM commands
-            WHERE ? = '' OR instr(lower(result), lower(?)) > 0 OR instr(lower(app_name), lower(?)) > 0
+            WHERE ? = '' OR contains_text(result, ?) OR contains_text(app_name, ?)
             ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?
             """, [.text(query), .text(query), .text(query), .number(Double(max(1, limit))), .number(Double(max(0, offset)))]).compactMap { row in
             guard let id = row[0].flatMap(UUID.init(uuidString:)), let date = row[1].flatMap(Double.init),
@@ -171,18 +178,27 @@ public actor HistoryStore {
         }
     }
 
-    public func deleteCommand(_ id: UUID) throws {
-        try database.run("DELETE FROM commands WHERE id = ?", [.text(id.uuidString)])
+    /// Include the current row even when newer results pushed it past a page boundary.
+    public func commandPage(matching query: String, limit: Int, including id: UUID?) throws
+        -> (rows: [CommandResult], hasMore: Bool) {
+        var rows = try commands(matching: query, limit: limit + 1)
+        if let id, rows.count > limit, !rows.prefix(limit).contains(where: { $0.id == id }),
+           try !database.query("SELECT 1 FROM commands WHERE id = ?", [.text(id.uuidString)]).isEmpty {
+            while rows.count > limit && !rows.contains(where: { $0.id == id }) {
+                let page = try commands(matching: query, limit: 200, offset: rows.count)
+                rows.append(contentsOf: page)
+                if page.count < 200 { break }
+            }
+            if rows.last?.id == id {
+                rows += try commands(matching: query, limit: 1, offset: rows.count)
+            }
+        }
+        let end = max(limit, id.flatMap { key in rows.firstIndex { $0.id == key }.map { $0 + 1 } } ?? 0)
+        return (Array(rows.prefix(end)), rows.count > end)
     }
 
-    private func trimCommands(_ policy: HistoryRetention, now: Date) throws {
-        if let days = policy.maximumAgeDays {
-            try database.run("DELETE FROM commands WHERE created_at < ?", [.number(now.timeIntervalSince1970 - Double(days) * 86400)])
-        }
-        if let count = policy.maximumUnstarredCount {
-            try database.run("DELETE FROM commands WHERE id IN (SELECT id FROM commands ORDER BY created_at DESC, id DESC LIMIT -1 OFFSET ?)",
-                             [.number(Double(count))])
-        }
+    public func deleteCommand(_ id: UUID) throws {
+        try database.run("DELETE FROM commands WHERE id = ?", [.text(id.uuidString)])
     }
 
     public func entries(matching query: String = "", filter: HistoryFilter = .all, limit: Int = 200, offset: Int = 0) throws -> [HistoryEntry] {
@@ -450,25 +466,26 @@ public actor HistoryStore {
     /// Count limits apply to unstarred entries; stars are never retention candidates.
     /// Retention trims only this device's copy: it sends no deletion, and iCloud and other devices keep the dictation.
     @discardableResult
-    public func applyRetention(_ policy: HistoryRetention, now: Date = Date()) throws -> Int {
-        try validate(policy)
+    public func applyRetention(_ policy: HistoryRetention? = nil, now: Date = Date()) throws -> Int {
+        let policy = policy ?? retention
+        try Self.validate(policy)
         var removed = 0
         try database.transaction { removed = try trim(policy, now: now) }
+        retention = policy
         return removed
     }
 
-    private func validate(_ policy: HistoryRetention) throws {
+    private static func validate(_ policy: HistoryRetention) throws {
         if let count = policy.maximumUnstarredCount, count < 0 { throw HistoryError.invalidRetention }
         if let days = policy.maximumAgeDays, days < 1 { throw HistoryError.invalidRetention }
     }
 
     private func trim(_ policy: HistoryRetention, now: Date) throws -> Int {
         guard policy.maximumUnstarredCount != nil || policy.maximumAgeDays != nil else { return 0 }
-        try trimCommands(policy, now: now)
+        var removed = try database.trimCommands(policy, now: now)
         try countForHoardQuietly()
         let cutoff = policy.maximumAgeDays.map { now.addingTimeInterval(-Double($0) * 86400) }
         let syncing = try syncEnabled()
-        var removed = 0
         let rows = try database.query("""
             SELECT entries.id, entries.created_at, entries.audio_filename,
                    ((sync.server IS NULL AND \(Self.entryDevice) = ?) OR (COALESCE(sync.pending, 0) & \(SyncPending.edits)) != 0)
@@ -668,7 +685,7 @@ public actor HistoryStore {
     @discardableResult
     public func applyRemote(saves: [HistoryRemoteRecord] = [], deletions: [UUID] = [], settings: HistoryRemoteSettings? = nil,
                             retention: HistoryRetention = HistoryRetention(), now: Date = Date()) throws -> HistoryRemoteResult {
-        try validate(retention)
+        try Self.validate(retention)
         var result = HistoryRemoteResult()
         try database.transaction {
             if let settings { try apply(settings, to: &result) }
@@ -879,6 +896,15 @@ private final class HistoryDatabase {
         }
         sqlite3_busy_timeout(handle, 5000)
         do {
+            // SQLite lower() only folds ASCII. Filter literal Unicode matches before LIMIT/OFFSET.
+            guard sqlite3_create_function_v2(handle, "contains_text", 2, SQLITE_UTF8 | SQLITE_DETERMINISTIC, nil, { ctx, _, args in
+                guard let args, let value = sqlite3_value_text(args[0]), let query = sqlite3_value_text(args[1]) else {
+                    sqlite3_result_int(ctx, 0)
+                    return
+                }
+                let match = String(cString: value).range(of: String(cString: query), options: .caseInsensitive)
+                sqlite3_result_int(ctx, match == nil ? 0 : 1)
+            }, nil, nil, nil) == SQLITE_OK else { throw failure() }
             try transaction {
                 let rows = try query("PRAGMA user_version")
                 guard let value = rows.first?[0], let version = Int(value) else { throw HistoryError.database("Invalid schema version") }
@@ -940,6 +966,24 @@ private final class HistoryDatabase {
     func saveDevice(id: String, kind: String, name: String) throws {
         try run("INSERT INTO devices (id, kind, name) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, name = excluded.name",
                 [.text(id), .text(kind), .text(name)])
+    }
+
+    @discardableResult
+    func expireCommands(_ policy: HistoryRetention, now: Date) throws -> Int {
+        guard let days = policy.maximumAgeDays else { return 0 }
+        try run("DELETE FROM commands WHERE created_at < ?", [.number(now.timeIntervalSince1970 - Double(days) * 86400)])
+        return Int(sqlite3_changes(handle))
+    }
+
+    @discardableResult
+    func trimCommands(_ policy: HistoryRetention, now: Date) throws -> Int {
+        var removed = try expireCommands(policy, now: now)
+        if let count = policy.maximumUnstarredCount {
+            try run("DELETE FROM commands WHERE id IN (SELECT id FROM commands ORDER BY created_at DESC, id DESC LIMIT -1 OFFSET ?)",
+                    [.number(Double(count))])
+            removed += Int(sqlite3_changes(handle))
+        }
+        return removed
     }
 
     func transaction(_ body: () throws -> Void) throws {

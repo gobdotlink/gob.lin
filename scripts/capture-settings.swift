@@ -102,6 +102,17 @@ struct SettingsCapture {
                 }
                 func wanted(_ group: String) -> Bool { only == nil || only == group }
 
+                if only == "long-shortcut" {
+                    model.hotkeys.setShortcut(HotkeyShortcut(modifierKeys: [59, 62, 58, 61, 56, 60, 55, 54]))
+                    model.settingsSelection = .general
+                    for dark in [false, true] {
+                        let suffix = dark ? "-dark" : ""
+                        try await shoot("long-shortcut" + suffix, SettingsView(model: model, speechModels: model.speechModels),
+                                        size: NSSize(width: 970, height: 620), dark: dark)
+                        try await shoot("long-setup" + suffix, OnboardingView(model: model, startAt: .firstTake),
+                                        size: NSSize(width: 660, height: 516), dark: dark)
+                    }
+                }
                 if only == "command" {
                     model.settingsSelection = .general
                     for dark in [false, true] {

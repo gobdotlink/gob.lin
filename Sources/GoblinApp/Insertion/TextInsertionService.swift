@@ -96,14 +96,14 @@ final class TextInsertionService: ObservableObject {
     }
 
     func refreshPasteLabel() {
-        guard var key = customPasteKey, let code = key.keyCode else { return }
-        key.keyLabel = HotkeyShortcut.keyName(code, characters: KeyboardLayout.keyLabel(for: code))
-        if customPasteKey != key { customPasteKey = key }
+        if let key = customPasteKey?.onCurrentLayout, key != customPasteKey { customPasteKey = key }
     }
 
-    func insert(_ transcript: String, requiring target: FocusedText? = nil, onPasteSent: (() -> Void)? = nil) async {
+    func insert(_ transcript: String, requiring target: FocusedText? = nil, verbatim: Bool = false,
+                onPasteSent: (() -> Void)? = nil) async {
         lastTake = nil
-        await insert(transcript, originalTarget: target, automatic: false, after: nil, fit: nil, onPasteSent: onPasteSent)
+        await insert(transcript, originalTarget: target, automatic: false, after: nil, fit: nil,
+                     verbatim: verbatim, onPasteSent: onPasteSent)
     }
 
     /// Finalize local punctuation at the same range used for spacing and verification.
@@ -123,7 +123,8 @@ final class TextInsertionService: ObservableObject {
     }
 
     private func insert(_ transcript: String, originalTarget: FocusedText?, automatic: Bool, after previous: PreviousTake?,
-                        fit: ((DictationContext) -> TranscriptProcessingResult)?, onPasteSent: (() -> Void)?) async {
+                        fit: ((DictationContext) -> TranscriptProcessingResult)?, verbatim: Bool = false,
+                        onPasteSent: (() -> Void)?) async {
         guard !busy else { setStatus("A paste is still awaiting confirmation", outcome: .failure(.insertionNotAcknowledged)); return }
         // Before any early return, so a failure here never logs the last insertion's field.
         seenField = nil
@@ -229,8 +230,8 @@ final class TextInsertionService: ObservableObject {
         context = context?.following(previous, in: target.pid)
         let fitted = context.flatMap { fit?($0) }
         let transcript = fitted?.finalText ?? transcript
-        let dictated = InsertionPolicy.text(transcript, trailingSpace: trailingSpace, context: context)
-        let prefix = InsertionPolicy.prefix(in: context, before: transcript,
+        let dictated = verbatim ? transcript : InsertionPolicy.text(transcript, trailingSpace: trailingSpace, context: context)
+        let prefix = verbatim ? "" : InsertionPolicy.prefix(in: context, before: transcript,
                                             restoringFullStop: fitted?.restoresFullStop == true && context?.restoresFullStop == true)
         let text = prefix + dictated
         let lead = prefix.utf16.count
@@ -318,11 +319,12 @@ final class TextInsertionService: ObservableObject {
                           onPasteSent: @escaping () -> Void) async -> InsertionOutcome {
         guard !busy, !Task.isCancelled, !text.isEmpty, field.pid != getpid(),
               let app = NSRunningApplication(processIdentifier: field.pid), !app.isTerminated,
-              let value = field.value, let range = field.selection,
-              let expected = InsertionPolicy.expectedValue(before: value, selectedRange: range, inserted: text)
-        else { return .failure(.insertionTargetChanged) }
+              let value = field.value, let range = field.selection else { return .failure(.insertionTargetChanged) }
         let quirks = AppInsertionQuirks.forBundle(app.bundleIdentifier ?? "", at: app.bundleURL)
-        guard !quirks.credentialManager, !quirks.remoteDesktop, whileAllowed() else { return .failure(.insertionTargetChanged) }
+        guard !quirks.credentialManager, !quirks.remoteDesktop, whileAllowed(),
+              let expected = InsertionPolicy.expectedValue(before: value, selectedRange: range, inserted: text,
+                                                            replacesEmptyLineBreak: quirks.emptyEditorLineBreak)
+        else { return .failure(.insertionTargetChanged) }
         busy = true
         commandAllowed = whileAllowed
         defer { busy = false; commandAllowed = nil; lastAnchor = nil }

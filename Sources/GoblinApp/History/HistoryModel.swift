@@ -35,8 +35,29 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published private(set) var hasMore = false
     enum Section { case dictations, commands }
     @Published var section: Section = .dictations
-    @Published var commandSearch = ""
-    @Published var commandFocus: UUID?
+    @Published var commandSearch = "" {
+        didSet {
+            guard commandSearch != oldValue else { return }
+            commandRequest = UUID()
+            commandLimit = 200
+            requestedCommand = nil
+            commandFocus = nil
+            commandUnavailable = false
+            commands = []
+            moreCommands = false
+        }
+    }
+    @Published var commandFocus: UUID? {
+        didSet {
+            if commandFocus != nil {
+                requestedCommand = nil
+                commandUnavailable = false
+            }
+        }
+    }
+    @Published private(set) var commandUnavailable = false
+    private var requestedCommand: UUID?
+    private var commandLimit = 200
     @Published private(set) var commands: [CommandResult] = []
     @Published private(set) var moreCommands = false
     @Published var searchText = ""
@@ -45,7 +66,7 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published var errorMessage: String?
     @Published var retranscribeAction: ReprocessAction?
     @Published var rewriteAction: ReprocessAction?
-    @Published var retention: HistoryRetention
+    @Published private(set) var retention: HistoryRetention
     @Published private(set) var playingEntryID: UUID?
     @Published private(set) var lastFailure: DiagnosticFailure?
     var onRecorded: ((HistoryEntry) -> Void)?
@@ -63,7 +84,7 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
         self.retention = defaults.data(forKey: "history.retention")
             .flatMap { try? JSONDecoder().decode(HistoryRetention.self, from: $0) } ?? HistoryRetention()
         super.init()
-        do { store = try HistoryStore(directory: directory) }
+        do { store = try HistoryStore(directory: directory, retention: retention) }
         catch { lastFailure = .historyUnavailable; errorMessage = error.localizedDescription }
     }
 
@@ -82,7 +103,7 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
         let current: @Sendable () -> RewriteSettings = { RewriteSettingsStore.load(defaults: preferences) }
         let permitted = screenContext?.authorizedForStorage(current())
         do {
-            if store == nil { store = try HistoryStore(directory: directory) }
+            if store == nil { store = try HistoryStore(directory: directory, retention: retention) }
             guard let store else { return false }
             let saved = try await store.insert(entry, untrimmedAudioURL: untrimmedAudioURL,
                                                screenContext: permitted, currentSettings: current)
@@ -90,7 +111,7 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
             lastFailure = nil
             errorMessage = nil
             onRecorded?(saved)
-            do { _ = try await store.applyRetention(retention) }
+            do { _ = try await store.applyRetention() }
             catch { lastFailure = .historyOperationFailed; errorMessage = "Dictation saved, but retention cleanup failed: \(error.localizedDescription)" }
             sync?.historyChanged()
             revision += 1
@@ -119,8 +140,8 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     func saveCommand(_ result: CommandResult) async -> Bool {
         do {
-            if store == nil { store = try HistoryStore(directory: directory) }
-            guard let store, try await store.saveCommand(result, retention: retention) else { return false }
+            if store == nil { store = try HistoryStore(directory: directory, retention: retention) }
+            guard let store, try await store.saveCommand(result) else { return false }
             revision += 1
             if section == .commands { await reloadCommands() }
             return true
@@ -140,17 +161,39 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
         } catch { errorMessage = error.localizedDescription }
     }
 
+    func requestCommand(_ id: UUID) {
+        section = .commands
+        commandSearch = ""
+        commandFocus = nil
+        requestedCommand = id
+        commandUnavailable = false
+        commandRequest = UUID()
+    }
+
     private var commandRequest = UUID()
-    func reloadCommands(limit: Int = 200) async {
+    func reloadCommands(limit: Int? = nil) async {
+        guard let store else { return }
+        if let limit { commandLimit = max(commandLimit, limit) }
         let request = UUID()
         commandRequest = request
         do {
-            let rows = try await store?.commands(matching: commandSearch, limit: limit + 1) ?? []
+            let page = try await store.commandPage(matching: commandSearch, limit: commandLimit,
+                                                   including: requestedCommand ?? commandFocus)
             guard request == commandRequest else { return }
-            commands = Array(rows.prefix(limit))
-            moreCommands = rows.count > limit
-            if !commands.contains(where: { $0.id == commandFocus }) { commandFocus = commands.first?.id }
-        } catch { errorMessage = error.localizedDescription }
+            let wanted = requestedCommand ?? commandFocus
+            commandLimit = max(commandLimit, page.rows.count)
+            commands = page.rows
+            moreCommands = page.hasMore
+            if let wanted {
+                commandFocus = commands.contains(where: { $0.id == wanted }) ? wanted : nil
+                commandUnavailable = requestedCommand != nil && commandFocus == nil
+            } else if !commandUnavailable {
+                commandFocus = commands.first?.id
+            }
+        } catch {
+            guard request == commandRequest else { return }
+            errorMessage = error.localizedDescription
+        }
     }
 
     func reload() async {
