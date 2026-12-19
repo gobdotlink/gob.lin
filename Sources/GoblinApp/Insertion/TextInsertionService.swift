@@ -28,7 +28,15 @@ final class TextInsertionService: ObservableObject {
     private var inserting: (pid: pid_t, text: String)?
     @Published private(set) var status = "Ready to insert your dictation"
     @Published private(set) var busy = false
-    private(set) var pastingFromHistory = false
+    private enum HistorySource { case dictation, command }
+    private var historySource: HistorySource?
+    var pastingFromHistory: Bool { historySource != nil }
+    private var requiresExactText: Bool { insertingCommand || historySource == .command }
+
+    private func matchesText(_ value: String?, _ expected: String?) -> Bool {
+        DirectInsertionVerification.matches(value, expected, verbatim: requiresExactText)
+    }
+
     private var commandAllowed: (() -> Bool)?
     var insertingCommand: Bool { commandAllowed != nil }
     @Published private(set) var hasRecoveryClipboard = false
@@ -135,8 +143,8 @@ final class TextInsertionService: ObservableObject {
         busy = true
         lastAnchor = nil
         inserting = nil
-        pastingFromHistory = !automatic && originalTarget != nil
-        defer { pastingFromHistory = false; busy = false }
+        if !automatic, originalTarget != nil { historySource = verbatim ? .command : .dictation }
+        defer { historySource = nil; busy = false }
         if !automatic, originalTarget == nil, NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() {
             guard let previousApplication, !previousApplication.isTerminated else {
                 setStatus("Focus the app you want to paste into first", outcome: .failure(.insertionTargetChanged)); return
@@ -171,7 +179,7 @@ final class TextInsertionService: ObservableObject {
             // if the user moved to a different field while the panel was open.
             if let originalTarget {
                 guard focused.hasEditableRange, originalTarget.hasSameContext(as: focused),
-                      originalTarget.selection == focused.selection, originalTarget.value == focused.value else {
+                      originalTarget.selection == focused.selection, matchesText(focused.value, originalTarget.value) else {
                     setStatus("The original field changed; nothing was inserted", outcome: .failure(.insertionTargetChanged)); return
                 }
             }
@@ -240,7 +248,7 @@ final class TextInsertionService: ObservableObject {
             target.selection.flatMap { InsertionPolicy.expectedValue(before: before, selectedRange: $0, inserted: text,
                                                                      replacesEmptyLineBreak: quirks.emptyEditorLineBreak) }
         }
-        if !quirks.remoteDesktop, let expected, expected == target.value, let selection = target.selection {
+        if !quirks.remoteDesktop, let expected, matchesText(target.value, expected), let selection = target.selection {
             guard safety(target, background: background, quirks: quirks, beforeWrite: true) == .safe else {
                 setStatus("The target changed before confirming the matching text; clipboard preserved", outcome: .failure(.insertionTargetChanged),
                           detail: "matched:before"); return
@@ -251,7 +259,7 @@ final class TextInsertionService: ObservableObject {
                 _ = AXUIElementSetAttributeValue(target.element, kAXSelectedTextRangeAttribute as CFString, range)
             }
             let observed = FocusedText.read(pid: target.pid, element: target.element)
-            guard observed.value == expected, !observed.secure,
+            guard matchesText(observed.value, expected), !observed.secure,
                   isSafe(target, background: background, quirks: quirks) else {
                 setStatus("The target changed while confirming the matching text; clipboard preserved", outcome: .failure(.insertionTargetChanged),
                           detail: "matched:after"); return
@@ -275,7 +283,8 @@ final class TextInsertionService: ObservableObject {
                 if result == .success {
                     let verified = await DirectInsertionVerification.wait(expected: expected,
                         readValue: { FocusedText.read(pid: target.pid, element: target.element).value },
-                        isSafe: { self.isSafe(target, background: background, quirks: quirks, valueInsertion: valueInsertion) })
+                        isSafe: { self.isSafe(target, background: background, quirks: quirks, valueInsertion: valueInsertion) },
+                        matches: { self.matchesText($0, $1) })
                     if verified {
                         var caretConfirmed = !valueInsertion
                         if valueInsertion, FocusedText.read(pid: target.pid, element: target.element).value == expected,
@@ -404,7 +413,7 @@ final class TextInsertionService: ObservableObject {
         setStatus("Waiting for the focused app to read the text", outcome: .pending)
         onPasteSent?()
         guard expected != nil, !quirks.remoteDesktop else {
-            if expected == nil, !quirks.remoteDesktop, target.role == "AXWebArea",
+            if !requiresExactText, expected == nil, !quirks.remoteDesktop, target.role == "AXWebArea",
                await confirmForwardedPaste(text, lead: lead, from: target, provider: provider, ownedCount: ownedCount, snapshot: snapshot, quirks: quirks) {
                 return
             }
@@ -444,13 +453,13 @@ final class TextInsertionService: ObservableObject {
                 continue
             }
             let observed = FocusedText.read(pid: target.pid, element: target.element)
-            if !quirks.remoteDesktop, !insertingCommand || target.hasSameContext(as: observed),
+            if !quirks.remoteDesktop, !requiresExactText || target.hasSameContext(as: observed),
                InsertionPolicy.mayRestoreClipboard(providerRead: provider.hasBeenRead, targetPID: target.pid, focusedPID: observed.pid,
                                                     before: target.value, expected: expected, observed: observed.value, inserted: text,
                                                     ownedChangeCount: ownedCount, currentChangeCount: pasteboard.changeCount,
-                                                    replacingSelection: insertingCommand),
-               !insertingCommand || (target.isStillFocused() && pasteboard.changeCount == ownedCount) {
-                if insertingCommand {
+                                                    replacingSelection: requiresExactText),
+               !requiresExactText || (target.isStillFocused() && pasteboard.changeCount == ownedCount) {
+                if requiresExactText {
                     finishVerifiedPaste(restoring: snapshot, ownedCount: ownedCount)
                     return
                 }
@@ -488,7 +497,7 @@ final class TextInsertionService: ObservableObject {
         let sameApp = NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid
         var secure = !withinApp, forwarded: (field: FocusedText, value: String, landed: (text: String, range: NSRange))?
         // The app has the transcript, so asking it about its focus can't keep it waiting.
-        if !insertingCommand, withinApp, provider.hasBeenRead, sameApp, let field = FocusedText.capture(timeout: 0.05), field.pid == target.pid {
+        if !requiresExactText, withinApp, provider.hasBeenRead, sameApp, let field = FocusedText.capture(timeout: 0.05), field.pid == target.pid {
             secure = field.secure
             if !field.secure, let value = field.value {
                 // In the same field the text before is known; elsewhere the paste must be the field's only copy.
@@ -616,7 +625,7 @@ final class TextInsertionService: ObservableObject {
         seenField = fresh.shape(domClass: seenClasses)
         if fresh.secure { return .unsafe("secure") }
         if beforeWrite {
-            guard fresh.value == target.value, fresh.selection == target.selection else { return .unsafe("value") }
+            guard matchesText(fresh.value, target.value), fresh.selection == target.selection else { return .unsafe("value") }
             if pastingFromHistory, !fresh.hasEditableRange { return .unsafe("context") }
         }
         guard target.hasSameContext(as: fresh) else { return .unsafe("context") }
@@ -640,7 +649,7 @@ final class TextInsertionService: ObservableObject {
         guard target.isStillFocused() else { return false }
         if target.applicationFallback { return true }
         let fresh = FocusedText.read(pid: target.pid, element: target.element)
-        guard target.hasSameContext(as: fresh), fresh.value == target.value, fresh.selection == target.selection,
+        guard target.hasSameContext(as: fresh), matchesText(fresh.value, target.value), fresh.selection == target.selection,
               target.window == nil || target.hasLiveWindow else { return false }
         // AX reads can block while focus moves. Check the field and frontmost process after them.
         return !pastingFromHistory || (fresh.hasEditableRange && target.isStillFocused())

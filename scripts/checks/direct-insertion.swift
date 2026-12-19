@@ -9,6 +9,14 @@ struct DirectInsertionCheck {
         let unavailable = await DirectInsertionVerification.wait(expected: "transcript ",
             readValue: { nil }, isSafe: { true })
         precondition(!unavailable, "missing editor evidence must not succeed")
+        let decomposed = "cafe\u{301}", composed = "café"
+        precondition(DirectInsertionVerification.matches(decomposed, composed, verbatim: false))
+        precondition(!DirectInsertionVerification.matches(decomposed, composed, verbatim: true))
+        var commandReads = 0
+        let exact = await DirectInsertionVerification.wait(expected: composed,
+            readValue: { commandReads += 1; return commandReads == 1 ? decomposed : composed }, isSafe: { true },
+            matches: { DirectInsertionVerification.matches($0, $1, verbatim: true) })
+        precondition(exact && commandReads == 2, "a saved command needs an exact UTF-16 readback")
         var reads = 0
         let delayed = await DirectInsertionVerification.wait(expected: "draft new 🧌 ending",
             readValue: { reads += 1; return reads > 2 ? "draft new 🧌 ending" : "draft old ending" },
