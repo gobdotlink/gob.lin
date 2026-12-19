@@ -28,7 +28,7 @@ final class TextInsertionService: ObservableObject {
     private var inserting: (pid: pid_t, text: String)?
     @Published private(set) var status = "Ready to insert your dictation"
     @Published private(set) var busy = false
-    private var pastingFromHistory = false
+    private(set) var pastingFromHistory = false
     private var commandAllowed: (() -> Bool)?
     var replacingSelection: Bool { commandAllowed != nil }
     @Published private(set) var hasRecoveryClipboard = false
@@ -240,9 +240,7 @@ final class TextInsertionService: ObservableObject {
                                                                      replacesEmptyLineBreak: quirks.emptyEditorLineBreak) }
         }
         if !quirks.remoteDesktop, let expected, expected == target.value, let selection = target.selection {
-            let fresh = FocusedText.read(pid: target.pid, element: target.element)
-            guard fresh.value == expected, fresh.selection == selection, !fresh.secure,
-                  isSafe(target, background: background, quirks: quirks) else {
+            guard safety(target, background: background, quirks: quirks, beforeWrite: true) == .safe else {
                 setStatus("The target changed before confirming the matching text; clipboard preserved", outcome: .failure(.insertionTargetChanged),
                           detail: "matched:before"); return
             }
@@ -268,10 +266,7 @@ final class TextInsertionService: ObservableObject {
             var settable = DarwinBoolean(false)
             let attribute = valueInsertion ? kAXValueAttribute : kAXSelectedTextAttribute
             if AXUIElementIsAttributeSettable(target.element, attribute as CFString, &settable) == .success, settable.boolValue {
-                unsafeReason = nil
-                let fresh = FocusedText.read(pid: target.pid, element: target.element)
-                guard target.hasSameContext(as: fresh), fresh.value == target.value, fresh.selection == target.selection,
-                      isSafe(target, background: background, quirks: quirks, valueInsertion: valueInsertion) else {
+                guard safety(target, background: background, quirks: quirks, valueInsertion: valueInsertion, beforeWrite: true) == .safe else {
                     setStatus("Focus or Secure Input changed before insertion", outcome: .failure(.insertionTargetChanged),
                               detail: "write:before:" + (unsafeReason ?? "value")); return
                 }
@@ -588,6 +583,7 @@ final class TextInsertionService: ObservableObject {
         setStatus("Ready to paste. Focus a text field and use Paste Last Dictation.", outcome: .readyToPaste)
     }
 
+    /// This also runs after edits. Only the pre-write checks can require the original value and selection.
     private func isSafe(_ target: FocusedText, background: Bool, quirks: AppInsertionQuirks, valueInsertion: Bool = false) -> Bool {
         safety(target, background: background, quirks: quirks, valueInsertion: valueInsertion) == .safe
     }
@@ -596,8 +592,9 @@ final class TextInsertionService: ObservableObject {
     /// app didn't say in time where its focus is.
     private enum Safety: Equatable { case safe, unsafe(String), focusUnreadable }
 
-    private func safety(_ target: FocusedText, background: Bool, quirks: AppInsertionQuirks, valueInsertion: Bool = false) -> Safety {
-        let result = check(target, background: background, quirks: quirks, valueInsertion: valueInsertion)
+    private func safety(_ target: FocusedText, background: Bool, quirks: AppInsertionQuirks,
+                        valueInsertion: Bool = false, beforeWrite: Bool = false) -> Safety {
+        let result = check(target, background: background, quirks: quirks, valueInsertion: valueInsertion, beforeWrite: beforeWrite)
         switch result {
         case .safe: unsafeReason = nil
         case .unsafe(let reason): unsafeReason = reason
@@ -606,7 +603,8 @@ final class TextInsertionService: ObservableObject {
         return result
     }
 
-    private func check(_ target: FocusedText, background: Bool, quirks: AppInsertionQuirks, valueInsertion: Bool) -> Safety {
+    private func check(_ target: FocusedText, background: Bool, quirks: AppInsertionQuirks,
+                       valueInsertion: Bool, beforeWrite: Bool) -> Safety {
         if Task.isCancelled { return .unsafe("cancelled") }
         if !AXIsProcessTrusted() { return .unsafe("untrusted") }
         if SecureInput.guards(target.pid) { return .unsafe("secureInput") }
@@ -615,8 +613,9 @@ final class TextInsertionService: ObservableObject {
         let fresh = FocusedText.read(pid: target.pid, element: target.element)
         seenField = fresh.shape(domClass: seenClasses)
         if fresh.secure { return .unsafe("secure") }
-        if pastingFromHistory, !fresh.canPasteFromHistory || fresh.selection != target.selection || fresh.value != target.value {
-            return .unsafe("context")
+        if beforeWrite {
+            guard fresh.value == target.value, fresh.selection == target.selection else { return .unsafe("value") }
+            if pastingFromHistory, !fresh.canPasteFromHistory { return .unsafe("context") }
         }
         guard target.hasSameContext(as: fresh) else { return .unsafe("context") }
         guard target.window == nil || target.hasLiveWindow else { return .unsafe("window") }

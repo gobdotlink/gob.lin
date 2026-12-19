@@ -169,11 +169,12 @@ final class AppModel: ObservableObject {
         insertion.$outcome.sink { [weak self] outcome in
             // Command Mode reports its own errors. Dictation recovery would point at unrelated History.
             guard self?.insertion.replacingSelection != true else { return }
+            let fromHistory = self?.insertion.pastingFromHistory == true
             Task { @MainActor in
                 guard let self, !self.shuttingDown else { return }
                 switch outcome {
                 case .failure(.pasteShortcutUnavailable): break
-                case .failure(let failure): self.showFailure(failure)
+                case .failure(let failure): self.showFailure(failure, fromHistory: fromHistory)
                 case .success, .unverified, .readyToPaste, .replacedWithClipboardRecovery: self.diagnostics.resolve(.insertion)
                 case .idle, .pending: break
                 }
@@ -316,10 +317,10 @@ final class AppModel: ObservableObject {
         }
         guard AXIsProcessTrusted() else { showFailure(.insertionPermissionMissing); return }
         guard let target = FocusedText.capture(), target.pid != getpid(), !target.applicationFallback else {
-            showFailure(.insertionTargetChanged); return
+            showFailure(.insertionTargetChanged, fromHistory: true); return
         }
         guard !target.secure, !SecureInput.guards(target.pid) else { showFailure(.secureInputEnabled); return }
-        guard target.canPasteFromHistory, target.isStillFocused() else { showFailure(.insertionTargetChanged); return }
+        guard target.canPasteFromHistory, target.isStillFocused() else { showFailure(.insertionTargetChanged, fromHistory: true); return }
         let panel = PasteHistoryPanel(history: history) { [weak self] text in
             guard let self else { return }
             self.pastePanel = nil
@@ -1251,14 +1252,16 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func showFailure(_ failure: DiagnosticFailure) {
+    func showFailure(_ failure: DiagnosticFailure, fromHistory: Bool = false) {
         guard !shuttingDown else { return }
         diagnostics.report(failure)
         mascotState = .warning
         // A background operation must not replace the current dictation's text.
         guard dictationSessions.isEmpty else { return }
         let session = overlay.begin { [weak self] in self?.overlay.hide() }
-        overlay.update(.error(OverlayNotice(failure)), session: session)
+        var notice = OverlayNotice(failure)
+        notice.fromHistory = fromHistory
+        overlay.update(.error(notice), session: session)
         overlay.hide(after: 4, session: session)
     }
 

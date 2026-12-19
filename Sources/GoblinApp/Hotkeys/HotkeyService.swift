@@ -29,9 +29,9 @@ final class HotkeyService: ObservableObject {
                 unregisterCarbonShortcut()
                 insertion.suspendPaste()
             } else if !recorderActive {
-                registerCarbonShortcut()
-                configureTap()
-                insertion.resumePaste(after: shortcut)
+                // A layout change may have moved a meeting shortcut onto the released talk key.
+                setOtherShortcutsSuspended(true)
+                resumeShortcuts()
             }
         }
     }
@@ -272,10 +272,14 @@ final class HotkeyService: ObservableObject {
             configureTap()
             setOtherShortcutsSuspended(true)
         } else {
-            registerCarbonShortcut()
-            configureTap()
-            setOtherShortcutsSuspended(false)
+            resumeShortcuts()
         }
+    }
+
+    private func resumeShortcuts() {
+        registerCarbonShortcut()
+        configureTap()
+        setOtherShortcutsSuspended(false)
     }
 
     private func setOtherShortcutsSuspended(_ suspended: Bool) {

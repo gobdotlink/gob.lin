@@ -129,6 +129,7 @@ struct OverlayResult: Equatable {
 }
 
 struct OverlayNotice: Equatable {
+    var fromHistory = false
     var failure: DiagnosticFailure?
     var message: String
 
