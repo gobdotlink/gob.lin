@@ -79,6 +79,7 @@ struct HistorySmoke {
         let metadata = String(decoding: try JSONEncoder().encode(before), as: UTF8.self)
         check(!metadata.contains("\"device\""), "An entry without a device must be written as older builds wrote it")
         check(sqlite3_open(older.appendingPathComponent("history.sqlite").path, &database) == SQLITE_OK)
+        sqlite3_busy_timeout(database, 5000) // As every build sets; the upgraded store may be adding its indexes.
         check(sqlite3_exec(database, """
             CREATE TABLE entries (id TEXT PRIMARY KEY NOT NULL, created_at REAL NOT NULL, raw_text TEXT NOT NULL, final_text TEXT NOT NULL, app_name TEXT NOT NULL, starred INTEGER NOT NULL DEFAULT 0, audio_filename TEXT, metadata TEXT NOT NULL);
             CREATE INDEX entries_date ON entries(created_at DESC, id DESC);
@@ -104,6 +105,7 @@ struct HistorySmoke {
         // An older build trims a dictation iCloud has, leaving its sync row behind. Trimming must not delete it everywhere.
         try await upgraded.markSent(id: before.id, serverFields: Data([1]), serverCreated: Date(), revision: 0)
         check(sqlite3_open(older.appendingPathComponent("history.sqlite").path, &database) == SQLITE_OK)
+        sqlite3_busy_timeout(database, 5000)
         check(sqlite3_exec(database, "DELETE FROM entries WHERE id = '\(before.id.uuidString)'", nil, nil, nil) == SQLITE_OK)
         check(try await HistoryStore(directory: older).pendingChanges().deletions.isEmpty, "A row an older build left behind must not become a deletion")
         check(integer(database, "SELECT COUNT(*) FROM sync") == 0 && integer(database, "PRAGMA user_version") == 1)
