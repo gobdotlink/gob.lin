@@ -93,7 +93,66 @@ public actor HistoryStore {
         self.database = try HistoryDatabase(url: databaseURL)
         self.deviceID = database.deviceID
         try database.trimCommands(retention, now: now)
+        // An existing History may lack the indexes. Building them reads all of it, so opening doesn't wait for that.
+        Task(priority: .utility) { [weak self] in await self?.buildIndexes() }
     }
+
+    /// Adds the indexes a History from an older gob.lin lacks, letting anything waiting go first after each one. One
+    /// that can't be built, as on a full disk or while another process is writing, waits for the next launch: every
+    /// query gives the same answers without it, only slower.
+    func buildIndexes() async {
+        for index in Self.indexes {
+            database.buildIndex(index)
+            await Task.yield()
+        }
+    }
+
+    // The queries below cover all of History after every dictation or at launch, so they read indexes rather than each
+    // entry's JSON and each long `sync` row. SQLite uses an index on an expression only for exactly that expression, so
+    // each is spelled once here.
+    //
+    // An index must never stop a dictation being saved or changed. So metadata that isn't JSON reads as empty instead of
+    // failing the write. And the duration stays the text it was saved as: if a macOS update's SQLite read that decimal
+    // as a slightly different number, it couldn't find the entry in the index, and changing or deleting it would fail.
+    private static let validMetadata = "CASE WHEN json_valid(metadata) THEN metadata END"
+    private static let bundle = "json_extract(\(validMetadata), '$.targetBundleIdentifier')"
+    private static let warned = "json_extract(\(validMetadata), '$.processingWarning') IS NOT NULL"
+    private static let duration = "CAST((\(validMetadata)) -> '$.audioDuration' AS TEXT)"
+    /// Rows iCloud hasn't confirmed, or with a change to send. Usually none, so its index is tiny.
+    private static let unsettled = "server IS NULL OR pending != 0"
+
+    /// Older builds ignore these, and SQLite keeps them current there too.
+    static let indexes = [
+        "CREATE INDEX IF NOT EXISTS entries_counts ON entries(app_name, starred, \(bundle), \(warned), \(duration))",
+        "CREATE INDEX IF NOT EXISTS sync_unsettled ON sync(id, pending) WHERE \(unsettled)",
+    ]
+
+    // LIMIT -1 keeps SQLite from flattening the subquery into the aggregate. The sorter
+    // then carries just these fields instead of each entry's full metadata and text.
+    static let countsQuery = """
+        SELECT app_name, MAX(bundle), COUNT(*), SUM(starred), SUM(warned), SUM(duration)
+        FROM (
+            SELECT app_name, starred, \(bundle) AS bundle, \(warned) AS warned, CAST(\(duration) AS REAL) AS duration
+            FROM entries LIMIT -1
+        )
+        GROUP BY app_name ORDER BY COUNT(*) DESC, app_name
+        """
+
+    /// The first condition only rules out settled dictations, nearly all of them, before their `sync` rows are read.
+    static let unsentQuery = """
+        SELECT entries.id FROM entries LEFT JOIN sync ON sync.id = entries.id
+        WHERE (entries.id NOT IN (SELECT id FROM sync) OR entries.id IN (SELECT id FROM sync WHERE \(unsettled)))
+          AND \(pendingSave)
+        ORDER BY entries.created_at DESC, entries.id DESC
+        """
+
+    static let unsentDeletionsQuery = "SELECT id FROM sync WHERE pending != 0 AND (pending & \(SyncPending.delete)) != 0"
+
+    /// Drops `sync` rows whose dictation is gone, comparing IDs before reading any row.
+    static let forgetOrphans = """
+        DELETE FROM sync WHERE id IN (SELECT id FROM sync WHERE id NOT IN (SELECT id FROM entries))
+          AND (pending & \(SyncPending.delete)) = 0
+        """
 
     /// Records a device's kind and name, so Insights can name the entries it made.
     public func saveDevice(id: String, kind: String, name: String) throws {
@@ -210,7 +269,7 @@ public actor HistoryStore {
         switch filter {
         case .all: scope = ""
         case .starred: scope = " AND starred = 1"
-        case .withWarnings: scope = " AND json_extract(metadata, '$.processingWarning') IS NOT NULL"
+        case .withWarnings: scope = " AND \(Self.warned)"
         case .application(let name): scope = " AND app_name = ?"; values.append(.text(name))
         }
         values += [.number(Double(max(1, min(limit, 2000)))), .number(Double(max(0, offset)))]
@@ -234,18 +293,7 @@ public actor HistoryStore {
 
     /// Sizes of History's smart lists and per-app lists, busiest app first.
     public func counts() throws -> HistoryCounts {
-        // LIMIT -1 keeps SQLite from flattening the subquery into the aggregate. The sorter
-        // then carries just these fields instead of each entry's full metadata and text.
-        let groups = try database.query("""
-            SELECT app_name, MAX(bundle), COUNT(*), SUM(starred), SUM(warned), SUM(duration)
-            FROM (
-                SELECT app_name, starred, json_extract(metadata, '$.targetBundleIdentifier') AS bundle,
-                       json_extract(metadata, '$.processingWarning') IS NOT NULL AS warned,
-                       json_extract(metadata, '$.audioDuration') AS duration
-                FROM entries LIMIT -1
-            )
-            GROUP BY app_name ORDER BY COUNT(*) DESC, app_name
-            """)
+        let groups = try database.query(Self.countsQuery)
         var result = HistoryCounts()
         for row in groups {
             let count = Int(row[2] ?? "") ?? 0
@@ -565,12 +613,9 @@ public actor HistoryStore {
     /// and drops its own unsent dictations from before it; sending first would put them back on every device.
     public func pendingChanges() throws -> HistoryPendingChanges {
         var changes = HistoryPendingChanges()
-        changes.saves = try database.query("""
-            SELECT entries.id FROM entries LEFT JOIN sync ON sync.id = entries.id
-            WHERE \(Self.pendingSave)
-            ORDER BY entries.created_at DESC, entries.id DESC
-            """, [.text(deviceID), .text(deviceID)]).compactMap { $0[0].flatMap(UUID.init(uuidString:)) }
-        changes.deletions = try database.query("SELECT id FROM sync WHERE (pending & \(SyncPending.delete)) != 0")
+        changes.saves = try database.query(Self.unsentQuery, [.text(deviceID), .text(deviceID)])
+            .compactMap { $0[0].flatMap(UUID.init(uuidString:)) }
+        changes.deletions = try database.query(Self.unsentDeletionsQuery)
             .compactMap { $0[0].flatMap(UUID.init(uuidString:)) }
         changes.settings = try database.meta(MetaKey.settingsPending) != nil
         changes.purgeThrough = try date(database.meta(MetaKey.purgeThrough))
@@ -930,9 +975,10 @@ private final class HistoryDatabase {
                 try run("CREATE TABLE IF NOT EXISTS sync (id TEXT PRIMARY KEY NOT NULL, server TEXT, created REAL, pending INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0)")
                 // Every dictation the Hoard has counted, kept after the dictation goes so it never counts twice.
                 try run("CREATE TABLE IF NOT EXISTS hoard_counted (id TEXT PRIMARY KEY NOT NULL)")
+                if version == 0 { for index in HistoryStore.indexes { try run(index) } }
                 // An older build that trims or deletes leaves a row without its dictation. Trimming must never delete
                 // everywhere, and the two can't be told apart, so such rows are forgotten rather than sent.
-                try run("DELETE FROM sync WHERE (pending & 4) = 0 AND id NOT IN (SELECT id FROM entries)")
+                try run(HistoryStore.forgetOrphans)
                 try run("INSERT OR IGNORE INTO meta (key, value) VALUES ('device', ?)", [.text(UUID().uuidString)])
                 guard let device = try query("SELECT value FROM meta WHERE key = 'device'").first?[0] else {
                     throw HistoryError.database("Missing device ID")
@@ -950,6 +996,13 @@ private final class HistoryDatabase {
     }
 
     deinit { sqlite3_close(handle) }
+
+    /// Never waits for another process's write, as History would wait with it.
+    func buildIndex(_ sql: String) {
+        sqlite3_busy_timeout(handle, 0)
+        defer { sqlite3_busy_timeout(handle, 5000) }
+        try? run(sql)
+    }
 
     func meta(_ key: String) throws -> String? {
         try query("SELECT value FROM meta WHERE key = ?", [.text(key)]).first.flatMap { $0[0] }
