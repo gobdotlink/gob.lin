@@ -6,6 +6,8 @@ private struct StubReply: Sendable {
     var status: Int
     var body: String
     var delay: TimeInterval = 0
+    /// Fails the request with this instead of answering it.
+    var error: URLError.Code?
 }
 
 private final class RewriteStubState: @unchecked Sendable {
@@ -54,6 +56,7 @@ private final class RewriteStubProtocol: URLProtocol, @unchecked Sendable {
             guard let self else { return }
             self.lock.withLock {
                 guard !self.stopped else { return }
+                if let code = reply.error { self.client?.urlProtocol(self, didFailWithError: URLError(code)); return }
                 let response = HTTPURLResponse(url: self.request.url!, statusCode: reply.status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
                 self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
                 self.client?.urlProtocol(self, didLoad: Data(reply.body.utf8))
@@ -248,6 +251,214 @@ struct RewriteSafetyTests {
         #expect(requests.first?.value(forHTTPHeaderField: "Authorization") == nil)
         #expect(requests.first?.value(forHTTPHeaderField: "x-api-key") == nil)
         #expect(requests.first?.httpBody?.isEmpty ?? true)
+    }
+
+    /// The sessions a client opens, numbered from 1 in the order it opened them; each request carries its session's number.
+    private final class Sessions: @unchecked Sendable {
+        private let lock = NSLock()
+        private var opened: [Closing] = []
+        private final class Closing: NSObject, URLSessionDelegate, @unchecked Sendable {
+            let closed = DispatchSemaphore(value: 0)
+            func urlSession(_ session: URLSession, didBecomeInvalidWithError error: (any Error)?) { closed.signal() }
+        }
+
+        func open() -> URLSession {
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [RewriteStubProtocol.self]
+            let closing = Closing()
+            let number = lock.withLock { opened.append(closing); return opened.count }
+            config.httpAdditionalHeaders = ["X-Session": String(number)]
+            return URLSession(configuration: config, delegate: closing, delegateQueue: nil)
+        }
+        var count: Int { lock.withLock { opened.count } }
+        func closes(_ number: Int, within seconds: TimeInterval) async -> Bool {
+            let closed = lock.withLock { opened[number - 1].closed }
+            return await withCheckedContinuation { done in
+                DispatchQueue.global().async {
+                    let result = closed.wait(timeout: .now() + seconds) == .success
+                    if result { closed.signal() }
+                    done.resume(returning: result)
+                }
+            }
+        }
+    }
+
+    private var otherProvider: RewriteSettings {
+        var other = settings
+        other.baseURL = "https://other.invalid/v1"
+        return other
+    }
+    private static func session(of request: URLRequest) -> String? { request.value(forHTTPHeaderField: "X-Session") }
+    private static func says(_ text: String, _ request: URLRequest) -> Bool {
+        String(decoding: request.httpBody ?? Data(), as: UTF8.self).contains(text)
+    }
+    /// What each request was and which session sent it, in order, e.g. "HEAD 1".
+    private var sent: [String] {
+        RewriteStubState.shared.received().map { "\($0.httpMethod ?? "") \(Self.session(of: $0) ?? "")" }
+    }
+    private func wait(until ready: () async -> Bool) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
+        while await !ready() {
+            guard ContinuousClock.now < deadline else { throw FixtureTimeout() }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+    private struct FixtureTimeout: Error {}
+    private func waitForRequests(_ count: Int) async throws { try await wait { RewriteStubState.shared.received().count >= count } }
+
+    @Test func aTakeAfterATimeoutOpensANewConnectionAndClosesTheOldOne() async throws {
+        let sessions = Sessions(), ok = success
+        RewriteStubState.shared.prepare { Self.session(of: $0) == "1" ? StubReply(status: 200, body: ok, delay: 600) : StubReply(status: 200, body: ok) }
+        let client = RewriteClient(hardTimeout: 1) { sessions.open() }
+        #expect(await client.rewrite("Raw dictation", settings: settings, apiKey: "fixture-key").failure == .timeout)
+        #expect(await sessions.closes(1, within: 30))
+        // The connection used moments ago is gone, so the next key-down opens one again.
+        await client.prewarm(settings)
+        try await waitForRequests(2)
+        #expect(sent == ["POST 1", "HEAD 2"] && sessions.count == 2)
+    }
+
+    @Test func anAnswerFromTheProviderKeepsTheConnection() async throws {
+        let sessions = Sessions()
+        RewriteStubState.shared.prepare([StubReply(status: 429, body: "{}"), StubReply(status: 500, body: "{}"),
+                                         StubReply(status: 200, body: "not JSON"), StubReply(status: 200, body: success)])
+        let client = RewriteClient(hardTimeout: 60) { sessions.open() }
+        for _ in 1...3 { #expect(await client.rewrite("Raw dictation", settings: settings, apiKey: "fixture-key").failure != nil) }
+        #expect(await client.rewrite("Raw dictation", settings: settings, apiKey: "fixture-key").failure == nil)
+        #expect(sent == ["POST 1", "POST 1", "POST 1", "POST 1"] && sessions.count == 1)
+    }
+
+    @Test func aCancelledTakeKeepsTheConnection() async throws {
+        let sessions = Sessions(), ok = success
+        RewriteStubState.shared.prepare { Self.says("Cancelled", $0) ? StubReply(status: 200, body: ok, delay: 600) : StubReply(status: 200, body: ok) }
+        let client = RewriteClient(hardTimeout: 60) { sessions.open() }
+        let cancelled = Task { await client.rewrite("Cancelled take", settings: settings, apiKey: "fixture-key") }
+        try await waitForRequests(1)
+        cancelled.cancel()
+        #expect(await cancelled.value.failure != nil)
+        #expect(await client.rewrite("Next take", settings: settings, apiKey: "fixture-key").failure == nil)
+        #expect(sent == ["POST 1", "POST 1"] && sessions.count == 1)
+    }
+
+    @Test func takesFailingTogetherReplaceTheConnectionOnceAndOneStillWaitingFinishes() async throws {
+        let sessions = Sessions(), ok = success
+        let release = DispatchSemaphore(value: 0), fail = DispatchSemaphore(value: 0)
+        RewriteStubState.shared.prepare { request in
+            if Self.says("Waiting", request) { _ = release.wait(timeout: .now() + 60) }
+            if Self.says("Failing", request) {
+                _ = fail.wait(timeout: .now() + 60)
+                return StubReply(status: 0, body: "", error: .networkConnectionLost)
+            }
+            return StubReply(status: 200, body: ok)
+        }
+        let client = RewriteClient(hardTimeout: 60) { sessions.open() }
+        async let waiting = client.rewrite("Waiting draft", settings: settings, apiKey: "fixture-key")
+        try await waitForRequests(1)
+        async let one = client.rewrite("Failing one", settings: settings, apiKey: "fixture-key")
+        async let two = client.rewrite("Failing two", settings: settings, apiKey: "fixture-key")
+        // Both are out on the first connection before either fails.
+        try await waitForRequests(3)
+        fail.signal()
+        fail.signal()
+        let failures = await [one.failure, two.failure]
+        #expect(failures == [.transport, .transport])
+        #expect(await client.rewrite("Next take", settings: settings, apiKey: "fixture-key").failure == nil)
+        #expect(!(await sessions.closes(1, within: 0.05)))
+        release.signal()
+        #expect(await waiting.failure == nil)
+        #expect(await sessions.closes(1, within: 30))
+        #expect(sent.last == "POST 2" && sessions.count == 2)
+    }
+
+    @Test func aConnectionThatAnswersAnotherTakeMeanwhileIsKept() async throws {
+        let sessions = Sessions(), ok = success
+        let release = DispatchSemaphore(value: 0)
+        RewriteStubState.shared.prepare { request in
+            guard Self.says("Slow", request) else { return StubReply(status: 200, body: ok) }
+            _ = release.wait(timeout: .now() + 60)
+            return StubReply(status: 0, body: "", error: .timedOut)
+        }
+        let client = RewriteClient(hardTimeout: 60) { sessions.open() }
+        async let slow = client.rewrite("Slow take", settings: settings, apiKey: "fixture-key")
+        try await waitForRequests(1)
+        #expect(await client.rewrite("Quick take", settings: settings, apiKey: "fixture-key").failure == nil)
+        #expect(await client.rewrite("Other provider", settings: otherProvider, apiKey: "fixture-key").failure == nil)
+        release.signal()
+        #expect(await slow.failure == .timeout)
+        #expect(sessions.count == 1)
+    }
+
+    @Test func aSessionPassedInIsNeverReplaced() async throws {
+        RewriteStubState.shared.prepare([StubReply(status: 0, body: "", error: .networkConnectionLost), StubReply(status: 200, body: success)])
+        let session = Sessions().open()
+        defer { session.finishTasksAndInvalidate() }
+        let client = RewriteClient(session: session, hardTimeout: 60)
+        #expect(await client.rewrite("Raw dictation", settings: settings, apiKey: "fixture-key").failure == .transport)
+        #expect(await client.rewrite("Raw dictation", settings: settings, apiKey: "fixture-key").failure == nil)
+        #expect(sent == ["POST 1", "POST 1"])
+    }
+
+    @Test func aQuietConnectionGivesWayToOneThatAnswersAndTheCleanupIsSentOnce() async throws {
+        let sessions = Sessions(), ok = success
+        let client = RewriteClient(hardTimeout: 60, minimumHeadPatience: .milliseconds(20), recentUse: .zero) { sessions.open() }
+        RewriteStubState.shared.prepare { _ in StubReply(status: 405, body: "") }
+        await client.prewarm(settings)
+        try await wait { await client.headPatience != nil }
+        RewriteStubState.shared.prepare { Self.session(of: $0) == "1" ? StubReply(status: 200, body: ok, delay: 600) : StubReply(status: 200, body: ok) }
+        await client.prewarm(settings)
+        try await wait { await client.unansweredHead == nil }
+        #expect(await client.rewrite("Raw dictation", settings: settings, apiKey: "fixture-key").failure == nil)
+        #expect(sent.sorted() == ["HEAD 1", "HEAD 2", "POST 2"] && sent.last == "POST 2")
+        let second = try #require(RewriteStubState.shared.received().first { $0.httpMethod == "HEAD" && Self.session(of: $0) == "2" })
+        #expect(second.value(forHTTPHeaderField: "Authorization") == nil && second.httpBody?.isEmpty ?? true)
+    }
+
+    @Test func aConnectionThatCarriesACleanupIsNotReplacedByAHeadStillOut() async throws {
+        let sessions = Sessions(), ok = success
+        let client = RewriteClient(hardTimeout: 60, minimumHeadPatience: .milliseconds(300), recentUse: .zero) { sessions.open() }
+        RewriteStubState.shared.prepare { _ in StubReply(status: 405, body: "") }
+        await client.prewarm(settings)
+        try await wait { await client.headPatience != nil }
+        RewriteStubState.shared.prepare { StubReply(status: 200, body: ok, delay: $0.httpMethod == "HEAD" ? 600 : 0) }
+        await client.prewarm(settings)
+        // Another provider's answers say nothing about this one.
+        for _ in 1...2 { #expect(await client.rewrite("Other provider", settings: otherProvider, apiKey: "fixture-key").failure == nil) }
+        #expect(await client.unansweredHead != nil)
+        #expect(await client.rewrite("Raw dictation", settings: settings, apiKey: "fixture-key").failure == nil)
+        #expect(await client.unansweredHead == nil)
+        #expect(await client.rewrite("Next take", settings: settings, apiKey: "fixture-key").failure == nil)
+        #expect(sent.filter { $0.hasPrefix("POST") } == ["POST 1", "POST 1", "POST 1", "POST 1"])
+    }
+
+    @Test func anAnswerFromAnotherProviderDoesNotVouchForAQuietOne() async throws {
+        let sessions = Sessions(), ok = success
+        let release = DispatchSemaphore(value: 0)
+        RewriteStubState.shared.prepare { request in
+            guard Self.says("Quiet", request) else { return StubReply(status: 200, body: ok) }
+            _ = release.wait(timeout: .now() + 60)
+            return StubReply(status: 0, body: "", error: .timedOut)
+        }
+        let client = RewriteClient(hardTimeout: 60) { sessions.open() }
+        async let quiet = client.rewrite("Quiet take", settings: settings, apiKey: "fixture-key")
+        try await waitForRequests(1)
+        #expect(await client.rewrite("Other provider", settings: otherProvider, apiKey: "fixture-key").failure == nil)
+        release.signal()
+        #expect(await quiet.failure == .timeout)
+        #expect(sessions.count == 2)
+    }
+
+    @Test func aProviderThatNeverAnswersHeadGetsNoSecondConnection() async throws {
+        let sessions = Sessions(), ok = success
+        RewriteStubState.shared.prepare { StubReply(status: 200, body: ok, delay: $0.httpMethod == "HEAD" ? 600 : 0) }
+        let client = RewriteClient(hardTimeout: 60, minimumHeadPatience: .milliseconds(1), recentUse: .zero) { sessions.open() }
+        for take in 1...2 {
+            await client.prewarm(settings)
+            try await waitForRequests(take * 2 - 1)
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(await client.unansweredHead != nil && sessions.count == 1)
+            #expect(await client.rewrite("Raw dictation", settings: settings, apiKey: "fixture-key").failure == nil)
+        }
+        #expect(sessions.count == 1)
     }
 
     @Test func reasoningRetryRequiresFreshScreenConsent() async {

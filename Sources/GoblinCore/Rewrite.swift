@@ -535,9 +535,37 @@ struct RewriteEffort {
     }
 }
 
+/// A session and its pooled connections. Everyone sending on it holds it, so one that is replaced finishes what it has
+/// in flight, then closes: a session left open is never freed.
+private final class RewriteConnection: Sendable {
+    private let session: URLSession
+    private let closes: Bool
+
+    init(_ session: URLSession, closes: Bool) { self.session = session; self.closes = closes }
+    deinit { if closes { session.finishTasksAndInvalidate() } }
+
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        // Closing before the task exists would be an exception, not an error.
+        defer { withExtendedLifetime(self) {} }
+        return try await session.data(for: request)
+    }
+}
+
 public actor RewriteClient {
     public static let hardTimeout: TimeInterval = 4
-    private let session: URLSession
+    /// Replaced when it looks dead. A pooled connection can die unnoticed (sleep, another network, a NAT that forgot
+    /// it), and the session would send several more takes down it before giving it up.
+    private var connection: RewriteConnection
+    /// Nil for a session passed in, which is never replaced.
+    private let openSession: (@Sendable () -> URLSession)?
+    /// When each endpoint last answered on `connection`: a session keeps a connection to each provider.
+    private var lastAnswers: [URL: ContinuousClock.Instant] = [:]
+    /// How long the endpoint's HEAD may go unanswered before a new connection is tried beside this one.
+    private(set) var headPatience: (endpoint: URL, wait: Duration)?
+    private(set) var unansweredHead: (endpoint: URL, id: UUID)?
+    private let minimumHeadPatience: Duration
+    /// A connection used this recently is taken to be open still.
+    private let recentUse: Duration
     /// The one deadline all of a cleanup's attempts share. `hardTimeout` everywhere but in tests that aren't about the
     /// deadline: there, time lost to a busy machine would read as a slow provider.
     private let timeout: TimeInterval
@@ -547,7 +575,21 @@ public actor RewriteClient {
 
     public init(session: URLSession? = nil, hardTimeout: TimeInterval = RewriteClient.hardTimeout) {
         timeout = hardTimeout
-        self.session = session ?? Self.session(timeout: hardTimeout)
+        minimumHeadPatience = .seconds(1)
+        recentUse = .seconds(10)
+        let open: @Sendable () -> URLSession = { RewriteClient.session(timeout: hardTimeout) }
+        openSession = session == nil ? open : nil
+        connection = RewriteConnection(session ?? open(), closes: session == nil)
+    }
+
+    /// For tests: `openSession` makes the first session and every replacement.
+    init(hardTimeout: TimeInterval = RewriteClient.hardTimeout, minimumHeadPatience: Duration = .seconds(1),
+         recentUse: Duration = .seconds(10), openSession: @escaping @Sendable () -> URLSession) {
+        timeout = hardTimeout
+        self.minimumHeadPatience = minimumHeadPatience
+        self.recentUse = recentUse
+        self.openSession = openSession
+        connection = RewriteConnection(openSession(), closes: true)
     }
 
     /// A session for provider requests: nothing kept between them, no redirects followed, and `timeout` seconds for a
@@ -574,20 +616,53 @@ public actor RewriteClient {
     }
 
     /// Opens the provider's connection while the user is still speaking, so the cleanup sent at key-up skips the
-    /// TLS handshake. Sends no key and no text: an address-only HEAD whose answer is ignored.
+    /// TLS handshake. Sends no key and no text: an address-only HEAD. When a provider that has answered one before
+    /// stays quiet, a second HEAD goes out on a new connection, which carries the cleanup if it answers first.
     public func prewarm(_ settings: RewriteSettings) {
         // The level belongs to the take's profile, which isn't known yet at key-down.
         guard settings.enabled, !settings.provider.runsOnDevice, let endpoint = try? settings.endpoint() else { return }
         let now = ContinuousClock.now
-        // A connection opened moments ago is still open.
-        if let last = lastConnectionUse, last.endpoint == endpoint, last.at.duration(to: now) < .seconds(10) { return }
+        if let last = lastConnectionUse, last.endpoint == endpoint, last.at.duration(to: now) < recentUse { return }
         lastConnectionUse = (endpoint, now)
         var request = URLRequest(url: endpoint)
         request.httpMethod = "HEAD"
         request.timeoutInterval = Self.hardTimeout
         request.setValue(GoblinMetadata.userAgent, forHTTPHeaderField: "User-Agent")
-        let session = session
-        Task.detached(priority: .userInitiated) { _ = try? await session.data(for: request) }
+        let head = UUID(), connection = connection
+        unansweredHead = (endpoint, head)
+        Task(priority: .userInitiated) { await send(request, head, on: connection) }
+        // Only a provider seen to answer HEAD has gone quiet when it doesn't. The new connection takes over once it
+        // answers first, so on a slow network the cleanup never waits for it; the cleanup itself is still sent once.
+        guard let openSession, let patience = headPatience, patience.endpoint == endpoint else { return }
+        Task(priority: .userInitiated) {
+            try? await Task.sleep(for: patience.wait)
+            guard unansweredHead?.id == head else { return }
+            await send(request, head, on: RewriteConnection(openSession(), closes: true))
+        }
+    }
+
+    /// Sends a take's HEAD. The first connection to answer it carries the cleanup.
+    private func send(_ request: URLRequest, _ head: UUID, on candidate: RewriteConnection) async {
+        let sent = ContinuousClock.now
+        guard (try? await candidate.data(for: request)) != nil, unansweredHead?.id == head, let endpoint = request.url else { return }
+        unansweredHead = nil
+        if connection !== candidate { lastAnswers = [:] }
+        connection = candidate
+        let answered = ContinuousClock.now
+        lastAnswers[endpoint] = answered
+        headPatience = (endpoint, max(minimumHeadPatience, sent.duration(to: answered) * 2))
+    }
+
+    /// The next take opens a new connection, unless another take or draft already replaced this one, or it has answered
+    /// from the same endpoint since `sent`: then it's the provider that is slow.
+    private func replace(_ failed: RewriteConnection, endpoint: URL?, silentSince sent: ContinuousClock.Instant) {
+        guard let openSession, connection === failed else { return }
+        if let endpoint, let answered = lastAnswers[endpoint], answered >= sent { return }
+        connection = RewriteConnection(openSession(), closes: true)
+        lastAnswers = [:]
+        lastConnectionUse = nil
+        headPatience = nil
+        unansweredHead = nil
     }
 
     /// `context` is sent only when the settings allow it for their provider; see `RewriteSettings.usesScreenContext`.
@@ -647,8 +722,6 @@ public actor RewriteClient {
                 if context != nil, response is HTTPURLResponse { delivery = .sent }
                 guard ContinuousClock.now < deadline else { throw RewriteFailure.timeout }
                 guard let response = response as? HTTPURLResponse else { throw RewriteFailure.invalidResponse }
-                // The POST itself also warmed this connection for the next take.
-                lastConnectionUse = (endpoint, .now)
                 if !(200..<300).contains(response.statusCode) {
                     if effort.retry(status: response.statusCode, data: data) {
                         rejectedEfforts[scope, default: []].formUnion(effort.rejected)
@@ -707,16 +780,32 @@ public actor RewriteClient {
     }
 
     private func fetch(_ request: URLRequest, deadline: ContinuousClock.Instant) async throws -> (Data, URLResponse) {
-        let session = session
-        return try await withThrowingTaskGroup(of: (Data, URLResponse).self) { group in
-            group.addTask { try await session.data(for: request) }
-            group.addTask {
-                try await ContinuousClock().sleep(until: deadline)
-                throw RewriteFailure.timeout
+        let connection = connection, sent = ContinuousClock.now
+        do {
+            let value = try await withThrowingTaskGroup(of: (Data, URLResponse).self) { group in
+                group.addTask { try await connection.data(for: request) }
+                group.addTask {
+                    try await ContinuousClock().sleep(until: deadline)
+                    throw RewriteFailure.timeout
+                }
+                defer { group.cancelAll() }
+                guard let value = try await group.next() else { throw RewriteFailure.transport }
+                return value
             }
-            defer { group.cancelAll() }
-            guard let value = try await group.next() else { throw RewriteFailure.transport }
+            if connection === self.connection, let endpoint = request.url {
+                // The connection works, so a HEAD still out has nothing left to find out.
+                if unansweredHead?.endpoint == endpoint { unansweredHead = nil }
+                // The POST itself also warmed this connection for the next take.
+                lastAnswers[endpoint] = .now
+                lastConnectionUse = (endpoint, .now)
+            }
             return value
+        } catch {
+            // A cancelled take says nothing about the connection.
+            if error as? RewriteFailure == .timeout || (error as? URLError).map({ $0.code != .cancelled }) == true {
+                replace(connection, endpoint: request.url, silentSince: sent)
+            }
+            throw error
         }
     }
 }
