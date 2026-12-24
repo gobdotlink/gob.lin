@@ -91,16 +91,17 @@ func theMeetingSpeakerModelIsPinnedLikeTheSpeechModels(preset: String) throws {
 /// Serves one pinned file the way a bad connection would. Each test's file has its own repository, so tests can run side by side.
 private final class DroppingServer: URLProtocol, @unchecked Sendable {
     /// Bytes sent before the connection drops (nil sends the rest), or a status with no file behind it.
-    enum Reply { case send(Int?), restart(Int?), status(Int), wrongRange, tooMuch }
+    enum Reply { case send(Int?), restart(Int?), status(Int), wrongRange, tooMuch, hang(Int) }
     private struct Site { var data: Data, replies: [Reply], after: Reply, offsets: [Int] = [] }
     private static let sites = Mutex<[String: Site]>([:])
 
-    static func serve(_ data: Data, _ replies: [Reply] = [], then after: Reply, sha256: String? = nil) -> SpeechModelAsset {
+    static func serve(_ data: Data, _ replies: [Reply] = [], then after: Reply, sha256: String? = nil,
+                      as name: String = "weight.bin") -> SpeechModelAsset {
         let repository = "test/\(UUID().uuidString)"
         let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         sites.withLock { $0[repository] = Site(data: data, replies: replies, after: after) }
-        return SpeechModelAsset(repository: repository, revision: String(repeating: "a", count: 40), path: "weight.bin",
-                                destination: "weight.bin", size: Int64(data.count), sha256: sha256 ?? digest)
+        return SpeechModelAsset(repository: repository, revision: String(repeating: "a", count: 40), path: name,
+                                destination: name, size: Int64(data.count), sha256: sha256 ?? digest)
     }
 
     /// Where each request asked to start.
@@ -122,6 +123,9 @@ private final class DroppingServer: URLProtocol, @unchecked Sendable {
         case .send(let count): send(data, from: asked, count: count)
         case .restart(let count): send(data, from: 0, count: count)
         case .status(let status): respond(status); client?.urlProtocolDidFinishLoading(self)
+        case .hang(let count):
+            respond(200)
+            client?.urlProtocol(self, didLoad: data.prefix(count))
         case .wrongRange: respond(206, ["Content-Range": "bytes 0-1/2"]); client?.urlProtocolDidFinishLoading(self)
         case .tooMuch:
             respond(200)
@@ -163,7 +167,7 @@ private final class DroppingServer: URLProtocol, @unchecked Sendable {
         let pauses = Mutex<[Int64]>([]), progress = Mutex<[Int64]>([])
         var outcome = Outcome()
         do {
-            try await ModelAssetDownload.download(asset, to: destination, configuration: configuration, pause: { pause in
+            try await ModelAssetDownload.download(asset, to: destination, connection: .init(configuration: configuration), pause: { pause in
                 pauses.withLock { $0.append(pause.components.seconds) }
             }, progress: { bytes in progress.withLock { $0.append(bytes) } })
         } catch { outcome.error = error }
@@ -269,7 +273,7 @@ private final class DroppingServer: URLProtocol, @unchecked Sendable {
         let (paused, pausing) = AsyncStream.makeStream(of: Void.self)
         let task = Task { [destination] in
             defer { pausing.finish() }
-            try await ModelAssetDownload.download(asset, to: destination, configuration: configuration, pause: { _ in
+            try await ModelAssetDownload.download(asset, to: destination, connection: .init(configuration: configuration), pause: { _ in
                 pausing.yield()
                 try await Task.sleep(for: .seconds(3_600))
             }, progress: { _ in })
@@ -279,5 +283,110 @@ private final class DroppingServer: URLProtocol, @unchecked Sendable {
         await #expect(throws: CancellationError.self) { try await task.value }
         #expect(DroppingServer.offsets(asset) == [0])
         #expect(ModelAssetDownload.fileSize(partial) == Int64(2 * Self.mebibyte))
+    }
+}
+
+@Suite struct ModelDownloadConnectionTests {
+    private let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    private let configuration: URLSessionConfiguration = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [DroppingServer.self]
+        return configuration
+    }()
+
+    private func bytes(_ count: Int, seed: Int) -> Data { Data((0..<count).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ $0 >> 13 &+ seed) }) }
+    private func cleanUp() { try? FileManager.default.removeItem(at: directory) }
+
+    @Test func aModelsFilesArriveIntactOverOneConnectionThatDrops() async throws {
+        defer { cleanUp() }
+        let contents = [300, 3_000_000, 1, 2_500_000, 70_000].enumerated().map { bytes($1, seed: $0) }
+        let files = contents.enumerated().map { index, data in
+            DroppingServer.serve(data, index == 1 ? [.send(1_200_000)] : [], then: .send(nil), as: "\(index)/weight.bin")
+        }
+        let cache = SpeechArtifactCache(directory: directory, manifest: .init(languages: [], files: files), configuration: configuration)
+        let fractions = Mutex<[Double]>([]), onMain = Mutex(false)
+        let use = try await cache.ensureAvailable { update in
+            if Thread.isMainThread { onMain.withLock { $0 = true } }
+            if let fraction = update.fractionCompleted { fractions.withLock { $0.append(fraction) } }
+        }
+        #expect(use == .installed)
+        for (file, data) in zip(files, contents) {
+            #expect(try Data(contentsOf: directory.appendingPathComponent(file.destination)) == data)
+        }
+        #expect(files.map { DroppingServer.offsets($0) } == [[0], [0, 1_200_000], [0], [0], [0]])
+        let seen = fractions.withLock { $0 }
+        #expect(seen == seen.sorted() && seen.last == 1)
+        #expect(!onMain.withLock { $0 })
+    }
+
+    @Test func onlyAWorkingConnectionIsUsedAgain() async throws {
+        defer { cleanUp() }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        // Never idle too long here, however slow the machine.
+        let connection = ModelDownloadConnection(configuration: configuration, idleLimit: .seconds(86_400))
+        func download(_ replies: [DroppingServer.Reply], then after: DroppingServer.Reply) async throws {
+            let name = UUID().uuidString
+            try await ModelAssetDownload.download(DroppingServer.serve(bytes(1_000, seed: 0), replies, then: after, as: name),
+                                                  to: directory.appendingPathComponent(name), connection: connection, pause: { _ in }, progress: { _ in })
+        }
+        let first = connection.session()
+        try await download([], then: .send(nil))
+        #expect(connection.session() === first)
+        // A connection that dropped, or whose response was refused, is never the one retried on.
+        for bad in [DroppingServer.Reply.send(500), .status(503), .wrongRange] {
+            let before = connection.session()
+            try await download([bad], then: .send(nil))
+            #expect(connection.session() !== before)
+        }
+        let last = connection.session()
+        await #expect(throws: ModelAssetDownloadError.self) { try await download([], then: .status(404)) }
+        #expect(connection.session() !== last)
+    }
+
+    @Test func aConnectionLeftIdleIsReplaced() {
+        let connection = ModelDownloadConnection(configuration: configuration)
+        let start = ContinuousClock.now
+        let first = connection.session(at: start)
+        #expect(connection.session(at: start + .seconds(9)) === first)
+        #expect(connection.session(at: start + .seconds(18)) === first)
+        #expect(connection.session(at: start + .seconds(28)) !== first)
+    }
+
+    @Test func aConnectionKeepsNothingAndPassesItsConfigurationOn() {
+        let session = ModelDownloadConnection(configuration: configuration).session()
+        #expect(session.configuration.timeoutIntervalForRequest == 60 && session.configuration.timeoutIntervalForResource == 86_400)
+        #expect(session.configuration.httpCookieStorage == nil && session.configuration.urlCache == nil
+            && session.configuration.urlCredentialStorage == nil)
+        #expect(session.configuration.protocolClasses?.contains { $0 == DroppingServer.self } == true)
+        // Chunks are written as they arrive, so they must come one at a time and off the main thread.
+        #expect(session.delegateQueue.maxConcurrentOperationCount == 1 && session.delegateQueue !== OperationQueue.main)
+    }
+
+    @Test func cancellingOneDownloadLeavesTheOthersAlone() async throws {
+        defer { cleanUp() }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let data = bytes(2_000_000, seed: 1)
+        // Two on one connection is harsher than the model store, which gives each model its own.
+        let connection = ModelDownloadConnection(configuration: configuration)
+        let assets = ["cancelled", "running"].map { DroppingServer.serve(data, then: .hang(500_000), as: $0) }
+        let tasks = assets.map { asset in
+            Task { [directory] in
+                try await ModelAssetDownload.download(asset, to: directory.appendingPathComponent(asset.destination), connection: connection,
+                                                      pause: { _ in }, progress: { _ in })
+            }
+        }
+        for asset in assets {
+            let partial = directory.appendingPathComponent(asset.destination + ".partial")
+            while ModelAssetDownload.fileSize(partial) != 500_000 { try await Task.sleep(for: .milliseconds(5)) }
+        }
+        tasks[0].cancel()
+        await #expect(throws: CancellationError.self) { try await tasks[0].value }
+        let next = DroppingServer.serve(data, then: .send(nil), as: "next")
+        try await ModelAssetDownload.download(next, to: directory.appendingPathComponent("next"), connection: connection, progress: { _ in })
+        #expect(try Data(contentsOf: directory.appendingPathComponent("next")) == data)
+        // Still on its first request: neither ended nor retried.
+        #expect(DroppingServer.offsets(assets[1]) == [0])
+        tasks[1].cancel()
+        await #expect(throws: CancellationError.self) { try await tasks[1].value }
     }
 }

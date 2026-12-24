@@ -33,7 +33,7 @@ enum ModelAssetDownload {
     /// Resumes for as long as the connection keeps delivering, and gives up after four attempts in a row without progress.
     /// Progress is 1 MiB past the furthest point reached before, in one attempt or several together. Every reset therefore
     /// needs new ground, so a server that drops after a few bytes, or restarts or loses the file each time, still runs out.
-    static func download(_ asset: SpeechModelAsset, to destination: URL, configuration: URLSessionConfiguration,
+    static func download(_ asset: SpeechModelAsset, to destination: URL, connection: ModelDownloadConnection,
                          pause: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
                          progress: @escaping @Sendable (Int64) -> Void) async throws {
         let partial = destination.appendingPathExtension("partial")
@@ -50,9 +50,10 @@ enum ModelAssetDownload {
             if asset.size == 0, !FileManager.default.fileExists(atPath: partial.path) { try Data().write(to: partial) }
             if size != asset.size, asset.size > 0 {
                 do {
-                    try await ModelFileTransfer(asset: asset, partial: partial, configuration: configuration, progress: progress)
-                        .run(firstAttempt: failures == 0)
+                    try await ModelFileTransfer(asset: asset, partial: partial, progress: progress)
+                        .run(on: connection.session(), firstAttempt: failures == 0)
                 } catch {
+                    connection.close()
                     try Task.checkCancellation()
                     let retryable: Bool
                     switch error {
@@ -103,6 +104,49 @@ struct ModelDownloadProgressWindow {
     }
 }
 
+/// Keeps connections open from one of a model's files to the next, so each file doesn't pay for DNS, TCP and TLS again.
+/// Give each model its own, and download its files one at a time.
+final class ModelDownloadConnection: Sendable {
+    private struct State {
+        var session: URLSession?
+        var used = ContinuousClock.now
+        mutating func close() { session?.finishTasksAndInvalidate(); session = nil }
+    }
+    private let state = Mutex(State())
+    private let configuration: URLSessionConfiguration
+    private let idleLimit: Duration
+
+    init(configuration: URLSessionConfiguration, idleLimit: Duration = .seconds(10)) {
+        self.configuration = configuration
+        self.idleLimit = idleLimit
+    }
+    deinit { close() }
+
+    /// A connection can die unnoticed while idle, and would then hold up the next file for a whole request timeout.
+    /// The host that redirects to the file's bytes sits idle while they arrive, so start again after a long file.
+    func session(at now: ContinuousClock.Instant = .now) -> URLSession {
+        state.withLock { state in
+            if state.used.duration(to: now) >= idleLimit { state.close() }
+            state.used = now
+            if let session = state.session { return session }
+            let configuration = self.configuration.copy() as! URLSessionConfiguration
+            configuration.timeoutIntervalForRequest = 60
+            configuration.timeoutIntervalForResource = 86_400
+            configuration.httpCookieStorage = nil
+            configuration.urlCredentialStorage = nil
+            configuration.urlCache = nil
+            let queue = OperationQueue()
+            queue.maxConcurrentOperationCount = 1
+            let session = URLSession(configuration: configuration, delegate: nil, delegateQueue: queue)
+            state.session = session
+            return session
+        }
+    }
+
+    /// The next request opens a new connection. Call it after any failure, which can leave a dead one behind.
+    func close() { state.withLock { $0.close() } }
+}
+
 /// URLSession delivers ordered chunks off the main thread, without buffering a model in memory.
 private final class ModelFileTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private struct State {
@@ -113,7 +157,6 @@ private final class ModelFileTransfer: NSObject, URLSessionDataDelegate, @unchec
     private let state = Mutex(State())
     private let asset: SpeechModelAsset
     private let partial: URL
-    private let configuration: URLSessionConfiguration
     private let progress: @Sendable (Int64) -> Void
     // These fields are confined to URLSession's serial delegate queue.
     private var file: FileHandle?
@@ -122,22 +165,13 @@ private final class ModelFileTransfer: NSObject, URLSessionDataDelegate, @unchec
     private var lastProgress = ContinuousClock.now
     private var progressWindow = ModelDownloadProgressWindow()
 
-    init(asset: SpeechModelAsset, partial: URL, configuration: URLSessionConfiguration, progress: @escaping @Sendable (Int64) -> Void) {
-        self.asset = asset; self.partial = partial; self.configuration = configuration; self.progress = progress
+    init(asset: SpeechModelAsset, partial: URL, progress: @escaping @Sendable (Int64) -> Void) {
+        self.asset = asset; self.partial = partial; self.progress = progress
     }
 
-    func run(firstAttempt: Bool) async throws {
+    func run(on session: URLSession, firstAttempt: Bool) async throws {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                let configuration = self.configuration.copy() as! URLSessionConfiguration
-                configuration.timeoutIntervalForRequest = 60
-                configuration.timeoutIntervalForResource = 86_400
-                configuration.httpCookieStorage = nil
-                configuration.urlCredentialStorage = nil
-                configuration.urlCache = nil
-                let queue = OperationQueue()
-                queue.maxConcurrentOperationCount = 1
-                let session = URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
                 var request = URLRequest(url: asset.url)
                 received = ModelAssetDownload.fileSize(partial) ?? 0
                 // Only full text assets benefit. Range offsets always refer to the decoded file.
@@ -145,6 +179,7 @@ private final class ModelFileTransfer: NSObject, URLSessionDataDelegate, @unchec
                 request.setValue(compress ? "gzip" : "identity", forHTTPHeaderField: "Accept-Encoding")
                 if received > 0 { request.setValue("bytes=\(received)-", forHTTPHeaderField: "Range") }
                 let task = session.dataTask(with: request)
+                task.delegate = self
                 let cancelled = state.withLock { state in
                     state.continuation = continuation
                     state.task = task
@@ -222,7 +257,6 @@ private final class ModelFileTransfer: NSObject, URLSessionDataDelegate, @unchec
             state.task = nil
             return value
         }
-        session.finishTasksAndInvalidate()
         continuation?.resume(with: result)
     }
 }
