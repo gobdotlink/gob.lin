@@ -30,13 +30,20 @@ enum ModelAssetDownload {
         return hash.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
+    /// Resumes for as long as the connection keeps delivering, and gives up after four attempts in a row without progress.
+    /// Progress is 1 MiB past the furthest point reached before, in one attempt or several together. Every reset therefore
+    /// needs new ground, so a server that drops after a few bytes, or restarts or loses the file each time, still runs out.
     static func download(_ asset: SpeechModelAsset, to destination: URL, configuration: URLSessionConfiguration,
+                         pause: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
                          progress: @escaping @Sendable (Int64) -> Void) async throws {
         let partial = destination.appendingPathExtension("partial")
         guard (try? partial.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true else {
             throw SpeechModelStoreError.invalidDirectory
         }
-        for attempt in 0..<4 {
+        let kept = fileSize(partial) ?? 0
+        var furthest = kept > asset.size ? 0 : kept
+        var failures = 0
+        while true {
             try Task.checkCancellation()
             let size = fileSize(partial) ?? 0
             if size > asset.size { try FileManager.default.removeItem(at: partial) }
@@ -44,7 +51,7 @@ enum ModelAssetDownload {
             if size != asset.size, asset.size > 0 {
                 do {
                     try await ModelFileTransfer(asset: asset, partial: partial, configuration: configuration, progress: progress)
-                        .run(firstAttempt: attempt == 0)
+                        .run(firstAttempt: failures == 0)
                 } catch {
                     try Task.checkCancellation()
                     let retryable: Bool
@@ -56,8 +63,13 @@ enum ModelAssetDownload {
                     case is URLError: retryable = true
                     default: retryable = false
                     }
-                    guard retryable, attempt < 3 else { throw error }
-                    try await Task.sleep(for: .seconds(1 << attempt))
+                    if let saved = fileSize(partial), saved - furthest >= 1_048_576 {
+                        furthest = saved
+                        failures = 0
+                        progress(saved)
+                    } else { failures += 1 }
+                    guard retryable, failures < 4 else { throw error }
+                    try await pause(.seconds(1 << max(0, failures - 1)))
                     continue
                 }
             }
