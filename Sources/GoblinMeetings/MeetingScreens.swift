@@ -60,8 +60,12 @@ public enum MeetingScreens {
 
     /// The meeting's screens in the order kept; empty when there are none or the index can't be read.
     public static func load(from directory: URL) -> [MeetingScreen] {
-        guard let data = try? Data(contentsOf: directory.appendingPathComponent(indexFile)),
-              let screens = try? JSONDecoder().decode([MeetingScreen].self, from: data) else { return [] }
+        decode(try? Data(contentsOf: directory.appendingPathComponent(indexFile)))
+    }
+
+    /// `data` is the index's; nil when there is none.
+    static func decode(_ data: Data?) -> [MeetingScreen] {
+        guard let data, let screens = try? JSONDecoder().decode([MeetingScreen].self, from: data) else { return [] }
         return screens.sorted { $0.id < $1.id }
     }
 
