@@ -77,6 +77,29 @@ public struct AudioProcess: Sendable, Hashable {
     }
 }
 
+/// What the meeting detector asks Core Audio about the audio processes; tests answer for it.
+protocol AudioProcessSource: Sendable {
+    func processes() -> [AudioObjectID]
+    func pid(_ process: AudioObjectID) -> pid_t?
+    func bundleID(_ process: AudioObjectID) -> String?
+    func isRunningInput(_ process: AudioObjectID) -> Bool
+    func isRunningOutput(_ process: AudioObjectID) -> Bool
+}
+
+struct CoreAudioProcesses: AudioProcessSource {
+    func processes() -> [AudioObjectID] {
+        CoreAudioProperty.objects(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyProcessObjectList)
+    }
+    func pid(_ process: AudioObjectID) -> pid_t? { CoreAudioProperty.scalar(process, kAudioProcessPropertyPID, as: pid_t.self) }
+    func bundleID(_ process: AudioObjectID) -> String? { CoreAudioProperty.string(process, kAudioProcessPropertyBundleID) }
+    func isRunningInput(_ process: AudioObjectID) -> Bool {
+        (CoreAudioProperty.scalar(process, kAudioProcessPropertyIsRunningInput, as: UInt32.self) ?? 0) != 0
+    }
+    func isRunningOutput(_ process: AudioObjectID) -> Bool {
+        (CoreAudioProperty.scalar(process, kAudioProcessPropertyIsRunningOutput, as: UInt32.self) ?? 0) != 0
+    }
+}
+
 /// A call app we know how to recognise. Browsers only count as a meeting when a meeting window is open.
 public struct CallApp: Sendable, Hashable {
     public enum Kind: String, Sendable { case native, browser }
@@ -163,18 +186,31 @@ public struct AudioClientApp: Sendable, Hashable, Identifiable {
         }
     }
 
+    /// The apps with an audio process, helpers grouped under their host, from a list of running apps read earlier; it
+    /// asks the HAL, so it can run on any thread. Whether a process records or plays costs coreaudiod far more to answer
+    /// than anything else here, so only call apps are asked, and only whether they record. The rest say false, unless
+    /// `everyApp` asks all of them both.
+    static func current(running: [Running], everyApp: Bool, from source: any AudioProcessSource = CoreAudioProcesses(),
+                        excludingPID excluded: pid_t = ProcessInfo.processInfo.processIdentifier) -> [AudioClientApp] {
+        let processes = source.processes().compactMap { object -> AudioProcess? in
+            guard let pid = source.pid(object), pid != excluded, pid > 0 else { return nil }
+            return AudioProcess(objectID: object, pid: pid, bundleID: source.bundleID(object),
+                                isRunningInput: everyApp && source.isRunningInput(object),
+                                isRunningOutput: everyApp && source.isRunningOutput(object))
+        }
+        let apps = group(processes, running: running, parentPID: parentPID)
+        guard !everyApp else { return apps }
+        return apps.map { app in
+            guard app.callApp != nil else { return app }
+            let processes = app.processes.map {
+                AudioProcess(objectID: $0.objectID, pid: $0.pid, bundleID: $0.bundleID,
+                             isRunningInput: source.isRunningInput($0.objectID), isRunningOutput: false)
+            }
+            return AudioClientApp(bundleID: app.bundleID, name: app.name, pid: app.pid, processes: processes, callApp: app.callApp)
+        }
+    }
+
     /// Groups audio helpers under their host app. Processes without a bundle ID stay separate.
-    @MainActor public static func current(excludingPID excluded: pid_t = ProcessInfo.processInfo.processIdentifier) -> [AudioClientApp] {
-        current(running: running(), excludingPID: excluded)
-    }
-
-    /// The same from a list of running apps read earlier; it asks the HAL, so it can run on any thread.
-    public static func current(running: [Running],
-                               excludingPID excluded: pid_t = ProcessInfo.processInfo.processIdentifier) -> [AudioClientApp] {
-        let processes = AudioProcess.all().filter { $0.pid != excluded && $0.pid > 0 }
-        return group(processes, running: running, parentPID: parentPID)
-    }
-
     static func group(_ processes: [AudioProcess], running: [Running], parentPID: (pid_t) -> pid_t?) -> [AudioClientApp] {
         let known = Set(running.map(\.bundleID) + processes.compactMap(\.bundleID))
         let apps = Dictionary(running.map { ($0.pid, $0.bundleID) }, uniquingKeysWith: { first, _ in first })
@@ -189,7 +225,9 @@ public struct AudioClientApp: Sendable, Hashable, Identifiable {
             let name = callApp?.name ?? host?.name ?? processName(processes.first?.pid) ?? key
             return AudioClientApp(bundleID: key, name: name, pid: host?.pid ?? processes.first?.pid,
                                   processes: processes, callApp: callApp)
-        }.sorted { ($0.callApp != nil ? 0 : 1, $0.name) < ($1.callApp != nil ? 0 : 1, $1.name) }
+        }
+        // The bundle ID last, so apps with the same name keep their order and an unchanged poll compares as unchanged.
+        .sorted { ($0.callApp != nil ? 0 : 1, $0.name, $0.bundleID) < ($1.callApp != nil ? 0 : 1, $1.name, $1.bundleID) }
     }
 
     /// The shortest known bundle ID that prefixes this one (`com.google.Chrome` for

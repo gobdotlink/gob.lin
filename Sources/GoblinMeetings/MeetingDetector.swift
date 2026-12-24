@@ -22,20 +22,25 @@ public struct MeetingCandidate: Sendable, Hashable, Identifiable {
     }
 }
 
-/// Polls the HAL once a second for which apps use the microphone and speakers, and reads call apps' window titles
-/// over Accessibility. Both run on a background queue with a short Accessibility timeout, so a hung call app never
+/// Polls the HAL once a second for which call apps use the microphone, and reads call apps' window titles over
+/// Accessibility. Both run on a background queue with a short Accessibility timeout, so a hung call app never
 /// stalls the main thread (the talk key, the overlay); results are applied on the main actor. With
 /// `MeetingStorage.debugLogging` on it also logs every start and stop to detection.jsonl, so a test capture shows
 /// whether muting releases the mic.
 @MainActor public final class MeetingDetector {
+    /// The apps with an audio process. Without the debug log only call apps are asked whether they use the microphone,
+    /// and none whether they play audio: those say false.
     public private(set) var apps: [AudioClientApp] = []
     public private(set) var candidates: [MeetingCandidate] = []
     public var onChange: (() -> Void)?
     private var timer: Timer?
     private let pollQueue = DispatchQueue(label: "gob.lin.meetings.detector", qos: .utility)
+    private let processes: any AudioProcessSource
+    private let runningApps: RunningAppList
     /// A poll is reading on `pollQueue`; the next tick waits for it rather than piling up behind a slow app.
-    private var polling = false
+    private(set) var polling = false
     private var running = false
+    private var reportsNextPoll = false
     private var micSince: [String: Date] = [:]
     private var playing: Set<String> = []
     /// Window shapes last logged, by bundle ID, for apps read only in their call windows or not at all.
@@ -49,7 +54,13 @@ public struct MeetingCandidate: Sendable, Hashable, Identifiable {
         MeetingStorage.root.deletingLastPathComponent().appendingPathComponent("detection.jsonl")
     }
 
-    public init(debugLog: Bool = MeetingStorage.debugLogging) {
+    public convenience init(debugLog: Bool = MeetingStorage.debugLogging) {
+        self.init(debugLog: debugLog, processes: CoreAudioProcesses(), runningApps: RunningAppList())
+    }
+
+    init(debugLog: Bool, processes: any AudioProcessSource, runningApps: RunningAppList) {
+        self.processes = processes
+        self.runningApps = runningApps
         if debugLog {
             try? FileManager.default.createDirectory(at: Self.logFile.deletingLastPathComponent(), withIntermediateDirectories: true)
             logURL = Self.logFile
@@ -78,39 +89,48 @@ public struct MeetingCandidate: Sendable, Hashable, Identifiable {
         timer = nil
     }
 
+    /// Calls `onChange` after the next poll to start, even if nothing changed, so a new choice about calls is made on who
+    /// holds the mic then, not on a reading up to a second old.
+    public func reportNextPoll() { reportsNextPoll = true }
+
     /// Reads the audio process list and the windows of apps on the mic off the main thread, then applies them here.
-    private func poll() {
+    func poll() {
         guard running, !polling else { return }
         polling = true
-        // The debug log names the windows of any app that starts using the mic; otherwise only call apps are read.
-        let logsTitles = logURL != nil, known = Set(micSince.keys)
-        Self.read(running: AudioClientApp.running(), logsTitles: logsTitles, known: known, on: pollQueue) { [weak self] apps, windows in
+        // The debug log has every app's mic and speaker use, and the windows of any that starts using the mic; otherwise
+        // only call apps are read.
+        let everyApp = logURL != nil, known = Set(micSince.keys), reports = reportsNextPoll
+        reportsNextPoll = false
+        Self.read(processes, running: runningApps.current(), everyApp: everyApp, known: known, on: pollQueue) { [weak self] apps, windows in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.polling = false
-                if self.running { self.apply(apps, windows: windows) }
+                if self.running { self.apply(apps, windows: windows, reports: reports) }
             }
         }
     }
 
     /// The part of a poll that may block: the HAL's process list and the windows of apps on the mic, on `queue`.
-    nonisolated private static func read(running: [AudioClientApp.Running], logsTitles: Bool, known: Set<String>, on queue: DispatchQueue,
+    nonisolated private static func read(_ processes: any AudioProcessSource, running: [AudioClientApp.Running], everyApp: Bool,
+                                         known: Set<String>, on queue: DispatchQueue,
                                          then deliver: @escaping @Sendable ([AudioClientApp], [pid_t: [CallWindow]]) -> Void) {
         queue.async {
-            let apps = AudioClientApp.current(running: running)
+            let apps = AudioClientApp.current(running: running, everyApp: everyApp, from: processes)
             var windows: [pid_t: [CallWindow]] = [:]
             for app in apps where app.isUsingMicrophone {
-                guard let pid = app.pid, app.callApp != nil || (logsTitles && !known.contains(app.bundleID)) else { continue }
+                guard let pid = app.pid, app.callApp != nil || (everyApp && !known.contains(app.bundleID)) else { continue }
                 windows[pid] = Self.windows(pid)
             }
             deliver(apps, windows)
         }
     }
 
-    private func apply(_ apps: [AudioClientApp], windows read: [pid_t: [CallWindow]]) {
+    private func apply(_ apps: [AudioClientApp], windows read: [pid_t: [CallWindow]], reports: Bool) {
         func windowsOf(_ pid: pid_t?) -> [CallWindow] { pid.flatMap { read[$0] } ?? [] }
         let now = Date()
         var changed = apps != self.apps
+        // A new audio process or mic use may be an app that has just opened: the next poll goes by a fresh list of apps.
+        if changed { runningApps.readAgain() }
         let micApps = Set(apps.filter(\.isUsingMicrophone).map(\.bundleID))
         for app in apps where app.isUsingMicrophone && micSince[app.bundleID] == nil {
             micSince[app.bundleID] = now
@@ -149,7 +169,7 @@ public struct MeetingCandidate: Sendable, Hashable, Identifiable {
         if candidates != self.candidates { changed = true }
         self.apps = apps
         self.candidates = candidates
-        if changed { onChange?() }
+        if changed || reports { onChange?() }
     }
 
     nonisolated public static func looksLikeMeeting(_ title: String) -> Bool {

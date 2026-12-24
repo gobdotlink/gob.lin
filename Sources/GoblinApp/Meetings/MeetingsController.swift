@@ -608,6 +608,7 @@ final class MeetingsController: ObservableObject {
     func resetNeverAsk() {
         for bundle in neverAsk { appPolicies[bundle] = nil }
         savePolicies()
+        detector?.reportNextPoll()
     }
 
     func policy(for bundleID: String) -> AppPolicy { appPolicies[bundleID] ?? .ask }
@@ -616,7 +617,11 @@ final class MeetingsController: ObservableObject {
         if self.policy(for: bundleID) != policy { logger.notice("policy for \(bundleID, privacy: .public): \(policy.rawValue, privacy: .public)") }
         appPolicies[bundleID] = policy == .ask ? nil : policy
         savePolicies()
-        guard policy == .never else { return }
+        guard policy == .never else {
+            // An app no longer on Never may be on a call now, which the detector won't report again by itself.
+            detector?.reportNextPoll()
+            return
+        }
         // Never means quiet now too: an offer already up for this app goes, with its notification and Record row.
         if case .offered(let candidate) = phase, candidate.id == bundleID {
             notifications.withdraw(bundleID: bundleID)
@@ -1312,6 +1317,8 @@ final class MeetingsController: ObservableObject {
         offered = nil
         recording.dictating = speaking
         phase = .recording(recording)
+        // The app may have let go of the mic while the recording started, which the detector won't report again.
+        scheduleOfferCheck()
         // The offer may have loaded the model before this recording existed, with nowhere to say so.
         Task { [weak self] in
             if let source = await engine.announced { self?.noteSpeechSource(source, in: session) }
@@ -1585,7 +1592,8 @@ final class MeetingsController: ObservableObject {
     }
 
     /// Decides again once the current change has finished: a call skipped as busy (Slack while a Zoom recording was
-    /// still counting down) is offered when the recording ends, not only when the detector next sees a change.
+    /// still counting down) is offered when the recording ends, not only when the detector next sees a change. A
+    /// recording whose app has already let go of the mic starts counting down.
     private func scheduleOfferCheck() {
         guard !offerCheckQueued else { return }
         offerCheckQueued = true
@@ -1601,7 +1609,10 @@ final class MeetingsController: ObservableObject {
         if let call = unrecordedCall {
             unrecordedCall = detector.candidates.first { $0.id == call.id }
         }
-        let (decision, skipped) = offerGate.update(candidates: detector.candidates, busy: offerBlocker, policy: policy(for:))
+        // Turning Meetings off keeps the detector until a recording has finished stopping. Nothing may be offered then,
+        // but the gate still has to see which calls end.
+        let (decision, skipped) = offerGate.update(candidates: detector.candidates, busy: enabled ? offerBlocker : "off", policy: policy(for:))
+        guard enabled else { return }
         logOffer(decision, skipped)
         switch phase {
         case .idle, .finished, .failed:
