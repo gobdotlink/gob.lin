@@ -124,3 +124,11 @@ import Testing
     #expect(plain.contains(#""version" : 1"#) && !plain.contains("context"))
     #expect(throws: DictionaryError.self) { try DictionaryRepository.validated([DictionaryEntry(spelling: "Sol", context: ["a\nb"])]) }
 }
+
+@Test func theLongestAliasWinsWhateverTheOrderOfEntriesSharingItsFirstWord() {
+    let entries = [DictionaryEntry(spelling: "Acme", aliases: ["ack me"]), DictionaryEntry(spelling: "Acme Cloud", aliases: ["ack me cloud"]),
+                   DictionaryEntry(spelling: "ACK", aliases: ["ack"])]
+    for order in [entries, entries.reversed()] {
+        #expect(DictionaryCorrector.correct("ack me cloud, ack me, ack now, ack", entries: order).text == "Acme Cloud, Acme, ACK now, ACK")
+    }
+}

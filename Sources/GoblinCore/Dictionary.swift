@@ -232,12 +232,14 @@ public enum DictionaryCorrector {
     public static func correct(_ text: String, entries: [DictionaryEntry], allowFuzzy: Bool = false) -> DictionaryCorrectionResult {
         let tokens = tokenize(text)
         let protected = DictationTextProtection.ranges(in: text)
-        let phrases = entries.flatMap { entry in
+        // Longest first, then grouped by first word, which keeps that order, so each word meets only phrases it can start.
+        let phrases = Dictionary(grouping: entries.flatMap { entry in
             let context = entry.context.map(contextKeys).filter { !$0.isEmpty }
             return entry.aliases.map { (words: dictionaryKey($0).split(separator: " ").map(String.init), entry: entry, context: context) }
-        }.sorted { $0.words.count > $1.words.count }
-        let canonicalPhrases = entries.map { dictionaryKey($0.spelling).split(separator: " ").map(String.init) }
-            .sorted { $0.count > $1.count }
+        }.sorted { $0.words.count > $1.words.count }, by: \.words.first)
+        // Only the fuzzy lock below needs these.
+        let canonicalPhrases = Dictionary(grouping: (allowFuzzy ? entries : []).map { dictionaryKey($0.spelling).split(separator: " ").map(String.init) }
+            .sorted { $0.count > $1.count }, by: \.first)
         var edits: [(Range<String.Index>, DictionaryCorrection)] = []
         var index = 0
         var fuzzyLockedUntil = 0
@@ -247,7 +249,7 @@ public enum DictionaryCorrector {
                 continue
             }
             var matched = false
-            for phrase in phrases where !phrase.words.isEmpty && index + phrase.words.count <= tokens.count {
+            for phrase in phrases[tokens[index].key] ?? [] where index + phrase.words.count <= tokens.count {
                 let slice = Array(tokens[index..<(index + phrase.words.count)])
                 guard slice.map(\.key) == phrase.words else { continue }
                 guard zip(slice, slice.dropFirst()).allSatisfy({ left, right in
@@ -267,7 +269,7 @@ public enum DictionaryCorrector {
             }
             if matched { continue }
             // Preferred spellings block fuzzy changes; explicit aliases still take precedence.
-            for words in canonicalPhrases where !words.isEmpty && index + words.count <= tokens.count {
+            for words in canonicalPhrases[tokens[index].key] ?? [] where index + words.count <= tokens.count {
                 let slice = Array(tokens[index..<(index + words.count)])
                 guard slice.map(\.key) == words,
                       zip(slice, slice.dropFirst()).allSatisfy({ left, right in

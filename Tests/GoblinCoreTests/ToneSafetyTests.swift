@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import GoblinCore
 
@@ -56,4 +57,48 @@ import Testing
     #expect(ToneFormatter.format("- the login\n- the docs", tone: .veryCasual, continuesSentence: true) == "- the login\n- the docs")
     // A single line that only looks like a list item is still a sentence.
     #expect(ToneFormatter.format("- not a list", tone: .formal) == "- not a list.")
+}
+
+@Test func namesAreProtectedHoweverTheirCaseIsWritten() {
+    // A protected first word keeps its small letter. These pairs change length, script or shape when their case does.
+    for (said, term) in [("straße", "STRASSE"), ("strasse", "STRAẞE"), ("ﬁnder", "FINDER"), ("kelvin", "\u{212A}elvin"), ("ſtern", "Stern"),
+                         ("οδος", "ΟΔΟΣ"), ("i\u{307}zmir", "İzmir"), ("ᾳδης", "ΑΙΔΗΣ"), ("привет", "ПРИВЕТ"), ("cafe\u{301}", "CAFE"),
+                         ("c++", "C++"), ("a.b", "A.B"), ("open source", "Open Source"), ("x", "👍")] {
+        let kept = ToneFormatter.format("\(said) 👍 works", tone: .casual, protectedTerms: ["", " ", term]) == "\(said) 👍 works"
+        #expect(kept == (term != "👍"), "\(term)")
+    }
+    // The pattern tells an accent written as one character from one written as two, and dotless ı from i.
+    #expect(ToneFormatter.format("cafe\u{301} works", tone: .casual, protectedTerms: ["caf\u{e9}"]) == "Cafe\u{301} works")
+    #expect(ToneFormatter.format("ısı works", tone: .casual, protectedTerms: ["isi"]) == "Isı works")
+    #expect(ToneFormatter.format("mayas works", tone: .casual, protectedTerms: ["Maya"]) == "Mayas works")
+}
+
+/// `ToneFormatter` skips a term whose folded bytes aren't in the folded text, so no letter may match another whose
+/// folded bytes differ, and the formatter's own case changes may not alter them. This compares every letter Swift
+/// gives a case, one at a time with spaces between them; `namesAreProtectedHoweverTheirCaseIsWritten` has whole words.
+@Test func singleLettersFoldAsCaseInsensitivePatternsMatchThem() throws {
+    let cased = (UInt32(1)...0x10FFFF).compactMap(Unicode.Scalar.init).filter {
+        $0.properties.changesWhenCaseFolded || $0.properties.changesWhenCaseMapped
+    }.map { String($0) }
+    let text = cased.joined(separator: " ")
+    for letter in cased {
+        let folded = ToneFormatter.caseFolded(letter)
+        #expect(ToneFormatter.caseFolded(letter.lowercased()) == folded && ToneFormatter.caseFolded(letter.uppercased()) == folded)
+        let regex = try NSRegularExpression(pattern: NSRegularExpression.escapedPattern(for: letter), options: .caseInsensitive)
+        for match in regex.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+            #expect(ToneFormatter.caseFolded((text as NSString).substring(with: match.range)) == folded, "\(letter)")
+        }
+    }
+}
+
+@Test func emailsAreFoundWhereverTheyStart() {
+    // Protected at the end, so Formal adds no full stop. The second one starts where the match before it ended.
+    for text in ["Write to maya@example.com", "Write to a@b.com+maya@example.com", "Write to `x`maya@example.com", "Write to a@b,maya@example.com"] {
+        #expect(ToneFormatter.format(text, tone: .formal) == text)
+    }
+    #expect(ToneFormatter.format("maya@example.com is hers", tone: .casual) == "maya@example.com is hers")
+    #expect(ToneFormatter.format("Meet maya@example", tone: .formal) == "Meet maya@example.")
+    // Trying an email at every letter would take minutes here.
+    let unbroken = String(repeating: "ประชุมวันนี้", count: 2_000)
+    #expect(ToneFormatter.format(unbroken + " maya@example.com", tone: .formal) == unbroken + " maya@example.com")
 }
