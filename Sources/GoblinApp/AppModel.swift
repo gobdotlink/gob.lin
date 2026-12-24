@@ -730,7 +730,12 @@ final class AppModel: ObservableObject {
     private func captureCommand() -> DictationSession? {
         let settings = RewriteSettingsStore.load(defaults: defaults)
         guard servicesEnabled, settings.enabled, let app = commandApplication() else { return nil }
-        return DictationSession(target: app, commandSettings: .init(cleanup: settings, credentialRevision: rewriteCredentials.revision))
+        let session = DictationSession(target: app, commandSettings: .init(cleanup: settings, credentialRevision: rewriteCredentials.revision))
+        // Only for a command that can run, so with text selected and a provider that's set up.
+        if session.commandSource != nil, permissions.snapshot.microphone == .authorized, commandCleanupProblem(settings) == nil {
+            session.commandConnection = VoiceCommand.prewarm(settings)
+        }
+        return session
     }
 
     /// Settings and the shortcut check the same prepared credential without prompting.
@@ -1450,7 +1455,8 @@ final class AppModel: ObservableObject {
         }
         let replacement: String
         do {
-            replacement = try await VoiceCommand.apply(raw, to: selection, settings: settings, apiKey: key)
+            replacement = try await VoiceCommand.apply(raw, to: selection, settings: settings, apiKey: key,
+                                                          connection: session.commandConnection)
         } catch {
             guard !Task.isCancelled else { return }
             if error as? RewriteFailure == .timeout { refuse("The command took too long, so I kept your text.") }
