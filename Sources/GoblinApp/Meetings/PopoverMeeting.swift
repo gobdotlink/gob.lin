@@ -77,8 +77,6 @@ struct PopoverMeeting: View {
 private struct PopoverRecording: View {
     @ObservedObject var meetings: MeetingsController
     let recording: MeetingsController.Recording
-    @State private var microphone = Array(repeating: 0.0, count: 26)
-    @State private var system = Array(repeating: 0.0, count: 26)
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -97,20 +95,7 @@ private struct PopoverRecording: View {
                         .buttonBorderShape(.capsule).controlSize(.small)
                 }
             }
-            Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
-                if recording.inPerson {
-                    meterRow("Room", levels: microphone, note: recording.microphoneLost ? "Not heard: the mic dropped out"
-                             : recording.microphoneSilence != nil ? "Not heard: \(recording.microphone?.device.name ?? "the mic") is silent"
-                             : recording.dictating ? "Left out while you dictate" : nil)
-                } else {
-                    meterRow("You", levels: microphone, note: recording.microphoneLost ? "Not heard: the mic dropped out"
-                             : recording.microphoneSilence != nil ? "Not heard: \(recording.microphone?.device.name ?? "the mic") is silent"
-                             : recording.muted == true ? "Left out while you're muted"
-                             : recording.dictating ? "Left out while you dictate" : nil)
-                    meterRow("Them", levels: system, note: meetings.systemAudioPermission == .denied ? "Not heard: System Audio Recording is off"
-                             : recording.systemAudioLost ? "Not heard: I lost the call's sound" : nil)
-                }
-            }
+            PopoverMeters(levels: meetings.levels, recording: recording, systemAudioOff: meetings.systemAudioPermission == .denied)
             lines
             HStack(spacing: 6) {
                 Button { meetings.mark() } label: {
@@ -126,8 +111,6 @@ private struct PopoverRecording: View {
             .buttonBorderShape(.capsule).controlSize(.small)
         }
         .moduleBackground()
-        .onChange(of: recording.microphoneLevel) { _, level in microphone = Array((microphone + [SidekickModel.meter(level)]).suffix(26)) }
-        .onChange(of: recording.systemLevel) { _, level in system = Array((system + [SidekickModel.meter(level)]).suffix(26)) }
     }
 
     @ViewBuilder private var lines: some View {
@@ -167,6 +150,42 @@ private struct PopoverRecording: View {
         }
     }
 
+    /// "2 marks · 3 screens": what's been kept so far, each only once there is one.
+    static func counts(_ recording: MeetingsController.Recording) -> String? {
+        let marks = recording.marks.count, screens = recording.screens.count
+        let parts = [marks > 0 ? "\(marks) \(marks == 1 ? "mark" : "marks")" : nil,
+                     screens > 0 ? "\(screens) \(screens == 1 ? "screen" : "screens")" : nil].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+}
+
+/// You and Them levels (the room's, in person), or why a track isn't heard. On its own, so a new level redraws only this.
+private struct PopoverMeters: View {
+    @ObservedObject var levels: MeetingLevels
+    let recording: MeetingsController.Recording
+    let systemAudioOff: Bool
+    @State private var microphone = Array(repeating: 0.0, count: 26)
+    @State private var system = Array(repeating: 0.0, count: 26)
+
+    var body: some View {
+        Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
+            if recording.inPerson {
+                meterRow("Room", levels: microphone, note: recording.microphoneLost ? "Not heard: the mic dropped out"
+                         : recording.microphoneSilence != nil ? "Not heard: \(recording.microphone?.device.name ?? "the mic") is silent"
+                         : recording.dictating ? "Left out while you dictate" : nil)
+            } else {
+                meterRow("You", levels: microphone, note: recording.microphoneLost ? "Not heard: the mic dropped out"
+                         : recording.microphoneSilence != nil ? "Not heard: \(recording.microphone?.device.name ?? "the mic") is silent"
+                         : recording.muted == true ? "Left out while you're muted"
+                         : recording.dictating ? "Left out while you dictate" : nil)
+                meterRow("Them", levels: system, note: systemAudioOff ? "Not heard: System Audio Recording is off"
+                         : recording.systemAudioLost ? "Not heard: I lost the call's sound" : nil)
+            }
+        }
+        .onChange(of: levels.reading.microphone) { _, level in microphone = Array((microphone + [SidekickModel.meter(level)]).suffix(26)) }
+        .onChange(of: levels.reading.system) { _, level in system = Array((system + [SidekickModel.meter(level)]).suffix(26)) }
+    }
+
     private func meterRow(_ label: String, levels: [Double], note: String?) -> some View {
         GridRow {
             Text(label).font(.meta).foregroundStyle(.secondary).gridColumnAlignment(.leading)
@@ -187,14 +206,6 @@ private struct PopoverRecording: View {
             }
         }
         .accessibilityElement(children: .combine)
-    }
-
-    /// "2 marks · 3 screens": what's been kept so far, each only once there is one.
-    static func counts(_ recording: MeetingsController.Recording) -> String? {
-        let marks = recording.marks.count, screens = recording.screens.count
-        let parts = [marks > 0 ? "\(marks) \(marks == 1 ? "mark" : "marks")" : nil,
-                     screens > 0 ? "\(screens) \(screens == 1 ? "screen" : "screens")" : nil].compactMap { $0 }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 }
 

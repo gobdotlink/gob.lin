@@ -47,12 +47,12 @@ jobs:
       - name: Check dictionary and text-processing guardrails
         # Concurrent media work can starve cancellation and deadline tests on small runners.
         run: swift test --skip-build --no-parallel
-      - name: Check credentials, updater, live delivery, capture and media ownership
+      - name: Check credentials, updater, live delivery, capture, meeting levels and media ownership
         env:
           GOBLIN_PREBUILT: '1'
         run: |
           # Use the same objects throughout. Rebuilding inside one check can race another's link.
-          checks=(rewrite-credentials updates live-delivery live-transcription feedback-media)
+          checks=(rewrite-credentials updates live-delivery live-transcription feedback-media meeting-levels)
           pids=()
           for check in "${checks[@]}"; do
             "scripts/check-$check.sh" > "$RUNNER_TEMP/$check.log" 2>&1 &

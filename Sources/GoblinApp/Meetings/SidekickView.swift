@@ -96,11 +96,11 @@ struct SidekickView: View {
     private func levels(_ recording: MeetingsController.Recording) -> some View {
         HStack(spacing: 16) {
             if recording.inPerson {
-                level(model.microphoneLevels, label: recording.dictating ? "Dictating" : "Room", idle: recording.dictating)
+                SidekickLevel(levels: model.levels, track: .microphone, label: recording.dictating ? "Dictating" : "Room", idle: recording.dictating)
             } else {
-                level(model.microphoneLevels, label: recording.dictating ? "Dictating" : "You",
-                      idle: recording.muted == true || recording.dictating)
-                level(model.systemLevels, label: "Them", idle: meetings.systemAudioPermission == .denied)
+                SidekickLevel(levels: model.levels, track: .microphone, label: recording.dictating ? "Dictating" : "You",
+                              idle: recording.muted == true || recording.dictating)
+                SidekickLevel(levels: model.levels, track: .system, label: "Them", idle: meetings.systemAudioPermission == .denied)
             }
             Spacer(minLength: 8)
             microphoneButton(recording)
@@ -124,14 +124,6 @@ struct SidekickView: View {
         .accessibilityLabel("Microphone")
         .accessibilityValue([recording.microphone?.device.name, recording.microphoneSilence == nil ? nil : "silent"].compactMap { $0 }
             .joined(separator: ", "))
-    }
-
-    private func level(_ levels: [Double], label: String, idle: Bool) -> some View {
-        HStack(spacing: 7) {
-            Meter(levels: levels, idle: idle || levels.allSatisfy { $0 < 0.02 })
-            Text(label)
-        }
-        .accessibilityElement(children: .ignore).accessibilityLabel("\(label) level")
     }
 
     @ViewBuilder private func footer(_ recording: MeetingsController.Recording) -> some View {
@@ -218,6 +210,35 @@ struct SidekickView: View {
     }
 }
 
+// MARK: - Levels
+
+/// One track's meter and its name.
+private struct SidekickLevel: View {
+    @ObservedObject var levels: SidekickLevels
+    let track: MeetingTrack
+    let label: String
+    let idle: Bool
+
+    var body: some View {
+        let bars = track == .microphone ? levels.microphone : levels.system
+        HStack(spacing: 7) {
+            Meter(levels: bars, idle: idle || bars.allSatisfy { $0 < 0.02 })
+            Text(label)
+        }
+        .accessibilityElement(children: .ignore).accessibilityLabel("\(label) level")
+    }
+}
+
+/// The pill's one meter: the louder track.
+private struct SidekickPillLevel: View {
+    @ObservedObject var levels: SidekickLevels
+
+    var body: some View {
+        let bars = zip(levels.microphone, levels.system).map { max($0, $1) }
+        Meter(levels: bars, idle: bars.allSatisfy { $0 < 0.02 })
+    }
+}
+
 // MARK: - Pill
 
 /// Collapsed: a capsule with the time, a level, Mark This and Expand, the goblin beside it on the side nearer the
@@ -244,13 +265,12 @@ struct SidekickPill: View {
     }
 
     private func pill(_ recording: MeetingsController.Recording) -> some View {
-        let levels = zip(model.microphoneLevels, model.systemLevels).map { max($0, $1) }
-        return HStack(alignment: .bottom, spacing: Self.spacing) {
+        HStack(alignment: .bottom, spacing: Self.spacing) {
             if !model.onRight { goblin }
             HStack(spacing: 8) {
                 RecordingReel()
                 Elapsed(start: recording.startedAt).font(.status.weight(.medium)).foregroundStyle(.white.opacity(0.62))
-                Meter(levels: levels, idle: levels.allSatisfy { $0 < 0.02 })
+                SidekickPillLevel(levels: model.levels)
                 Spacer(minLength: 0)
                 Button { meetings.mark() } label: { Image(systemName: "flag.fill").font(.system(size: 11)).foregroundStyle(GoblinBrand.candle) }
                     .buttonStyle(OverlayIconButtonStyle()).accessibilityLabel("Mark This").help("Mark This (\(MeetingHotkey.Shortcut.mark.title))")

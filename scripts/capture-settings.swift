@@ -620,8 +620,6 @@ struct SettingsCapture {
         func line(_ t: Double, _ speaker: String, _ text: String) -> MeetingLine { MeetingLine(id: UUID(), speaker: speaker, start: t, text: text) }
         var call = MeetingsController.Recording(title: "Weekly sync", app: "Zoom", bundleID: "us.zoom.xos", startedAt: start)
         call.meetingID = "2026-11-16 140100 Weekly sync"
-        call.microphoneLevel = -24
-        call.systemLevel = -16
         call.microphone = MeetingMicrophone(device: AudioInputDevice(id: 0, uid: "preview-usb", name: "Lav Receiver", kind: .usb), reason: .call)
         // Cut the way the chunker cuts live speech: at short pauses, so mostly pieces of sentences.
         call.lines = [line(245, "You", "Then let's hold the next batch"),
@@ -658,18 +656,13 @@ struct SettingsCapture {
         named.marks = [.init(id: UUID(), t: 700, label: "Ship CSV first")]
         var muted = call
         muted.muted = true
-        muted.microphoneLevel = -100
         var silent = call
         silent.microphoneSilence = .silent
-        silent.microphoneLevel = -100
         var ending = call
         ending.releasedSince = Date().addingTimeInterval(-13)
-        ending.systemLevel = -100
-        ending.microphoneLevel = -100
         var room = MeetingsController.Recording(title: "Conversation", app: "In person", bundleID: nil, startedAt: start)
         room.inPerson = true
         room.meetingID = "2026-11-16 140100 Conversation"
-        room.microphoneLevel = -20
         room.microphone = MeetingMicrophone(device: AudioInputDevice(id: 0, uid: "preview-builtin", name: "MacBook Pro Microphone", kind: .builtIn),
                                             reason: .ranking)
         room.lines = [line(402, "", "So the library said yes for the twelfth,"),
@@ -678,8 +671,7 @@ struct SettingsCapture {
                       line(414, "", "It is. I'll bring the adapter."),
                       line(470, "", "Then the twelfth it is."),
                       line(473, "", "Can someone put it on the calendar?")]
-        var quietRoom = room
-        quietRoom.microphoneLevel = -100
+        let quietRoom = room
         // Sam shares: one screen kept between his lines, then two within a minute that share a row. The pictures are the
         // weekly sync's own.
         let shown = await meetings.library.store.list().first { ($0.screens ?? 0) >= 3 }
@@ -753,8 +745,8 @@ struct SettingsCapture {
             let sidekick = SidekickModel(collapsed: pill, expanded: name.hasPrefix("expanded"))
             sidekick.onRight = name != "pill-left"
             for (microphone, system) in [(-30, -14), (-18, -40), (-26, -12), (-14, -30), (-22, -18)] as [(Float, Float)] {
-                sidekick.push(microphone: name.contains("muted") || name.contains("silent") || name.contains("ending") || name.contains("quiet") ? -100 : microphone,
-                              system: name.contains("in-person") || name.contains("ending") ? -100 : system)
+                sidekick.levels.push(microphone: name.contains("muted") || name.contains("silent") || name.contains("ending") || name.contains("quiet") ? -100 : microphone,
+                                     system: name.contains("in-person") || name.contains("ending") ? -100 : system)
             }
             if ["call", "names", "expanded", "screens", "screens-grouped"].contains(name) { sidekick.showsConsent = false }
             if name == "scrolled-back" { sidekick.previewScrolledBack = true }
