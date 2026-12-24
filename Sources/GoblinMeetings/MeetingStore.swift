@@ -128,8 +128,12 @@ struct MeetingMetadata: Codable, Sendable, Equatable {
     }
 
     static func read(_ directory: URL) -> MeetingMetadata {
-        guard let data = try? Data(contentsOf: directory.appendingPathComponent(MeetingStorage.metadataFile)) else { return MeetingMetadata() }
-        return (try? JSONDecoder.meeting.decode(MeetingMetadata.self, from: data)) ?? MeetingMetadata()
+        read(try? Data(contentsOf: directory.appendingPathComponent(MeetingStorage.metadataFile)))
+    }
+
+    /// `data` is meeting.json's; nil when there is none.
+    static func read(_ data: Data?) -> MeetingMetadata {
+        data.flatMap { try? JSONDecoder.meeting.decode(MeetingMetadata.self, from: $0) } ?? MeetingMetadata()
     }
 
     func write(_ directory: URL) throws {
@@ -159,8 +163,16 @@ public actor MeetingStore {
     private(set) var processing: Set<String> = []
     /// Counts `recheckVoices` passes: only the newest goes on.
     private var rechecks = 0
-    /// A nil speaker list means the transcript did not decode. Never keep the transcript itself.
-    private var transcriptChecks: [String: (stamp: TranscriptStamp, speakers: [String]?)] = [:]
+    /// What each meeting's files said when last read, by folder name, for as long as those files stay the same. Only
+    /// meetings the last `list()` found, or read since, are in it.
+    private(set) var known: [String: Known] = [:]
+
+    struct Known {
+        /// A nil speaker list means the transcript did not decode. Never keep the transcript itself.
+        var transcript: (stamp: MeetingFolderFiles.Stamp, speakers: [String]?)?
+        /// The finished row, with every file it was made from.
+        var row: (seen: [(file: String, stamp: MeetingFolderFiles.Stamp?)], summary: MeetingSummary)?
+    }
 
     struct TranscriptStamp: Equatable {
         var modified: Date?
@@ -181,11 +193,13 @@ public actor MeetingStore {
     public func list() -> [MeetingSummary] {
         let folders = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey],
                                                                     options: [.skipsHiddenFiles])) ?? []
-        return folders.compactMap { folder in
+        let meetings = folders.compactMap { folder -> MeetingSummary? in
             guard (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true, Self.isMeetingFolder(folder) else { return nil }
             return summary(at: folder)
         }
-        .sorted { ($0.startedAt, $0.id) > ($1.startedAt, $1.id) }
+        let found = Set(meetings.map(\.id))
+        if known.keys.contains(where: { !found.contains($0) }) { known = known.filter { found.contains($0.key) } }
+        return meetings.sorted { ($0.startedAt, $0.id) > ($1.startedAt, $1.id) }
     }
 
     public func summary(_ id: String) throws -> MeetingSummary {
@@ -856,80 +870,97 @@ public actor MeetingStore {
         try metadata.write(directory)
     }
 
+    /// The meeting's row, made again only when a file it was made from changed. One that's recording, processing,
+    /// interrupted or being written is made every time: its state also depends on the clock and on what this process
+    /// is doing.
     private func summary(at directory: URL) -> MeetingSummary {
         let id = directory.lastPathComponent
-        let session = Self.session(directory)
-        let metadata = MeetingMetadata.read(directory)
-        let manager = FileManager.default
-        let transcriptURL = directory.appendingPathComponent(MeetingStorage.transcriptFile)
-        let hasTranscript = manager.fileExists(atPath: transcriptURL.path)
+        let busy: MeetingState? = recording.contains(id) ? .recording : processing.contains(id) ? .processing : nil
+        if busy == nil, let row = known[id]?.row, MeetingFolderFiles.unchanged(row.seen, in: directory) {
+            var summary = row.summary
+            // As asked for this time: the same folder can be spelled more than one way.
+            summary.id = id
+            summary.directory = directory
+            return summary
+        }
+        let files = MeetingFolderFiles(directory)
+        let summary = summary(id, files, busy: busy)
+        let keeps = busy == nil && files.isKeepable && [.ready, .failed].contains(summary.state)
+        known[id, default: Known()].row = keeps ? (files.seen, summary) : nil
+        return summary
+    }
+
+    /// Reads the folder only through `files`, so a kept row knows everything it depends on.
+    private func summary(_ id: String, _ files: MeetingFolderFiles, busy: MeetingState?) -> MeetingSummary {
+        let session = Self.session(files.data(MeetingStorage.sessionFile))
+        let metadata = MeetingMetadata.read(files.data(MeetingStorage.metadataFile))
+        let hasTranscript = files.exists(MeetingStorage.transcriptFile)
+        // The state and the speakers both ask: read once, even when it's damaged or can't be kept.
+        lazy var transcript = transcriptSpeakers(id, files)
         let state: MeetingState
         var failure = metadata.failure
-        if recording.contains(id) {
-            state = .recording
-        } else if processing.contains(id) {
-            state = .processing
+        if let busy {
+            state = busy
         } else if session?.endedAt == nil {
-            state = Self.recentlyWritten(directory) ? .recording : .interrupted
+            state = files.recentlyWritten() ? .recording : .interrupted
         } else if metadata.failure != nil {
             state = .failed
         } else if metadata.pending || !hasTranscript {
             state = .processing
-        } else if transcriptSpeakers(transcriptURL) == nil {
+        } else if transcript == nil {
             state = .failed
             failure = Self.unreadableTranscript
         } else {
             state = .ready
         }
-        let audioSeconds = MeetingTrack.allCases.map {
-            Double(max(0, Self.audioBytes(directory.appendingPathComponent(MeetingStorage.audioFile($0))) - 44)) / 2 / MeetingAudio.sampleRate
-        }.max() ?? 0
-        let startedAt = session?.startedAt ?? MeetingStorage.date(fromFolderName: id) ?? Self.creationDate(directory)
+        let audioBytes = MeetingTrack.allCases.map { files.bytes(MeetingStorage.audioFile($0)) }
+        let audioSeconds = audioBytes.map { Double(max(0, $0 - 44)) / 2 / MeetingAudio.sampleRate }.max() ?? 0
+        let startedAt = session?.startedAt ?? MeetingStorage.date(fromFolderName: id) ?? files.created()
         let duration = session?.endedAt.map { $0.timeIntervalSince(startedAt) } ?? audioSeconds
-        let participants = (try? Data(contentsOf: directory.appendingPathComponent(MeetingStorage.participantsFile)))
+        let participants = files.data(MeetingStorage.participantsFile)
             .flatMap { try? JSONDecoder().decode(MeetingParticipants.self, from: $0) }?.all ?? []
         var speakers: [String] = []
-        if let data = try? Data(contentsOf: directory.appendingPathComponent(MeetingStorage.reportFile)),
+        if let data = files.data(MeetingStorage.reportFile),
            let report = try? JSONDecoder.meeting.decode(PostProcessReport.self, from: data) {
             speakers = report.speakers.sorted { ($0.value, $1.key) > ($1.value, $0.key) }.map(\.key)
         } else if hasTranscript {
             // A meeting from another device has no processing report.
-            speakers = transcriptSpeakers(transcriptURL) ?? []
+            speakers = transcript ?? []
         }
         // Only the index is read; the images aren't touched.
-        let screenCount = MeetingScreens.load(from: directory).count
+        let screenCount = MeetingScreens.decode(files.data(MeetingScreens.indexFile)).count
         let title = MeetingTitles.display(typed: metadata.title, recorded: session?.title ?? MeetingStorage.title(fromFolderName: id),
-                                          generated: MeetingNotesFile.read(directory)?.title)
+                                          generated: MeetingNotesFile.title(read: files.data))
         return MeetingSummary(id: id, title: title,
                               source: session?.source ?? "", target: session?.target ?? "", startedAt: startedAt,
                               endedAt: session?.endedAt, duration: max(0, duration), participants: participants, speakers: speakers,
                               state: state, wasInterrupted: metadata.interrupted,
-                              hasAudio: MeetingTrack.allCases.contains {
-                                  Self.audioBytes(directory.appendingPathComponent(MeetingStorage.audioFile($0))) > 44
-                              },
-                              starred: metadata.starred, failure: failure, directory: directory,
+                              hasAudio: audioBytes.contains { $0 > 44 },
+                              starred: metadata.starred, failure: failure, directory: files.directory,
                               stopReason: session?.stopReason, kind: session?.kind ?? .call,
-                              screens: screenCount > 0 ? screenCount : nil, recordedElsewhere: !Self.wasRecordedHere(directory))
+                              screens: screenCount > 0 ? screenCount : nil, recordedElsewhere: !Self.wasRecordedHere(files.exists))
     }
 
     /// Whether the folder holds anything a recording wrote: its live lines, or a track's audio. A meeting that arrived
     /// from another device has neither, and one whose audio was deleted here keeps its lines.
     public static func wasRecordedHere(_ directory: URL) -> Bool {
-        ([MeetingStorage.segmentsFile] + MeetingTrack.allCases.map(MeetingStorage.audioFile))
-            .contains { FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path) }
+        wasRecordedHere { FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path) }
     }
 
-    /// Decodes transcript.json once per version of the file; a list refresh only checks its date and size.
-    private func transcriptSpeakers(_ url: URL) -> [String]? {
-        let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-        let stamp = TranscriptStamp(modified: values?.contentModificationDate, size: values?.fileSize)
-        if let known = transcriptChecks[url.path], known.stamp == stamp { return known.speakers }
-        let turns = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder.meeting.decode([TranscriptTurn].self, from: $0) }
+    private static func wasRecordedHere(_ exists: (String) -> Bool) -> Bool {
+        ([MeetingStorage.segmentsFile] + MeetingTrack.allCases.map(MeetingStorage.audioFile)).contains(where: exists)
+    }
+
+    /// Decodes transcript.json once per version of the file, however often the rest of the folder changes.
+    private func transcriptSpeakers(_ id: String, _ files: MeetingFolderFiles) -> [String]? {
+        let stamp = files.stamp(MeetingStorage.transcriptFile)
+        if let checked = known[id]?.transcript, checked.stamp == stamp { return checked.speakers }
+        let turns = files.data(MeetingStorage.transcriptFile).flatMap { try? JSONDecoder.meeting.decode([TranscriptTurn].self, from: $0) }
         let speakers = turns.map { turns in
             var seen = Set<String>()
             return turns.compactMap { seen.insert($0.speaker).inserted ? $0.speaker : nil }
         }
-        transcriptChecks[url.path] = (stamp, speakers)
+        known[id, default: Known()].transcript = files.isKeepable ? stamp.map { ($0, speakers) } : nil
         return speakers
     }
 
@@ -939,8 +970,11 @@ public actor MeetingStore {
     }
 
     static func session(_ directory: URL) -> MeetingSessionInfo? {
-        (try? Data(contentsOf: directory.appendingPathComponent(MeetingStorage.sessionFile)))
-            .flatMap { try? JSONDecoder.meeting.decode(MeetingSessionInfo.self, from: $0) }
+        session(try? Data(contentsOf: directory.appendingPathComponent(MeetingStorage.sessionFile)))
+    }
+
+    private static func session(_ data: Data?) -> MeetingSessionInfo? {
+        data.flatMap { try? JSONDecoder.meeting.decode(MeetingSessionInfo.self, from: $0) }
     }
 
     static func audioBytes(_ url: URL) -> Int {

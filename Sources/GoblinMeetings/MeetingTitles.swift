@@ -16,7 +16,7 @@ public enum MeetingTitles {
     public static func display(directory: URL, session: MeetingSessionInfo?) -> String {
         let recorded = session?.title ?? MeetingStorage.title(fromFolderName: directory.lastPathComponent)
         return display(typed: MeetingMetadata.read(directory).title, recorded: recorded,
-                       generated: MeetingNotesFile.read(directory)?.title)
+                       generated: MeetingNotesFile.title { try? Data(contentsOf: directory.appendingPathComponent($0)) })
     }
 
     /// The title for a meeting whose notes title is `generated` (a draft not saved yet).
@@ -225,8 +225,12 @@ public enum MeetingCorrections {
     public static let maximumLength = 80
 
     public static func read(_ directory: URL) -> [MeetingNotes.SpellingFix] {
-        guard let data = try? Data(contentsOf: directory.appendingPathComponent(file)) else { return [] }
-        return (try? JSONDecoder.meeting.decode([MeetingNotes.SpellingFix].self, from: data)) ?? []
+        decode(try? Data(contentsOf: directory.appendingPathComponent(file)))
+    }
+
+    /// `data` is corrections.json's; nil when there is none.
+    static func decode(_ data: Data?) -> [MeetingNotes.SpellingFix] {
+        data.flatMap { try? JSONDecoder.meeting.decode([MeetingNotes.SpellingFix].self, from: $0) } ?? []
     }
 
     static func write(_ fixes: [MeetingNotes.SpellingFix], to directory: URL) throws {
@@ -343,11 +347,22 @@ public enum MeetingNotesFile {
         stored(directory).map { MeetingNotesFixer.apply(allFixes(directory), to: $0) }
     }
 
+    /// `read(_:)`'s title, without correcting the rest of the notes: each text is corrected on its own, so the title
+    /// comes out the same. `read` gives a file's contents by name, nil when it isn't there.
+    static func title(read: (String) -> Data?) -> String? {
+        guard let notes = decode(read(notesFile)), let title = notes.title else { return nil }
+        let fixes = allFixes(notes, corrections: MeetingCorrections.decode(read(MeetingCorrections.file)))
+        return MeetingNotesFixer.settle(title, MeetingNotesFixer.compile(fixes))
+    }
+
     /// Every spelling change the transcript takes: the notes' active fixes, then the person's corrections, which win
     /// over a fix of the same words.
     public static func allFixes(_ directory: URL) -> [MeetingNotes.SpellingFix] {
-        let corrections = MeetingCorrections.read(directory)
-        let notes = (stored(directory)?.fixes ?? []).filter { fix in
+        allFixes(stored(directory), corrections: MeetingCorrections.read(directory))
+    }
+
+    private static func allFixes(_ notes: MeetingNotes?, corrections: [MeetingNotes.SpellingFix]) -> [MeetingNotes.SpellingFix] {
+        let notes = (notes?.fixes ?? []).filter { fix in
             !corrections.contains { $0.heard.caseInsensitiveCompare(fix.heard) == .orderedSame }
         }
         return notes + corrections
@@ -356,8 +371,11 @@ public enum MeetingNotesFile {
     /// notes.json as kept: the model's text as written, plus the fixes. Fixes are applied whenever the notes are read,
     /// as they are to the transcript when it's rendered, so changing one never re-corrects corrected text.
     static func stored(_ directory: URL) -> MeetingNotes? {
-        guard let data = try? Data(contentsOf: directory.appendingPathComponent(notesFile)) else { return nil }
-        return try? JSONDecoder.meeting.decode(MeetingNotes.self, from: data)
+        decode(try? Data(contentsOf: directory.appendingPathComponent(notesFile)))
+    }
+
+    private static func decode(_ data: Data?) -> MeetingNotes? {
+        data.flatMap { try? JSONDecoder.meeting.decode(MeetingNotes.self, from: $0) }
     }
 
     /// Writes notes.json, then notes.md with the voices' current names.
