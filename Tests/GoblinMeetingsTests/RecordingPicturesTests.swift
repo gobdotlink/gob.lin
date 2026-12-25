@@ -33,76 +33,79 @@ private final class Reported: @unchecked Sendable {
 
 private func near(_ a: Span, _ start: Double, _ end: Double) -> Bool { abs(a.start - start) < 0.1 && abs(a.end - end) < 0.1 }
 
-/// The release gate: a silent screen recording where an error shows for a moment and goes.
-@Test(arguments: [9...11, 9.3...10.3, 9.25...9.75])
-func aWarningNobodyReadsOutIsKept(_ shown: ClosedRange<Double>) async throws {
-    var video = DrawnVideo.pickerScript(warning: shown)
-    video.fps = 15
-    try await scan(video) { moments, _ in
-        #expect(moments.count <= 5)
-        let form = try #require(moments.first { $0.text?.contains("No folder selected") == true })
-        #expect(form.spans.count == 2 && near(form.spans[0], 0, 4) && near(form.spans[1], shown.upperBound, 16))
-        let warning = try #require(moments.first { $0.text?.contains("Folder unavailable") == true })
-        #expect(warning.reason == .brief && shown.contains(warning.at))
-        #expect(warning.spans.count == 1 && near(warning.spans[0], shown.lowerBound, shown.upperBound))
-        #expect(warning.text?.contains("The disk was disconnected") == true)
-        #expect(moments.contains { $0.text?.contains("Imported 128 photos") == true && near($0.spans[0], 16, 22) })
-    }
-}
-
-/// One number is a new picture. A pointer that moved to it and a clock that ticks aren't.
-@Test func aNumberThatChangesIsKeptAndAPointerIsNot() async throws {
-    func board(_ orders: String) -> (Canvas, Double) -> Void {
-        { canvas, time in
-            canvas.fill(Canvas.gray(0.97))
-            canvas.text("Orders today\nPaid\nShipped\nReturned", 80, 60, 32)
-            canvas.text("\n1,204\n\(orders)\n17", 420, 60, 32)
-            canvas.text(String(format: "10:41:%02d", Int(time)), 1100, 20, 20)
-            canvas.pointer(time < 5 ? 300 + time * 60 : 600, time < 5 ? 500 : 380)
+// Each scan already uses concurrent decoders and OCR workers. Run one movie at a time on small CI hosts.
+@Suite(.serialized) struct RecordingVideoTests {
+    /// The release gate: a silent screen recording where an error shows for a moment and goes.
+    @Test(arguments: [9...11, 9.3...10.3, 9.25...9.75])
+    func aWarningNobodyReadsOutIsKept(_ shown: ClosedRange<Double>) async throws {
+        var video = DrawnVideo.pickerScript(warning: shown)
+        video.fps = 15
+        try await scan(video) { moments, _ in
+            #expect(moments.count <= 5)
+            let form = try #require(moments.first { $0.text?.contains("No folder selected") == true })
+            #expect(form.spans.count == 2 && near(form.spans[0], 0, 4) && near(form.spans[1], shown.upperBound, 16))
+            let warning = try #require(moments.first { $0.text?.contains("Folder unavailable") == true })
+            #expect(warning.reason == .brief && shown.contains(warning.at))
+            #expect(warning.spans.count == 1 && near(warning.spans[0], shown.lowerBound, shown.upperBound))
+            #expect(warning.text?.contains("The disk was disconnected") == true)
+            #expect(moments.contains { $0.text?.contains("Imported 128 photos") == true && near($0.spans[0], 16, 22) })
         }
     }
-    let scenes: [DrawnVideo.Scene] = [.init(until: 10, screen: "before", draw: board("931")), .init(until: 20, screen: "after", draw: board("937"))]
-    try await scan(DrawnVideo(fps: 10, scenes: scenes)) { moments, _ in
-        #expect(moments.count == 2)
-        #expect(moments.first?.text?.contains("931") == true)
-        let after = try #require(moments.last)
-        #expect(after.text?.contains("937") == true && near(after.spans[0], 10, 20))
-    }
-}
 
-/// A phone's portrait video, smaller than a signature needs, with a frame only when something changes.
-@Test func aSmallTurnedVideoWithFewFramesComesOutUpright() async throws {
-    let turned = CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: 180, ty: 0)
-    let video = DrawnVideo(width: 240, height: 180, transform: turned, onlyChanges: true, scenes: [
-        .init(until: 5, screen: "one") { canvas, _ in canvas.fill(Canvas.gray(0.9)); canvas.fill(Canvas.gray(0.1), 0, 0, 400, 400) },
-        .init(until: 6, screen: "two") { canvas, _ in canvas.fill(Canvas.gray(0.2)); canvas.fill(Canvas.gray(0.8), 600, 300, 400, 400) },
-        .init(until: 12, screen: "three") { canvas, _ in canvas.fill(Canvas.gray(0.5)); canvas.fill(Canvas.gray(0.95), 100, 500, 800, 200) },
-    ])
-    try await scan(video) { moments, url in
-        #expect(moments.map { $0.spans.map(\.start) } == [[0], [5], [6]])
-        #expect(moments.allSatisfy { $0.width == 180 && $0.height == 240 })
-        // Taken again at other sizes and past the end: never larger than the video, always with its real time.
-        let frames = try await RecordingPictures.frames(url, at: [5.5, 100], longSide: 120)
-        #expect(frames.map(\.at) == [5, 6])
-        #expect(frames.map(\.image.width) == [90, 90] && frames.map(\.image.height) == [120, 120])
-        let folder = url.deletingLastPathComponent()
-        let kept = try await RecordingPictures.capture(url, at: 5.2, reason: .marked, into: folder)
-        #expect(kept.at == 5 && kept.reason == .marked && kept.text != nil)
-        #expect(CGImageSourceCreateWithURL(folder.appendingPathComponent(kept.file) as CFURL, nil).map(CGImageSourceGetCount) == 1)
+    /// One number is a new picture. A pointer that moved to it and a clock that ticks aren't.
+    @Test func aNumberThatChangesIsKeptAndAPointerIsNot() async throws {
+        func board(_ orders: String) -> (Canvas, Double) -> Void {
+            { canvas, time in
+                canvas.fill(Canvas.gray(0.97))
+                canvas.text("Orders today\nPaid\nShipped\nReturned", 80, 60, 32)
+                canvas.text("\n1,204\n\(orders)\n17", 420, 60, 32)
+                canvas.text(String(format: "10:41:%02d", Int(time)), 1100, 20, 20)
+                canvas.pointer(time < 5 ? 300 + time * 60 : 600, time < 5 ? 500 : 380)
+            }
+        }
+        let scenes: [DrawnVideo.Scene] = [.init(until: 10, screen: "before", draw: board("931")), .init(until: 20, screen: "after", draw: board("937"))]
+        try await scan(DrawnVideo(fps: 10, scenes: scenes)) { moments, _ in
+            #expect(moments.count == 2)
+            #expect(moments.first?.text?.contains("931") == true)
+            let after = try #require(moments.last)
+            #expect(after.text?.contains("937") == true && near(after.spans[0], 10, 20))
+        }
     }
-}
 
-@Test func cancellingStopsTheScanAndPausesAreAskedFor() async throws {
-    let folder = try Fixtures.temporaryDirectory()
-    defer { try? FileManager.default.removeItem(at: folder) }
-    let url = folder.appendingPathComponent("video.mp4")
-    try await DrawnVideo.pickerScript().write(to: url)
-    let facts = RecordingMediaFacts(duration: 22, hasAudio: false, hasVideo: true, width: 1280, height: 720)
-    await #expect(throws: CancellationError.self) {
-        // As the worker does it: the pause is where a cancelled job stops.
-        try await RecordingPictures.scan(url, facts: facts, into: folder, pause: { throw CancellationError() }, progress: { _ in }, log: { _ in })
+    /// A phone's portrait video, smaller than a signature needs, with a frame only when something changes.
+    @Test func aSmallTurnedVideoWithFewFramesComesOutUpright() async throws {
+        let turned = CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: 180, ty: 0)
+        let video = DrawnVideo(width: 240, height: 180, transform: turned, onlyChanges: true, scenes: [
+            .init(until: 5, screen: "one") { canvas, _ in canvas.fill(Canvas.gray(0.9)); canvas.fill(Canvas.gray(0.1), 0, 0, 400, 400) },
+            .init(until: 6, screen: "two") { canvas, _ in canvas.fill(Canvas.gray(0.2)); canvas.fill(Canvas.gray(0.8), 600, 300, 400, 400) },
+            .init(until: 12, screen: "three") { canvas, _ in canvas.fill(Canvas.gray(0.5)); canvas.fill(Canvas.gray(0.95), 100, 500, 800, 200) },
+        ])
+        try await scan(video) { moments, url in
+            #expect(moments.map { $0.spans.map(\.start) } == [[0], [5], [6]])
+            #expect(moments.allSatisfy { $0.width == 180 && $0.height == 240 })
+            // Taken again at other sizes and past the end: never larger than the video, always with its real time.
+            let frames = try await RecordingPictures.frames(url, at: [5.5, 100], longSide: 120)
+            #expect(frames.map(\.at) == [5, 6])
+            #expect(frames.map(\.image.width) == [90, 90] && frames.map(\.image.height) == [120, 120])
+            let folder = url.deletingLastPathComponent()
+            let kept = try await RecordingPictures.capture(url, at: 5.2, reason: .marked, into: folder)
+            #expect(kept.at == 5 && kept.reason == .marked && kept.text != nil)
+            #expect(CGImageSourceCreateWithURL(folder.appendingPathComponent(kept.file) as CFURL, nil).map(CGImageSourceGetCount) == 1)
+        }
     }
-    #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == ["video.mp4"])
+
+    @Test func cancellingStopsTheScanAndPausesAreAskedFor() async throws {
+        let folder = try Fixtures.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appendingPathComponent("video.mp4")
+        try await DrawnVideo.pickerScript().write(to: url)
+        let facts = RecordingMediaFacts(duration: 22, hasAudio: false, hasVideo: true, width: 1280, height: 720)
+        await #expect(throws: CancellationError.self) {
+            // As the worker does it: the pause is where a cancelled job stops.
+            try await RecordingPictures.scan(url, facts: facts, into: folder, pause: { throw CancellationError() }, progress: { _ in }, log: { _ in })
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == ["video.mp4"])
+    }
 }
 
 // MARK: - Choosing, on signatures made up tile by tile
@@ -257,6 +260,12 @@ private func choose(_ duration: Double, fps: Double = 5, limit: Int = 100, _ loo
         selector.observe(board(20), at: 12)
         let picks = selector.finish(at: 14)
         #expect(picks.contains { near($0.within, 0, 10) } && picks.contains { near($0.within, 12, 14) })
+
+        var reversed = RecordingFrameSelector(duration: 14, limit: 100)
+        reversed.observe(board(20), at: 0)
+        reversed.interrupt(at: 2)
+        for frame in 0..<100 { reversed.observe(ticking[frame % 2], at: 4 + Double(frame) / 10) }
+        #expect(reversed.finish(at: 14).contains { $0.within.start >= 4 })
     }
 }
 

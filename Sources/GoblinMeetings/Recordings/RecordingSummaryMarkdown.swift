@@ -31,6 +31,8 @@ public enum RecordingSummaryMarkdown {
             let url = match.output
             let before = escaped[..<match.range.lowerBound]
             for mark in ["***", "___", "**", "__", "*", "_"] where before.hasSuffix(mark) && url.hasSuffix(mark) {
+                // An underscore in a word like “source_” opens no emphasis.
+                if let prior = before.dropLast(mark.count).last, !prior.isWhitespace && !prior.isPunctuation && !prior.isSymbol { break }
                 return "`\(url.dropLast(mark.count))`" + mark
             }
             return "`\(url)`"

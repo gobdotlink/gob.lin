@@ -134,8 +134,9 @@ struct RecordingFrameSelector {
     /// The seconds of those in which much of the frame changed. A film says nothing about where the subtitles are.
     private var wide: UInt64 = 0
     private var changedAt = [Double](repeating: 0, count: ScreenSignature.tileCount)
+    private static let allTiles = [UInt8](repeating: 1, count: ScreenSignature.tileCount)
     /// 0 for tiles changing in at least four of the last eight seconds, and their neighbours.
-    private var still = [UInt8](repeating: 1, count: ScreenSignature.tileCount)
+    private var still = Self.allTiles
     private var busy = 0
     private var second = 0
     /// The first frame of this second. Something drifting slowly is only seen to move against that.
@@ -374,10 +375,15 @@ struct RecordingFrameSelector {
         for (index, pick) in picks.enumerated() {
             // Around movement, near enough is the same. A still screen that's only alike can say something else, which
             // reading it will tell, and one that text rolled by to get to isn't what rolled by.
-            // What moved in one from before a gap can hold something new by now, which reading it will tell too.
-            let moving = stretch.held == nil, known = pick.within.start >= brokeAt
-            let distance = Self.differing(pick.look, look, in: known && moving && !pick.moving ? pick.still : still,
-                                          and: known && moving == pick.moving ? pick.still : nil)
+            let moving = stretch.held == nil
+            let distance: Int
+            if pick.within.start < brokeAt {
+                // Across an unread gap neither motion mask can tell us what stayed the same.
+                distance = Self.differing(pick.look, look, in: Self.allTiles)
+            } else {
+                distance = Self.differing(pick.look, look, in: moving && !pick.moving ? pick.still : still,
+                                          and: moving == pick.moving ? pick.still : nil)
+            }
             guard distance <= (moving && pick.moving ? Self.pointer : 0), distance < same?.distance ?? .max,
                   Self.differingBlocks(pick.look, look) <= Self.alike else { continue }
             same = (index, distance)
