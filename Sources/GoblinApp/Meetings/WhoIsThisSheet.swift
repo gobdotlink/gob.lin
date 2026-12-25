@@ -22,8 +22,12 @@ struct WhoIsThisView: View {
     var remembersVoices = false
     /// What becomes of the voice once it's named, where that's not as in a meeting.
     var footnote: String? = nil
-    /// Takes the answer to whether voices in recordings are remembered too; nil when there's nothing to ask.
-    var onRememberVoices: ((Bool) -> Void)? = nil
+    /// Something to answer about remembering voices; nil when there's nothing to ask.
+    var question: Question? = nil
+    struct Question {
+        let title, detail, yes, no: String
+        let answer: (Bool) -> Void
+    }
     /// Says it's music or another sound, for good, unlike Not Now; nil where that can't be said.
     var onNotVoice: (() -> Void)? = nil
     /// Takes that back. Set once it was said, and then there's nobody to name.
@@ -148,7 +152,7 @@ struct WhoIsThisView: View {
         if extraVoices > 0 { sharedLaptopLine.padding(.top, 12) }
         nameField.padding(.top, 14)
         if let onNotVoice { notVoiceLine(onNotVoice).padding(.top, 14) }
-        if let onRememberVoices { rememberOffer(onRememberVoices).padding(.top, onNotVoice == nil ? 14 : 10) }
+        if let question { ask(question).padding(.top, onNotVoice == nil ? 14 : 10) }
     }
 
     private var header: some View {
@@ -278,7 +282,7 @@ struct WhoIsThisView: View {
                 Button("Not a Voice", action: mark)
             }
             // The question after it brings its own.
-            if onRememberVoices == nil { Hairline() }
+            if question == nil { Hairline() }
         }
         .accessibilityElement(children: .contain)
     }
@@ -303,16 +307,15 @@ struct WhoIsThisView: View {
         .onChange(of: sharedLaptop) { _, open in if open, laptopOwner.isEmpty { laptopOwner = owners.first ?? "" } }
     }
 
-    /// Asked where it matters, once: Remember voices was turned on for meetings, which says nothing about recordings.
-    private func rememberOffer(_ answer: @escaping (Bool) -> Void) -> some View {
+    private func ask(_ question: Question) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Hairline()
-            Text("Remember voices in recordings too?").font(.row.weight(.semibold)).padding(.top, 6)
-            Text("I'd make voiceprints from this recording, and from others as you add or open them, to suggest names. They stay on this Mac, even with Sync Meetings on.")
+            Text(question.title).font(.row.weight(.semibold)).padding(.top, 6)
+            Text(question.detail)
                 .font(.meta).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 8) {
-                Button("Remember") { answer(true) }
-                Button("Only Meetings") { answer(false) }
+                Button(question.yes) { question.answer(true) }
+                Button(question.no) { question.answer(false) }
             }
             Hairline().padding(.top, 6)
         }
@@ -322,7 +325,7 @@ struct WhoIsThisView: View {
     private var footer: some View {
         HStack(spacing: 10) {
             // While it's still being asked, there's nothing to say yet.
-            if onRememberVoices == nil, onIsVoice == nil {
+            if question == nil, onIsVoice == nil {
                 Text(footnote ?? (remembersVoices ? "I'll remember this voice for next time." : "Remember voices is off, so I'll ask again next time."))
                     .font(.meta).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }

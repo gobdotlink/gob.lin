@@ -40,7 +40,8 @@ private final class Bench: Sendable {
     func recording(_ voices: [(level: Int, seconds: Double)]) async throws -> UUID {
         let file = folder.appendingPathComponent("\(UUID().uuidString).wav")
         try Fixtures.writeWAV(voices.flatMap { [Float](repeating: Float($0.level) / 10, count: Int($0.seconds * MeetingAudio.sampleRate)) }, to: file)
-        let recording = Recording(title: "Interview", source: RecordingSource(name: file.lastPathComponent, file: try RecordingStore.reference(file)))
+        var recording = Recording(title: "Interview", source: RecordingSource(name: file.lastPathComponent, file: try RecordingStore.reference(file)))
+        for stage in [RecordingStage.download, .transcript, .pictures] { recording[stage] = RecordingWork(.done) }
         try await store.add(recording)
         try await store.save(Self.transcript(voices.map(\.seconds)), for: recording.id)
         return recording.id
@@ -55,7 +56,19 @@ private final class Bench: Sendable {
         return RecordingTranscript(turns: turns, engine: "scripted", hasWordTimes: false, speakersNote: note)
     }
 
-    func makeVoiceprints(_ id: UUID, pause: @escaping RecordingPause = {}) async throws { try await RecordingVoiceprints.make(id, in: store, pause: pause) }
+    /// One at a time across tests, as in the app: decoding blocks its thread, and one test per core leaves none to finish on.
+    func makeVoiceprints(_ id: UUID, pause: @escaping RecordingPause = {}) async throws {
+        let making = Self.making.withLock { [store] last in
+            last = Task { [before = last] in
+                _ = await before?.result
+                try await RecordingVoiceprints.make(id, in: store, pause: pause)
+            }
+            return last
+        }
+        try await making?.value
+    }
+    private static let making = Mutex<Task<Void, Error>?>(nil)
+
     func hasVoiceprints(_ id: UUID) -> Bool { FileManager.default.fileExists(atPath: store.directory(id).appendingPathComponent(RecordingStore.voicesFile).path) }
 }
 
@@ -286,6 +299,57 @@ private final class Bench: Sendable {
     #expect(failure?.localizedDescription.contains("Interview") == true && bench.hasVoiceprints(id))
     #expect(await bench.store.recover() == nil)
     #expect(!bench.hasVoiceprints(id))
+}
+
+@Test func onlyNamesSomeoneGaveInRecordingsThatCanBeReadWaitToBeLearned() async throws {
+    let bench = try Bench()
+    let named = try await bench.recording([(1, 10), (2, 6)]), newer = try await bench.recording([(1, 10), (3, 6)])
+    let gone = try await bench.recording([(1, 10)]), working = try await bench.recording([(1, 10)]), guest = try await bench.recording([(1, 10)])
+    for id in [named, gone, working] { try await bench.store.nameSpeakers(id, ["Speaker 1": "Mira"]) }
+    try await bench.store.nameSpeakers(guest, ["Speaker 1": "Speaker 2"])
+    try FileManager.default.removeItem(at: try await bench.store.mediaURL(gone))
+    try await bench.store.update(working) { $0.transcript = RecordingWork(.waiting) }
+    try await bench.makeVoiceprints(newer)
+    #expect(await bench.store.unlearned() == [named])
+    bench.recordingsToo.withLock { $0 = false }
+    #expect(await bench.store.unlearned().isEmpty)
+    bench.recordingsToo.withLock { $0 = true }
+
+    // Learned without being opened, it says who the newer one hears, and nobody is named there by that.
+    #expect(await bench.store.voiceHints(newer).likely.isEmpty)
+    try await bench.makeVoiceprints(named)
+    #expect(await bench.store.voiceHints(newer).likely == ["Speaker 1": "Mira"])
+    #expect(await bench.store.speakerNames(newer).isEmpty)
+    #expect(await bench.store.unlearned().isEmpty)
+    #expect(bench.people.people().flatMap(\.samples).map(\.label) == ["Speaker 1"])
+    // None of it is iCloud's.
+    let shared = try bench.people.updateDocument { PeopleSync.shared($0, known: [:]) }
+    #expect(shared.people.isEmpty && shared.declined?.isEmpty != false)
+}
+
+@Test func someoneKeptOutIsntBroughtBackByARecordingThatNamesThem() async throws {
+    let bench = try Bench()
+    let first = try await bench.recording([(1, 10), (2, 6)]), other = try await bench.recording([(1, 10), (3, 6)])
+    try await bench.store.nameSpeakers(first, ["Speaker 1": "Mira"])
+    try await bench.store.nameSpeakers(other, ["Speaker 1": "mira", "Speaker 2": "Sam"])
+    try await bench.makeVoiceprints(first)
+    var mira = try #require(bench.people.people().first)
+    // Known by another name since, she's still who the other recording names.
+    try bench.people.rename(mira.id, to: "Mira Patel")
+    mira = try #require(bench.people.people().first)
+    try await bench.store.leaveOut(mira)
+    try bench.people.remove(mira.id)
+    #expect(await bench.store.unlearned() == [other])
+    try await bench.makeVoiceprints(other)
+    #expect(bench.people.people().map(\.name) == ["Sam"])
+
+    // Turned off and on, what was taken out by hand leaves nothing to learn in the first, and Sam comes back.
+    bench.recordingsToo.withLock { $0 = false }
+    try await bench.store.forgetVoices()
+    bench.recordingsToo.withLock { $0 = true }
+    #expect(await bench.store.unlearned() == [other])
+    try await bench.makeVoiceprints(other)
+    #expect(bench.people.people().map(\.name) == ["Sam"])
 }
 
 @Test func rememberingVoicesFromMeetingsCoversNoRecording() async throws {
