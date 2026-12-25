@@ -419,7 +419,8 @@ struct RecordingWhoIsThis: View {
 
     /// Nil with Remember voices off, which says the same as in a meeting.
     private var footnote: String? {
-        page.hints.remembered ? "I'll remember this voice for next time, on this Mac only."
+        page.hints.remembered ? (MeetingTimeline.isUnnamed(voice) ? "If you name this voice, I'll remember it for next time, on this Mac only."
+                                    : "I'll remember this voice for next time, on this Mac only.")
             : page.hints.canRemember ? "I only remember voices from meetings. You can change that in People." : nil
     }
 }
