@@ -19,13 +19,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # Dependencies are pinned exactly, so their compiled output carries over between runs.
-      # A new Xcode starts clean, as modules from another compiler cannot be reused.
+      # A new Xcode starts clean, as modules from another compiler cannot be reused. Some runner image updates
+      # recompile dependencies even with the same Xcode, so each image gets its own entry.
       - id: xcode
-        run: echo "build=$(xcodebuild -version | awk '/Build version/ {print $3}')" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v6
+        run: |
+          echo "build=$(xcodebuild -version | awk '/Build version/ {print $3}')" >> "$GITHUB_OUTPUT"
+          echo "image=${ImageVersion:?}" >> "$GITHUB_OUTPUT"
+      - id: cache
+        uses: actions/cache/restore@v6
         with:
           path: .build
-          key: spm-v2-${{ steps.xcode.outputs.build }}-${{ hashFiles('Package.resolved') }}
+          key: spm-v2-${{ steps.xcode.outputs.build }}-${{ steps.xcode.outputs.image }}-${{ hashFiles('Package.resolved') }}
           restore-keys: spm-v2-${{ steps.xcode.outputs.build }}-
       - name: Build package, smoke executables and tests together
         run: swift build --build-tests --disable-index-store --disable-build-manifest-caching
@@ -73,6 +77,13 @@ jobs:
           # The capture check's timing assertions expect an otherwise idle runner.
           scripts/check-audio-capture.sh || { failed=1; echo "::error::scripts/check-audio-capture.sh failed"; }
           exit "$failed"
+      # Only main saves, for pull requests to restore. An entry is about 1 GB of the repository's 10 GB.
+      # It can't be replaced under the same key, so it is saved only once every check has passed.
+      - uses: actions/cache/save@v6
+        if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: .build
+          key: ${{ steps.cache.outputs.cache-primary-key }}
 
   xcode:
     runs-on: macos-26
