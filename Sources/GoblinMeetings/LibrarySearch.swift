@@ -252,6 +252,7 @@ public actor LibrarySearch {
     /// comes last, whatever it matches. `characters` is how long an excerpt gets. For a `question`, what counts is how telling
     /// the words found are, not how many: "might" and "our" are everywhere. In one of more than three words, a word also
     /// tells less the more meetings and recordings have it, and "keyword" hardly counts for "keyboard" where someone says keyboard.
+    /// In one of a single word, places with only a near-miss come after every place with the word itself.
     public func search(_ text: String, characters: Int = 180, question: Bool = false) -> [LibraryResult] {
         let query = SearchQuery(text)
         let typing = text.last.map { $0.isLetter || $0.isNumber } ?? false
@@ -408,6 +409,10 @@ public actor LibrarySearch {
         // How much of what was asked for each word is.
         let shares = question ? rarity.map { $0 / rarity.reduce(0, +) * Double(terms) } : [Double](repeating: 1, count: terms)
 
+        // Small enough that no number of near-misses adds up to the word itself. Among themselves they rank as they did.
+        let single = question && terms == 1 && phrases.isEmpty
+        func standing(_ best: [Double]) -> Double { single && best[0] < 1 ? 1e-6 : 1 }
+
         var known: [LibraryItemID: [Double]] = [:]
         var hits: [Hit] = []
         for (id, entry) in entries {
@@ -416,7 +421,7 @@ public actor LibrarySearch {
             let found = zip(facts, shares).reduce(Double(phrases.count)) { $1.0 > 0 ? $0 + $1.1 * (long ? $1.0 : 1) : $0 }
             guard found > 0, phrases.allSatisfy({ phrase in entry.facts.contains { SearchScorer.contains($0.words, phrase) } }) else { continue }
             let score = zip(facts, rarity).reduce(phraseScore) { $0 + $1.0 * $1.1 * 2.2 }
-            hits.append(Hit(id: id, line: nil, score: score * pow(found / parts, 2)))
+            hits.append(Hit(id: id, line: nil, score: score * pow(found / parts, 2) * standing(facts)))
         }
         for (id, index, counts) in candidates {
             let line = entries[id]!.lines[index]
@@ -436,7 +441,7 @@ public actor LibrarySearch {
                 } else { continue }
                 found += shares[term] * (long ? sure : 1)
             }
-            hits.append(Hit(id: id, line: index, score: score * pow(found / parts, 2)))
+            hits.append(Hit(id: id, line: index, score: score * pow(found / parts, 2) * (single ? standing(best(line.words)) : 1)))
         }
         return hits.sorted { ($0.score, -($0.line ?? 0)) > ($1.score, -($1.line ?? 0)) }
     }
