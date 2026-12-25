@@ -96,7 +96,7 @@ struct AskSection<Times: View>: View {
         if let failure = thread.failure {
             RecordingNotice {
                 StatusRow(.problem, Text(failure.message)) {
-                    if failure.work != nil { Button("Try Again") { thread.tryAgain(source) }.disabled(notes.settings == nil) }
+                    if thread.canTryAgain(source) { Button("Try Again") { thread.tryAgain(source) }.disabled(notes.settings == nil) }
                     else { Button("Dismiss") { thread.failure = nil } }
                 }
             }
@@ -154,8 +154,7 @@ struct AskSection<Times: View>: View {
                         let name = source.summaryName.capitalized
                         Button { thread.add(answer, source) } label: { AskLabel("Add to \(name)…") }
                             .help("See this answer as lines in the \(source.summaryName) before adding them")
-                        // An older summary's voices can't be matched to these, and it's due to be written again anyway.
-                        if !source.summaryIsStale {
+                        if thread.canRewrite(answer, source) {
                             Button { thread.rewrite(answer, source) } label: { AskLabel("Rewrite \(name)…") }.disabled(notes.settings == nil)
                                 .help("See which lines of the \(source.summaryName) this answer changes before changing them")
                         }

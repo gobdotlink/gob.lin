@@ -246,6 +246,21 @@ import os
         source.summary != nil && !answer.points.isEmpty && answer.evidence == revision
     }
 
+    /// Only a summary from this transcript too: an older one's voices can be numbered differently, so a rewrite could put one
+    /// person's words under another's name. It's due to be written again anyway.
+    func canRewrite(_ answer: SourceAnswer, _ source: AskSource) -> Bool {
+        canChangeSummary(answer, source) && !source.summaryIsStale
+    }
+
+    /// Trying again does what failed, so a rewrite only while one is still offered.
+    func canTryAgain(_ source: AskSource) -> Bool {
+        switch failure?.work {
+        case .asking: true
+        case .rewriting(let id): answers.contains { $0.id == id && canRewrite($0, source) }
+        case nil: false
+        }
+    }
+
     /// What this answer changed is still in the summary, which may have been written again since.
     func applied(_ answer: SourceAnswer, _ source: AskSource) -> SummaryEdit? {
         guard let summary = source.summary else { return nil }
@@ -260,7 +275,7 @@ import os
     }
 
     func rewrite(_ answer: SourceAnswer, _ source: AskSource) {
-        guard work == nil, let summary = source.summary, let settings = source.notes.settings else { return }
+        guard work == nil, canRewrite(answer, source), let summary = source.summary, let settings = source.notes.settings else { return }
         run(.rewriting(answer.id), source, settings) { [weak self] runner, proceed in
             let evidence = try await source.evidence()
             // The transcript was made again since, as it can be before Try Again. The answer says so, and offers Ask Again.
