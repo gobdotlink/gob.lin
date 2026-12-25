@@ -908,15 +908,17 @@ struct SettingsCapture {
         let video = recordings.store.directory(recording), videoEvidence = try await recordings.store.askEvidence(recording)
         let videoAsked = try await answers(videoEvidence, SampleAsk.recording)
 
-        /// The page with these questions already asked. `then` is what the person does once it's showing.
+        /// The page with these questions already asked. `before` is how it was left, and `then` is what the person does once
+        /// it's showing.
         func window(_ name: String, _ page: SettingsSection, _ folder: URL, _ answers: [SourceAnswer], transcript: Bool = false, dark: Bool,
-                    then: @escaping @MainActor (AskThread) -> Void) async throws {
+                    before: @MainActor (AskThread) -> Void = { _ in }, then: @escaping @MainActor (AskThread) -> Void = { _ in }) async throws {
             notes.ask.forget(folder)
             try SourceChat.write(answers, to: folder)
             defaults.set(transcript, forKey: MeetingsView.showsTranscriptKey)
             model.settingsSelection = page
             if page == .meetings { model.meetings.focusedMeetingID = weekly } else { recordings.focusedID = recording }
             let thread = notes.ask.thread(folder)
+            before(thread)
             let doing = Task { try await Task.sleep(for: .milliseconds(900)); then(thread) }
             try await shoot(name + (dark ? "-dark" : ""), AnyView(SettingsView(model: model, speechModels: model.speechModels)), size, dark)
             try await doing.value
@@ -929,12 +931,11 @@ struct SettingsCapture {
                 thread.draft = "Could support get the wording before"
                 thread.open()
             }
-            // Away from the answers, with the transcript beside: the draft stays, next to the way back.
-            try await window("ask-meeting-citation", .meetings, folder, Array(asked.prefix(1)), transcript: true, dark: dark) { thread in
+            // Away from the answers, at the top of the page: the draft stays, next to the way back.
+            try await window("ask-meeting-citation", .meetings, folder, Array(asked.prefix(1)), dark: dark, before: { thread in
                 thread.draft = "Could support get the wording before"
                 thread.open()
-                thread.isInView = false
-            }
+            })
             try await window("ask-meeting-rewrite", .meetings, folder, Array(asked.prefix(1)), dark: dark) { thread in
                 thread.open()
                 thread.preview = .init(answer: asked[0].id, edit: rewrite)
@@ -942,7 +943,7 @@ struct SettingsCapture {
             try await window("ask-meeting-changed", .meetings, folder, Array(asked.prefix(1)), dark: dark) { thread in
                 thread.open()
                 thread.preview = .init(answer: asked[0].id, edit: rewrite)
-                thread.apply(source, undo: nil)
+                thread.apply(source)
                 Task { try? await Task.sleep(for: .milliseconds(300)); NotificationCenter.default.post(name: .meetingsEdited, object: nil) }
             }
             let changed = SourceChat.read(folder).first?.applied

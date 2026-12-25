@@ -43,7 +43,8 @@ struct AskSection<Times: View>: View {
             }
             .padding(.top, 26)
             .onScrollVisibilityChange(threshold: 0.01) { thread.isInView = $0 }
-            .onDisappear { thread.isInView = false }
+            .onChange(of: undoManager, initial: true) { thread.undoManager = $1 }
+            .onDisappear { thread.leave() }
             .confirmationDialog("Delete these questions and answers?", isPresented: $clearing) {
                 Button("Delete", role: .destructive) { thread.clear() }
                 Button("Cancel", role: .cancel) {}
@@ -140,7 +141,7 @@ struct AskSection<Times: View>: View {
         } else if let preview = thread.preview, preview.answer == answer.id {
             AskPreview(source: source, thread: thread, preview: preview, time: time)
         } else if let edit = thread.applied(answer, source) {
-            MeetingChangeLine(message: (edit.changes.contains { $0.before != nil } ? "Reworded the " : "Added to the ") + source.summaryName + ".", onUndo: { thread.undo(answer.id, source, undoManager) },
+            MeetingChangeLine(message: (edit.changes.contains { $0.before != nil } ? "Reworded the " : "Added to the ") + source.summaryName + ".", onUndo: { thread.undo(answer.id, source) },
                               undoDisabled: source.summaryIsBusy)
         } else {
             HStack(spacing: 14) {
@@ -186,7 +187,6 @@ private struct AskPreview<Times: View>: View {
     let thread: AskThread
     let preview: AskThread.Preview
     let time: (Double) -> Times
-    @Environment(\.undoManager) private var undoManager
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -202,7 +202,7 @@ private struct AskPreview<Times: View>: View {
                     Button("Done") { thread.preview = nil }
                 } else {
                     Button("Cancel") { thread.preview = nil }
-                    Button("Apply") { thread.apply(source, undo: undoManager) }.prominent()
+                    Button("Apply") { thread.apply(source) }.prominent()
                         .disabled(preview.chosen.changes.isEmpty || source.summaryIsBusy)
                 }
             }
@@ -301,6 +301,7 @@ struct AskComposer: View {
             TextField(thread.answers.isEmpty ? "Ask about this \(source.kind.rawValue)…" : "Ask a follow-up…", text: $thread.draft, axis: .vertical)
                 .textFieldStyle(.plain).font(.row).lineLimit(1...5).focused($focused)
                 .onSubmit { send() }
+                .background { DraftWrap() }
                 .padding(.vertical, 7)
                 .accessibilityLabel("Question about this \(source.kind.rawValue)")
             Button(action: send) {
@@ -345,6 +346,29 @@ struct AskComposer: View {
             }
         }
     }
+}
+
+/// The system's growing field gets the right height at any width, but goes on wrapping what's being typed as it was when
+/// the keyboard came to it, and hides the words that no longer fit. Behind the field, this has them wrap again when
+/// Back to Answers comes or goes beside it, or the window is resized.
+private struct DraftWrap: NSViewRepresentable {
+    final class Room: NSView {
+        override func setFrameSize(_ size: NSSize) {
+            let changed = size.width != frame.width
+            super.setFrameSize(size)
+            // The field gets its own new size in this pass too.
+            if changed { DispatchQueue.main.async { [weak self] in self?.wrap() } }
+        }
+
+        private func wrap() {
+            guard let editor = window?.firstResponder as? NSTextView, editor.isFieldEditor,
+                  editor.convert(editor.bounds, to: nil).intersects(convert(bounds, to: nil)) else { return }
+            editor.textContainer?.size.width = editor.bounds.width
+        }
+    }
+
+    func makeNSView(context: Context) -> Room { Room() }
+    func updateNSView(_ room: Room, context: Context) {}
 }
 
 /// Ask in a page's toolbar, in words: the way in, and the way back from wherever a citation led.
