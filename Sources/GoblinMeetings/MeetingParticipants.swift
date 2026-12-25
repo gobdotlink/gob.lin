@@ -1,12 +1,14 @@
 import Foundation
 
 /// Who the call app said was in the meeting, gathered from the call window while recording and kept in participants.json.
-/// Zoom: tiles "<name>, Computer audio muted" and "More options for <name>"; Meet: "More options for <name>",
-/// or a whole tile read as one group, "Pin <name> to your main screen … More options for <name> <name>".
+/// Zoom: tiles "<name>, Computer audio muted" and "More options for <name>"; Meet: the name on each tile, between the
+/// People button and the captions and side panel, and "More options for <name>", or a whole tile read as one group,
+/// "Pin <name> to your main screen … More options for <name> <name>".
 /// Teams, on its own pages only: tiles, a menu item "<name>" (or "<name> More options") with the same text as an
 /// AXStaticText; profile pictures ".../defaultProfilePictureV2?displayName=<name>"; "<name> joined the call" and
-/// "<name> left the call". Self is "<name> (Host, me)", Zoom's account button "Zoom, <name>, In a Zoom Meeting", a Teams
-/// guest's lobby greeting "Hi, <name>. Someone will let you in shortly.", or this Mac's user name.
+/// "<name> left the call". Self is "<name> (Host, me)", Zoom's account button "Zoom, <name>, In a Zoom Meeting", the
+/// Meet tile with "Backgrounds and effects" on it, a Teams guest's lobby greeting "Hi, <name>. Someone will let you in
+/// shortly.", or this Mac's user name.
 /// A recording with the raw accessibility log (`meetingsDebugAccessibilityLog`) is re-read from that log instead,
 /// so changed rules apply to old test captures.
 public struct MeetingParticipants: Codable, Sendable, Hashable {
@@ -19,9 +21,14 @@ public struct MeetingParticipants: Codable, Sendable, Hashable {
         self.me = me
     }
 
-    public static func read(_ directory: URL) -> MeetingParticipants {
-        let saved = (try? Data(contentsOf: directory.appendingPathComponent(MeetingStorage.participantsFile)))
+    /// participants.json as recording or processing left it.
+    static func saved(_ directory: URL) -> MeetingParticipants? {
+        (try? Data(contentsOf: directory.appendingPathComponent(MeetingStorage.participantsFile)))
             .flatMap { try? JSONDecoder().decode(MeetingParticipants.self, from: $0) }
+    }
+
+    public static func read(_ directory: URL) -> MeetingParticipants {
+        let saved = saved(directory)
         // Only a Mac reads a call window, so only a Mac has the raw log to read again.
         #if os(macOS)
         if let text = try? String(contentsOf: directory.appendingPathComponent(MeetingStorage.accessibilityFile), encoding: .utf8) {
@@ -79,10 +86,13 @@ public struct MeetingParticipants: Codable, Sendable, Hashable {
             where S.Element == String {
             let entries = Array(entries)
             if site == .teams { addTeams(entries, snapshot: snapshot ?? entries) }
+            else { Self.meetTileNames(snapshot ?? entries).forEach { add(name: $0) } }
+            var afterOwnControl = false
             for entry in entries {
                 guard let colon = entry.range(of: ": ") else { continue }
                 let role = entry[..<colon.lowerBound]
                 let value = String(entry[colon.upperBound...])
+                if let name = Self.meetOwnName(role: role, value: value, afterOwnControl: &afterOwnControl) { me = name }
                 if role.hasSuffix("AXTabGroup"), let range = value.range(of: ", Computer audio") ?? value.range(of: ", No audio connected") {
                     add(name: String(value[..<range.lowerBound]))
                 }
@@ -105,6 +115,50 @@ public struct MeetingParticipants: Codable, Sendable, Hashable {
                 }
             }
         }
+
+        /// The name on every tile of a Meet page. A tile's buttons, which carry the name too, only exist while the pointer
+        /// is over it, and on some calls another person's never do.
+        /// The tiles come after the People button, deeper than it, and before the captions and the side panel; Meet's
+        /// own notices there ("You are presenting") are no deeper than the button. A page without that shape names nobody.
+        static func meetTileNames(_ lines: [String]) -> [String] {
+            guard let button = lines.firstIndex(where: { $0.hasSuffix("AXPopUpButton: People") }),
+                  let depth = Self.depth(lines[button]) else { return [] }
+            var names: [String] = []
+            for line in lines[(button + 1)...] {
+                let head = line.prefix { $0 != ":" }
+                if head.hasSuffix("AXComboBox") || head.contains("/AXLandmark") || head.hasSuffix("/AXEmptyGroup") { return names }
+                let (role, value) = element(line)
+                if role == "AXStaticText", let own = Self.depth(line), own > depth + 1 {
+                    // Cut at a comma, as the button's name is.
+                    names.append(value.components(separatedBy: ",").first ?? value)
+                }
+            }
+            return []
+        }
+
+        /// Your own name from your Meet tile, the only one with "Backgrounds and effects" on it, which comes right before
+        /// its "More options for <name>": as two buttons, or read as one group ending "More options for <name> <name>".
+        /// Whatever account the call was joined with, the name is yours, so it beats this Mac's user name.
+        private static func meetOwnName(role: Substring, value: String, afterOwnControl: inout Bool) -> String? {
+            let part = value.components(separatedBy: " | ").first ?? ""
+            let follows = afterOwnControl
+            afterOwnControl = role.hasSuffix("AXButton") && part == "Backgrounds and effects"
+            let named: String
+            if follows, part.hasPrefix("More options for ") {
+                named = String(part.dropFirst("More options for ".count))
+            } else if role.hasSuffix("AXGroup"), let range = part.range(of: "Backgrounds and effects More options for ") {
+                let words = part[range.upperBound...].split(separator: " ")
+                guard words.count.isMultiple(of: 2), words.prefix(words.count / 2) == words.suffix(words.count / 2) else { return nil }
+                named = words.prefix(words.count / 2).joined(separator: " ")
+            } else {
+                return nil
+            }
+            // Cut at a comma, as the same button's name is for the list.
+            let name = (named.components(separatedBy: ",").first ?? "").trimmingCharacters(in: .whitespaces)
+            return name.isEmpty || name.contains("…") ? nil : name
+        }
+
+        private static func depth(_ line: String) -> Int? { Int(line.prefix { $0 != " " }) }
 
         /// Teams' page. A tile is a menu item named for the person, sometimes "<name> More options", over an AXStaticText
         /// of the name; Teams' own More and View menus are menu items too, so a name needs both halves in the window and
@@ -179,7 +233,8 @@ public struct MeetingParticipants: Codable, Sendable, Hashable {
             let name = name.replacingOccurrences(of: "\\s\\((Host|Co-host|Guest|me|Host, me|Co-host, me)\\)$", with: "",
                                                  options: [.regularExpression, .caseInsensitive])
                 .trimmingCharacters(in: .whitespaces)
-            guard !name.isEmpty, name.count < 80, !names.contains(name) else { return }
+            // A long line is cut with "…": what's left of a name there isn't one.
+            guard !name.isEmpty, name.count < 80, !name.contains("…"), !names.contains(name) else { return }
             names.append(name)
         }
 

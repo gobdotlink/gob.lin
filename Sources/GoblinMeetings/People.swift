@@ -111,6 +111,9 @@ public final class PeopleStore: Sendable {
 
     public func people() -> [Person] { lock.withLock { read() } }
 
+    /// The same, but a file that won't read is an error, not nobody.
+    func saved() throws -> [Person] { try lock.withLock { try loadDocument().people } }
+
     public var isEmpty: Bool { people().isEmpty }
 
     private func read() -> [Person] { readDocument().people }
@@ -337,10 +340,18 @@ public enum VoiceMatching {
     /// At or above this, with `margin` over anyone else, a voice is named without asking. Your own voice across calls
     /// scored 0.88–0.94; a colleague across two calls 0.83; two different people on one call at most 0.72.
     public static let nameThreshold: Float = 0.80
-    /// The best match must beat the next person by this much to be named.
+    /// The same for someone the call listed: two signs agree, so the voice can be a little further off.
+    public static let listedNameThreshold: Float = 0.74
+    /// The best match must beat the next person by this much to be named. Between two people closer than this, the
+    /// call's list decides.
     public static let margin: Float = 0.06
     /// At or above this the voice is suggested in Who's this? instead.
     public static let suggestThreshold: Float = 0.66
+    /// Down to this the voice may still be someone through a poor microphone or a meeting room's, so it's offered as
+    /// "Might be", but only when it stands out by `weakLead`: a voice nobody knows is a bit like several people.
+    /// Known voices this far off scored 0.59–0.65, 0.06 or more ahead; new ones up to 0.59, at most 0.04 ahead.
+    public static let weakThreshold: Float = 0.58
+    public static let weakLead: Float = 0.05
     /// Two voices of one meeting this alike are probably one person the diarizer split (a mic change mid-call).
     public static let sameVoiceThreshold: Float = 0.77
     /// What a second sample must score for the closest one to count, once the person has `backingSettled` samples of
@@ -349,33 +360,37 @@ public enum VoiceMatching {
     public static let backingThreshold: Float = 0.70
     static let backingSettled = 3
 
-    /// The best person for each voice, by the closest sample their others bear out. `candidates` limits who a call's
-    /// voices can be: on a call with a participant list only those people for a remote voice, and never you. Each
-    /// person names at most one voice per track unless two voices both clear the bar: the diarizer splitting someone
-    /// in two is more common than two people sounding alike.
+    /// The best person for each voice, by the closest sample their others bear out. Everyone in People is considered,
+    /// except you on a call, whose voice is the microphone's. A call's participant list only helps: it lowers the bar
+    /// for the people on it and decides between two who sound alike. It never rules anyone out, since a meeting room
+    /// joins as one name with several people in it, and a call app doesn't always show every name.
     public static func match(_ voices: [MeetingVoice], people: [Person], participants: MeetingParticipants,
                              inPerson: Bool) -> [String: MeetingVoices.Match] {
-        let invited = Set(participants.all.map { $0.lowercased() })
+        let others = Set(participants.others.map { $0.lowercased() })
         var result: [String: MeetingVoices.Match] = [:]
         for voice in voices {
             // On a call the mic's own voice is you already; remote voices, voices in the room and anyone else heard on
             // a shared mic are matched.
             let besideYou = !inPerson && voice.track == .microphone
             guard !besideYou || voice.label != MeetingPostProcessor.microphoneLabel else { continue }
-            let candidates = people.filter { person in
-                guard !person.samples.isEmpty else { return false }
-                if inPerson { return true }
-                // Which of a call's voices is you was settled from the whole microphone, not one closest sample.
-                if person.isMe { return false }
-                // Someone beside you needn't have joined the call themselves.
-                return besideYou || invited.isEmpty || invited.contains(person.name.lowercased())
-            }
-            let scored = candidates.map { person in (person, similarity(voice, person)) }.sorted { $0.1 > $1.1 }
-            guard let best = scored.first, best.1 >= suggestThreshold else { continue }
-            let runnerUp = scored.dropFirst().first?.1 ?? -1
-            let named = best.1 >= nameThreshold && best.1 - runnerUp >= margin
-            result[voice.label] = MeetingVoices.Match(personID: best.0.id, name: best.0.isMe ? MeetingPostProcessor.microphoneLabel : best.0.name,
-                                                      similarity: best.1, named: named)
+            // Which of a call's voices is you was settled from the whole microphone, not one closest sample.
+            let scored = people.filter { !$0.samples.isEmpty && (inPerson || !$0.isMe) }
+                .map { (person: $0, similarity: similarity(voice, $0)) }.sorted { $0.similarity > $1.similarity }
+            guard let closest = scored.first else { continue }
+            // The list says who came through the call, which is nothing about who is beside you.
+            func listed(_ person: Person) -> Bool { !inPerson && !besideYou && others.contains(person.name.lowercased()) }
+            let best = scored.first { listed($0.person) && closest.similarity - $0.similarity < margin } ?? closest
+            let onCall = listed(best.person)
+            let rivals = scored.filter { $0.person.id != best.person.id }
+            // Someone on the call only has to beat the others on it.
+            let rival = rivals.first { !onCall || listed($0.person) }?.similarity ?? -1
+            let named = best.similarity >= (onCall ? listedNameThreshold : nameThreshold) && best.similarity - rival >= margin
+            // With nobody else to compare with, there's no telling whether a weak match stands out.
+            let standsOut = best.similarity >= weakThreshold && rivals.first.map { best.similarity - $0.similarity >= weakLead } ?? false
+            guard named || best.similarity >= suggestThreshold || standsOut else { continue }
+            result[voice.label] = MeetingVoices.Match(personID: best.person.id,
+                                                      name: best.person.isMe ? MeetingPostProcessor.microphoneLabel : best.person.name,
+                                                      similarity: best.similarity, named: named)
         }
         return result
     }
@@ -454,7 +469,8 @@ public enum VoiceSuggestions {
             let meetings = person.meetingIDs.count
             let heard = meetings > 1 ? "from \(meetings) meetings" : meetings == 1 ? "from another meeting" : "in People"
             let who = person.isMe ? "you" : SpeakerSuggestions.firstName(name)
-            add(SpeakerSuggestion(name: name, reason: "Sounds like \(who), \(heard)."), to: label)
+            let how = match.similarity >= VoiceMatching.suggestThreshold ? "Sounds like" : "Might be"
+            add(SpeakerSuggestion(name: name, reason: "\(how) \(who), \(heard)."), to: label)
         }
         for (a, b, _) in VoiceMatching.sameVoice(voices.voices) {
             add(SpeakerSuggestion(name: shown(b), reason: "Sounds like the same voice as \(shown(b)) in this meeting."), to: a)

@@ -54,6 +54,8 @@ struct MeetingDetailView: View {
     /// The last name change being saved. Each waits for the one before, so a voice renamed again before its first name
     /// is saved takes its Undo from the names that save left.
     @State private var saving: Task<Void, Never>?
+    /// Matching the other meetings' voices after the last name change.
+    @State private var rechecking: Task<Void, Never>?
     /// Counts name changes and Undos as they start. Only the latest one's save offers Undo: an older one's, restored
     /// after a newer save, would drop the newer name.
     @State private var edits = 0
@@ -444,6 +446,7 @@ struct MeetingDetailView: View {
         Task {
             do { try await store.confirmVoice(meeting.id, name: lane.name) } catch { failure = error.localizedDescription }
             reloads += 1
+            recheckVoices()
         }
     }
 
@@ -473,6 +476,24 @@ struct MeetingDetailView: View {
             } catch { failure = error.localizedDescription }
             reloads += 1
             onEdited()
+            recheckVoices(saying: message, name: renamed.values.first)
+        }
+    }
+
+    /// The names here changed, so the unnamed voices of the other meetings are matched again; Undo comes through here too,
+    /// and takes back what that filled in. Beside the saves, never ahead of one: the next name mustn't wait for it.
+    private func recheckVoices(saying message: String? = nil, name: String? = nil) {
+        rechecking?.cancel()
+        rechecking = Task {
+            do {
+                let found = try await store.recheckVoices(after: meeting.id)
+                reloads += 1
+                if found.changed > 0 { onEdited() }
+                // Only while that change's own line is still showing.
+                if let name, let count = found.named[name], undo?.message == message {
+                    undo?.message += " I named this voice in \(count == 1 ? "1 other meeting" : "\(count) other meetings") too."
+                }
+            } catch { failure = error.localizedDescription }
         }
     }
 
@@ -489,7 +510,8 @@ struct MeetingDetailView: View {
     /// Undoes a merge, then names the voice that was merged in after the person who had no voice.
     private func split(_ lane: String, as name: String, before: [String: String]) {
         undo = nil
-        change(MeetingTimeline.isUnnamed(lane) ? "Named \(lane) \(name)." : "Renamed \(lane) to \(name).", action: "Name \(lane) \(name)") {
+        change(MeetingTimeline.isUnnamed(lane) ? "Named \(lane) \(name)." : "Renamed \(lane) to \(name).", action: "Name \(lane) \(name)",
+               showing: [lane: name]) {
             _ = try await store.setSpeakerNames(meeting.id, before)
             return try await store.renameSpeaker(meeting.id, from: lane, to: name)
         }
@@ -504,6 +526,7 @@ struct MeetingDetailView: View {
             do { _ = try await store.setSpeakerNames(meeting.id, names) } catch { failure = error.localizedDescription }
             reloads += 1
             onEdited()
+            recheckVoices()
         }
     }
 

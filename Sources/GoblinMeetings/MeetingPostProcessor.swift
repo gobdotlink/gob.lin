@@ -385,11 +385,13 @@ public enum MeetingPostProcessor {
         // never leaves old voiceprints beside new labels. Recognition below makes them again when it's on.
         // Who else People knew before this meeting's samples went: a name the whole microphone had may be one of theirs.
         let others = voiceOptions?.people.people().filter { !$0.isMe }.map(\.name) ?? []
+        // Names only filled in from People go with the voiceprints they stood on; the new ones are matched afresh.
+        let filled = MeetingVoices.read(directory)?.filledIn(speakerNames(directory)) ?? [:]
         try invalidateVoiceprints(directory, people: options.voices?.people)
         let attributedURL = directory.appendingPathComponent(MeetingStorage.attributedFile)
         var namesCleared: [String] = []
-        let names = speakerNames(directory)
-        if !names.isEmpty, let data = try? Data(contentsOf: attributedURL),
+        let names = speakerNames(directory).filter { filled[$0.key] == nil }
+        if !(names.isEmpty && filled.isEmpty), let data = try? Data(contentsOf: attributedURL),
            let previous = try? JSONDecoder.meeting.decode([TranscriptTurn].self, from: data) {
             let carried = carryNames(names, from: previous, to: turns, others: others)
             namesCleared = carried.cleared

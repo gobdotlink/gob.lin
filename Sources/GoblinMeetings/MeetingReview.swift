@@ -208,6 +208,24 @@ public enum SpeakerSuggestions {
         return Array(result.prefix(limit))
     }
 
+    /// What "Who's this?" offers, likeliest first: who the voice sounds like (`heard`), then the participant list's
+    /// names without a voice (`listed`). Someone new still sounds a little like whoever is closest in People, so a name
+    /// on the list that People doesn't know (`known`) goes ahead of a lookalike the call didn't list. Not when more
+    /// voices came through than names (`sharedRoom`): then a name on the list can be a meeting room's.
+    public static func ordered(heard: [SpeakerSuggestion], listed: [SpeakerSuggestion], participants: MeetingParticipants,
+                               known: [String], sharedRoom: Bool, limit: Int = 3) -> [SpeakerSuggestion] {
+        func contains(_ names: [String], _ name: String) -> Bool { names.contains { $0.caseInsensitiveCompare(name) == .orderedSame } }
+        let rest = listed.filter { !contains(heard.map(\.name), $0.name) }
+        let new = sharedRoom ? [] : rest.filter { !contains(known, $0.name) }
+        guard !new.isEmpty else { return Array((heard + rest).prefix(limit)) }
+        // "Speaker 2" is another voice of this meeting, which no list would have.
+        let lookalikes = heard.filter { !MeetingTimeline.isUnnamed($0.name) && !contains(participants.all, $0.name) }
+        let likely = heard.filter { !lookalikes.contains($0) }
+        // Two at most, so whoever it sounds like is still offered.
+        let result = likely + new.prefix(2) + lookalikes + rest.filter { !new.prefix(2).contains($0) }
+        return Array(result.prefix(limit))
+    }
+
     /// People the call's participant list says were there whom no voice is named after yet, in the list's order.
     /// Never this Mac's own person.
     public static func unmatched(lanes: [MeetingLane], participants: MeetingParticipants) -> [String] {

@@ -76,12 +76,15 @@ enum MeetingSyncRecord {
     // as much.
     static func edited(_ part: String, in directory: URL, after previous: Double?) -> Double {
         guard let previous else { return 0 }
-        let newest = (sources[part] ?? []).compactMap {
-            (try? directory.appendingPathComponent($0).resourceValues(forKeys: [.contentModificationDateKey]))?
-                .contentModificationDate?.timeIntervalSince1970
-        }.max()
-        if let newest, newest > previous { return newest }
+        if let newest = newest(part, in: directory)?.timeIntervalSince1970, newest > previous { return newest }
         return Date().timeIntervalSince1970
+    }
+
+    /// The date of a part's newest file.
+    static func newest(_ part: String, in directory: URL) -> Date? {
+        (sources[part] ?? []).compactMap {
+            (try? directory.appendingPathComponent($0).resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        }.max()
     }
 
     /// What the recording fixed, which no later edit changes.

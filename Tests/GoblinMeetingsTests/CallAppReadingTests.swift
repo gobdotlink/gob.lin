@@ -178,6 +178,43 @@ import Testing
     #expect(collector.participants.all == ["Priya Shah", "to your main screen Sam"])
 }
 
+@Test func meetNamesComeFromTheTilesAndYouAreTheOneWithYourOwnControls() {
+    let page = [
+        "2 AXWebArea: Meet – abc-defg-hij",
+        "5 AXStaticText: Priya Shah has joined",
+        "13 AXButton: Meeting details | Meeting details",
+        "14 AXPopUpButton: People",
+        "15 AXStaticText: You are presenting",
+        "11 AXGroup: Jordan Lee | Jordan Lee",
+        "17 AXStaticText: Jordan Lee",
+        "18 AXStaticText: Sam Personal",
+        "15 AXComboBox: Meeting language | Meeting language | English",
+        "17 AXStaticText: English",
+        "13 AXGroup/AXLandmarkRegion: Captions | Captions",
+        "16 AXStaticText: I'll ask Morgan Patel",
+        "11 AXGroup/AXEmptyGroup: Side panel | Side panel",
+    ]
+    var collector = MeetingParticipants.Collector()
+    collector.add(page, snapshot: page)
+    #expect(collector.participants.all == ["Jordan Lee", "Sam Personal"])
+    // The pointer over your own tile: its controls say which name is yours, whatever this Mac's user is called.
+    collector.add(["16 AXButton: Reframe | Reframe", "16 AXButton: Backgrounds and effects | Backgrounds and effects",
+                   "17 AXPopUpButton: More options for Sam Personal | More options for Sam Personal"], snapshot: page)
+    #expect(collector.participants.me == "Sam Personal")
+    #expect(collector.participants.others == ["Jordan Lee"])
+
+    // The same tile read as one group; someone else's controls say nothing about you.
+    collector = MeetingParticipants.Collector()
+    collector.add(["16 AXPopUpButton: More options for Jordan Lee | More options for Jordan Lee",
+                   "11 AXGroup: Reframe Backgrounds and effects More options for Sam Personal Sam Personal"])
+    #expect(collector.participants.me == "Sam Personal")
+
+    // Cut short, the page has no end to read up to, and nobody is named from it.
+    collector = MeetingParticipants.Collector()
+    collector.add(Array(page.prefix(8)))
+    #expect(collector.participants.all.isEmpty)
+}
+
 @Test func participantsGatheredLiveMatchTheLogReading() {
     var collector = MeetingParticipants.Collector()
     collector.add(["3 AXStaticText: Sam Rivera (Host, me)", "4 AXTabGroup: Alex Kim, Computer audio muted"])
