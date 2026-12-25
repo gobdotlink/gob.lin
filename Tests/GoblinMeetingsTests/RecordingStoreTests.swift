@@ -76,9 +76,9 @@ private func summary(citing moments: [Int]) -> RecordingSummary {
 
     let moved = folder.appendingPathComponent("renamed.mov")
     try FileManager.default.moveItem(at: original, to: moved)
-    #expect(try await store.mediaURL(recording.id).lastPathComponent == "renamed.mov")
-    #expect(try await store.recording(recording.id).source.name == "renamed.mov")
     #expect(await store.existing(RecordingSource(name: "renamed.mov", file: try RecordingStore.reference(moved)))?.id == recording.id)
+    #expect(try await store.recording(recording.id).source.name == "renamed.mov")
+    #expect(try await store.mediaURL(recording.id).lastPathComponent == "renamed.mov")
 
     try Data("someone else's longer recording under the same name".utf8).write(to: moved)
     await #expect(throws: RecordingError.mediaChanged("renamed.mov")) { try await store.mediaURL(recording.id) }
@@ -127,9 +127,18 @@ private func summary(citing moments: [Int]) -> RecordingSummary {
     #expect(try files() == kept)
     #expect(await store.moments(recording.id).map(\.file) == kept)
 
+    // Another process read the list before this picture was in it, gives out the same ID and fails.
+    let list = store.directory(recording.id).appendingPathComponent(RecordingStore.momentsFile)
+    let before = try Data(contentsOf: list), own = try scanned([5], in: folder), late = try scanned([6, 7], in: folder)
+    let saved = try await store.addMoments(own.0, imagesIn: own.1, for: recording.id), after = try Data(contentsOf: list)
+    try before.write(to: list)
+    try FileManager.default.removeItem(at: late.1.appendingPathComponent(late.0[1].file))
+    await #expect(throws: (any Error).self) { try await store.addMoments(late.0, imagesIn: late.1, for: recording.id) }
+    #expect(try String(contentsOf: store.imageURL(saved[0], of: recording.id), encoding: .utf8) == "picture at 5.0")
+    try after.write(to: list)
+
     // The list of pictures can't be saved: a folder is in its place.
     try await store.replaceMoments([], imagesIn: folder, for: recording.id)
-    let list = store.directory(recording.id).appendingPathComponent(RecordingStore.momentsFile)
     try FileManager.default.removeItem(at: list)
     try FileManager.default.createDirectory(at: list, withIntermediateDirectories: false)
     let found = try scanned([4], in: folder)

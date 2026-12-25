@@ -225,11 +225,12 @@ struct RecordingSummaryJob: Sendable {
         }
         let ranges = pairs.compactMap { pair -> (start: Double, end: Double)? in
             let firsts = times[pair.first] ?? [], lasts = times[pair.last] ?? []
-            // The two showings closest together, in the order asked.
+            // The two showings closest together, in the order asked, with something new to see between them.
             let between = firsts.flatMap { first in lasts.filter { $0 > first }.map { (start: first, end: $0) } }
-            guard let nearest = between.min(by: { $0.end - $0.start < $1.end - $1.start }) else { return nil }
             // A long stretch is looked at where it ends, at what led to the second picture.
-            return (max(nearest.start, nearest.end - Self.lookSeconds), nearest.end)
+            return between.sorted { $0.end - $0.start < $1.end - $1.start }
+                .map { (start: max($0.start, $0.end - Self.lookSeconds), end: $0.end) }
+                .first { range in (1...Self.picturesPerLook).contains { isNew(Self.lookTime($0, in: range)) } }
         }.prefix(Self.maximumLooks)
         guard !ranges.isEmpty else { return [] }
         report("Taking a closer look", section, step: 0.3)
@@ -237,8 +238,8 @@ struct RecordingSummaryJob: Sendable {
         for range in ranges {
             for step in 1...Self.picturesPerLook {
                 try Task.checkCancellation()
-                let time = range.start + (range.end - range.start) * Double(step) / Double(Self.picturesPerLook + 1)
-                guard !(material.pictures.contains { abs($0.at - time) < 0.25 }) else { continue }
+                let time = Self.lookTime(step, in: range)
+                guard isNew(time) else { continue }
                 let id = max(evidence.moments.map(\.id).max() ?? 0, added.map(\.id).max() ?? 0) + 1
                 // A folder of its own, whatever the picture is called there.
                 let folder = scratch.appendingPathComponent("look-\(id)", isDirectory: true)
@@ -264,6 +265,13 @@ struct RecordingSummaryJob: Sendable {
         }
         return found
     }
+
+    private static func lookTime(_ step: Int, in range: (start: Double, end: Double)) -> Double {
+        range.start + (range.end - range.start) * Double(step) / Double(picturesPerLook + 1)
+    }
+
+    /// No picture was taken there yet.
+    private func isNew(_ time: Double) -> Bool { !material.pictures.contains { abs($0.at - time) < 0.25 } }
 
     private mutating func merge(_ drafts: [RecordingSummaryDraft], gaps: [MeetingScreen.Span]) async throws -> RecordingSummaryDraft {
         progress(RecordingProgress(stage: .summary, fraction: 0.95, detail: "Putting it together"))

@@ -61,6 +61,8 @@ final class RecordingsController: ObservableObject {
     var vocabulary: @MainActor () -> [String] = { [] }
     /// A recording's transcript or pictures are ready.
     var onReady: @MainActor (Recording) -> Void = { _ in }
+    /// The page has this recording selected and its filter still lists it. Set by the page.
+    var isShowing: @MainActor (UUID) -> Bool = { _ in false }
 
     private let defaults: UserDefaults
     private let servicesEnabled: Bool
@@ -304,8 +306,12 @@ final class RecordingsController: ObservableObject {
     private func sharedEngine() async throws -> (any PCMSpeechEngine)? {
         guard let speechModels else { return nil }
         let subscription = speechModels.$state.sink { [weak self, weak speechModels] state in
-            if speechModels?.selectedModel.servesMeetings == true, case .preparing(let progress) = state, progress.phase == .downloading {
+            guard speechModels?.selectedModel.servesMeetings == true else { return }
+            if case .preparing(let progress) = state, progress.phase == .downloading {
                 self?.modelDownload("speech model", progress.fractionCompleted ?? 0)
+            } else {
+                // Downloaded, and still to be loaded, which can take minutes.
+                self?.modelDownload("speech model", nil)
             }
         }
         defer {
@@ -415,7 +421,7 @@ final class RecordingsController: ObservableObject {
     /// and pictures to that model.
     func summarize(_ id: UUID, override: NotesSettings? = nil, style: NotesStyle? = nil, ask: String? = nil) {
         summaryRequests[id] = SummaryRequest(override: override, style: style, ask: ask)
-        writeSummary(id, asked: true)
+        writeSummary(id)
     }
 
     func cancelSummary(_ id: UUID) { summaries[id]?.cancel() }
@@ -448,33 +454,45 @@ final class RecordingsController: ObservableObject {
         defaults.set(model, forKey: Self.summarizesWithKey)
     }
 
+    /// The yes to automatic summaries: when, and to which model. Turned off and on again, it's another one.
+    private struct OptIn: Equatable {
+        var since: Date
+        var model: String?
+    }
+
+    private var optIn: OptIn? {
+        guard summarizesNew, let since = defaults.object(forKey: Self.summarizesSinceKey) as? Date else { return nil }
+        return OptIn(since: since, model: defaults.string(forKey: Self.summarizesWithKey))
+    }
+
     /// A recording's background work got to the end: says so, and summarizes it if new ones are.
     private func ready(_ id: UUID) async {
         guard !quitting, removals[id] == nil, let recording = try? await store.recording(id), !recording.isUnfinished,
               recording.transcript.status == .done || recording.pictures.status == .done else { return }
         onReady(recording)
         let failed = [RecordingStage.download, .transcript, .pictures].contains { recording[$0].canRetry }
-        guard summarizesNew, !failed, recording.summary.status == .none,
-              let since = defaults.object(forKey: Self.summarizesSinceKey) as? Date, recording.addedAt > since else { return }
+        guard !failed, recording.summary.status == .none, let consent = optIn, recording.addedAt > consent.since else { return }
         await notes.ready()
-        guard summarizesNew else { return }
-        if let model = summaryModel, model != defaults.string(forKey: Self.summarizesWithKey) {
+        // A yes given meanwhile is for recordings added after it.
+        guard optIn == consent else { return }
+        if let model = summaryModel, model != consent.model {
             summarizesNew = false
             await setSummary(id, RecordingWork(.cancelled, message: "The notes model changed, so I stopped summarizing new recordings by myself."))
-        } else { writeSummary(id, asked: false) }
+        } else { writeSummary(id, under: consent) }
     }
 
-    private func writeSummary(_ id: UUID, asked: Bool) {
+    /// `consent` is the opt-in an automatic summary rests on; nil when the person asked for this one.
+    private func writeSummary(_ id: UUID, under consent: OptIn? = nil) {
         guard servicesEnabled, !quitting, summaries[id] == nil, removals[id] == nil else { return }
-        let request = summaryRequests[id] ?? SummaryRequest()
+        let request = consent == nil ? summaryRequests[id] ?? SummaryRequest() : SummaryRequest()
         // Where the page said it goes. Any change of the notes model before it does stops it, as with a meeting's notes.
         let choice = notes.choice, shown = summaryModel
         progress[id] = RecordingProgress(stage: .summary)
         summaries[id] = Task {
             await notes.ready()
-            let model = asked ? shown ?? summaryModel : defaults.string(forKey: Self.summarizesWithKey)
-            let work = await write(id, request, asked: asked) { [self] in
-                guard !quitting, notes.choice != .none, asked || summarizesNew else { return false }
+            let model = if let consent { consent.model } else { shown ?? summaryModel }
+            let work = await write(id, request) { [self] in
+                guard !quitting, notes.choice != .none, consent == nil || optIn == consent else { return false }
                 return request.override != nil || (notes.choice == choice && summaryModel == model)
             }
             // Nil when a quit cut it short: the next launch says so.
@@ -485,7 +503,7 @@ final class RecordingsController: ObservableObject {
     }
 
     /// Writes and saves a summary, and returns what came of it.
-    private func write(_ id: UUID, _ request: SummaryRequest, asked: Bool, stillWanted: @escaping @MainActor @Sendable () -> Bool) async -> RecordingWork? {
+    private func write(_ id: UUID, _ request: SummaryRequest, stillWanted: @escaping @MainActor @Sendable () -> Bool) async -> RecordingWork? {
         guard var settings = request.override ?? notes.settings else {
             return RecordingWork(.failed, message: "There's no notes model to write with. Choose one in Settings › Meeting Recording.")
         }

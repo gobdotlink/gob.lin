@@ -313,8 +313,6 @@ struct RecordingDownloadTests {
             ("echo 'goblin-list 2'", "more than one video"),
             ("echo 'goblin-size 20000000000'; sleep 60", "over the"),
             (#"head -c 9000 /dev/zero > "$media/media.mp4.part"; sleep 60"#, "over the"),
-            // Done before the watch first looks.
-            (#"head -c 9000 /dev/zero > "$media/media.mp4"; echo "goblin-file \"$media/media.mp4\"""#, "over the"),
             ("sleep 60", "stopped sending"),
         ]
         for (script, reason) in cases {
@@ -324,6 +322,17 @@ struct RecordingDownloadTests {
             #expect(message.contains(reason), "\(script): \(message)")
             #expect(!message.contains("secret") && !message.contains("http"))
             #expect(try isEmpty(root.appendingPathComponent("work")))
+        }
+    }
+
+    @Test func completedFileIsCheckedEvenWithoutTheWatcher() throws {
+        let root = try Fixtures.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data(count: 501).write(to: root.appendingPathComponent("media.mp4"))
+        let run = PageRun(site: "example.com", joins: false, limits: .init(bytes: 500)) { _ in }
+        run.hear(Data("goblin-file \"media.mp4\"\n".utf8))
+        #expect(throws: RecordingError.tooLarge(500)) {
+            try run.fetched(.init(status: 0, stdout: Data(), stderr: Data()), in: root)
         }
     }
 
@@ -348,4 +357,9 @@ struct RecordingDownloadTests {
         #expect(try isEmpty(root.appendingPathComponent("work")))
     }
     #endif
+}
+
+@Test func copiedAddressesKeepPairedEmphasisOutsideTheCode() {
+    #expect(RecordingSummaryMarkdown.plain("**https://example.com**.") == "**`https://example.com`**.")
+    #expect(RecordingSummaryMarkdown.plain("https://example.com/a_") == "`https://example.com/a_`")
 }

@@ -235,6 +235,29 @@ private func choose(_ duration: Double, fps: Double = 5, limit: Int = 100, _ loo
         #expect(picks.count == 12)
         #expect(picks.prefix(3).map { $0.spans[0].start } == [0, 60, 120])
     }
+
+    @Test func aPictureFromAfterAGapStartsWhereItIs() {
+        // Neither side of the gap is on for long enough to settle.
+        var selector = RecordingFrameSelector(duration: 6, limit: 100)
+        selector.observe(page(1), at: 0)
+        selector.interrupt(at: 0.1)
+        selector.observe(page(2), at: 5)
+        let picks = selector.finish(at: 5.1)
+        #expect(picks.map(\.spans) == [[Span(start: 5, end: 5.1)]])
+    }
+
+    @Test func aNewValueAfterAGapIsKeptWhereItKeptMovingBefore() {
+        func board(_ value: UInt8) -> ScreenSignature {
+            page(1) { tile, light in if tile % ScreenSignature.columns >= 120, tile / ScreenSignature.columns >= 65 { light = value } }
+        }
+        let ticking = [board(90), board(200)]
+        var selector = RecordingFrameSelector(duration: 14, limit: 100)
+        for frame in 0..<100 { selector.observe(ticking[frame % 2], at: Double(frame) / 10) }
+        selector.interrupt(at: 10)
+        selector.observe(board(20), at: 12)
+        let picks = selector.finish(at: 14)
+        #expect(picks.contains { near($0.within, 0, 10) } && picks.contains { near($0.within, 12, 14) })
+    }
 }
 
 @Test func movingADashboardCannotHideANewValue() {
@@ -246,7 +269,7 @@ private func choose(_ duration: Double, fps: Double = 5, limit: Int = 100, _ loo
     #expect(RecordingPictures.distinct(pictures).count == 2)
 }
 
-@Test func aBriefInterruptionSurvivesUntilTheFinalJoin() {
+@Test func addingAVisitKeepsSpansWithAPositiveGapSeparate() {
     var spans = [Span(start: 0, end: 4)]
     RecordingFrameSelector.add(Span(start: 4.5, end: 6), to: &spans)
     #expect(spans.count == 2)

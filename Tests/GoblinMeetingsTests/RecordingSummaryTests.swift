@@ -223,9 +223,10 @@ private func lines(_ request: NotesModelRequest) -> [Int] {
     let talk = String(repeating: "word ", count: 99) + "end."
     for index in 0..<60 { scene.say(talk, at: 10 + Double(index) * 10) }
     for index in 0..<40 { scene.say(talk, at: 1_300 + Double(index) * 6) }
-    // The first two come back in the second part, which starts at the source's chapter.
-    try scene.show(1, [0...4, 1_200...1_204])
-    try scene.show(2, [4...8, 1_204...1_208])
+    // The first two come back in the second part, which starts at the source's chapter: once with no room between them
+    // for anything but picture 30, then further apart.
+    try scene.show(1, [0...4, 1_120.4...1_120.5, 1_200...1_204])
+    try scene.show(2, [4...8, 1_120.6...1_120.7, 1_204...1_208])
     for id in 3...30 { try scene.show(id, [1_000 + Double(id) * 4...1_004 + Double(id) * 4]) }
     scene.recording.chapters = [RecordingChapter(title: "Opening", start: 0), RecordingChapter(title: "Again", start: 1_000)]
     let log = RequestLog(), looked = TimeLog()
@@ -244,7 +245,7 @@ private func lines(_ request: NotesModelRequest) -> [Int] {
         return RecordingMoment(id: 1, file: "0001.heic", at: time == 1_203 ? 3 : time, spans: [], width: 320, height: 200, reason: .inspected, text: "")
     }
     _ = try await job.run()
-    #expect(log.all.map(step) == [.write, .review, .write, .merge])
+    try #require(log.all.map(step) == [.write, .review, .write, .merge])
     #expect(looked.all == [1_201, 1_202, 1_203])
     #expect(log.all[2].images.map(\.label) == ["[F31]", "[F32]"])
 }

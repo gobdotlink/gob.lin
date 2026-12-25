@@ -25,14 +25,14 @@ public enum RecordingPictures {
         var selector = RecordingFrameSelector(duration: facts.duration, limit: limit + limit / 2)
         var reported = 0.0
         let read = try await look(through: asset, named: url.lastPathComponent, pause: pause) { signature, time in
-            guard let signature else { return selector.end(at: time) }
+            guard let signature else { return selector.interrupt(at: time) }
             selector.observe(signature, at: time)
             // The scan is most of the work; the pictures it chose are the rest. Not for every frame: hundreds a second.
             guard facts.duration > 0, time - reported >= facts.duration / 200 else { return }
             reported = time
             progress(min(1, time / facts.duration) * scanShare)
         }
-        for gap in read.gaps { log("pictures: skipped unreadable video at \(Int(gap)) s") }
+        for gap in read.gaps { log("pictures: reading broke off at \(Int(gap)) s") }
         let picks = selector.finish(at: read.end)
         let scanned = clock.now
 
@@ -126,7 +126,7 @@ public enum RecordingPictures {
 
         let signatures = ScreenSignatureReader(), clock = ContinuousClock()
         var frames = 0, last = -Double.infinity, comparing = Duration.zero, paused = clock.now
-        var start = CMTime.zero, end = 0.0, gaps: [Double] = []
+        var start = CMTime.zero, end = CMTime.zero, gaps: [Double] = []
         // Resizing every frame costs more than comparing just the samples at native size.
         let (size, range) = try await track.load(.naturalSize, .timeRange)
         var pixels: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
@@ -134,8 +134,9 @@ public enum RecordingPictures {
             pixels[kCVPixelBufferWidthKey as String] = 640
             pixels[kCVPixelBufferHeightKey as String] = 360
         }
-        // A damaged stretch, or a decoder the system took away, ends a reader. Another one starts a second further on.
-        for _ in 0..<10 {
+        // A damaged stretch, or a decoder the system took away, ends a reader. Another one goes on from there, or a second
+        // further when that gets nowhere.
+        for _ in 0..<20 {
             let reader = try AVAssetReader(asset: asset)
             let output = AVAssetReaderTrackOutput(track: track, outputSettings: pixels)
             output.alwaysCopiesSampleData = false
@@ -153,13 +154,11 @@ public enum RecordingPictures {
                 try Task.checkCancellation()
                 more = autoreleasepool {
                     guard let sample = output.copyNextSampleBuffer() else { return false }
-                    let time = sample.presentationTimeStamp.seconds
+                    let at = sample.presentationTimeStamp, duration = sample.duration, time = at.seconds
+                    guard let buffer = sample.imageBuffer, at.isNumeric, at >= start else { return true }
+                    end = max(end, at + (duration.isNumeric && duration > .zero ? duration : CMTime(value: 1, timescale: 1000)))
                     // A sparse recording can hold a frame for seconds even if it starts just after the last sample.
-                    guard time.isFinite, time >= start.seconds else { return true }
-                    let duration = sample.duration.seconds
-                    end = max(end, time + (duration.isFinite && duration > 0 ? duration : 0.001))
-                    guard floor(time * 10) > floor(last * 10) || duration >= 0.1,
-                          let buffer = sample.imageBuffer else { return true }
+                    guard floor(time * 10) > floor(last * 10) || duration.seconds >= 0.1 else { return true }
                     let began = clock.now
                     if let signature = signature(of: buffer, with: signatures) { each(signature, time) }
                     comparing += clock.now - began
@@ -168,15 +167,16 @@ public enum RecordingPictures {
                     return true
                 }
             }
-            if reader.status == .completed, frames > before { return (frames, max(end, range.end.seconds), comparing, gaps) }
+            if reader.status == .completed, frames > before { return (frames, max(end.seconds, range.end.seconds), comparing, gaps) }
             guard reader.status == .failed else { break }
-            if frames > before {
-                each(nil, end)
-                gaps.append(end)
+            if gaps.last != end.seconds {
+                each(nil, end.seconds)
+                gaps.append(end.seconds)
+                last = -.infinity
             }
-            start = CMTime(seconds: max(end, start.seconds) + 1, preferredTimescale: 600)
+            start = end > start ? end : start + CMTime(value: 1, timescale: 1)
         }
-        throw RecordingError.damaged(name, at: frames > 0 ? end : nil)
+        throw RecordingError.damaged(name, at: frames > 0 ? end.seconds : nil)
     }
 
     private static func signature(of buffer: CVPixelBuffer, with reader: ScreenSignatureReader) -> ScreenSignature? {
@@ -261,9 +261,9 @@ public enum RecordingPictures {
     /// look alike are one only when they share nearly every word: a window moved, a page nudged. Nor the ones that only
     /// led up to a fuller one.
     static func distinct(_ found: [Found]) -> [Found] {
-        var kept: [(picture: Found, words: [Word])] = []
+        var kept: [(picture: Found, words: [Word], numbers: [String])] = []
         for picture in found {
-            let words = words(picture.text ?? "")
+            let words = words(picture.text ?? ""), numbers = words.filter(\.hasNumber).map(\.text).sorted()
             let twin = kept.firstIndex { other in
                 guard picture.text != nil, other.picture.text != nil else { return false }
                 let a = other.picture.pick, b = picture.pick
@@ -273,20 +273,20 @@ public enum RecordingPictures {
                     if RecordingFrameSelector.differing(a.look, b.look, in: a.still, and: b.still) < 3 * RecordingFrameSelector.pointer { return true }
                     return words.isEmpty && (a.moving || b.moving) && RecordingFrameSelector.sameShot(a, b)
                 }
-                let most = (words.count + other.words.count) / 20
-                guard min(words.count, other.words.count) >= 8, difference(words, other.words, upTo: most) <= most else { return false }
                 // OCR can miss a letter, but a changed value is a different screen.
-                return words.filter(\.hasNumber).map(\.text).sorted() == other.words.filter(\.hasNumber).map(\.text).sorted()
+                guard min(words.count, other.words.count) >= 8, numbers == other.numbers else { return false }
+                let most = (words.count + other.words.count) / 20
+                return difference(words, other.words, upTo: most) <= most
             }
             if let twin {
                 for span in picture.pick.spans { RecordingFrameSelector.add(span, to: &kept[twin].picture.pick.spans) }
             } else {
-                kept.append((picture, words))
+                kept.append((picture, words, numbers))
             }
         }
         // A step on the way to a fuller screen, gone in seconds: that one says it all.
         return kept.indices.filter { index in
-            let (step, words) = kept[index]
+            let (step, words, _) = kept[index]
             guard step.pick.addedTo, !words.isEmpty, let span = step.pick.spans.first, step.pick.spans.count == 1,
                   span.end - span.start < RecordingFrameSelector.coverage else { return true }
             return !kept[(index + 1)...].contains { fuller in

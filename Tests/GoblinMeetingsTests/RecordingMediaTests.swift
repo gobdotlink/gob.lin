@@ -268,7 +268,7 @@ private func transcribe(_ url: URL, engine: OnsetEngine = OnsetEngine(), diarize
     }
 }
 
-@Test func anImportGivesUpItsTurnWhenAMeetingStartsDuringModelLookup() async throws {
+@Test func anImportYieldsToAMeetingAndRetriesOnceItEnds() async throws {
     let gate = SpeechPriorityGate()
     let speech = OnsetEngine()
     actor Meeting {
@@ -280,4 +280,33 @@ private func transcribe(_ url: URL, engine: OnsetEngine = OnsetEngine(), diarize
     _ = try await engine.transcribe(samples: [0], options: .init())
     #expect(gate.snapshot.backgroundJobs == 2)
     #expect(speech.calls.withLock { $0 } == [1])
+}
+
+@Test(.timeLimit(.minutes(1))) func aMeetingCanJoinAndLeaveAnImportsDownload() async throws {
+    final class Store: SpeechModelAcquiring {
+        let directory = FileManager.default.temporaryDirectory
+        let calls = Mutex(0)
+        let (release, finish) = AsyncStream<Void>.makeStream()
+        func ensureAvailable(progress: @escaping @Sendable (SpeechModelPreparationProgress) -> Void) async throws -> SpeechModelCacheUse {
+            calls.withLock { $0 += 1 }
+            progress(.init(phase: .downloading, fractionCompleted: 0.4))
+            for await _ in release {}
+            try Task.checkCancellation()
+            return .installed
+        }
+        func removeCachedModel() async throws {}
+    }
+    let store = Store(), fallback = MeetingModelInstaller()
+    let (events, report) = AsyncStream<Double>.makeStream()
+    var updates = events.makeAsyncIterator()
+    let importing = Task { try await fallback.install(store) { if let value = $0 { report.yield(value) } } }
+    defer { store.finish.finish() }
+    #expect(await updates.next() == 0.4)
+    let meeting = Task { try await fallback.install(store) { if let value = $0 { report.yield(value) } } }
+    #expect(await updates.next() == 0.4)
+    meeting.cancel()
+    await #expect(throws: CancellationError.self) { try await meeting.value }
+    store.finish.finish()
+    try await importing.value
+    #expect(store.calls.withLock { $0 } == 1)
 }

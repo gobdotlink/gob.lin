@@ -117,7 +117,7 @@ public struct RecordingProcessor: Sendable {
         if hasTimes, let known = before.recording.media,
            abs(known.duration - facts.duration) > 2 || (known.hasAudio && !facts.hasAudio) || (known.hasVideo && !facts.hasVideo) {
             throw RecordingError.download("What's at that link now doesn't match this recording, so I kept what I had. "
-                + "For the new version, delete this recording and add the link again.")
+                + "To keep both versions, add the new one as a file or use a different link.")
         }
         let name = "media." + (fetched.file.pathExtension.isEmpty ? "mp4" : fetched.file.pathExtension)
         let kept = store.directory(id).appendingPathComponent(name)

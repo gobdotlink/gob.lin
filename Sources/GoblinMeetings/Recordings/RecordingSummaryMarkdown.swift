@@ -26,7 +26,14 @@ public enum RecordingSummaryMarkdown {
     /// Words from a recording can't become a link, a picture or HTML where the Markdown is opened. A web address goes in
     /// as code, since many apps make a link of a bare one.
     static func plain(_ text: String) -> String {
-        ["\\", "<", "[", "`"].reduce(text) { $0.replacingOccurrences(of: $1, with: "\\" + $1) }
-            .replacing(#/(?i)(?:(?:https?|ftp)://|www\.)[^\s\\]*[^\s\\.,;:!?)\]}"'”’]/#) { "`\($0.output)`" }
+        let escaped = ["\\", "<", "[", "`"].reduce(text) { $0.replacingOccurrences(of: $1, with: "\\" + $1) }
+        return escaped.replacing(#/(?i)(?:(?:https?|ftp)://|www\.)[^\s\\]*[^\s\\.,;:!?)\]}"'”’]/#) { match in
+            let url = match.output
+            let before = escaped[..<match.range.lowerBound]
+            for mark in ["***", "___", "**", "__", "*", "_"] where before.hasSuffix(mark) && url.hasSuffix(mark) {
+                return "`\(url.dropLast(mark.count))`" + mark
+            }
+            return "`\(url)`"
+        }
     }
 }

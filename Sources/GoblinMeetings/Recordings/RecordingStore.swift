@@ -84,7 +84,10 @@ public actor RecordingStore {
 
     /// Where the media can be read now. Throws `mediaMissing` or `mediaChanged` for a file that moved out of reach or
     /// was replaced, and for fetched media that isn't there.
-    public func mediaURL(_ id: UUID) throws -> URL {
+    public func mediaURL(_ id: UUID) throws -> URL { try mediaURL(id, sampled: nil) }
+
+    /// `sampled` is a reference just made, used instead of reading the file again when it's the one found.
+    private func mediaURL(_ id: UUID, sampled: RecordingSource.File?) throws -> URL {
         var recording = try recording(id)
         if let link = recording.source.link {
             guard let name = link.mediaFile, let url = Self.owned(name, in: directory(id)), FileManager.default.fileExists(atPath: url.path) else {
@@ -98,8 +101,8 @@ public actor RecordingStore {
         // new identity on disk.
         let resolved = (try? URL(resolvingBookmarkData: file.bookmark, options: [.withoutUI, .withoutMounting], bookmarkDataIsStale: &stale))
             .flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
-        let url = resolved ?? URL(fileURLWithPath: file.path)
-        guard let now = try? Self.reference(url) else { throw RecordingError.mediaMissing(recording.source.name) }
+        let url = (resolved ?? URL(fileURLWithPath: file.path)).standardizedFileURL
+        guard let now = sampled?.path == url.path ? sampled : (try? Self.reference(url)) else { throw RecordingError.mediaMissing(recording.source.name) }
         guard now.bytes == file.bytes, abs(now.modified.timeIntervalSince(file.modified)) < 2,
               file.sampleDigest == nil || file.sampleDigest == now.sampleDigest else {
             throw RecordingError.mediaChanged(recording.source.name)
@@ -155,7 +158,7 @@ public actor RecordingStore {
                   known.sampleDigest == nil || known.sampleDigest == file.sampleDigest,
                   abs(known.modified.timeIntervalSince(file.modified)) < 2 else { return false }
             // The same path, or a file that moved: what the bookmark now resolves to.
-            return known.path == file.path || (try? mediaURL(recording.id))?.path == file.path
+            return known.path == file.path || (try? mediaURL(recording.id, sampled: file))?.path == file.path
         }
     }
 
@@ -237,10 +240,9 @@ public actor RecordingStore {
             for var moment in found {
                 let source = folder.appendingPathComponent(moment.file)
                 moment.id = last + added.count + 1
-                moment.file = RecordingMoment.fileName(for: moment.id)
-                let destination = imageURL(moment, of: id)
-                try? FileManager.default.removeItem(at: destination)
-                try FileManager.default.moveItem(at: source, to: destination)
+                // Not named by ID: another process can be giving out the same one, and neither may touch the other's image.
+                moment.file = "\(UUID().uuidString).heic"
+                try FileManager.default.moveItem(at: source, to: imageURL(moment, of: id))
                 added.append(moment)
             }
             try write((kept + added).sorted { $0.id < $1.id }, Self.momentsFile, id)

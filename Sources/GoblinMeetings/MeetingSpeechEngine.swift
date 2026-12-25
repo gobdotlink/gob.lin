@@ -113,13 +113,7 @@ public actor MeetingSpeechEngine: PCMSpeechEngine {
         let runtime = own ?? SpeechRuntimeFactory.make(SpeechModelCatalog.parakeet)
         own = runtime
         let ready = ownReady ?? Task { [onDownload] in
-            let downloading = OSAllocatedUnfairLock(initialState: false)
-            defer { if downloading.withLock({ $0 }) { onDownload(nil) } }
-            try await Fallback.shared.install(runtime.store) { update in
-                guard update.phase == .downloading else { return }
-                downloading.withLock { $0 = true }
-                onDownload(update.fractionCompleted ?? 0)
-            }
+            try await MeetingModelInstaller.shared.install(runtime.store, onDownload: onDownload)
             try Task.checkCancellation()
             try await runtime.engine.prepare()
         }
@@ -140,18 +134,61 @@ public actor MeetingSpeechEngine: PCMSpeechEngine {
 }
 
 /// Meetings and imports load separate engines but install the same files.
-private actor Fallback {
-    static let shared = Fallback()
-    private var running: Task<SpeechModelCacheUse, Error>?
+actor MeetingModelInstaller {
+    static let shared = MeetingModelInstaller()
+    private typealias Updates = AsyncThrowingStream<Double, Error>
+    private struct Listeners {
+        var latest: Double?
+        var streams: [UUID: Updates.Continuation] = [:]
+    }
+    private var listeners = OSAllocatedUnfairLock(initialState: Listeners())
+    private var running: Task<Void, Never>?
 
-    func install(_ store: any SpeechModelAcquiring, progress: @escaping @Sendable (SpeechModelPreparationProgress) -> Void) async throws {
-        if let running {
-            _ = try await running.value
-            return
+    func install(_ store: any SpeechModelAcquiring, onDownload: @Sendable (Double?) -> Void) async throws {
+        try Task.checkCancellation()
+        if running?.isCancelled != false {
+            // Drain a cancelled writer before a new one touches the same files.
+            let previous = running
+            listeners = OSAllocatedUnfairLock(initialState: Listeners())
+            running = Task { [listeners] in
+                await previous?.value
+                do {
+                    try Task.checkCancellation()
+                    _ = try await store.ensureAvailable { update in
+                        guard update.phase == .downloading else { return }
+                        let fraction = update.fractionCompleted ?? 0
+                        listeners.withLock { state in
+                            state.latest = fraction
+                            for stream in state.streams.values { stream.yield(fraction) }
+                        }
+                    }
+                    listeners.withLock { for stream in $0.streams.values { stream.finish() } }
+                } catch {
+                    listeners.withLock { for stream in $0.streams.values { stream.finish(throwing: error) } }
+                }
+                if !Task.isCancelled { running = nil }
+            }
         }
-        let task = Task { try await store.ensureAvailable(progress: progress) }
-        running = task
-        defer { running = nil }
-        _ = try await task.value
+
+        let id = UUID(), current = listeners, transfer = running
+        let (updates, stream) = Updates.makeStream(bufferingPolicy: .bufferingNewest(1))
+        current.withLock { state in
+            state.streams[id] = stream
+            if let latest = state.latest { stream.yield(latest) }
+        }
+        var downloading = false
+        defer {
+            let last = current.withLock { state in
+                state.streams[id] = nil
+                return state.streams.isEmpty
+            }
+            if last { transfer?.cancel() }
+            if downloading { onDownload(nil) }
+        }
+        for try await fraction in updates {
+            downloading = true
+            onDownload(fraction)
+        }
+        try Task.checkCancellation()
     }
 }

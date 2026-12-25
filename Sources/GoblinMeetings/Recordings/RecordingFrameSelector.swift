@@ -147,6 +147,8 @@ struct RecordingFrameSelector {
     private var jumpedAt = -Double.infinity
     private var wavered = -Double.infinity
     private var movedAt = -Double.infinity
+    /// Where the video last couldn't be read.
+    private var brokeAt = -Double.infinity
 
     /// `limit` is how many picks to come out with at most, spread over `duration`.
     init(duration: Double, limit: Int) {
@@ -197,12 +199,20 @@ struct RecordingFrameSelector {
         }
     }
 
+    /// The video can't be read from `time` on, and may go on later. What kept moving until then says nothing about after.
+    mutating func interrupt(at time: Double) {
+        end(at: time)
+        forget()
+        secondAgo = nil
+        brokeAt = time
+    }
+
     /// Everything's been seen. The picks, in time order, no more than `limit`.
     mutating func finish(at time: Double) -> [Pick] {
         let final = last
         end(at: time)
-        // A clip too short for anything to settle still gets its picture.
-        if picks.isEmpty, let final { add(Stretch(start: 0, end: time, best: final), .scene) }
+        // A clip too short for anything to settle still gets its picture, but not for a part that couldn't be read.
+        if picks.isEmpty, let final { add(Stretch(start: brokeAt.isFinite ? final.at : 0, end: time, best: final), .scene) }
         return Self.trim(picks, over: duration, limit: limit)
     }
 
@@ -211,7 +221,7 @@ struct RecordingFrameSelector {
     /// A frame that's mostly new, and stands out from how much was moving anyway: a shaky camera isn't a cut a second.
     private func isCut(_ step: Double) -> Bool { step >= Self.cut && step >= 3 * pace }
 
-    mutating func end(at time: Double) {
+    private mutating func end(at time: Double) {
         holdIfSettled(at: time)
         // A held look that something had begun to replace was last seen when that began.
         let gone = pending.flatMap { $0.small || current?.held == nil ? nil : $0.since }
@@ -364,8 +374,10 @@ struct RecordingFrameSelector {
         for (index, pick) in picks.enumerated() {
             // Around movement, near enough is the same. A still screen that's only alike can say something else, which
             // reading it will tell, and one that text rolled by to get to isn't what rolled by.
-            let moving = stretch.held == nil
-            let distance = Self.differing(pick.look, look, in: moving && !pick.moving ? pick.still : still, and: moving == pick.moving ? pick.still : nil)
+            // What moved in one from before a gap can hold something new by now, which reading it will tell too.
+            let moving = stretch.held == nil, known = pick.within.start >= brokeAt
+            let distance = Self.differing(pick.look, look, in: known && moving && !pick.moving ? pick.still : still,
+                                          and: known && moving == pick.moving ? pick.still : nil)
             guard distance <= (moving && pick.moving ? Self.pointer : 0), distance < same?.distance ?? .max,
                   Self.differingBlocks(pick.look, look) <= Self.alike else { continue }
             same = (index, distance)

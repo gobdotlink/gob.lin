@@ -34,7 +34,11 @@ struct RecordingInput: NSViewRepresentable {
                 let plain = event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty, point = event.locationInWindow
                 let handled = MainActor.assumeIsolated {
                     guard let self, let window = self.window, window.windowNumber == number else { return false }
-                    if isKey { return plain && self.pressed(code, in: window) }
+                    if isKey {
+                        // Space or ⌥Space is about to pause, and a click still waiting would start it again.
+                        if code == 49, self.page.player.playing { self.click?.cancel() }
+                        return plain && self.pressed(code, in: window)
+                    }
                     self.clicked(point, clicks, plain: plain, in: window)
                     return false
                 }
