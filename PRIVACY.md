@@ -56,6 +56,14 @@ Record meetings is off until you turn it on in Settings. While it's off, call de
 
 **Consent.** Recording laws differ: in some places everyone in a conversation must agree to being recorded. gob.lin reminds you to tell people whenever it offers or starts a recording, but getting their agreement is up to you.
 
+## Recordings
+
+Recordings holds audio and video you bring in yourself: a file you choose or drop, or a link you paste. It asks for no permission and works with Meetings off. gob.lin reads your file where it is and never copies, changes, moves or deletes it. The transcript, the voices in it, the pictures kept from a video and the text read from them are all made on this Mac and kept under gob.lin's Application Support directory until you delete the recording. Speech and speaker-separation models download the first time they're needed, as described above. Recordings don't sync through iCloud, aren't readable by connected AI apps, never add voices to People, and stay out of History, Insights and Paste Last Dictation.
+
+Pasting a link contacts that site from your Mac, which discloses your IP address and what you're fetching to it and to the hosts it uses. gob.lin sends no browser cookies or sign-ins. A direct media address is fetched by gob.lin; a video page is fetched by yt-dlp, a separate tool you install, which gob.lin runs without your yt-dlp settings, plugins or saved logins. You're responsible for having the right to download what you paste. The part of an address after the ? can hold a password, so gob.lin doesn't save it: it keeps the rest of the address, and a fingerprint of that part to recognise the same link again. yt-dlp can pass a page's full address to the hosts its video comes from. Fetched media is removed the first time gob.lin starts more than a week after fetching it; what was made from it stays.
+
+A summary is written only when you press Write Summary, or for new recordings after you turn that on. It uses the notes model you chose for meetings, or the best one available if you haven't chosen, through your own Codex or Claude Code sign-in. It sends the title, which starts as a file's name, the link's site, the length, the transcript with times and speaker names, chapter titles, kept pictures, frames looked up around them, their text, your dictionary spellings, and anything you ask for when you have it written again. The media itself and where it is on your Mac are never sent. The provider's own privacy and retention terms apply.
+
 ## Other
 
 gob.lin does not include analytics or telemetry. No account is needed for local dictation.

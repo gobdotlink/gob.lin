@@ -132,7 +132,7 @@ disk image. See
 
 - `Sources/GoblinCore`: portable Swift domain and pipeline code; no AppKit.
 - `Sources/GoblinEngines`: shared `SpeechEngine` protocol and engine adapters.
-- `Sources/GoblinMeetings`: meeting recording, call detection, transcripts and speaker separation.
+- `Sources/GoblinMeetings`: meeting recording, call detection, transcripts and speaker separation, and imported recordings.
 - `Sources/GoblinApp`: SwiftUI/AppKit menu bar app and windows.
 - `Sources/GoblinCLI`: `goblin` command-line companion.
 - `Resources`: app metadata and hardened-runtime entitlements.
@@ -186,6 +186,18 @@ entry and counts again. WPM uses final words divided by recorded audio minutes
 duration never becomes a guessed speed. Typing saved compares those same words at
 40 words a minute, a typical typing speed, with the audio time. Days use the entry start in the Mac’s current
 calendar/time zone; a current streak can end today or yesterday.
+
+## Recordings
+
+Drop an audio or video file on the Library window, or choose **Import Recording…** or
+**Import Link…** in the menu bar. gob.lin transcribes it on your Mac, tells the voices
+apart, and keeps the pictures from a video that show something new, with their text
+searchable. **Write Summary** turns it into illustrated notes with your own Codex or
+Claude Code; points play from their place in the original. It works with Meetings off.
+
+Direct links to media files work as they are. YouTube and other video pages need
+[yt-dlp](https://github.com/yt-dlp/yt-dlp), which gob.lin doesn't include:
+`brew install yt-dlp ffmpeg deno`. See [privacy](PRIVACY.md#recordings).
 
 ## Meetings
 
@@ -296,7 +308,7 @@ Native Swift, macOS 26+, distributed as a direct download.
 - Optional LLM rewriting, global tone controls, and recoverable history with raw text, final text, and audio.
 - Settings for microphone, hotkeys, model status, dictionary, rewriting, tone, and history retention.
 
-Learning from corrections, context integration, per-app styles, snippets, file transcription, on-device rewriting, and additional model selection are tracked for later in Linear.
+Learning from corrections, context integration, per-app styles, snippets, on-device rewriting, and additional model selection are tracked for later in Linear.
 
 ## Milestones
 

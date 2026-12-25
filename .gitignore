@@ -20,6 +20,8 @@ xcuserdata/
 # Private local work and model/signing material
 .context/
 recordings/
+# The feature's own source, which a case-insensitive disk would match above.
+!Sources/*/Recordings/
 *.key
 *.p8
 *.mobileprovision

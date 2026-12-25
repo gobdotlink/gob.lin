@@ -74,7 +74,8 @@ struct MeetingRecordingSettingsView: View {
                 Text("Ask shows a prompt. Always records without asking. Choose Never to ignore calls in that app.")
             }
         }
-        if meetings.enabled { recordingOptions }
+        // Recordings use the notes model too, with or without meetings.
+        if meetings.enabled { recordingOptions } else { MeetingNotesSettingsSection(model: meetings.notes) }
     }
 
     @ViewBuilder private var recordingOptions: some View {

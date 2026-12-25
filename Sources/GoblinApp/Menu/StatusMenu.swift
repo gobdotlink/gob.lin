@@ -22,6 +22,8 @@ extension AppModel {
     var moreMenu: [[MenuCommand]] {
         let missing = (permissions.snapshot.microphone == .authorized ? 0 : 1) + (permissions.snapshot.accessibility ? 0 : 1)
         return [
+            [MenuCommand(title: "Import Recording…") { self.importRecording(link: false) },
+             MenuCommand(title: "Import Link…") { self.importRecording(link: true) }],
             [MenuCommand(title: missing == 0 ? "Permissions…" : "Permissions… (\(missing) off)") { self.permissions.showOnboarding() },
              MenuCommand(title: "Diagnostics…") { self.openSettings(.diagnostics) },
              MenuCommand(title: "Copy Diagnostics") { self.diagnostics.copyDiagnostics() }],

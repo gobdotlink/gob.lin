@@ -1911,7 +1911,7 @@ final class MeetingsController: ObservableObject {
 
 extension MeetingsController {
     /// Whether `task` ends within `limit`; it carries on either way.
-    fileprivate static func finishes(_ task: Task<Void, Never>, within limit: Duration) async -> Bool {
+    static func finishes(_ task: Task<Void, Never>, within limit: Duration) async -> Bool {
         // A race rather than a task group, which would wait for the task anyway.
         await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
             let answered = OSAllocatedUnfairLock(initialState: false)

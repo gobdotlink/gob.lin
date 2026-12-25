@@ -357,6 +357,18 @@ private let settings = NotesSettings(tool: .codex, model: "gpt-6.2-sol", effort:
     #expect(MeetingNotesJSON.object(in: "Here you go:\n```json\n{\"title\": \"B\"}\n```") == Data(#"{"title": "B"}"#.utf8))
 }
 
+@Test func cancellingEndsTheWaitForCodexAtOnce() async {
+    let lines = LineQueue(), waiting = Task { try await lines.next(timeout: 20) }
+    try? await Task.sleep(for: .milliseconds(100))
+    let cancelled = ContinuousClock.now
+    waiting.cancel()
+    await #expect(throws: CancellationError.self) { try await waiting.value }
+    #expect(cancelled.duration(to: .now) < .seconds(5))
+    // The next one to wait isn't affected.
+    lines.push(Data("a".utf8))
+    #expect(try! await lines.next(timeout: 1) == Data("a".utf8))
+}
+
 @Test func toolsRunWithNothingButTheConversation() {
     let request = NotesModelRequest(instructions: "rules", input: "meeting", model: "sonnet", effort: "high")
     let claude = ClaudeCodeCLI.arguments(request)

@@ -26,7 +26,7 @@ public enum MeetingMarkdown {
         lines += yamlList("speakers", speakers)
         lines += ["---", ""]
         if let notes = notes?.trimmingCharacters(in: .whitespacesAndNewlines), !notes.isEmpty {
-            lines += [notes, "", "## Transcript", ""]
+            lines += [notes, ""] + (turns.isEmpty ? [] : ["## Transcript", ""])
         }
         lines += turnLines(turns)
         return lines.joined(separator: "\n")

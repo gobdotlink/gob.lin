@@ -186,7 +186,8 @@ public enum NotesTools {
 
         func path() async -> String {
             if let cached { return cached }
-            let found = await Self.loginShellPath() ?? ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"
+            // On its own, so a caller that's cancelled, such as a sheet being closed, can't leave half an answer kept.
+            let found = await Task.detached { await Self.loginShellPath() }.value ?? ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"
             cached = found
             return found
         }
@@ -605,27 +606,38 @@ final class LineQueue: @unchecked Sendable {
         waiter?.resume(returning: nil)
     }
 
-    /// The next line; nil once the pipe closed. Throws `MeetingNotesError.timedOut` after `timeout` seconds.
+    /// The next line; nil once the pipe closed. Throws `MeetingNotesError.timedOut` after `timeout` seconds, and
+    /// `CancellationError` as soon as the task is cancelled.
     func next(timeout: TimeInterval) async throws -> Data? {
         let id = UUID()
-        return try await withCheckedThrowingContinuation { continuation in
-            let ready: Result<Data?, Error>? = lock.withLock {
-                if !lines.isEmpty { return .success(lines.removeFirst()) }
-                if finished { return .success(nil) }
-                waiting = (id, continuation)
-                return nil
-            }
-            if let ready { continuation.resume(with: ready); return }
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) { [weak self] in
-                guard let self else { return }
-                let expired: CheckedContinuation<Data?, Error>? = self.lock.withLock {
-                    guard let waiting = self.waiting, waiting.id == id else { return nil }
-                    self.waiting = nil
-                    return waiting.continuation
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let ready: Result<Data?, Error>? = lock.withLock {
+                    // Cancelled before there was anyone waiting to tell.
+                    if Task.isCancelled { return .failure(CancellationError()) }
+                    if !lines.isEmpty { return .success(lines.removeFirst()) }
+                    if finished { return .success(nil) }
+                    waiting = (id, continuation)
+                    return nil
                 }
-                expired?.resume(throwing: MeetingNotesError.timedOut(.codex))
+                if let ready { continuation.resume(with: ready); return }
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) { [weak self] in
+                    self?.giveUp(id, MeetingNotesError.timedOut(.codex))
+                }
             }
+        } onCancel: {
+            giveUp(id, CancellationError())
         }
+    }
+
+    /// Ends the wait `id`, if it's still the one going on.
+    private func giveUp(_ id: UUID, _ error: Error) {
+        let waiter: CheckedContinuation<Data?, Error>? = lock.withLock {
+            guard let waiting, waiting.id == id else { return nil }
+            self.waiting = nil
+            return waiting.continuation
+        }
+        waiter?.resume(throwing: error)
     }
 }
 
@@ -667,7 +679,8 @@ enum MeetingNotesJSON {
 }
 
 #if os(macOS)
-/// Runs a command to the end with a deadline, collecting its output.
+/// Runs a command to the end with a deadline, collecting its output. Cancelling it, or its deadline, also ends
+/// whatever it started.
 enum ToolProcess {
     struct Result: Sendable {
         var status: Int32
@@ -677,8 +690,9 @@ enum ToolProcess {
 
     enum Failure: Error { case timedOut }
 
+    /// `onOutput` gets stdout as it arrives, in order, off the main thread.
     static func run(_ executable: URL, _ arguments: [String], stdin: Data? = nil, environment: [String: String],
-                    directory: URL? = nil, timeout: TimeInterval) async throws -> Result {
+                    directory: URL? = nil, timeout: TimeInterval, onOutput: (@Sendable (Data) -> Void)? = nil) async throws -> Result {
         let process = Process()
         process.executableURL = executable
         process.arguments = arguments
@@ -692,7 +706,7 @@ enum ToolProcess {
         // late chunk can land after it.
         let stdout = LockedData(), stderr = LockedData()
         let drained = DispatchGroup()
-        for (pipe, sink) in [(output, stdout), (errors, stderr)] {
+        for (pipe, sink, heard) in [(output, stdout, onOutput), (errors, stderr, nil)] {
             drained.enter()
             let handle = pipe.fileHandleForReading
             DispatchQueue.global(qos: .utility).async {
@@ -701,6 +715,7 @@ enum ToolProcess {
                     let chunk = handle.availableData
                     if chunk.isEmpty { break }
                     sink.append(chunk)
+                    heard?(chunk)
                 }
                 drained.leave()
             }
@@ -717,6 +732,8 @@ enum ToolProcess {
                     if finished.set() { continuation.resume(throwing: error) }
                     return
                 }
+                // Cancelled before there was anything to stop.
+                if Task.isCancelled { stop(process) }
                 // Only the child writes to these now; the reads end when it (and anything it started) is done.
                 try? output.fileHandleForWriting.close()
                 try? errors.fileHandleForWriting.close()
@@ -727,21 +744,44 @@ enum ToolProcess {
                 }
                 DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) {
                     guard finished.set() else { return }
-                    process.terminate()
+                    stop(process)
                     continuation.resume(throwing: Failure.timedOut)
                 }
             }
         } onCancel: {
-            if process.isRunning { process.terminate() }
+            stop(process)
         }
-        // Exit closes the child's ends; a grandchild still holding one is given a moment, not forever.
+        // Exit closes the child's ends; a grandchild still holding one is given a moment, not forever. After a cancel
+        // everything it started is gone too before this returns, so the caller can delete the folder they worked in.
+        let group = Task.isCancelled ? process.processIdentifier : 0
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             DispatchQueue.global(qos: .utility).async {
                 _ = drained.wait(timeout: .now() + 5)
+                // `stop` ends them within two seconds; a busy Mac can be slow to get there.
+                let deadline = DispatchTime.now() + 15
+                while group > 1, kill(-group, 0) == 0, DispatchTime.now() < deadline { usleep(20_000) }
                 continuation.resume()
             }
         }
         return Result(status: status, stdout: stdout.value, stderr: stderr.value)
+    }
+
+    /// Ends the command and its own children, and nothing else: `Process` starts each command as the leader of a new
+    /// process group, whose number is the command's own until everything in it is gone. They're asked first, and
+    /// ended after two seconds if any is still there. It stops looking once the group is empty, so a number used
+    /// again by someone else's process is never signalled.
+    private static func stop(_ process: Process) {
+        let group = process.processIdentifier
+        guard process.isRunning, group > 1, getpgid(group) == group else { return }
+        kill(-group, SIGTERM)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let patience = DispatchTime.now() + 2
+            repeat {
+                usleep(20_000)
+                guard kill(-group, 0) == 0 else { return }
+            } while DispatchTime.now() < patience
+            kill(-group, SIGKILL)
+        }
     }
 }
 

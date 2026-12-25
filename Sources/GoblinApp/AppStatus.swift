@@ -67,6 +67,13 @@ extension AppModel {
         openSettings(.meetings)
     }
 
+    /// The Recordings page with the file picker or the paste sheet up, from the menu bar.
+    func importRecording(link: Bool) {
+        openSettings(.recordings)
+        // Once the window is there to hold it.
+        Task { if link { recordings.linkRequest = .new } else { recordings.chooseFiles() } }
+    }
+
     func openHistory(_ filter: HistoryFilter = .all, focus: UUID? = nil) {
         history.section = .dictations
         history.filter = filter

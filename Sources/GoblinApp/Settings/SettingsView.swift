@@ -6,7 +6,7 @@ import ServiceManagement
 import SwiftUI
 
 enum SettingsSection: String, CaseIterable, Identifiable {
-    case history = "History", dictionary = "Dictionary", meetings = "Meetings", people = "People"
+    case history = "History", dictionary = "Dictionary", meetings = "Meetings", recordings = "Recordings", people = "People"
     case insights = "Insights", hoard = "Hoard"
     case general = "General", audio = "Audio", writing = "Writing", meetingRecording = "Meeting Recording"
     case privacy = "Privacy & Data", advanced = "Advanced"
@@ -41,7 +41,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     }
 
     /// Pages that draw their own toolbar title (a list beside a detail).
-    var ownsToolbar: Bool { self == .history || self == .meetings }
+    var ownsToolbar: Bool { self == .history || self == .meetings || self == .recordings }
     var symbol: String {
         switch self {
         case .insights: "chart.bar.xaxis"
@@ -54,6 +54,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .history: "clock"
         case .privacy: "hand.raised"
         case .meetings: "person.2.wave.2"
+        case .recordings: "play.square.stack"
         case .people: "person.crop.circle"
         case .meetingRecording: "headphones"
         case .diagnostics: "stethoscope"
@@ -86,6 +87,7 @@ struct SettingsView: View {
                 switch section {
                 case .history: HistoryView(model: model)
                 case .meetings: MeetingsView(model: model)
+                case .recordings: RecordingsView(model: model)
                 case .insights: InsightsView(history: model.history)
                 // The Hoard is a gallery, not a form: its shelves take the whole width, so a wider window fits more on each.
                 case .hoard: HoardView(hoard: model.hoard, meetings: model.meetings, eyes: eyes)
@@ -119,6 +121,7 @@ struct SettingsView: View {
         // edge cuts them off at the toolbar instead.
         .scrollEdgeEffectStyle(.hard, for: .top)
         .frame(minWidth: 970, minHeight: 620)
+        .acceptsRecordings(model.recordings) { model.settingsSelection = .recordings }
         .defaultAppStorage(model.defaults)
     }
 
@@ -141,7 +144,7 @@ struct SettingsView: View {
                                 onSaved: { model.reloadRewriteCredentials(); model.diagnostics.resolve(.settings) },
                                 onFailure: { model.showFailure($0) })
             if section == .writing { InsertionPreferences(insertion: model.insertion, hotkeys: model.hotkeys) }
-        case .history, .insights, .hoard, .meetings: EmptyView()
+        case .history, .insights, .hoard, .meetings, .recordings: EmptyView()
         case .privacy: PrivacySettingsView(model: model)
         case .meetingRecording: MeetingRecordingSettingsView(meetings: model.meetings,
                                                              openPeople: { model.settingsSelection = .people })
