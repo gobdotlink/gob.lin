@@ -148,6 +148,19 @@ public actor HistoryStore {
 
     static let unsentDeletionsQuery = "SELECT id FROM sync WHERE pending != 0 AND (pending & \(SyncPending.delete)) != 0"
 
+    // The two above for a JSON array of IDs. CROSS JOIN keeps SQLite looking up each ID rather than reading History.
+    static let unsentAmongQuery = """
+        SELECT entries.id FROM json_each(?) AS asked CROSS JOIN entries ON entries.id = asked.value
+        LEFT JOIN sync ON sync.id = entries.id
+        WHERE \(pendingSave)
+        ORDER BY entries.created_at DESC, entries.id DESC
+        """
+
+    static let unsentDeletionsAmongQuery = """
+        SELECT sync.id FROM json_each(?) AS asked CROSS JOIN sync ON sync.id = asked.value
+        WHERE (sync.pending & \(SyncPending.delete)) != 0 ORDER BY sync.id
+        """
+
     /// Drops `sync` rows whose dictation is gone, comparing IDs before reading any row.
     static let forgetOrphans = """
         DELETE FROM sync WHERE id IN (SELECT id FROM sync WHERE id NOT IN (SELECT id FROM entries))
@@ -393,14 +406,14 @@ public actor HistoryStore {
         }
         var counted: [String] = []
         // Oldest first, so the ten-minute and per-day memories fill in order. Laughter is read from what was heard,
-        // before cleanup or the dictionary could change it. NOT EXISTS lets SQLite skip counted IDs
-        // using the date index before reading their text and extracting the device from their JSON.
+        // before cleanup or the dictionary could change it. Comparing IDs first reads two small indexes, not each
+        // counted dictation, as this runs for every dictation saved and every page synced.
         try database.forEachRow("""
             SELECT entries.id, created_at, json_extract(metadata, '$.wordCount'), json_extract(metadata, '$.audioDuration'),
                    COALESCE(NULLIF(json_extract(metadata, '$.targetBundleIdentifier'), ''), NULLIF(app_name, '')),
                    devices.kind, json_extract(metadata, '$.tone'), raw_text, \(Self.entryDevice), json_extract(metadata, '$.offline')
             FROM entries LEFT JOIN devices ON devices.id = \(Self.entryDevice)
-            WHERE NOT EXISTS (SELECT 1 FROM hoard_counted WHERE hoard_counted.id = entries.id)
+            WHERE entries.id IN (SELECT id FROM entries WHERE id NOT IN (SELECT id FROM hoard_counted))
             ORDER BY created_at, entries.id
             """, [.text(deviceID), .text(deviceID)]) { row in
             guard let id = row[0], let timestamp = Double(row[1] ?? ""), timestamp.isFinite else { return }
@@ -612,10 +625,20 @@ public actor HistoryStore {
     /// The engine must fetch before it sends. A device that was away during a Delete All learns of it from the fetch
     /// and drops its own unsent dictations from before it; sending first would put them back on every device.
     public func pendingChanges() throws -> HistoryPendingChanges {
+        try pendingChanges(saves: Self.unsentQuery, deletions: Self.unsentDeletionsQuery, [])
+    }
+
+    /// The same answer with only these dictations in `saves` and `deletions`, reading nothing else of History.
+    func pendingChanges(among ids: Set<UUID>) throws -> HistoryPendingChanges {
+        let asked = String(decoding: try JSONEncoder().encode(ids.map(\.uuidString)), as: UTF8.self)
+        return try pendingChanges(saves: Self.unsentAmongQuery, deletions: Self.unsentDeletionsAmongQuery, [.text(asked)])
+    }
+
+    private func pendingChanges(saves: String, deletions: String, _ asked: [SQLValue]) throws -> HistoryPendingChanges {
         var changes = HistoryPendingChanges()
-        changes.saves = try database.query(Self.unsentQuery, [.text(deviceID), .text(deviceID)])
+        changes.saves = try database.query(saves, asked + [.text(deviceID), .text(deviceID)])
             .compactMap { $0[0].flatMap(UUID.init(uuidString:)) }
-        changes.deletions = try database.query(Self.unsentDeletionsQuery)
+        changes.deletions = try database.query(deletions, asked)
             .compactMap { $0[0].flatMap(UUID.init(uuidString:)) }
         changes.settings = try database.meta(MetaKey.settingsPending) != nil
         changes.purgeThrough = try date(database.meta(MetaKey.purgeThrough))

@@ -269,6 +269,10 @@ actor FakeCloud: HistorySyncTransport {
         log.append(id.uuidString)
     }
 
+    func advance() { now.addTimeInterval(60) }
+    /// As if iCloud had first saved it before the last minute.
+    func backdate(_ id: UUID) { records[id.uuidString]!.created = start }
+
     func remove(_ id: UUID) {
         records[id.uuidString] = nil
         log.append(id.uuidString)
@@ -734,5 +738,117 @@ final class HistorySyncEngineTests {
         engine = try await makeEngine(store, cloud)
         #expect(cloud.connections.last! != nil)
         await engine.stop()
+    }
+
+    // MARK: A first sync, page by page
+
+    /// Fetches everything in iCloud in pages of two, in the order given, running `between` before each page.
+    private func firstFetch(_ engine: HistorySyncEngine, _ cloud: FakeCloud, _ names: [String], succeeds: Bool = true,
+                            between: (Int) async throws -> Void = { _ in }) async throws {
+        await engine.handle(.zoneFound)
+        for (page, first) in stride(from: 0, to: names.count, by: 2).enumerated() {
+            try await between(page)
+            var changes: [HistoryRemote] = []
+            for name in names[first..<min(first + 2, names.count)] {
+                if let record = await cloud.records[name] { changes.append(await cloud.remote(name, record)) }
+            }
+            await engine.handle(.fetched(changes, deletions: []))
+        }
+        await engine.handle(.fetchFinished(succeeded: succeeds))
+    }
+
+    @Test func changesMadeBetweenPagesOfAFirstFetchAllGoOutOnce() async throws {
+        let store = try await makeStore(), cloud = FakeCloud()
+        let theirs = try await cloud.put("one"), starred = try await cloud.put("two"), deleted = try await cloud.put("three")
+        for text in ["four", "five", "six"] { try await cloud.put(text) }
+        let mine = try await add(store), dropped = try await add(store, "dropped")
+        let engine = try await makeEngine(store, cloud)
+        let names = [theirs, starred, deleted].map(\.uuidString)
+        let rest = await cloud.dictations.map(\.uuidString).filter { !names.contains($0) }
+        var added: UUID?
+        try await firstFetch(engine, cloud, names + rest) { page in
+            // The app says so after each of these but the last, which only the end of the fetch can notice.
+            switch page {
+            case 1: added = try await add(store, "added"); try await store.setStarred(true, id: starred)
+            case 2: try await store.delete(id: deleted); try await store.delete(id: dropped)
+            default: return
+            }
+            if page == 1 { await engine.historyChanged() }
+        }
+        #expect(await cloud.batches.isEmpty, "Nothing goes up before the fetch ends")
+        #expect(await cloud.run(engine))
+        #expect(await cloud.everSaved == Set([mine, try #require(added), starred].map(\.uuidString)))
+        #expect(await cloud.batches == [5], "Three saves and two deletions, each once")
+        #expect(try await ids(store) == (await cloud.dictations))
+        #expect(await !cloud.dictations.contains(deleted))
+        #expect(try await store.pendingChanges() == HistoryPendingChanges())
+    }
+
+    @Test func aDeleteAllOnALaterPageStillDropsOlderUnsentDictations() async throws {
+        let store = try await makeStore(), cloud = FakeCloud()
+        try await store.markJoined()
+        let old = try await add(store, at: start.addingTimeInterval(-3600)), stale = try await cloud.put("stale")
+        for text in ["two", "three"] { try await cloud.put(text) }
+        try await cloud.putDeleteAll(start)
+        await cloud.advance()
+        let kept = try await add(store, at: start.addingTimeInterval(30)), after = try await cloud.put("after")
+        let late = try await cloud.put("late")
+        let before = await cloud.dictations.subtracting([stale, after, late]).map(\.uuidString)
+        // The Delete All cleared records on the page before it and on one after it, which go back as deletions.
+        await cloud.backdate(late)
+        let engine = try await makeEngine(store, cloud)
+        try await firstFetch(engine, cloud, before + [HistorySync.settingsName, after.uuidString, late.uuidString, stale.uuidString])
+        #expect(try await ids(store) == [kept, after])
+        #expect(await cloud.run(engine))
+        #expect(await cloud.everSaved == [kept.uuidString], "\(old) was cleared before it was sent")
+        #expect(await cloud.dictations.isDisjoint(with: [late, stale]))
+        #expect(try await ids(store) == [kept, after])
+        #expect(try await store.pendingChanges() == HistoryPendingChanges())
+    }
+
+    @Test func aFirstFetchDroppedOrQuitMidwayEndsTheSame() async throws {
+        for quits in [false, true] {
+            let store = try await makeStore(), cloud = FakeCloud()
+            for text in ["one", "two", "three", "four"] { try await cloud.put(text) }
+            let mine = try await add(store)
+            var engine = try await makeEngine(store, cloud)
+            let names = await cloud.dictations.map(\.uuidString)
+            try await firstFetch(engine, cloud, Array(names.prefix(2)), succeeds: false)
+            #expect(try await ids(store).count == 3)
+            let meanwhile = try await add(store, "meanwhile")
+            #expect(await cloud.batches.isEmpty)
+            if quits {
+                await engine.stop()
+                engine = try await makeEngine(try HistoryStore(directory: store.directory), cloud)
+                #expect(cloud.connections == [nil, nil])
+            } else {
+                await engine.syncNow()
+            }
+            #expect(await cloud.run(engine))
+            #expect(await cloud.everSaved == [mine.uuidString, meanwhile.uuidString])
+            #expect(await cloud.batches == [2])
+            #expect(try await ids(store) == (await cloud.dictations))
+        }
+    }
+
+    @Test func aBatchPartlyRefusedSendsTheRestOnceAndKeepsWhatWasRefused() async throws {
+        let store = try await makeStore(), cloud = FakeCloud()
+        var mine: [UUID] = []
+        for index in 0..<260 { mine.append(try await add(store, at: start.addingTimeInterval(Double(index)))) }
+        let refused = mine[255], edited = mine[250], deleted = mine[249]
+        await cloud.set(failing: refused, .other(refused.uuidString))
+        // One changes and one goes while the first request is on its way.
+        await cloud.set(beforeAcknowledging: { try await store.setStarred(true, id: edited); try await store.delete(id: deleted) })
+        let engine = try await makeEngine(store, cloud)
+        #expect(await cloud.run(engine))
+        #expect(try await store.pendingChanges().saves == [refused])
+        await cloud.set(failing: refused, nil)
+        await engine.syncNow()
+        #expect(await cloud.run(engine))
+        #expect(await cloud.log.count == 260 + 2, "Each saved once, then the edit and the deletion")
+        #expect(await cloud.dictations == Set(mine).subtracting([deleted]))
+        let body = try JSONSerialization.jsonObject(with: await cloud.records[edited.uuidString]!.body) as! [String: Any]
+        #expect(body["starred"] as? Bool == true)
+        #expect(try await store.pendingChanges() == HistoryPendingChanges())
     }
 }
