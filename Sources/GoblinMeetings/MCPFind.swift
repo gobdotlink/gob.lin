@@ -34,8 +34,7 @@ enum MCPFind {
         let refusal = off.compactMap(context.refusal).joined(separator: " ")
         guard meetings || recordings else { throw MeetingQuery.Failure.badArgument(refusal) }
         // ponytail: another scope reads its files again; keep both in memory if switching between them gets slow.
-        // A title that gives away a private address is never read in, so it can't be found by it either.
-        await context.search.refresh(meetings: meetings, recordings: recordings, title: MCPBrowse.title)
+        await context.search.refresh(meetings: meetings, recordings: recordings, forAIApps: true)
         try Task.checkCancellation()
         // The space says the last word is finished, so it isn't taken as the start of a longer one.
         let results = await context.search.search(query + " ", characters: excerptCharacters, question: true)

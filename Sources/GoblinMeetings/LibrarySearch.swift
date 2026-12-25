@@ -92,6 +92,8 @@ public actor LibrarySearch {
     private let meetings: MeetingStore
     private let recordings: RecordingStore
     private var entries: [LibraryItemID: Entry] = [:]
+    /// How `entries` were read.
+    private var isForAIApps = false
     /// Every distinct word, once: a line is a list of numbers, so looking through all of them is a table lookup a word.
     private var words: [SearchScorer.Word] = []
     private var numbers: [String: Int32] = [:]
@@ -120,10 +122,11 @@ public actor LibrarySearch {
     // MARK: Reading
 
     /// Reads what's new or changed since the last time and lets go of what was deleted. One call at a time. What isn't
-    /// included is let go of too, and none of its files are opened. A recording that `title` calls something else than it's
-    /// called is found and shown by that alone, and its own title is taken out of its summary, which was written knowing it.
+    /// included is let go of too, and none of its files are opened. `forAIApps`, a private link's file name is never read
+    /// in, from a title or a summary (`MCPBrowse`), so it can't be found by a guess either.
     public func refresh(meetings includesMeetings: Bool, recordings includesRecordings: Bool = true,
-                        title: @Sendable (Recording) -> String = { $0.title }) async {
+                        forAIApps: Bool = false) async {
+        if isForAIApps != forAIApps { (entries, isForAIApps) = ([:], forAIApps) }
         var current: [LibraryItemID: Entry] = [:]
         var changed: [@Sendable () async -> Read] = []
         for meeting in includesMeetings ? await meetings.list() : [] {
@@ -139,12 +142,12 @@ public actor LibrarySearch {
             let stamp = MeetingQuery.Stamp.of([RecordingStore.transcriptFile, RecordingStore.speakersFile, RecordingStore.notVoicesFile,
                                                RecordingStore.momentsFile, RecordingStore.summaryFile, RecordingSights.file], in: recordings.directory(recording.id))
             let names = await recordings.speakerNames(recording.id)
-            let item = Self.item(recording, title: title(recording), names: names)
+            let item = Self.item(recording, title: forAIApps ? MCPBrowse.title(recording) : recording.title, names: names)
             if let known = known(item, stamp) { current[item.id] = known } else {
                 changed.append { [recordings] in
                     let moments = await recordings.moments(recording.id)
                     let things = RecordingSights.load(moments, in: recordings.directory(recording.id))
-                    return Read(item: item, stamp: stamp, passages: await Self.passages(recording, moments, title: item.title, names: names, in: recordings),
+                    return Read(item: item, stamp: stamp, passages: await Self.passages(recording, moments, names: names, forAIApps: forAIApps, in: recordings),
                                 sights: moments.compactMap { moment in things[moment.id].map { (moment, $0) } })
                 }
             }
@@ -213,22 +216,18 @@ public actor LibrarySearch {
               people: Set(names.values).sorted(), labels: recording.categories?.words ?? [])
     }
 
-    private static func passages(_ recording: Recording, _ moments: [RecordingMoment], title: String, names: [String: String], in store: RecordingStore) async -> [MeetingQuery.Passage] {
+    private static func passages(_ recording: Recording, _ moments: [RecordingMoment], names: [String: String], forAIApps: Bool, in store: RecordingStore) async -> [MeetingQuery.Passage] {
         let transcript = await store.transcript(recording.id), notVoices = await store.notVoices(recording.id)
         // One voice nobody named has nothing to say about who spoke.
         let named = !names.isEmpty || (transcript?.labels.count ?? 0) > 1
         var found = (transcript?.turns ?? []).map {
             MeetingQuery.Passage(source: .transcript, speaker: named && !notVoices.contains($0.label ?? "") ? $0.speaker : nil, start: $0.start, end: $0.end, text: $0.text)
         }
-        if let summary = await store.summary(recording.id) {
-            // The hidden title as whole words, however they're joined: "q3-board_review" is also "Q3 board review".
-            let hidden = title == recording.title ? [] : recording.title.split { !$0.isLetter && !$0.isNumber }
-            let pattern = "(?<![\\p{L}\\p{N}])" + hidden.joined(separator: "[^\\p{L}\\p{N}]*") + "(?![\\p{L}\\p{N}])"
+        if var summary = await store.summary(recording.id) {
+            if forAIApps { summary = MCPBrowse.shared(summary, of: recording, transcript, names: names) }
             func add(_ text: String, at: Double?, picture: Int? = nil) {
                 guard !text.isEmpty else { return }
-                var text = summary.resolve(text, names: names)
-                if !hidden.isEmpty { text = text.replacingOccurrences(of: pattern, with: "…", options: [.regularExpression, .caseInsensitive]) }
-                found.append(.init(source: .summary, speaker: nil, start: at, end: nil, text: text, picture: picture))
+                found.append(.init(source: .summary, speaker: nil, start: at, end: nil, text: summary.resolve(text, names: names), picture: picture))
             }
             add(summary.overview, at: nil)
             for point in summary.keyPoints { add(point.text, at: point.at, picture: point.moment) }

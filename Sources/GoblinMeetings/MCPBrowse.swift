@@ -56,7 +56,8 @@ enum MCPBrowse {
             if summary.written.evidence != (await store.evidenceRevision(id)) {
                 blocks.append("_The transcript or the pictures changed after this was written._")
             }
-            blocks.append(RecordingSummaryMarkdown.export(summary, moments: moments, names: await store.speakerNames(id)))
+            let names = await store.speakerNames(id)
+            blocks.append(RecordingSummaryMarkdown.export(shared(summary, of: recording, transcript, names: names), moments: moments, names: names))
         } else {
             blocks.append("Nobody has had a summary written.")
         }
@@ -108,6 +109,25 @@ enum MCPBrowse {
         guard !recording.titled, let link = recording.source.link, page(recording) == nil,
               [link.page.lastPathComponent, link.page.deletingPathExtension().lastPathComponent].contains(recording.title) else { return recording.title }
         return "\(recording.source.name) recording"
+    }
+
+    /// A summary was written knowing the title, so it can say a private link's file name, also after a rename. That's taken
+    /// out as whole words, however they're joined: "q3-board_review" is also "Q3 board review". A name that the title, a
+    /// voice's name or what was said has too, as "talk.mp4" can, gives nothing away and stays.
+    static func shared(_ summary: RecordingSummary, of recording: Recording, _ transcript: RecordingTranscript?, names: [String: String]) -> RecordingSummary {
+        guard let link = recording.source.link, page(recording) == nil,
+              title(recording) != recording.title || (try? RecordingLink(link.page.absoluteString))?.kind == .media else { return summary }
+        let words = link.page.deletingPathExtension().lastPathComponent.split { !$0.isLetter && !$0.isNumber }
+        let name = "(?<![\\p{L}\\p{N}])" + words.joined(separator: "[^\\p{L}\\p{N}]*") + "(?![\\p{L}\\p{N}])"
+        let known = [title(recording)] + names.values + (transcript?.turns ?? []).map(\.text)
+        guard !words.isEmpty, !known.contains(where: { $0.range(of: name, options: [.regularExpression, .caseInsensitive]) != nil }) else { return summary }
+        func clean(_ text: String) -> String {
+            summary.resolve(text, names: names).replacingOccurrences(of: name, with: "…", options: [.regularExpression, .caseInsensitive])
+        }
+        func clean(_ points: [RecordingSummary.Point]) -> [RecordingSummary.Point] { points.map { .init(text: clean($0.text), at: $0.at, moment: $0.moment) } }
+        return RecordingSummary(title: summary.title.map(clean), overview: clean(summary.overview), keyPoints: clean(summary.keyPoints), chapters: summary.chapters.map {
+            .init(title: clean($0.title), start: $0.start, end: $0.end, points: clean($0.points), moments: $0.moments)
+        }, written: summary.written)
     }
 
     // MARK: Transcript

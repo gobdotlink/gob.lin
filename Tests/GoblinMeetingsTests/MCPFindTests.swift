@@ -137,6 +137,30 @@ import Testing
         #expect(try await titles(find(["query": "night"])) == ["Kiln night"])
     }
 
+    /// Search and get_recording take it out of the summary alike, also once the recording has another name.
+    @Test func aSummaryNamesAPrivateLinksFileOnlyInWordsThatWereSaid() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let context = MCPLibraryContext(recordings: recordings, search: library, meetingsEnabled: { true }, recordingsEnabled: { true }, importsEnabled: { false })
+        for (name, said, overview, shown) in [
+            ("zq7-Token_88x", "Load the kiln cold.", "In ZQ7 token 88x (zq7-Token_88x.mp4), a potter fires a kiln.", "In … (….mp4), a potter fires a kiln."),
+            ("talk", "Welcome to my talk.", "A talk by a potter, from talk.mp4.", "A talk by a potter, from talk.mp4."),
+            ("talk", "I was talking.", "A talk by a potter.", "A … by a potter."),
+        ] {
+            let id = try await recording(name, [("Speaker 1", said)], overview: overview, link: "https://files.example.com/share/\(name).mp4")
+            for title in [nil, "Kiln night"] {
+                if let title { try await recordings.rename(#require(UUID(uuidString: id)), to: title) }
+                let read = try await MCPBrowse.call("get_recording", ["recording_id": .string(id)], context: context).compactMap { $0["text"]?.string }.joined()
+                let found = try await find(["query": "potter"]).replacingOccurrences(of: "**", with: "")
+                #expect(read.contains("\n\(shown)\n") && found.contains("summary: \(shown)"), "\(read)\n\(found)")
+                #expect(shown == overview || !(read + found).localizedCaseInsensitiveContains(name))
+                #expect(!(read + found).contains("share/"))
+            }
+            // What was said is never touched.
+            #expect(try await find(["query": .string("\"\(said)\"")]).replacingOccurrences(of: "**", with: "").contains(said))
+            try await recordings.delete(#require(UUID(uuidString: id)))
+        }
+    }
+
     @Test func pagesThroughWhatMatches() async throws {
         defer { try? FileManager.default.removeItem(at: root) }
         for day in 1...5 { try meeting("Call \(day)", day: day, Array(repeating: ("You", "Kestrel again."), count: 8)) }
