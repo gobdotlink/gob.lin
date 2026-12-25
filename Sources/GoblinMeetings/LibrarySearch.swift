@@ -330,7 +330,7 @@ public actor LibrarySearch {
     struct Excerpt: Sendable, Equatable {
         var item: LibraryResult.Item
         var place: LibraryResult.Place
-        /// Names in its recording that nobody gave; none for text on screen, which goes without a speaker.
+        /// Names in its recording that nobody gave. All of them, as the title and a summary's text can have any.
         var guesses: [String: String] = [:]
         var text: String { place.excerpt.map(\.text).joined() }
     }
@@ -357,7 +357,7 @@ public actor LibrarySearch {
                 if found[key] != nil { found[key]!.score += score; continue }
                 var shown = self.place(entry.lines[key.line], query, weights, limit: characters)
                 shown.excerpt = [ExcerptPart(text: shown.excerpt.map(\.text).joined(), isMatch: false)]
-                found[key] = (score, Excerpt(item: entry.item, place: shown, guesses: shown.source == .screen ? [:] : entry.guesses))
+                found[key] = (score, Excerpt(item: entry.item, place: shown, guesses: entry.guesses))
             }
         }
         var taken: [LibraryItemID: Int] = [:]
@@ -387,9 +387,15 @@ public actor LibrarySearch {
     /// For each word in the library, how well it matches each term; empty for the many that match none.
     private func weights(_ query: SearchQuery, fuzzy: Bool, completing: Bool, long: Bool = false) -> [[Double]] {
         let scorer = SearchScorer(query: query, fuzzy: fuzzy)
-        func isSeen(_ word: Int32) -> Bool { entries.values.contains { $0.sights.contains { $0.things.contains { $0.words.contains(word) } } } }
+        // Or what a picture shows, or in what a voice goes by, such as "Speaker 1".
+        func isShown(_ word: Int32) -> Bool {
+            let named = Set(speakers.filter { $0.value.contains(word) }.keys)
+            return entries.values.contains { entry in
+                entry.sights.contains { $0.things.contains { $0.words.contains(word) } } || !named.isEmpty && entry.lines.contains { $0.speaker.map(named.contains) == true }
+            }
+        }
         let last = completing ? query.terms.last.flatMap { term in
-            term.count > 1 && !words.indices.contains { scorer.weight(term, words[$0]) == 1 && (isSaid(Int32($0)) || isSeen(Int32($0))) } ? term : nil
+            term.count > 1 && !words.indices.contains { scorer.weight(term, words[$0]) == 1 && (isSaid(Int32($0)) || isShown(Int32($0))) } ? term : nil
         } : nil
         var rows = words.map { word in
             var row: [Double] = []

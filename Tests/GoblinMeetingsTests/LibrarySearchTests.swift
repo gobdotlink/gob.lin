@@ -175,6 +175,14 @@ import Testing
         #expect(await library.search("car").map(\.id) == [said])
     }
 
+    @Test func aWordInAVoicesLabelIsAWordOfItsOwn() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let budget = try meeting("Monday", day: 1, [turn("Speaker 1", "The budget is fine.", 3), turn("Speaker 2", "Good.", 9)])
+        try meeting("Tuesday", day: 2, [turn("You", "Put me on speakerphone.", 3)])
+        await library.refresh(meetings: true)
+        #expect(await library.search("budget speaker").map(\.id) == [budget])
+    }
+
     @Test func categoriesFindARecordingAndFollowEdits() async throws {
         defer { try? FileManager.default.removeItem(at: root) }
         guard case .recording(let id) = try await video() else { return }
