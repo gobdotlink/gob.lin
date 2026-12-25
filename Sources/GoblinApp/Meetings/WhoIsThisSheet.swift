@@ -34,6 +34,8 @@ struct WhoIsThisView: View {
     var onIsVoice: (() -> Void)? = nil
     /// Renaming a voice that already has a name: no suggestions, the field filled in.
     var renaming = false
+    /// The name it has is my guess, so leaving it as it is and saying so confirms it.
+    var confirms = false
     /// "1 of 3" while walking through several voices; nil for one.
     var position: (index: Int, count: Int)? = nil
     let player: MeetingPlayer
@@ -180,8 +182,12 @@ struct WhoIsThisView: View {
 
     private var typedName: String { typed.trimmingCharacters(in: .whitespacesAndNewlines) }
 
+    private var isUnchanged: Bool { typedName == lane.name }
+    private var canUseTyped: Bool { !typedName.isEmpty && (!isUnchanged || confirms) }
+
     private func useTyped() {
-        if !typedName.isEmpty { onName(typedName) }
+        // In a meeting, Return on the name as it is closes this.
+        if canUseTyped || meeting != nil && !typedName.isEmpty { onName(typedName) }
     }
 
     private func clipRow(_ clip: TranscriptTurn) -> some View {
@@ -257,8 +263,8 @@ struct WhoIsThisView: View {
                     .help("Choose someone I know, or another voice here")
                     .accessibilityLabel("Choose a name for \(lane.name)")
                 }
-                Button(renaming ? "Rename" : "Use Name", action: useTyped)
-                    .disabled(typedName.isEmpty || typedName == lane.name)
+                Button(confirms && isUnchanged ? "Confirm" : renaming ? "Rename" : "Use Name", action: useTyped)
+                    .disabled(!canUseTyped)
                     .keyboardShortcut(typedName.isEmpty ? nil : .defaultAction)
                     // Only while Return presses it, when the system fills it. Before that it stays the grey of a button that's off.
                     .tint(typedName.isEmpty ? nil : GoblinBrand.moss)

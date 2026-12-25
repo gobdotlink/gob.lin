@@ -446,7 +446,7 @@ struct RecordingWhoIsThis: View {
                           question: page.voiceQuestion.map(question),
                           onNotVoice: lane.needsName ? { onClose(); page.markNotVoice(voice, true) } : nil,
                           onIsVoice: notVoice ? { onClose(); page.markNotVoice(voice, false) } : nil,
-                          renaming: !lane.needsName && !notVoice, player: page.clips,
+                          renaming: !lane.needsName && !notVoice, confirms: page.isGuess(one), player: page.clips,
                           onName: { onClose(); page.rename(voice, one, to: $0) },
                           onRemoveName: { onClose(); page.rename(voice, one, to: "") },
                           // The line can be where this came from, which would scroll away under it.
