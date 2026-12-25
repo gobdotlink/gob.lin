@@ -74,7 +74,8 @@ func theMeetingSpeakerModelIsPinnedLikeTheSpeechModels(preset: String) throws {
     try Data("good".utf8).write(to: url)
     let asset = SpeechModelAsset(repository: "test/model", revision: String(repeating: "a", count: 40),
                                  path: "model", destination: "model", size: 4, sha256: try ModelAssetDownload.digest(url))
-    let cache = SpeechArtifactCache(directory: directory, manifest: .init(languages: [], files: [asset]))
+    // A new cache each time, since a check is shared by every cache in the process.
+    var cache: SpeechArtifactCache { SpeechArtifactCache(directory: directory, manifest: .init(languages: [], files: [asset])) }
     for mode in [Data.WritingOptions.atomic, []] {
         #expect(try await cache.ensureAvailable(progress: { _ in }) == .cached)
         try Data("oops".utf8).write(to: url, options: mode)

@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import Synchronization
 
 public enum SpeechModelStoreError: Error, LocalizedError {
     case invalidDirectory, busy, invalidCache
@@ -83,7 +84,9 @@ actor SpeechArtifactCache {
             changedNanoseconds = info.st_ctimespec.tv_nsec
         }
     }
-    private var verified: [String: FileStamp] = [:]
+    /// By path and expected digest, shared by every cache in the process: dictation, a meeting and the setup screens
+    /// each make their own for the same files.
+    private static let verified = Mutex<[String: FileStamp]>([:])
     private var acquiring = false
 
     init(directory: URL, manifest: SpeechModelManifest, configuration: URLSessionConfiguration = .ephemeral) {
@@ -105,12 +108,13 @@ actor SpeechArtifactCache {
         for (index, file) in manifest.files.enumerated() {
             try Task.checkCancellation()
             let destination = try safeDestination(file)
+            let key = "\(destination.path)\n\(file.sha256)"
             if FileManager.default.fileExists(atPath: destination.path) {
                 let stamp = try FileStamp(destination, size: file.size)
-                if verified[file.destination] != stamp {
+                if Self.verified.withLock({ $0[key] }) != stamp {
                     guard try ModelAssetDownload.digest(destination) == file.sha256,
                           try FileStamp(destination, size: file.size) == stamp else { throw SpeechModelStoreError.invalidCache }
-                    verified[file.destination] = stamp
+                    Self.verified.withLock { $0[key] = stamp }
                 }
             } else {
                 try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true,
@@ -122,7 +126,8 @@ actor SpeechArtifactCache {
                     progress(.init(phase: .downloading, fractionCompleted: total == 0 ? nil : Double(prior + bytes) / Double(total),
                                    component: component))
                 }
-                verified[file.destination] = try FileStamp(destination, size: file.size)
+                let stamp = try FileStamp(destination, size: file.size)
+                Self.verified.withLock { $0[key] = stamp }
                 downloaded = true
             }
             complete += file.size
@@ -137,7 +142,6 @@ actor SpeechArtifactCache {
             throw SpeechModelStoreError.invalidDirectory
         }
         if FileManager.default.fileExists(atPath: directory.path) { try FileManager.default.removeItem(at: directory) }
-        verified.removeAll()
     }
 
     private func safeDestination(_ file: SpeechModelAsset) throws -> URL {
