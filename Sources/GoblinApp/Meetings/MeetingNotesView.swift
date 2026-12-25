@@ -141,6 +141,7 @@ struct MeetingNotesSection: View {
             if !notes.summary.isEmpty {
                 Text(linked(notes.resolve(notes.summary, names: shown))).font(.transcript).lineSpacing(3)
                     .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                    .askWords(notes.summary).askLine(notes.summary)
             }
             if !notes.actionItems.isEmpty {
                 heading("Action items")
@@ -152,7 +153,7 @@ struct MeetingNotesSection: View {
                 heading("Decisions")
                 ForEach(Array(notes.decisions.enumerated()), id: \.offset) { _, decision in
                     let decided = decision.status == .decided
-                    line(at: decision.at) {
+                    line(decision.text, at: decision.at) {
                         Image(systemName: decided ? "checkmark.circle" : "questionmark.circle")
                             .foregroundStyle(decided ? AnyShapeStyle(GoblinBrand.mossText) : AnyShapeStyle(GoblinBrand.candleText))
                     } text: {
@@ -165,14 +166,14 @@ struct MeetingNotesSection: View {
             ForEach(Array(notes.sections.enumerated()), id: \.offset) { _, section in
                 Text(notes.resolve(section.heading, names: shown)).font(.cardTitle).padding(.top, 20).padding(.bottom, 4)
                 ForEach(Array(section.items.enumerated()), id: \.offset) { _, item in
-                    line(at: item.at) { Text("•").foregroundStyle(.secondary) } text: { Text(linked(notes.resolve(item.text, names: shown))) }
+                    line(item.text, at: item.at) { Text("•").foregroundStyle(.secondary) } text: { Text(linked(notes.resolve(item.text, names: shown))) }
                 }
                 if let ids = section.screens, let screens { ScreenFigures(ids: ids, context: screens) }
             }
             if !notes.marks.isEmpty {
                 heading("Your marks")
                 ForEach(Array(notes.marks.enumerated()), id: \.offset) { _, mark in
-                    line(at: mark.t) {
+                    line(mark.note, at: mark.t) {
                         Image(systemName: "flag.fill").foregroundStyle(GoblinBrand.candle)
                     } text: {
                         let label = mark.label.map { Text($0 + ": ").fontWeight(.semibold) } ?? Text("")
@@ -207,20 +208,21 @@ struct MeetingNotesSection: View {
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityHint(done ? "Done. Untick if it's still to do." : "Tick when it's done.")
+            .askWords(item.task, item.at)
             if let at = item.at { timeButton(at) }
         }
-        .padding(.vertical, 3)
+        .padding(.vertical, 3).askLine(item.task, item.at)
     }
 
-    /// One item: a glyph, the text, and the moment it came from.
-    private func line<Glyph: View, Words: View>(at: Double?, @ViewBuilder glyph: () -> Glyph, @ViewBuilder text: () -> Words) -> some View {
+    /// One item, `stored` as the notes have it: a glyph, the text, and the moment it came from.
+    private func line<Glyph: View, Words: View>(_ stored: String, at: Double?, @ViewBuilder glyph: () -> Glyph, @ViewBuilder text: () -> Words) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             glyph().font(.status.weight(.medium)).frame(width: 16).accessibilityHidden(true)
             text().font(.transcript).lineSpacing(2).frame(maxWidth: .infinity, alignment: .leading)
-                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled).askWords(stored, at)
             if let at { timeButton(at) }
         }
-        .padding(.vertical, 3)
+        .padding(.vertical, 3).askLine(stored, at)
     }
 
     private func timeButton(_ at: Double) -> some View { MeetingTimeButton(at: at) { onMoment(at) } }

@@ -53,6 +53,8 @@ public final class RecordingQueue {
     /// Being worked on, or waiting for others at the same stage.
     public func contains(_ id: UUID) -> Bool { jobs[id] != nil }
     public func isStopping(_ id: UUID) -> Bool { jobs[id]?.isStopping == true }
+    /// Returns once the work on a recording has let go; at once when there is none.
+    public func finished(_ id: UUID) async { await jobs[id]?.done?.value }
     public func hasLink(_ id: UUID) -> Bool { links[id] != nil }
 
     /// Starts on a recording whose stages already say `waiting`.

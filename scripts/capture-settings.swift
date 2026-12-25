@@ -46,6 +46,7 @@ struct SettingsCapture {
         defaults.set(["com.hnc.Discord"], forKey: MeetingsController.neverAskKey)
         defaults.set(true, forKey: MeetingsController.rememberVoicesKey)
         defaults.set(true, forKey: RecordingsController.rememberVoicesKey)
+        defaults.set(true, forKey: RecordingsController.coversNamedKey)
         defaults.set(true, forKey: MeetingsController.keepScreensKey)
         try seedHoard(defaults)
         SystemAudioAccess.shared.override = .granted
@@ -893,12 +894,13 @@ struct SettingsCapture {
             try await page("tutorial", samples.tutorial, height: 4_200) { $0.player.seek(246) }
             try await page("tutorial-window", samples.tutorial)
             try await page("voices", samples.voices, height: 700)
-            // Who's This? for a voice People knows from another recording, for one that has a name, and while it still asks
-            // whether to remember voices in recordings.
+            // Who's This? for a voice People knows from another recording, for one that has a name, while it still asks
+            // whether to remember voices in recordings, and while a yes from before leaves out the ones already named.
             for (name, recording, voice, height) in [("who", samples.voices, "Speaker 1", 440.0), ("who-rename", samples.tutorial, "Maya", 380),
-                                                     ("who-ask", samples.voices, "Speaker 1", 470)] {
-                if name == "who-ask" { defaults.removeObject(forKey: RecordingsController.rememberVoicesKey) }
-                defer { defaults.set(true, forKey: RecordingsController.rememberVoicesKey) }
+                                                     ("who-ask", samples.voices, "Speaker 1", 490), ("who-include", samples.voices, "Speaker 1", 520)] {
+                let unanswered = ["who-ask": RecordingsController.rememberVoicesKey, "who-include": RecordingsController.coversNamedKey][name]
+                if let unanswered { defaults.removeObject(forKey: unanswered) }
+                defer { if let unanswered { defaults.set(true, forKey: unanswered) } }
                 let page = RecordingPage(recording, controller: recordings)
                 await page.load(recording)
                 page.listen()
@@ -906,6 +908,36 @@ struct SettingsCapture {
                 try await shoot("recordings-" + name + suffix, AnyView(who), NSSize(width: 400, height: height), dark)
                 page.player.close()
             }
+            // An outro's music taken for a voice: asked about, then marked, on the page and in Who's This? opened again.
+            let outro = try await SampleRecordings.outro(samples.memo.source, in: recordings.store)
+            @MainActor func saved(_ marked: Bool) async throws {
+                for _ in 0..<200 where await recordings.store.notVoices(outro.id).isEmpty == marked { try await Task.sleep(for: .milliseconds(10)) }
+                let now = await recordings.store.notVoices(outro.id)
+                precondition(now == (marked ? ["Speaker 3"] : []), "Not a Voice, This Is a Voice and Undo must be saved")
+            }
+            for (name, voice, marked, height) in [("music", "Speaker 3", false, 440.0), ("not-voice", "Speaker 3 (not a voice)", true, 280)] {
+                try await page(name, outro, height: 700) { page in
+                    guard marked else { return }
+                    page.markNotVoice("Speaker 3", true)
+                    try? await saved(true)
+                    await page.load(outro)
+                }
+                let page = RecordingPage(outro, controller: recordings)
+                await page.load(outro)
+                precondition(page.voices.map(\.needsName) == [false, false, !marked] && page.voices.last?.name == voice, "Music must stop waiting for a name once marked")
+                page.listen()
+                let who = RecordingWhoIsThis(voice: voice, page: page) {}.background(Color(nsColor: .windowBackgroundColor))
+                try await shoot("recordings-who-" + name + suffix, AnyView(who), NSSize(width: 400, height: height), dark)
+                if marked {
+                    page.markNotVoice(voice, false)
+                    try await saved(false)
+                    page.undoChange()
+                    try await saved(true)
+                }
+                page.player.close()
+            }
+            try await recordings.store.delete(outro.id)
+            await recordings.reload()
             try await page("tutorial-wide", samples.tutorial, width: 1_000) { $0.player.seek(246) }
             try await page("find", samples.tutorial, width: 1_000) {
                 $0.query = "unavailable"
@@ -1021,7 +1053,7 @@ struct SettingsCapture {
         let rewrite = try await SourceAsk.rewrite(source.summary!, with: asked[0], from: evidence, settings: settings, runner: SampleAsk.rewriting)
         precondition(rewrite.changes.count == 2, "The sample rewrite must reword a line and add one")
         let video = recordings.store.directory(recording), videoEvidence = try await recordings.store.askEvidence(recording)
-        let videoAsked = try await answers(videoEvidence, SampleAsk.recording)
+        let videoAsked = try await answers(videoEvidence, SampleAsk.recording), several = try await answers(videoEvidence, [SampleAsk.several])[0]
 
         /// The page with these questions already asked. `before` is how it was left, and `then` is what the person does once
         /// it's showing. `then` has no default, or a closure after the call would be taken for `before`.
@@ -1068,6 +1100,14 @@ struct SettingsCapture {
             }
             let changed = SourceChat.read(folder).first?.applied.last
             precondition(changed?.changes.count == 2, "Applying must change the notes")
+            var edited = source
+            edited.summary = try await meetings.notes(weekly)
+            let applied = SourceChat.read(folder)
+            try await window("ask-meeting-shown", .meetings, folder, applied, dark: dark) { [edited] thread in
+                thread.draft = "Could support get the wording before"
+                thread.open()
+                thread.show(applied[0], edited)
+            }
             // A meeting's page says this after a real write only, so the line is shown by itself, at the page's width.
             let line = MeetingChangeLine(message: "Rewrote the notes: “Only the action items”.", warning: notes.ask.thread(folder).left(in: try await meetings.notes(weekly)!),
                                          action: "Save as Template…", onAction: {}, onUndo: {})
@@ -1082,6 +1122,30 @@ struct SettingsCapture {
                 thread.open()
                 thread.preview = .init(answer: videoAsked[0].id, version: summary.writtenAt, edit: .adding(videoAsked[0], to: summary, names: videoEvidence.names, sameVoices: true))
             }
+            // Five points from one question, as plain text with a question in each, under a summary that already has eight key
+            // points: what an answer adds then lands far from where it's asked, between those and the first chapter.
+            try await recordings.store.editSummary(recording) { $0.keyPoints += SampleAsk.keyPoints.map { .init(text: $0.text, at: $0.at) } }
+            let long = await recordings.store.summary(recording)!
+            precondition(long.keyPoints.count == 8 && several.points.map(\.times.count) == [2, 3, 1, 2, 3], "The sample must have eight key points and one to three times a point")
+            var page = AskSource(kind: .recording, directory: video, notes: notes, summary: long, names: videoEvidence.names,
+                                 evidence: { videoEvidence }, edit: { try await recordings.editSummary(recording, $0, of: $1) })
+            try await window("ask-recording-points", .recordings, video, [videoAsked[1], several], dark: dark) { $0.open() }
+            try await window("ask-recording-points-add", .recordings, video, [videoAsked[1], several], dark: dark) { [page] in $0.open(); $0.close(); $0.add(several, page) }
+            // Added before, and opened again later with another question asked since: where the lines went, and back to that answer.
+            var kept = several
+            kept.applied = [try await recordings.store.editSummary(recording, .adding(several, to: long, names: videoEvidence.names, sameVoices: true))]
+            page.summary = await recordings.store.summary(recording)
+            try await window("ask-recording-points-added", .recordings, video, [videoAsked[1], kept], dark: dark) { $0.open(); $0.close() }
+            try await window("ask-recording-points-shown", .recordings, video, [kept, videoAsked[1]], dark: dark) { [page, kept] in $0.show(kept, page) }
+            precondition(notes.ask.thread(video).shown.map(\.text) == kept.applied[0].changes.map { $0.after!.text } && notes.ask.thread(video).isAway,
+                         "Show must light the five lines and leave a way back")
+            try await window("ask-recording-points-back", .recordings, video, [kept, videoAsked[1]], dark: dark) { [page, kept] thread in
+                thread.show(kept, page)
+                Task { try? await Task.sleep(for: .milliseconds(400)); thread.back() }
+            }
+            precondition(!notes.ask.thread(video).isAway && notes.ask.thread(video).origin == nil, "Back must lead to the answer it left from")
+            try await recordings.store.editSummary(recording) { $0 = summary }
+
             // Written again over what an answer put in: the page sees the new version arrive, and offers the one it replaced.
             var added = videoAsked[0], again = summary
             let made = try await recordings.store.editSummary(recording, .adding(added, to: summary, names: videoEvidence.names, sameVoices: true))
@@ -1839,6 +1903,23 @@ private enum SampleRecordings {
         }
     }
 
+    /// Two people with names, then music that was taken for a third voice.
+    static func outro(_ source: RecordingSource, in store: RecordingStore) async throws -> Recording {
+        var recording = Recording(title: "Northwind Sync, the short version", source: source)
+        recording.media = RecordingMediaFacts(duration: 96, hasAudio: true, hasVideo: false, width: 0, height: 0)
+        for stage in [RecordingStage.download, .transcript, .pictures] { recording[stage] = RecordingWork(.done) }
+        try await store.add(recording)
+        try await store.save(RecordingTranscript(turns: turns([
+            ("Speaker 1", 2, "Two Macs, one folder, and it still works after a restart. That's the whole of it."),
+            ("Speaker 2", 24, "And the ignore file goes at the top of the folder?"),
+            ("Speaker 1", 30, "At the top, one pattern per line. The commands are in the description. Thanks for listening."),
+            ("Speaker 3", 58, "Ooh, carry me over, carry me home."),
+            ("Speaker 3", 76, "Carry me over the water, ooh."),
+        ], until: 96), engine: "parakeet", hasWordTimes: true), for: recording.id)
+        try await store.nameSpeakers(recording.id, ["Speaker 1": "Maya", "Speaker 2": "Leo"])
+        return recording
+    }
+
     static func tutorialTurns() -> [TranscriptTurn] {
         let maya = "Speaker 1", guest = "Speaker 2"
         return turns([
@@ -2089,6 +2170,19 @@ private enum SampleAsk {
             ("For a moment that's normal, while Sync compares the two sides.", ["normal while it compares"]),
             ("When it stays grey, Sync can't read and write the folder. {Maya}'s said “Read only”.", ["Sync needs to read and write", "Mine said Read only"])]),
         ("Does it need a paid plan?", [])]
+
+    /// An answer in many parts, each a question and its answer in one line.
+    static let several: (String, [Point]) = ("what did they ask along the way and what were the answers?", [
+        ("Do I need an account on the second Mac? Yes, the same one, signed in with the same email.", ["Do I need an account", "The same account, yes"]),
+        ("Does it survive a restart? Yes, once it says enabled.", ["And that survives a restart", "It does once it says enabled", "the service should already be running"]),
+        ("Are the files safe while the folder is grey? Yes.", ["Nothing is deleted on either side"]),
+        ("What happens if we both change the same file? You keep both. The later one stays, and the other is saved next to it with the Mac's name in it.",
+         ["What about conflicts", "You keep both"]),
+        ("How fast is it? About two seconds.", ["shows up on the right in about two seconds", "quicker than I expected", "On the same network it goes directly"])])
+
+    static let keyPoints: [(text: String, at: Double)] = [
+        ("The installer is about 90 megabytes, and the Apple silicon one is marked.", 48), ("Sharing starts in Settings, under Folders.", 226),
+        ("Build folders keep both Macs busy for nothing, so leave them out.", 452), ("Away from home it goes through the relay and takes longer.", 570)]
 
     static func answering(_ points: [Point]) -> NotesModelRunner {
         { request in

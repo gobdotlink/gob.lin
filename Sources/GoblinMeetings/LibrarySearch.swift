@@ -133,10 +133,11 @@ public actor LibrarySearch {
             }
         }
         for recording in await recordings.list() {
-            let stamp = MeetingQuery.Stamp.of([RecordingStore.transcriptFile, RecordingStore.speakersFile, RecordingStore.momentsFile, RecordingStore.summaryFile,
-                                               RecordingSights.file], in: recordings.directory(recording.id))
-            let names = await recordings.speakerNames(recording.id)
-            let item = Self.item(recording, names: names)
+            let stamp = MeetingQuery.Stamp.of([RecordingStore.transcriptFile, RecordingStore.speakersFile, RecordingStore.notVoicesFile,
+                                               RecordingStore.momentsFile, RecordingStore.summaryFile, RecordingSights.file], in: recordings.directory(recording.id))
+            let names = await recordings.speakerNames(recording.id), notVoices = await recordings.notVoices(recording.id)
+            // What isn't a voice can still have another voice's label, from when the two were joined.
+            let item = Self.item(recording, names: names.filter { !notVoices.contains($0.key) })
             if let known = known(item, stamp) { current[item.id] = known } else {
                 changed.append { [recordings] in
                     let moments = await recordings.moments(recording.id)
@@ -210,11 +211,11 @@ public actor LibrarySearch {
     }
 
     private static func passages(_ recording: Recording, _ moments: [RecordingMoment], names: [String: String], in store: RecordingStore) async -> [MeetingQuery.Passage] {
-        let transcript = await store.transcript(recording.id)
+        let transcript = await store.transcript(recording.id), notVoices = await store.notVoices(recording.id)
         // One voice nobody named has nothing to say about who spoke.
         let named = !names.isEmpty || (transcript?.labels.count ?? 0) > 1
         var found = (transcript?.turns ?? []).map {
-            MeetingQuery.Passage(source: .transcript, speaker: named ? $0.speaker : nil, start: $0.start, end: $0.end, text: $0.text)
+            MeetingQuery.Passage(source: .transcript, speaker: named && !notVoices.contains($0.label ?? "") ? $0.speaker : nil, start: $0.start, end: $0.end, text: $0.text)
         }
         if let summary = await store.summary(recording.id) {
             func add(_ text: String, at: Double?, picture: Int? = nil) {

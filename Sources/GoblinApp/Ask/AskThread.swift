@@ -25,6 +25,23 @@ import os
 
     /// "notes" or "summary".
     var summaryName: String { kind == .meeting ? "notes" : "summary" }
+
+    /// "Added 5 key points."
+    func said(_ changes: [SummaryEdit.Change]) -> String {
+        func count(_ number: Int, _ noun: String) -> String { "\(number) \(noun)\(number == 1 ? "" : "s")" }
+        let added = changes.filter { $0.before == nil }.count, reworded = changes.count - added
+        let new = count(added, kind == .meeting ? "line" : "key point")
+        return reworded == 0 ? "Added \(new)\(kind == .meeting ? " to the notes" : "")." : "Reworded \(count(reworded, "line"))\(added == 0 ? "" : " and added \(new)")."
+    }
+
+    /// Where Apply puts these, in words that find the place on the page.
+    func place(_ changes: [SummaryEdit.Change]) -> String {
+        let added = changes.filter { $0.before == nil }.count
+        let place = kind == .meeting ? "under “\(MeetingNotes.addedHeading)”" : "at the end of Key points"
+        return added == changes.count ? "Apply adds \(added == 1 ? "this" : "these") \(place)."
+            : added == 0 ? "Apply rewords \(changes.count == 1 ? "this line where it is" : "these lines where they are")."
+            : "Apply rewords lines where they are, and adds new ones \(place)."
+    }
 }
 
 /// Every conversation open since launch, one per meeting or recording, so a question keeps running and a draft stays
@@ -96,18 +113,29 @@ import os
     private(set) var returns = 0
     /// Put the keyboard in the field, once it's there.
     var startsTyping = false
+    /// What the page does before the field gets the keyboard: ends anything else there that has it or is about to.
+    @ObservationIgnored var beforeOpening: (() -> Void)?
     /// The conversation is on screen.
     var isInView = false
     var work: Work?
     var failure: Failure?
     var preview: Preview?
-    /// The answer whose change just went in, until the page has its line with Undo in view.
+    /// The answer whose preview just opened or whose change just went in, until the page has its Apply or its Undo in view.
     var confirming: UUID?
+    /// Lines of the summary an answer put there, lit for a moment after Show in Summary, which leads to the first.
+    private(set) var shown: [SummaryEdit.Line] = []
+    /// Bumped to bring them into view.
+    private(set) var shows = 0
+    /// The answer that led there, to go back to.
+    private(set) var origin: UUID?
+    /// Answers whose end, where that button is, is on screen.
+    private var seen: Set<UUID> = []
     /// The window's, while this conversation's page is showing.
     @ObservationIgnored weak var undoManager: UndoManager?
     /// What ⌘Z can still take out, oldest first. Kept here, as an undo manager doesn't keep its targets.
     @ObservationIgnored private var undoable: [Applied] = []
     @ObservationIgnored private var task: Task<Void, Never>?
+    @ObservationIgnored private var showing: Task<Void, Never>?
     @ObservationIgnored fileprivate var saving: Task<Void, Never>?
     @ObservationIgnored private let logger = Logger(subsystem: "app.goblin.dictation", category: "ask")
 
@@ -125,12 +153,19 @@ import os
         loaded = true
     }
 
-    /// Shows the field, or comes back to it and to the latest answer from wherever a citation led.
+    /// Shows the field, or comes back to it and to the latest answer from wherever a citation led. From an answer's lines
+    /// in the summary, it's back to that answer.
     func open() {
+        beforeOpening?()
         isOpen = true
         startsTyping = true
-        returns += 1
+        back()
+        // What's typed next can be waiting already, and would go to what has the keyboard now, such as the title.
+        NSApp.keyWindow?.layoutIfNeeded()
     }
+
+    /// The same, leaving the field as it is.
+    func back() { returns += 1 }
 
     func close() { isOpen = false }
 
@@ -138,6 +173,8 @@ import os
     func leave() {
         isInView = false
         confirming = nil
+        seen = []
+        stopShowing()
         for change in undoable { undoManager?.removeAllActions(withTarget: change) }
         undoable = []
         undoManager = nil
@@ -166,6 +203,7 @@ import os
             save()
             AccessibilityNotification.Announcement(answer.points.isEmpty ? "I couldn't find that." : "Answered.").post()
         }
+        stopShowing()
         returns += 1
     }
 
@@ -222,6 +260,7 @@ import os
 
     func clear() {
         cancel()
+        stopShowing()
         (answers, failure, preview) = ([], nil, nil)
         save()
     }
@@ -267,9 +306,41 @@ import os
         return answer.applied.last { $0.isIn(summary, reading: source.reading) }
     }
 
+    /// Leads to the lines this answer put in the summary, wherever on the page they are.
+    func show(_ answer: SourceAnswer, _ source: AskSource) {
+        guard let summary = source.summary, let edit = applied(answer, source) else { return }
+        showing?.cancel()
+        let changes = edit.changes(in: summary, reading: source.reading)
+        // New lines are the ones to look for; reworded ones are where they were.
+        shown = (changes.filter { $0.before == nil } + changes.filter { $0.before != nil }).compactMap(\.after)
+        origin = answer.id
+        shows += 1
+        showing = Task {
+            try? await Task.sleep(for: .seconds(5))
+            guard !Task.isCancelled else { return }
+            shown = []
+            // They fit on screen together, so there was nowhere to come back from.
+            if !isAway { origin = nil }
+        }
+    }
+
+    /// The person followed an answer into the summary, and it's off screen now.
+    var isAway: Bool { origin.map { !seen.contains($0) } ?? false }
+
+    func sees(_ answer: UUID, _ visible: Bool) {
+        if visible { seen.insert(answer) } else { seen.remove(answer) }
+        if visible, origin == answer { origin = nil }
+    }
+
+    private func stopShowing() {
+        showing?.cancel()
+        (shown, origin) = ([], nil)
+    }
+
     func add(_ answer: SourceAnswer, _ source: AskSource) {
         guard work == nil, let summary = source.summary else { return }
         failure = nil
+        confirming = answer.id
         preview = Preview(answer: answer.id, version: summary.writtenAt,
                           edit: .adding(answer, to: summary, names: source.names, sameVoices: !source.summaryIsStale, reading: source.reading))
     }
@@ -299,6 +370,7 @@ import os
                 answers[index].applied.append(made)
                 confirming = preview.answer
                 save()
+                AccessibilityNotification.Announcement(source.said(made.changes)).post()
                 let left = preview.chosen.changes.count - made.changes.count
                 if left > 0 { failure = Failure(work: nil, message: "\(left == 1 ? "One line" : "\(left) lines") changed meanwhile, so I left \(left == 1 ? "it" : "them") alone.") }
                 guard let undoManager else { return }

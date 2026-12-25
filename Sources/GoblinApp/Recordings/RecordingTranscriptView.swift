@@ -197,7 +197,8 @@ private struct RecordingLineRow: View {
         VStack(alignment: .leading, spacing: 2) {
             if showsName {
                 VoiceNameButton(voice: turn.speaker, page: page) {
-                    Text(turn.speaker).font(.meta.weight(.semibold)).foregroundStyle(page.colors(turn.speaker) ?? .secondary)
+                    Text(turn.speaker).font(.meta.weight(.semibold))
+                        .foregroundStyle(page.colors(turn.speaker).map { AnyShapeStyle($0) } ?? AnyShapeStyle(GoblinBrand.plateDetail))
                         .underline(MeetingTimeline.isUnnamed(turn.speaker), pattern: .dash)
                 }
                 .padding(.leading, gutter + 8)
@@ -352,6 +353,7 @@ struct RecordingVoices: View {
                             Circle().strokeBorder(color, style: StrokeStyle(lineWidth: voice.needsName ? 1.5 : 4.5, dash: voice.needsName ? [2, 1.5] : []))
                                 .frame(width: 9, height: 9)
                             Text(voice.name).font(.status.weight(.medium)).lineLimit(1)
+                                .foregroundStyle(page.notVoices.contains(voice.name) ? AnyShapeStyle(GoblinBrand.plateDetail) : AnyShapeStyle(.primary))
                             Text(MeetingTimeline.length(voice.talkSeconds)).font(.meta).foregroundStyle(.secondary).monospacedDigit()
                             if voice.needsName {
                                 Text(page.hints.likely[voice.name].map { "\($0)?" } ?? "Who's This?")
@@ -380,11 +382,14 @@ struct VoiceNameButton<Face: View>: View {
             naming = true
         } label: { face.contentShape(Rectangle()) }
             .buttonStyle(.plain)
-            .help("Name this voice").accessibilityLabel(voice).accessibilityHint(hint)
+            .help(notVoice ? "Change this back to a voice" : "Name this voice").accessibilityLabel(voice).accessibilityHint(hint)
             .popover(isPresented: $naming, arrowEdge: .bottom) { RecordingWhoIsThis(voice: voice, page: page) { naming = false } }
     }
 
-    private var hint: String { page.hints.likely[voice].map { "Sounds like \($0). Names this voice" } ?? "Names this voice" }
+    private var notVoice: Bool { page.notVoices.contains(voice) }
+    private var hint: String {
+        notVoice ? "Changes this back to a voice" : page.hints.likely[voice].map { "Sounds like \($0). Names this voice" } ?? "Names this voice"
+    }
 }
 
 /// Who's This? for a recording's voice.
@@ -395,11 +400,16 @@ struct RecordingWhoIsThis: View {
 
     var body: some View {
         if let lane = page.voices.first(where: { $0.name == voice }) {
-            WhoIsThisView(meeting: nil, lane: lane, lanes: page.voices, turns: page.turns, participants: MeetingParticipants(),
+            let notVoice = page.notVoices.contains(voice)
+            // What isn't a voice is nobody to be the same as.
+            WhoIsThisView(meeting: nil, lane: lane, lanes: page.voices.filter { !page.notVoices.contains($0.name) }, turns: page.turns,
+                          participants: MeetingParticipants(),
                           voiceSuggestions: page.hints.suggestions[voice] ?? [], people: page.hints.people,
                           remembersVoices: page.hints.remembered, footnote: footnote,
-                          onRememberVoices: page.asksToRemember ? { page.rememberVoices($0) } : nil,
-                          renaming: !lane.needsName, player: page.clips,
+                          question: page.voiceQuestion.map(question),
+                          onNotVoice: lane.needsName ? { onClose(); page.markNotVoice(voice, true) } : nil,
+                          onIsVoice: notVoice ? { onClose(); page.markNotVoice(voice, false) } : nil,
+                          renaming: !lane.needsName && !notVoice, player: page.clips,
                           onName: { onClose(); page.rename(voice, to: $0) },
                           onRemoveName: { onClose(); page.rename(voice, to: "") },
                           // The line can be where this came from, which would scroll away under it.
@@ -408,9 +418,25 @@ struct RecordingWhoIsThis: View {
         }
     }
 
-    /// Nil with Remember voices off, which says the same as in a meeting.
-    private var footnote: String? {
-        page.hints.remembered ? "I'll remember this voice for next time, on this Mac only."
-            : page.hints.canRemember ? "I only remember voices from meetings. You can change that in People." : nil
+    /// Asked where it matters, once each: Remember voices was turned on for meetings, which says nothing about recordings,
+    /// and a yes for recordings as they're opened says nothing about the ones named before.
+    private func question(_ asked: RecordingPage.VoiceQuestion) -> WhoIsThisView.Question {
+        switch asked {
+        case .recordings:
+            .init(title: "Remember voices in recordings too?",
+                  detail: "I'd make voiceprints from this recording, from ones where you've already named voices, and from others as you add or open them, to suggest names. They stay on this Mac, even with Sync Meetings on.",
+                  yes: "Remember", no: "Only Meetings") { page.rememberVoices($0) }
+        case .named(let count):
+            .init(title: "Include voices you've already named?",
+                  detail: "\(count == 1 ? "Another recording has" : "\(count) other recordings have") names I haven't learned from. I'd make voiceprints from \(count == 1 ? "it" : "them") too, to suggest names here. They stay on this Mac, even with Sync Meetings on.",
+                  yes: "Include Them", no: "Leave Them Out") { page.rememberVoices($0) }
+        }
+    }
+
+    private var footnote: String {
+        page.hints.remembered ? (MeetingTimeline.isUnnamed(voice) ? "If you name this voice, I'll remember it for next time, on this Mac only."
+                                    : "I'll remember this voice for next time, on this Mac only.")
+            : page.hints.canRemember ? "I only remember voices from meetings. You can change that in People."
+            : "Remember voices is off. I won't recognize this voice in other recordings."
     }
 }

@@ -1,6 +1,7 @@
 import AppKit
 import GoblinMeetings
 import Observation
+import SwiftUI
 import UniformTypeIdentifiers
 
 /// What a recording's page shows and does: everything read from the store, the player, and find. The views take this
@@ -52,16 +53,24 @@ import UniformTypeIdentifiers
     private(set) var file: URL?
     private(set) var transcript: RecordingTranscript?
     private(set) var rows: [Row] = []
-    /// One lane per voice, named ones first by how long they talked.
+    /// One lane per voice, named ones first by how long they talked, and what isn't a voice last.
     private(set) var voices: [MeetingLane] = []
+    /// The lanes the person said aren't a voice, by the name they're shown under.
+    private(set) var notVoices: Set<String> = []
     /// Voices were told apart, one or more, even if they share a name now, so the name can still be changed.
     private(set) var hasVoices = false
-    private(set) var colors = VoiceColors([])
+    private var palette = VoiceColors([])
     private(set) var names: [String: String] = [:]
     /// Who the voices without a name sound like, and names to pick from.
     private(set) var hints = RecordingVoiceHints()
-    /// Remember voices is on, and nobody has said whether it's for recordings too.
-    private(set) var asksToRemember = false
+    /// What's still to be answered about remembering voices in recordings, while Remember voices is on.
+    private(set) var voiceQuestion: VoiceQuestion?
+    enum VoiceQuestion: Equatable {
+        /// Whether it's for recordings too.
+        case recordings
+        /// A yes from before I asked about these: whether it's for this many others, named and not learned from, too.
+        case named(Int)
+    }
     /// Plays Who's This?'s clips, so listening to a voice leaves the page's playhead where it is.
     let clips = MeetingPlayer()
     @ObservationIgnored private var media: URL?
@@ -93,7 +102,16 @@ import UniformTypeIdentifiers
     /// The video on the page is in view; otherwise a small one stays in the corner while it plays.
     var videoInView = true
     var dockClosed = false
-    @ObservationIgnored weak var undoManager: UndoManager?
+    /// The title as it was when renaming it began, so one that arrives meanwhile isn't put back by leaving it. Nil while
+    /// it's only there to read.
+    var renaming: String?
+    /// The title as it's shown, and as it's typed while renaming.
+    var title: String
+    /// The window's, while the page is showing. What the page put on it leaves with the page: an undo manager doesn't keep
+    /// its targets, so ⌘Z on the next page would call one that's gone.
+    @ObservationIgnored weak var undoManager: UndoManager? {
+        didSet { if undoManager !== oldValue { oldValue?.removeAllActions(withTarget: self) } }
+    }
 
     // MARK: Find
 
@@ -104,8 +122,26 @@ import UniformTypeIdentifiers
 
     init(_ recording: Recording, controller: RecordingsController) {
         id = recording.id
+        title = recording.title
         self.recording = recording
         self.controller = controller
+    }
+
+    /// Done with the title. What was typed is its new one, unless that's nothing or what it was.
+    func saveTitle() {
+        guard let before = renaming else { return }
+        renaming = nil
+        let typed = title.trimmingCharacters(in: .whitespacesAndNewlines), now = (controller[id] ?? recording).title
+        // A title from a file's name can have a space at either end.
+        if typed.isEmpty || typed == before.trimmingCharacters(in: .whitespacesAndNewlines) { title = now } else if typed != now { controller.rename(id, to: typed) }
+    }
+
+    /// Ask is about to take the keyboard, and what's typed next can be waiting already. A title still on its way to being
+    /// a field would take it back, so it's done with now, once what's half typed with an input method is in it.
+    func makeWayForAsk() {
+        guard renaming != nil else { return }
+        NSApp.keyWindow?.makeFirstResponder(nil)
+        saveTitle()
     }
 
     private var store: RecordingStore { controller.store }
@@ -129,7 +165,8 @@ import UniformTypeIdentifiers
     func load(_ recording: Recording) async {
         self.recording = recording
         let transcript = await store.transcript(id), names = await store.speakerNames(id), moments = await store.moments(id)
-        let hints = await store.voiceHints(id)
+        let hints = await store.voiceHints(id), notVoices = await store.notVoices(id)
+        let left = controller.remembersVoices == true && controller.coversNamed == nil ? await store.unlearned().filter { $0 != id }.count : 0
         let summary = await store.summary(id), earlier = await store.earlierSummaries(id), evidence = await store.evidenceRevision(id)
         var original = Original.opening, media: URL?
         do {
@@ -151,16 +188,18 @@ import UniformTypeIdentifiers
         if loaded, marked(moments) > marked(self.moments) { flashKept() }
         self.names = names
         self.hints = hints
-        asksToRemember = hints.canRemember && controller.remembersVoices == nil
+        voiceQuestion = !hints.canRemember ? nil : controller.remembersVoices == nil ? .recordings : left > 0 && controller.coversNamed == nil ? .named(left) : nil
         self.summary = summary
         self.earlier = earlier
         isStale = summary.map { $0.written.evidence != evidence } ?? false
         if transcript != self.transcript || moments != self.moments || !loaded {
             self.transcript = transcript
             self.moments = moments
-            voices = MeetingTimeline.lanes(turns)
+            self.notVoices = Set(turns.filter { notVoices.contains($0.label ?? $0.speaker) }.map(\.speaker))
+            let lanes = MeetingTimeline.lanes(turns)
+            voices = lanes.filter { !self.notVoices.contains($0.name) } + lanes.filter { self.notVoices.contains($0.name) }
             hasVoices = transcript?.voices.isEmpty == false
-            colors = VoiceColors(turns.map(\.speaker))
+            palette = VoiceColors(turns.map(\.speaker))
             rows = Self.rows(turns, moments, named: hasVoices)
             player.follow(turns, moments)
             preview.items = moments.map { ScreenPreview.Item(id: $0.id, url: imageURL($0), title: title($0)) }
@@ -270,6 +309,9 @@ import UniformTypeIdentifiers
 
     // MARK: Voices
 
+    /// A voice's colour. What isn't a voice has none, and still takes its turn, so the others keep theirs.
+    func colors(_ voice: String) -> Color? { notVoices.contains(voice) ? nil : palette(voice) }
+
     /// Every label shown under `name`: naming two voices the same joins them on the page.
     private func labels(_ name: String) -> [String] {
         turns.reduce(into: []) { labels, turn in
@@ -284,9 +326,11 @@ import UniformTypeIdentifiers
         clips.load(microphone: nil, system: original == .here ? media : nil)
     }
 
-    /// The answer to whether voices in recordings are remembered too. A yes starts with this one.
+    /// The answer to `voiceQuestion`. A yes to recordings starts with this one.
     func rememberVoices(_ on: Bool) {
-        asksToRemember = false
+        let asked = voiceQuestion
+        voiceQuestion = nil
+        if case .named = asked { return controller.setCoversNamed(on) }
         controller.setRemembersVoices(on)
         askedForVoiceprints = false
         reloads += 1
@@ -314,6 +358,16 @@ import UniformTypeIdentifiers
         changed(message) { [weak self] in
             guard let self else { return }
             controller.nameSpeakers(id, before)
+        }
+    }
+
+    /// Says a voice is music or another sound, so I stop asking who it is, or takes that back.
+    func markNotVoice(_ voice: String, _ on: Bool) {
+        let labels = labels(voice)
+        guard let first = labels.first else { return }
+        controller.markNotVoices(id, labels, on)
+        changed(on ? "Marked \(voice) as not a voice." : "\(first) is a voice again.") { [controller, id] in
+            controller.markNotVoices(id, labels, !on)
         }
     }
 

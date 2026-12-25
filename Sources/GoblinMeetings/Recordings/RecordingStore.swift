@@ -7,6 +7,7 @@ public actor RecordingStore {
     static let recordFile = "recording.json"
     static let transcriptFile = "transcript.json"
     static let speakersFile = "speakers.json"
+    static let notVoicesFile = "not-voices.json"
     static let voicesFile = "voices.json"
     static let momentsFile = "moments.json"
     static let summaryFile = "summary.json"
@@ -55,20 +56,25 @@ public actor RecordingStore {
     public nonisolated func framesDirectory(_ id: UUID) -> URL { directory(id).appendingPathComponent(Self.framesFolder, isDirectory: true) }
     public nonisolated func imageURL(_ moment: RecordingMoment, of id: UUID) -> URL { framesDirectory(id).appendingPathComponent(moment.file) }
 
-    /// The transcript with the names the person gave its voices.
+    /// The transcript with the names the person gave its voices, and what they said isn't one shown as that.
     public func transcript(_ id: UUID) -> RecordingTranscript? {
         guard var transcript = read(RecordingTranscript.self, Self.transcriptFile, id) else { return nil }
-        let names = speakerNames(id)
+        let names = speakerNames(id), notVoices = notVoices(id)
         for index in transcript.turns.indices {
-            let label = transcript.turns[index].label ?? transcript.turns[index].speaker
+            let label = transcript.turns[index].label ?? transcript.turns[index].speaker, shown = names[label] ?? label
             transcript.turns[index].label = label
-            transcript.turns[index].speaker = names[label] ?? label
+            transcript.turns[index].speaker = notVoices.contains(label) ? RecordingTranscript.notVoice(shown) : shown
         }
         return transcript
     }
 
     /// Voice label → the name the person gave it.
     public func speakerNames(_ id: UUID) -> [String: String] { read([String: String].self, Self.speakersFile, id) ?? [:] }
+    /// Labels the person said aren't a voice, such as an outro's music. A name given since wins.
+    public func notVoices(_ id: UUID) -> Set<String> {
+        let names = speakerNames(id)
+        return Set(read([String].self, Self.notVoicesFile, id) ?? []).filter { VoiceMatching.waitsForName($0, names: names) }
+    }
     public func moments(_ id: UUID) -> [RecordingMoment] { (read([RecordingMoment].self, Self.momentsFile, id) ?? []).sorted { ($0.at, $0.id) < ($1.at, $1.id) } }
     public func summary(_ id: UUID) -> RecordingSummary? { read(RecordingSummary.self, Self.summaryFile, id) }
 
@@ -110,11 +116,7 @@ public actor RecordingStore {
         }
         guard let file = recording.source.file else { throw RecordingError.mediaMissing(recording.source.name) }
         var stale = false
-        // The bookmark follows a file that was renamed or moved; the path finds one saved again in place, which gets a
-        // new identity on disk.
-        let resolved = (try? URL(resolvingBookmarkData: file.bookmark, options: [.withoutUI, .withoutMounting], bookmarkDataIsStale: &stale))
-            .flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
-        let url = (resolved ?? URL(fileURLWithPath: file.path)).standardizedFileURL
+        let url = Self.locate(file, stale: &stale)
         guard let now = sampled?.path == url.path ? sampled : (try? Self.reference(url)) else { throw RecordingError.mediaMissing(recording.source.name) }
         guard now.bytes == file.bytes, abs(now.modified.timeIntervalSince(file.modified)) < 2,
               file.sampleDigest == nil || file.sampleDigest == now.sampleDigest else {
@@ -126,6 +128,28 @@ public actor RecordingStore {
             try? write(recording, Self.recordFile, id)
         }
         return url
+    }
+
+    /// The bookmark follows a file that was renamed or moved; the path finds one saved again in place, which gets a new
+    /// identity on disk.
+    private static func locate(_ file: RecordingSource.File, stale: inout Bool) -> URL {
+        let resolved = (try? URL(resolvingBookmarkData: file.bookmark, options: [.withoutUI, .withoutMounting], bookmarkDataIsStale: &stale))
+            .flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
+        return (resolved ?? URL(fileURLWithPath: file.path)).standardizedFileURL
+    }
+
+    /// Still so for this one, some time after a list said it.
+    public func hasMediaHere(_ id: UUID) -> Bool { (try? recording(id)).map { hasMediaHere($0) } ?? false }
+
+    /// The media can be read without fetching any of it: it's not on a server, nor only in iCloud or another cloud drive.
+    private func hasMediaHere(_ recording: Recording) -> Bool {
+        if let file = recording.source.file {
+            var stale = false, info = stat()
+            let url = Self.locate(file, stale: &stale)
+            guard stat(url.path, &info) == 0, info.st_flags & UInt32(SF_DATALESS) == 0,
+                  (try? url.resourceValues(forKeys: [.volumeIsLocalKey]))?.volumeIsLocal == true else { return false }
+        }
+        return (try? mediaURL(recording.id)) != nil
     }
 
     /// A reference to a person's file. Throws for a folder or something that can't be read.
@@ -233,12 +257,20 @@ public actor RecordingStore {
         try learnVoices(id)
     }
 
-    /// Replaces the transcript at once. The one before stays whole until then. Names stay only when the voices were
-    /// told apart the same way, since "Speaker 2" of another pass can be someone else.
+    /// Says labels aren't a voice, or takes that back. For this recording only: the transcript stays as it was, and People
+    /// hears nothing of it.
+    public func markNotVoices(_ id: UUID, _ labels: [String], _ on: Bool) throws {
+        _ = try recording(id)
+        let marked = Set(read([String].self, Self.notVoicesFile, id) ?? [])
+        try write((on ? marked.union(labels) : marked.subtracting(labels)).sorted(), Self.notVoicesFile, id)
+    }
+
+    /// Replaces the transcript at once. The one before stays whole until then. Names, and what isn't a voice, stay only
+    /// when the voices were told apart the same way, since "Speaker 2" of another pass can be someone else.
     public func save(_ transcript: RecordingTranscript, for id: UUID) throws {
         _ = try recording(id)
         if let before = read(RecordingTranscript.self, Self.transcriptFile, id), before.labels != transcript.labels {
-            try? FileManager.default.removeItem(at: directory(id).appendingPathComponent(Self.speakersFile))
+            for file in [Self.speakersFile, Self.notVoicesFile] { try? FileManager.default.removeItem(at: directory(id).appendingPathComponent(file)) }
             try? voices?.people.forget(meetingID: VoiceSample.meetingID(ofRecording: id))
         }
         // The voiceprints were the old transcript's voices.
@@ -299,14 +331,55 @@ public actor RecordingStore {
 
     // MARK: Voices
 
-    /// Voices in recordings are remembered, this one has some, and their voiceprints aren't made yet.
+    /// Voices in recordings are remembered, this one has some, and their voiceprints aren't made yet, or are `outdated`.
     public func needsVoiceprints(_ id: UUID) -> Bool { transcriptForVoices(id) != nil }
 
     /// The transcript to make them from.
     func transcriptForVoices(_ id: UUID) -> RecordingTranscript? {
-        guard remembering != nil, !FileManager.default.fileExists(atPath: directory(id).appendingPathComponent(Self.voicesFile).path),
+        guard remembering != nil, !hasVoiceprints(id) || isOutdated(id),
               let transcript = read(RecordingTranscript.self, Self.transcriptFile, id), !transcript.voices.isEmpty else { return nil }
         return transcript
+    }
+
+    private func hasVoiceprints(_ id: UUID) -> Bool {
+        FileManager.default.fileExists(atPath: directory(id).appendingPathComponent(Self.voicesFile).path)
+    }
+
+    /// People learned a voice here from its longest stretches, before it learned from all through a recording.
+    private func isOutdated(_ id: UUID) -> Bool {
+        guard let people = remembering?.people, let made = read([MeetingVoice].self, Self.voicesFile, id) else { return false }
+        let old = Set(made.filter { $0.spread == nil }.map(\.label))
+        return !old.isEmpty && people.people().contains { $0.samples.contains { $0.recordingID == id && old.contains($0.label) } }
+    }
+
+    /// Recordings whose voices People should learn again, once, with their media here. What it learned before holds until
+    /// then, and stays when the media is gone.
+    public func outdated() -> [UUID] {
+        list().filter { !$0.isUnfinished && isOutdated($0.id) && hasMediaHere($0) }.map(\.id)
+    }
+
+    /// Recordings with names someone gave that People hasn't learned from, though their media is here: transcribed before
+    /// their voices were remembered, and not opened since. A voice kept out of People doesn't count.
+    public func unlearned() -> [UUID] {
+        guard let people = remembering?.people, let declined = try? people.declined() else { return [] }
+        return list().filter { recording in
+            let place = VoiceSample.meetingID(ofRecording: recording.id)
+            return !recording.isUnfinished
+                && speakerNames(recording.id).contains { PeopleStore.isLearned($0.value) && !declined.contains(PeopleStore.key(place, $0.key)) }
+                && !hasVoiceprints(recording.id) && needsVoiceprints(recording.id) && hasMediaHere(recording)
+        }.map(\.id)
+    }
+
+    /// Someone is being forgotten: recordings that name them and haven't been learned from mustn't bring them back.
+    public func leaveOut(_ person: Person) throws {
+        guard let voices else { return }
+        // A recording can also call the person at this Mac "You", which People learns as them.
+        let names = [person.name] + person.samples.compactMap(\.learnedAs) + (person.isMe ? [MeetingPostProcessor.microphoneLabel] : [])
+        try voices.people.decline(list().flatMap { recording -> [String] in
+            guard !hasVoiceprints(recording.id) else { return [] }
+            return speakerNames(recording.id).filter { given in names.contains { PeopleStore.sameName($0, given.value) } }
+                .map { PeopleStore.key(VoiceSample.meetingID(ofRecording: recording.id), $0.key) }
+        })
     }
 
     /// Keeps voiceprints made from `transcript`, and People learns from the voices already named. Dropped when remembering
@@ -335,7 +408,8 @@ public actor RecordingStore {
             // This recording's own samples would only match themselves.
             for index in people.indices { people[index].samples.removeAll { $0.recordingID == id } }
             if remembering != nil, let made = read([MeetingVoice].self, Self.voicesFile, id) {
-                hints = RecordingVoiceHints(made, names: speakerNames(id), people: people)
+                let notVoices = notVoices(id)
+                hints = RecordingVoiceHints(made.filter { !notVoices.contains($0.label) }, names: speakerNames(id), people: people)
             }
             hints.canRemember = true
             hints.remembered = remembering != nil
@@ -349,9 +423,8 @@ public actor RecordingStore {
     /// Every file is tried even when one fails.
     public func forgetVoices() throws {
         let stuck = list().filter { recording in
-            let url = directory(recording.id).appendingPathComponent(Self.voicesFile)
-            guard FileManager.default.fileExists(atPath: url.path) else { return false }
-            return (try? FileManager.default.removeItem(at: url)) == nil
+            hasVoiceprints(recording.id)
+                && (try? FileManager.default.removeItem(at: directory(recording.id).appendingPathComponent(Self.voicesFile))) == nil
         }
         // With Remember voices off altogether, all of People goes, from there.
         let people = Result { if let voices, voices.enabled() { try voices.people.forgetRecordings() } }
@@ -494,7 +567,7 @@ public actor RecordingStore {
     /// The recording as Markdown: front matter, the summary, then the transcript.
     public func markdown(_ id: UUID, summary includesSummary: Bool = true, transcript includesTranscript: Bool = true) throws -> String {
         let recording = try recording(id)
-        let transcript = transcript(id)
+        let transcript = transcript(id), notVoices = notVoices(id)
         let summary = includesSummary ? summary(id).map { RecordingSummaryMarkdown.export($0, moments: moments(id), names: speakerNames(id)) } : nil
         let turns = includesTranscript ? transcript?.turns ?? [] : []
         if !includesTranscript { return ["# \(RecordingSummaryMarkdown.plain(recording.title))", summary].compactMap { $0 }.joined(separator: "\n\n") + "\n" }
@@ -504,7 +577,7 @@ public actor RecordingStore {
         return MeetingMarkdown.export(title: recording.title, date: recording.addedAt, duration: recording.media?.duration ?? 0,
                                       app: recording.source.link?.page.absoluteString ?? recording.source.name, participants: [],
                                       speakers: transcript.map { transcript in
-                                          transcript.showsSpeakers ? transcript.labels.map { speakerNames(id)[$0] ?? $0 } : []
+                                          transcript.showsSpeakers ? transcript.labels.filter { !notVoices.contains($0) }.map { speakerNames(id)[$0] ?? $0 } : []
                                       } ?? [], turns: turns, notes: notes)
     }
 

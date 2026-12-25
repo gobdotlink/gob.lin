@@ -21,7 +21,7 @@ struct RecordingDetailView: View {
 
     var body: some View {
         // Another recording is another page: its player stops and its find and scroll start over.
-        RecordingPageView(recording: recording, controller: controller, revision: controller.revisions[recording.id] ?? 0,
+        RecordingPageView(recording: recording, controller: controller, revision: (controller.revisions[recording.id] ?? 0) + controller.voicesRevision,
                           progress: controller.progress[recording.id], page: previewPage, deleting: deleting, openNotesSettings: openNotesSettings,
                           moment: moment, onShownMoment: onShownMoment)
             .id(recording.id)
@@ -31,7 +31,7 @@ struct RecordingDetailView: View {
 private struct RecordingPageView: View {
     let recording: Recording
     let controller: RecordingsController
-    /// Bumped when anything of this recording changed on disk.
+    /// Bumped when anything of this recording changed on disk, or People learned or forgot a voice from any.
     let revision: Int
     let progress: RecordingProgress?
     @Binding var deleting: RecordingsView.Deletion?
@@ -40,6 +40,8 @@ private struct RecordingPageView: View {
     let onShownMoment: () -> Void
 
     @State private var page: RecordingPage
+    /// The page itself has the keyboard, not a field, button or popover on it.
+    @State private var hasKeyboard = false
     /// The transcript beside the page, remembered like an inspector; put away, it closes the page.
     @AppStorage("recordings.transcriptBeside") private var wantsBeside = true
     @Environment(\.undoManager) private var undoManager
@@ -69,8 +71,10 @@ private struct RecordingPageView: View {
             // Sound alone reads down one page. Beside a video, only where the page keeps a readable width.
             let fits = page.hasVideo && page.hasScript && geometry.size.width - RecordingTranscriptPanel.width >= 380
             let beside = fits && wantsBeside
+            let width = geometry.size.width - (beside ? RecordingTranscriptPanel.width : 0)
             HStack(spacing: 0) {
-                document(beside: beside, narrow: geometry.size.width - (beside ? RecordingTranscriptPanel.width : 0) < 520)
+                // In the middle, the way back to an answer would run into Show Current Line, or be under the small video.
+                document(beside: beside, narrow: width < 520, wayBackAside: width < (page.isDocked ? 640 : 520))
                 if beside { RecordingTranscriptPanel(page: page).transition(.opacity) }
             }
             .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: beside)
@@ -78,7 +82,6 @@ private struct RecordingPageView: View {
             .toolbar { tools(fits: fits) }
         }
         .task(id: LoadKey(recording: recording, revision: revision, reloads: page.reloads)) {
-            page.undoManager = undoManager
             await page.load(recording)
             // Before the moment, which is under what was asked when the transcript is on the page.
             await ask.load()
@@ -88,14 +91,19 @@ private struct RecordingPageView: View {
                 onShownMoment()
             }
         }
-        .onDisappear { page.player.close() }
+        .onChange(of: undoManager, initial: true) { page.undoManager = $1 }
+        .onAppear { ask.beforeOpening = { [weak page] in page?.makeWayForAsk() } }
+        .onDisappear {
+            page.player.close()
+            page.undoManager = nil
+        }
         .background { QuickLookAnchor(preview: page.preview, items: page.preview.items) }
         .background { RecordingInput(page: page) }
         // Here and not beside the field, which isn't there to hear it while it's far down the page.
         .background { Button("Find") { page.find(beside: page.transcriptBeside) }.keyboardShortcut("f").disabled(!page.hasScript).opacity(0).accessibilityHidden(true) }
     }
 
-    private func document(beside: Bool, narrow: Bool) -> some View {
+    private func document(beside: Bool, narrow: Bool, wayBackAside: Bool) -> some View {
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
                 ScrollView {
@@ -120,10 +128,15 @@ private struct RecordingPageView: View {
                 .scrollEdgeEffectStyle(.hard, for: .top)
                 .onScrollPhaseChange { _, phase in if !beside, phase == .interacting || phase == .tracking { page.following = false } }
                 .background { if !beside { RecordingScroller(page: page, proxy: proxy) } }
-                .background { AskScroller(source: askSource, thread: ask, proxy: proxy) }
+                .background { AskScroller(source: askSource, thread: ask, proxy: proxy) { if !beside { page.following = false } } }
+                .overlay(alignment: .bottom) { if !wayBackAside { AskWayBack(thread: ask).padding(12) } }
+                .environment(ask)
                 .overlay(alignment: .bottom) {
                     HStack(alignment: .bottom) {
-                        if !beside { ShowCurrentLineButton(page: page) }
+                        VStack(alignment: .leading, spacing: 8) {
+                            if wayBackAside { AskWayBack(thread: ask) }
+                            if !beside { ShowCurrentLineButton(page: page) }
+                        }
                         Spacer(minLength: 8)
                         RecordingDockedVideo(page: page) {
                             // Or the next line said would scroll the page away again.
@@ -136,8 +149,10 @@ private struct RecordingPageView: View {
             }
             if page.loaded { bar(narrow: narrow) }
         }
-        // Space and the arrows play and move once the page has the keyboard, as in any player; fields and buttons keep
-        // theirs. `RecordingInput` does the same after a click.
+        // Space and the arrows play and move once the page has the keyboard, as in any player. What's focused on the page
+        // or in a popover from it keeps its keys: SwiftUI asks the page first, so it has to pass them on.
+        // `RecordingInput` does the same after a click.
+        .background { KeyboardReader(isHere: $hasKeyboard) }
         .focusable().focusEffectDisabled()
         .onKeyPress(.space) { key { page.togglePlay() } }
         .onKeyPress(.leftArrow) { key { page.player.skip(-5) } }
@@ -157,7 +172,8 @@ private struct RecordingPageView: View {
     }
 
     private func key(_ action: () -> Void) -> KeyPress.Result {
-        guard page.original == .here else { return .ignored }
+        // A field that has only just got the keyboard isn't in `hasKeyboard` yet.
+        guard hasKeyboard, !(NSApp.keyWindow?.firstResponder is NSText), page.original == .here else { return .ignored }
         action()
         return .handled
     }
@@ -205,7 +221,12 @@ private struct RecordingPageView: View {
                                             progress: progress?.stage == .summary ? progress : nil, openNotesSettings: openNotesSettings)
                         .padding(.top, 22)
                 }
-                AskSection(source: askSource, thread: ask, notes: controller.notes) { AskedTime(at: $0, page: page) }
+                AskSection(source: askSource, thread: ask, notes: controller.notes) { at in
+                    // With nothing left to play it goes to the words themselves.
+                    AskTime(at: at, title: page.canPlay ? page.playTitle(at) : "Show \(MeetingTimeline.clock(at)) in the transcript") {
+                        if page.canPlay { page.play(from: at) } else { page.show(at) }
+                    }
+                }
                 if let soon { Text(soon).font(.status).foregroundStyle(GoblinBrand.plateDetail).padding(.top, 16) }
                 if recording.isUnfinished, page.summary == nil {
                     RecordingAutomaticSummaries(controller: controller, notes: controller.notes)
@@ -268,23 +289,12 @@ private struct RecordingPageView: View {
     }
 }
 
-/// A time an answer rests on. With nothing left to play it goes to the words themselves.
-private struct AskedTime: View {
-    let at: Double
-    let page: RecordingPage
+/// Says whether the focusable view around it has the keyboard itself. `focused(_:)` there is also true for anything in it.
+private struct KeyboardReader: View {
+    @Environment(\.isFocused) private var isFocused
+    @Binding var isHere: Bool
 
-    var body: some View {
-        if page.canPlay {
-            RecordingTime(at: at, page: page).padding(.horizontal, 5)
-        } else {
-            Button { page.show(at) } label: {
-                Text(MeetingTimeline.clock(at)).font(.meta).monospacedDigit().foregroundStyle(GoblinBrand.mossText)
-                    .padding(.horizontal, 5).padding(.vertical, 2).contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("Show it in the transcript").accessibilityLabel("Show \(MeetingTimeline.clock(at)) in the transcript")
-        }
-    }
+    var body: some View { Color.clear.onChange(of: isFocused, initial: true) { isHere = isFocused } }
 }
 
 private struct RecordingCopyMenu: View {
@@ -316,24 +326,49 @@ private struct RecordingCopyMenu: View {
 
 // MARK: - The top of the page
 
-/// The title, renamed in place, then when it was added, how long it is, where it came from, and the way back there.
+/// The title, renamed in place once asked to, then when it was added, how long it is, where it came from, and the way
+/// back there.
 private struct RecordingHeader: View {
-    let page: RecordingPage
+    @Bindable var page: RecordingPage
     let recording: Recording
-    @State private var title = ""
-    /// The title when the field was clicked, so one that arrives meanwhile isn't put back by leaving it.
-    @State private var before: String?
     @FocusState private var focused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            TextField("Title", text: $title, axis: .vertical)
-                .textFieldStyle(.plain).font(.hero).lineLimit(1...3)
-                .focused($focused)
-                .onSubmit { focused = false }
-                .onChange(of: focused) { _, focused in if focused { before = title } else { save() } }
-                .accessibilityLabel("Recording title")
-                .help("Click to rename the recording")
+            Group {
+                if page.renaming != nil {
+                    TextField("Title", text: $page.title, axis: .vertical)
+                        .textFieldStyle(.plain).focused($focused)
+                        .onAppear {
+                            takeKeyboard()
+                            // With VoiceOver on, SwiftUI drops that and the list gets the keyboard. Asked again once the
+                            // field is there, unless another one, such as Ask's, has taken it since.
+                            DispatchQueue.main.async { if !(NSApp.keyWindow?.firstResponder is NSText) { takeKeyboard() } }
+                        }
+                        .onSubmit(page.saveTitle)
+                        .onExitCommand(perform: cancel)
+                        .onChange(of: focused) { _, focused in if !focused { page.saveTitle() } }
+                        .accessibilityLabel("Recording title")
+                        .background {
+                            RoundedRectangle(cornerRadius: Radius.control, style: .continuous).strokeBorder(GoblinBrand.moss).padding(-4)
+                        }
+                } else {
+                    Button { page.renaming = page.title } label: {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(page.title).multilineTextAlignment(.leading)
+                            // No taller than the title, or everything under it would move when the field takes its place.
+                            IconButtonLabel(symbol: "pencil").padding(.vertical, -2)
+                        }
+                        .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Rename the recording")
+                    .accessibilityLabel(page.title).accessibilityHint("Renames the recording")
+                    .accessibilityInputLabels(["Rename", page.title]).accessibilityAddTraits(.isHeader)
+                }
+            }
+            // Room for the outline while renaming, there all along so nothing moves.
+            .font(.hero).lineLimit(1...3).padding(.bottom, 4)
             Text(details).font(.status).foregroundStyle(.secondary).monospacedDigit().lineLimit(1).truncationMode(.middle).help(details)
             // The way back to the original has a line of its own, and a link keeps it once its media is gone.
             Group {
@@ -347,10 +382,10 @@ private struct RecordingHeader: View {
             .padding(.top, 6)
             RecordingCategoriesButton(recording: recording, controller: page.controller)
         }
-        .onAppear { title = recording.title }
+        .onAppear { page.title = recording.title }
         // Picking another recording while typing keeps what was typed.
-        .onDisappear { save() }
-        .onChange(of: recording.title) { _, now in if !focused { title = now } }
+        .onDisappear { page.saveTitle() }
+        .onChange(of: recording.title) { _, now in if page.renaming == nil { page.title = now } }
     }
 
     private var details: String {
@@ -359,11 +394,15 @@ private struct RecordingHeader: View {
             .compactMap { $0 }.joined(separator: " · ")
     }
 
-    private func save() {
-        guard let before else { return }
-        self.before = nil
-        let typed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        if typed.isEmpty || typed == before { title = recording.title } else if typed != recording.title { page.controller.rename(recording.id, to: typed) }
+    /// At once: left for SwiftUI's next pass, it could take the keyboard back from Ask, pressed in between.
+    private func takeKeyboard() {
+        focused = true
+        NSApp.keyWindow?.layoutIfNeeded()
+    }
+
+    private func cancel() {
+        page.renaming = nil
+        page.title = recording.title
     }
 }
 
