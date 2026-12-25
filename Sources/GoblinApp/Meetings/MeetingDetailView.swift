@@ -603,11 +603,13 @@ struct MeetingDetailView: View {
             // Only a write that saved notes says so and can be undone: one skipped or cancelled changed nothing.
             guard wrote, rewriting else { return }
             Task {
-                guard let previous = try? await store.earlierNotes(id).first(where: { $0.notes.written.createdAt == replacing })?.id else { return }
+                guard let previous = try? await store.earlierNotes(id).first(where: { $0.notes.written.createdAt == replacing }) else { return }
                 let message = ask.map { "Rewrote the notes: “\($0)”." } ?? "Rewrote the notes with the \(settings.template.name) template."
-                undo = Undo(message: message, action: ask == nil ? nil : "Save as Template…",
-                            onAction: ask.map { asked in { saveTemplate(asked, from: settings.template) } }) { restoreNotes(previous) }
-                registerUndo("Rewrite Notes") { restoreNotes(previous) }
+                let left = self.ask.left(in: previous.notes)
+                undo = Undo(message: message, warning: left, action: ask == nil ? nil : "Save as Template…",
+                            onAction: ask.map { asked in { saveTemplate(asked, from: settings.template) } }) { restoreNotes(previous.id) }
+                registerUndo("Rewrite Notes") { restoreNotes(previous.id) }
+                AccessibilityNotification.Announcement([message, left].compactMap { $0 }.joined(separator: " ")).post()
             }
         }
     }

@@ -32,11 +32,13 @@ public struct SummaryEdit: Codable, Sendable, Equatable {
         return changes.contains { change in change.after.map(lines.contains) ?? false }
     }
 
-    /// The answer's points as new lines, in the summary's own tokens when both number the same voices.
+    /// The answer's points as new lines, in the summary's own tokens when both number the same voices. A line it already
+    /// has isn't added again, as when an earlier version with the answer in it was gone back to.
     public static func adding(_ answer: SourceAnswer, to summary: any EditableSummary, names: [String: String], sameVoices: Bool) -> SummaryEdit {
-        SummaryEdit(changes: answer.points.map { point in
-            Change(before: nil, after: Line(text: translate(point.text, from: answer.speakers, to: sameVoices ? summary.speakers : nil, names: names),
-                                            at: point.times.first))
+        let there = summary.lines
+        return SummaryEdit(changes: answer.points.compactMap { point in
+            let line = Line(text: translate(point.text, from: answer.speakers, to: sameVoices ? summary.speakers : nil, names: names), at: point.times.first)
+            return there.contains(line) ? nil : Change(before: nil, after: line)
         })
     }
 

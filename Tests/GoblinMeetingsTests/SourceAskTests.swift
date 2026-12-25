@@ -163,3 +163,68 @@ private func saved(_ points: [(String, Double)], speakers: [String: String] = [:
     _ = changed.make(made.reversed)
     #expect(changed == summary)
 }
+
+// MARK: Written again
+
+@Test func whatAnAnswerPutInTheNotesComesBackWithTheVersionThatHasIt() async throws {
+    let root = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let (store, id, directory) = try await planningMeeting(in: root)
+    let first = try await store.writeNotes(id, settings: settings, vocabulary: []) { _ in planningAnswer() }
+    var answer = saved([("Export stays free.", 8)])
+    let made = try await store.editNotes(id, .adding(answer, to: first, names: [:], sameVoices: true))
+    answer.applied = made
+    let edited = try #require(MeetingNotesFile.stored(directory))
+
+    let second = try await store.writeNotes(id, settings: settings, vocabulary: []) { _ in planningAnswer(title: "Second") }
+    let version = try #require(try await store.earlierNotes(id).first)
+    #expect(!made.isIn(second) && made.isIn(version.notes))
+    // Nothing of it to take out: the notes stay, and the version that has it does too.
+    let now = MeetingNotesFile.stored(directory)
+    #expect(try await store.editNotes(id, made.reversed).changes.isEmpty)
+    #expect(MeetingNotesFile.stored(directory) == now)
+
+    try await store.restoreNotes(id, version: version.id)
+    let back = try #require(try await store.notes(id))
+    #expect(MeetingNotesFile.stored(directory) == edited && made.isIn(back))
+    // Not offered a second time, even by an answer that no longer knows it was added.
+    #expect(SummaryEdit.adding(answer, to: back, names: [:], sameVoices: true).changes.isEmpty)
+    #expect(try await store.editNotes(id, made.reversed).changes.count == 1)
+    let without = try #require(try await store.notes(id))
+    #expect(!made.isIn(without) && without.sections == first.sections)
+    #expect(SummaryEdit.adding(answer, to: without, names: [:], sameVoices: true).changes.count == 1)
+}
+
+@Test func aRewrittenSummaryCanGoBackToTheOneItReplaced() async throws {
+    let root = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = RecordingStore(root: root), recording = Recording(title: "Import problem", source: RecordingSource(name: "demo.mov")), id = recording.id
+    try await store.add(recording)
+    func summary(_ ask: String?, at seconds: Double) -> RecordingSummary {
+        RecordingSummary(title: nil, overview: "An import fails.", keyPoints: [.init(text: "It stops halfway.", at: 0)], chapters: [],
+                         written: .init(tool: "codex", model: nil, effort: nil, style: .concise, ask: ask, createdAt: Date(timeIntervalSince1970: seconds),
+                                        seconds: 1, requests: 1, images: 0, evidence: "e", speakers: [:], gaps: [], promptVersion: 1))
+    }
+    try await store.save(summary(nil, at: 1_000), for: id)
+    let made = try await store.editSummary(id, SummaryEdit(changes: [
+        .init(before: nil, after: .init(text: "The limit was raised.", at: 10)),
+        .init(before: .init(text: "It stops halfway.", at: 0), after: .init(text: "It stops at row 200.", at: 0))]))
+    let edited = try #require(await store.summary(id)), none = await store.earlierSummaries(id)
+
+    try await store.save(summary("Make it shorter", at: 2_000), for: id)
+    let rewritten = try #require(await store.summary(id)), one = await store.earlierSummaries(id)
+    let version = try #require(RecordingStore.replaced(edited, by: rewritten, known: none, earlier: one))
+    #expect(version.summary == edited && made.isIn(version.summary) && !made.isIn(rewritten))
+    #expect(try await store.editSummary(id, made.reversed).changes.isEmpty)
+    #expect(await store.summary(id) == rewritten)
+
+    try await store.restoreSummary(version.id, for: id)
+    let back = try #require(await store.summary(id)), other = await store.earlierSummaries(id)
+    #expect(back == edited && made.isIn(back))
+    // Going back isn't a rewrite, nor is a change to the same summary.
+    #expect(RecordingStore.replaced(rewritten, by: back, known: one, earlier: other) == nil)
+    #expect(try await store.editSummary(id, made.reversed).changes.count == 2)
+    let without = try #require(await store.summary(id))
+    #expect(RecordingStore.replaced(back, by: without, known: other, earlier: other) == nil)
+    #expect(!made.isIn(without) && without.keyPoints.map(\.text) == ["It stops halfway."])
+}

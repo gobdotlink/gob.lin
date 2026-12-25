@@ -245,6 +245,8 @@ struct WhoIsThisView: View {
                 Button(renaming ? "Rename" : "Use Name", action: useTyped)
                     .disabled(typedName.isEmpty || typedName == lane.name)
                     .keyboardShortcut(typedName.isEmpty ? nil : .defaultAction)
+                    // Only while Return presses it, when the system fills it. Before that it stays the grey of a button that's off.
+                    .tint(typedName.isEmpty ? nil : GoblinBrand.moss)
             }
             if typedIsNew, typedName != lane.name {
                 Text("New person: I haven't heard of \(typedName) before.").font(.meta).foregroundStyle(.secondary)
