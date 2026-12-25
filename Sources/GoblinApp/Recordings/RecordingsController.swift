@@ -42,6 +42,8 @@ final class RecordingsController: ObservableObject {
     @Published private(set) var loaded = false
     /// What gob.lin itself keeps for every recording, in bytes.
     @Published private(set) var bytes = 0
+    /// Why voiceprints of recordings couldn't be deleted. A launch tries again.
+    @Published private(set) var voicesFailure: String?
     /// The paste sheet while it's up.
     @Published var linkRequest: LinkRequest?
 
@@ -384,8 +386,28 @@ final class RecordingsController: ObservableObject {
         }
     }
 
-    /// Voiceprints for a recording transcribed before Remember voices was on. Asked for as it's opened, not at launch, so
-    /// nobody's files are read without them there.
+    static let rememberVoicesKey = "recordings.rememberVoices"
+
+    /// Voices in recordings are remembered too, while Remember voices is on. Nil until the person has said: what they
+    /// agreed to for meetings covers no recording.
+    var remembersVoices: Bool? { defaults.object(forKey: Self.rememberVoicesKey) as? Bool }
+
+    /// Yes makes voiceprints of recordings as they're added or opened; no deletes the ones made.
+    func setRemembersVoices(_ on: Bool) {
+        objectWillChange.send()
+        defaults.set(on, forKey: Self.rememberVoicesKey)
+        guard !on else { return }
+        Task {
+            do {
+                try await store.forgetVoices()
+                voicesFailure = nil
+            } catch { voicesFailure = error.localizedDescription }
+            peopleChanged()
+        }
+    }
+
+    /// Voiceprints for a recording transcribed before its voices were remembered. Asked for as it's opened, not at launch,
+    /// so nobody's files are read without them there.
     func makeVoiceprints(_ id: UUID) {
         guard servicesEnabled else { return }
         Task {

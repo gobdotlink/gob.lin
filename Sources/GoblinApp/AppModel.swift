@@ -96,9 +96,10 @@ final class AppModel: ObservableObject {
         meetings = MeetingsController(defaults: defaults, servicesEnabled: servicesEnabled, speechModels: speechModels,
                                       gate: speechPriority,
                                       root: dataDirectory?.appendingPathComponent("Meetings", isDirectory: true) ?? MeetingStorage.root)
+        let remembersRecordings = DefaultsFlag(defaults, key: RecordingsController.rememberVoicesKey)
         recordings = RecordingsController(defaults: defaults, servicesEnabled: servicesEnabled,
                                           store: RecordingStore(root: dataDirectory?.appendingPathComponent("Recordings", isDirectory: true) ?? RecordingStore.defaultRoot,
-                                                                voices: meetings.library.voices),
+                                                                voices: meetings.library.voices, remembersVoices: { remembersRecordings.value }),
                                           notes: meetings.notes, speechModels: speechModels, gate: speechPriority)
         diagnostics = DiagnosticsModel(environment: diagnosticEnvironment, logDirectory: dataDirectory?.appendingPathComponent("logs", isDirectory: true))
         history = HistoryModel(directory: dataDirectory, defaults: defaults)

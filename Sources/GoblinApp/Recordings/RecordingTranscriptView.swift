@@ -337,8 +337,8 @@ struct RecordingTime: View {
 
 // MARK: - Voices
 
-/// Who talks, one name each with its colour and how long, when there's more than one. A name is a button that names it. A
-/// voice without one says so, or asks about whoever in People it sounds very like.
+/// Who talks, one name each with its colour and how long. A name is a button that names it. A voice without one says so, or
+/// asks about whoever in People it sounds very like.
 struct RecordingVoices: View {
     let page: RecordingPage
 
@@ -397,12 +397,20 @@ struct RecordingWhoIsThis: View {
         if let lane = page.voices.first(where: { $0.name == voice }) {
             WhoIsThisView(meeting: nil, lane: lane, lanes: page.voices, turns: page.turns, participants: MeetingParticipants(),
                           voiceSuggestions: page.hints.suggestions[voice] ?? [], people: page.hints.people,
-                          remembersVoices: page.hints.remembered, renaming: !lane.needsName, player: page.clips,
+                          remembersVoices: page.hints.remembered, footnote: footnote,
+                          onRememberVoices: page.asksToRemember ? { page.rememberVoices($0) } : nil,
+                          renaming: !lane.needsName, player: page.clips,
                           onName: { onClose(); page.rename(voice, to: $0) },
                           onRemoveName: { onClose(); page.rename(voice, to: "") },
                           // The line can be where this came from, which would scroll away under it.
                           onShowInTranscript: { onClose(); page.show($0) },
                           onClose: onClose)
         }
+    }
+
+    /// Nil with Remember voices off, which says the same as in a meeting.
+    private var footnote: String? {
+        page.hints.remembered ? "I'll remember this voice for next time, on this Mac only."
+            : page.hints.canRemember ? "I only remember voices from meetings. You can change that in People." : nil
     }
 }

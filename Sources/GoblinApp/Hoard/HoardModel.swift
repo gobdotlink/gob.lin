@@ -143,7 +143,7 @@ final class HoardModel: ObservableObject {
         }
         if includeMeetings { await countMeetings() }
         // Read from People's own file rather than the published list, so the first count sees everyone already named.
-        let people = meetings.library.people.people().filter { !$0.isMe }.count
+        let people = meetings.library.people.people().filter { !$0.isMe && !$0.isOnlyFromRecordings }.count
         ledger.people = max(ledger.people, people)
         ledger.dictionaryWords = max(ledger.dictionaryWords, dictionary.entries.count)
         tally.words = ledger.legacyOffset.map { tally.words + $0 } ?? max(tally.words, ledger.legacyWords)

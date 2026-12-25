@@ -45,6 +45,7 @@ struct SettingsCapture {
         defaults.set(["com.apple.FaceTime": "always"], forKey: MeetingsController.appPoliciesKey)
         defaults.set(["com.hnc.Discord"], forKey: MeetingsController.neverAskKey)
         defaults.set(true, forKey: MeetingsController.rememberVoicesKey)
+        defaults.set(true, forKey: RecordingsController.rememberVoicesKey)
         defaults.set(true, forKey: MeetingsController.keepScreensKey)
         try seedHoard(defaults)
         SystemAudioAccess.shared.override = .granted
@@ -492,7 +493,7 @@ struct SettingsCapture {
                     try await captureMeetings(model, to: destination) { name, view, size, dark in try await shoot(name, view, size: size, dark: dark) }
                 }
                 if wanted("recordings") {
-                    try await captureRecordings(model, empty: empty, files: directory, compactSize: compactSize) { name, view, size, dark in
+                    try await captureRecordings(model, empty: empty, defaults: defaults, files: directory, compactSize: compactSize) { name, view, size, dark in
                         try await shoot(name, view, size: size, dark: dark, settle: .milliseconds(1_200))
                     }
                 }
@@ -804,7 +805,7 @@ struct SettingsCapture {
 
     /// Recordings in the Library, then a recording's page in every state, at the width it gets in the window, whole where
     /// it runs longer than one; and wide, with the transcript beside it.
-    @MainActor private static func captureRecordings(_ model: AppModel, empty: AppModel, files: URL, compactSize: NSSize?,
+    @MainActor private static func captureRecordings(_ model: AppModel, empty: AppModel, defaults: UserDefaults, files: URL, compactSize: NSSize?,
                                                      shoot: (String, AnyView, NSSize, Bool) async throws -> Void) async throws {
         let recordings = model.recordings
         let samples = try await SampleRecordings.write(in: recordings.store, files: files)
@@ -838,8 +839,12 @@ struct SettingsCapture {
             try await page("tutorial", samples.tutorial, height: 4_200) { $0.player.seek(246) }
             try await page("tutorial-window", samples.tutorial)
             try await page("voices", samples.voices, height: 700)
-            // Who's This? for a voice People knows from another recording, then for one that has a name.
-            for (name, recording, voice, height) in [("who", samples.voices, "Speaker 1", 440.0), ("who-rename", samples.tutorial, "Maya", 380)] {
+            // Who's This? for a voice People knows from another recording, for one that has a name, and while it still asks
+            // whether to remember voices in recordings.
+            for (name, recording, voice, height) in [("who", samples.voices, "Speaker 1", 440.0), ("who-rename", samples.tutorial, "Maya", 380),
+                                                     ("who-ask", samples.voices, "Speaker 1", 470)] {
+                if name == "who-ask" { defaults.removeObject(forKey: RecordingsController.rememberVoicesKey) }
+                defer { defaults.set(true, forKey: RecordingsController.rememberVoicesKey) }
                 let page = RecordingPage(recording, controller: recordings)
                 await page.load(recording)
                 page.listen()

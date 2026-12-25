@@ -50,12 +50,14 @@ import UniformTypeIdentifiers
     private(set) var rows: [Row] = []
     /// One lane per voice, named ones first by how long they talked.
     private(set) var voices: [MeetingLane] = []
-    /// More than one voice was told apart, even if they share a name now, so the name can still be changed.
+    /// Voices were told apart, one or more, even if they share a name now, so the name can still be changed.
     private(set) var hasVoices = false
     private(set) var colors = VoiceColors([])
     private(set) var names: [String: String] = [:]
     /// Who the voices without a name sound like, and names to pick from.
     private(set) var hints = RecordingVoiceHints()
+    /// Remember voices is on, and nobody has said whether it's for recordings too.
+    private(set) var asksToRemember = false
     /// Plays Who's This?'s clips, so listening to a voice leaves the page's playhead where it is.
     let clips = MeetingPlayer()
     @ObservationIgnored private var media: URL?
@@ -141,6 +143,7 @@ import UniformTypeIdentifiers
         if loaded, marked(moments) > marked(self.moments) { flashKept() }
         self.names = names
         self.hints = hints
+        asksToRemember = hints.canRemember && controller.remembersVoices == nil
         self.summary = summary
         self.earlier = earlier
         isStale = summary.map { $0.written.evidence != evidence } ?? false
@@ -148,7 +151,7 @@ import UniformTypeIdentifiers
             self.transcript = transcript
             self.moments = moments
             voices = MeetingTimeline.lanes(turns)
-            hasVoices = (transcript?.labels.count ?? 0) > 1
+            hasVoices = transcript?.voices.isEmpty == false
             colors = VoiceColors(turns.map(\.speaker))
             rows = Self.rows(turns, moments, named: hasVoices)
             player.follow(turns, moments)
@@ -160,7 +163,8 @@ import UniformTypeIdentifiers
         player.load(media, at: recording.source.link?.startAt ?? 0)
         self.original = original
         loaded = true
-        if hasVoices, media != nil, !askedForVoiceprints {
+        // One still being worked on can have passed the point where it makes its own.
+        if hasVoices, media != nil, !askedForVoiceprints, !recording.isUnfinished {
             askedForVoiceprints = true
             controller.makeVoiceprints(id)
         }
@@ -269,6 +273,14 @@ import UniformTypeIdentifiers
     func listen() {
         player.pause()
         clips.load(microphone: nil, system: original == .here ? media : nil)
+    }
+
+    /// The answer to whether voices in recordings are remembered too. A yes starts with this one.
+    func rememberVoices(_ on: Bool) {
+        asksToRemember = false
+        controller.setRemembersVoices(on)
+        askedForVoiceprints = false
+        reloads += 1
     }
 
     /// Shows a line in the transcript.

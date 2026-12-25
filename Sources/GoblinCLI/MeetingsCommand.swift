@@ -61,7 +61,7 @@ enum MeetingsCommand {
         let rootOption = try options.take("--root").map { URL(fileURLWithPath: $0, isDirectory: true) }
         let root = rootOption ?? MeetingStorage.root
         // And with the names in People, as the app shows them; People sits beside the meetings folder.
-        MeetingVocabulary.peopleNames = { PeopleStore(meetingsRoot: root).people().map(\.name) }
+        MeetingVocabulary.peopleNames = { PeopleStore(meetingsRoot: root).namesFromMeetings() }
         let verbose = options.flag("--verbose")
         let log: @Sendable (String) -> Void = { message in
             if verbose { FileHandle.standardError.write(Data((message + "\n").utf8)) }
@@ -91,7 +91,7 @@ enum MeetingsCommand {
                     || FileManager.default.fileExists(atPath: folder.appendingPathComponent(MeetingStorage.audioFile(.system)).path) else {
                 throw CommandError.usage("\(folder.path) is not a meeting folder (no segments.jsonl or system.wav).")
             }
-            MeetingVocabulary.peopleNames = { PeopleStore(meetingsRoot: folder.deletingLastPathComponent()).people().map(\.name) }
+            MeetingVocabulary.peopleNames = { PeopleStore(meetingsRoot: folder.deletingLastPathComponent()).namesFromMeetings() }
             var processOptions = MeetingPostProcessOptions(preset: preset)
             processOptions.cancelsEcho = cancelsEcho
             if let engine { processOptions.transcribeLater = Self.transcribeLater(engine) }

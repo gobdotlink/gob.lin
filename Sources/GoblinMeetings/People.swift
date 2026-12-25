@@ -28,6 +28,10 @@ public struct Person: Codable, Sendable, Identifiable, Hashable {
 
     /// Recordings this person was heard in.
     public var recordingIDs: Set<UUID> { Set(samples.compactMap(\.recordingID)) }
+    /// The samples from meetings, the only ones that sync or say which voice on a call is yours.
+    var meetingSamples: [VoiceSample] { samples.filter { $0.recordingID == nil } }
+    /// Known only on this Mac: no meeting has taught their voice.
+    public var isOnlyFromRecordings: Bool { !samples.isEmpty && meetingSamples.isEmpty }
 
     public var lastHeard: Date? { samples.map(\.heardAt).max() }
     public var secondsHeard: Double { samples.reduce(0) { $0 + $1.seconds } }
@@ -70,14 +74,16 @@ public struct VoiceSample: Codable, Sendable, Identifiable, Hashable {
         self.embedding = embedding
     }
 
-    /// A recording's samples go under its ID with this in front, which no meeting folder starts with. It isn't a field
-    /// of its own, so a version that doesn't know recordings still keeps and syncs them.
+    /// A recording's samples go under its ID with this in front, which no meeting folder starts with. They never sync:
+    /// `PeopleSync.shared` leaves them out.
     private static let recordingPrefix = "recording:"
     static func meetingID(ofRecording id: UUID) -> String { recordingPrefix + id.uuidString }
+    /// Of a `meetingID`, or a declined voice's key, which starts with one.
+    static func isFromRecording(_ meetingID: String) -> Bool { meetingID.hasPrefix(recordingPrefix) }
 
     /// The recording it was heard in; nil for a meeting's.
     public var recordingID: UUID? {
-        meetingID.hasPrefix(Self.recordingPrefix) ? UUID(uuidString: String(meetingID.dropFirst(Self.recordingPrefix.count))) : nil
+        Self.isFromRecording(meetingID) ? UUID(uuidString: String(meetingID.dropFirst(Self.recordingPrefix.count))) : nil
     }
 }
 
@@ -94,7 +100,7 @@ public enum PeopleError: Error, LocalizedError, Equatable {
 }
 
 /// People and their voices, in `gob.lin/People/people.json` beside the Meetings folder. They stay on this device unless
-/// Sync Meetings is on (`MeetingsSync`).
+/// Sync Meetings is on (`MeetingsSync`), and what recordings taught stays even then.
 ///
 /// A meeting's samples are always rebuilt from the meeting as it stands (`learn`), so renaming a voice moves its sample
 /// to the new name, and unnaming it takes the sample away: the library follows what the person decided.
@@ -125,6 +131,9 @@ public final class PeopleStore: Sendable {
     static func key(_ meetingID: String, _ label: String) -> String { meetingID + "\u{1F}" + label }
 
     public func people() -> [Person] { lock.withLock { read() } }
+
+    /// Names known from meetings, which correct how meetings' transcripts spell them. One given only in a recording doesn't.
+    public func namesFromMeetings() -> [String] { people().filter { !$0.isOnlyFromRecordings }.map(\.name) }
 
     /// The same, but a file that won't read is an error, not nobody.
     func saved() throws -> [Person] { try lock.withLock { try loadDocument().people } }
@@ -235,12 +244,14 @@ public final class PeopleStore: Sendable {
                 // A voice someone named You is taken at their word.
                 if yours, !Self.fitsYourVoice(sample, people[index]) { continue }
                 people[index].samples.append(sample)
-                if people[index].samples.count > Self.samplesPerPerson {
-                    let sorted = people[index].samples.sorted { $0.heardAt > $1.heardAt }
+                // Counted apart, so recordings never push out what meetings taught.
+                let alike = people[index].samples.filter { ($0.recordingID == nil) == (sample.recordingID == nil) }
+                if alike.count > Self.samplesPerPerson {
+                    let old = alike.sorted { $0.heardAt > $1.heardAt }.dropFirst(Self.samplesPerPerson)
                     // An old sample let go for space is declined too: learning its meeting again mustn't bring it back
                     // under the name that meeting gave it then, after People has renamed or merged that person.
-                    evicted += sorted.dropFirst(Self.samplesPerPerson).map { Self.key($0.meetingID, $0.label) }
-                    people[index].samples = Array(sorted.prefix(Self.samplesPerPerson))
+                    evicted += old.map { Self.key($0.meetingID, $0.label) }
+                    people[index].samples.removeAll { sample in old.contains { $0.id == sample.id } }
                 }
             }
             // Someone whose every sample came from this meeting and was just unnamed is no longer known.
@@ -249,13 +260,19 @@ public final class PeopleStore: Sendable {
     }
 
     /// Takes away everything a deleted meeting taught.
-    public func forget(meetingID: String) throws {
+    public func forget(meetingID: String) throws { try forget { $0.hasPrefix(meetingID + "\u{1F}") } }
+
+    /// Takes away everything recordings taught.
+    public func forgetRecordings() throws { try forget(VoiceSample.isFromRecording) }
+
+    /// Takes away the voices whose key is `gone`, declined ones too.
+    private func forget(_ gone: (String) -> Bool) throws {
         // Nothing learned yet: don't create People just to forget nothing.
         guard FileManager.default.fileExists(atPath: url.path) else { return }
         try updateDocument { document in
-            for index in document.people.indices { document.people[index].samples.removeAll { $0.meetingID == meetingID } }
+            for index in document.people.indices { document.people[index].samples.removeAll { gone(Self.key($0.meetingID, $0.label)) } }
             document.people.removeAll { $0.samples.isEmpty && !$0.isMe }
-            document.declined?.removeAll { $0.hasPrefix(meetingID + "\u{1F}") }
+            document.declined?.removeAll(where: gone)
         }
     }
 
@@ -340,7 +357,7 @@ public final class PeopleStore: Sendable {
     static let yourVoiceFloor: Float = 0.6
 
     static func fitsYourVoice(_ sample: VoiceSample, _ me: Person) -> Bool {
-        let others = me.samples.filter { $0.meetingID != sample.meetingID }
+        let others = me.meetingSamples.filter { $0.meetingID != sample.meetingID }
         guard others.count >= yourVoiceSettled else { return true }
         return (others.map { Voiceprint.similarity($0.embedding, sample.embedding) }.max() ?? 1) >= yourVoiceFloor
     }
@@ -406,7 +423,7 @@ public enum VoiceMatching {
             // Someone on the call only has to beat the others on it.
             let rival = rivals.first { !onCall || listed($0.person) }?.similarity ?? -1
             var met = best.person
-            met.samples.removeAll { $0.recordingID != nil }
+            met.samples = met.meetingSamples
             let bar = onCall ? listedNameThreshold : nameThreshold
             let named = best.similarity >= bar && best.similarity - rival >= margin
                 && (inRecording || met.samples.count == best.person.samples.count || similarity(voice, met) >= bar)

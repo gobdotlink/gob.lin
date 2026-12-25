@@ -56,10 +56,11 @@ struct PeopleSettingsView: View {
                     }
                     .onAppear { meetings.refreshPeople() }
                     .onDisappear { player.stop() }
+                if meetings.rememberVoices { RecordingVoicesRow(recordings: recordings) }
             } header: { CapsHeader("Voices") } footer: {
-                Text("A voiceprint is a short list of numbers made from a few seconds of someone's voice, enough to recognise it again. I make one for each voice you name in a meeting or a recording, and "
-                     + (syncs ? "keep it on this Mac and, with Sync Meetings, in your iCloud. Deleting a meeting or recording forgets what it taught me; turning Remember voices off forgets everyone on this Mac, while the copies in iCloud and on your other devices stay."
-                        : "keep it on this Mac while Sync Meetings is off. Deleting a meeting or recording forgets what it taught me; turning Remember voices off forgets everyone on this Mac, while any copies Sync Meetings sent before stay in iCloud and on your other devices."))
+                Text("A voiceprint is a short list of numbers made from a few seconds of someone's voice, enough to recognise it again. I make one for each voice you name in a meeting, in calls and in the room, and "
+                     + (syncs ? "keep it on this Mac and, with Sync Meetings, in your iCloud. Deleting a meeting forgets what it taught me; turning Remember voices off forgets everyone on this Mac, while the copies in iCloud and on your other devices stay."
+                        : "keep it on this Mac while Sync Meetings is off. Deleting a meeting forgets what it taught me; turning Remember voices off forgets everyone on this Mac, while any copies Sync Meetings sent before stay in iCloud and on your other devices."))
             }
 
             if let me {
@@ -126,7 +127,7 @@ struct PeopleSettingsView: View {
 
     private var summary: String {
         if meetings.learningVoices { return "Learning voices from the meetings you've already named…" }
-        if meetings.people.isEmpty { return "I don't know anyone's voice yet. Name a voice in a meeting or recording and I'll remember it." }
+        if meetings.people.isEmpty { return "I don't know anyone's voice yet. Name a voice in a meeting and I'll remember it." }
         let count = others.count
         return count == 0 ? "I only know your voice so far." : "I know \(count) \(count == 1 ? "person" : "people") by voice."
     }
@@ -146,6 +147,26 @@ struct PeopleSettingsView: View {
         guard let current = playing, samples.contains(where: { $0.id == current }) else { return }
         player.stop()
         playing = nil
+    }
+}
+
+/// Whether voices in recordings are remembered too, once there are recordings: what a recording's Who's This? asks once.
+private struct RecordingVoicesRow: View {
+    @ObservedObject var recordings: RecordingsController
+
+    var body: some View {
+        if recordings.remembersVoices != nil || !recordings.recordings.isEmpty {
+            Toggle(isOn: Binding(get: { recordings.remembersVoices == true }, set: { recordings.setRemembersVoices($0) })) {
+                Text("Remember voices in recordings")
+                Text("I make voiceprints from recordings as you add or open them, to suggest names. They stay on this Mac, even with Sync Meetings on.").rowDetail()
+                Text("Deleting a recording forgets what it taught me. Turning this off deletes every recording's voiceprints. Names you gave stay.")
+            }
+            if recordings.remembersVoices != true, let failure = recordings.voicesFailure {
+                StatusRow(.problem, Text("I couldn't delete every voiceprint. \(failure)")) {
+                    Button("Try Again") { recordings.setRemembersVoices(false) }
+                }
+            }
+        }
     }
 }
 
@@ -224,15 +245,15 @@ private struct SampleRow: View {
     /// A recording's media wasn't there when it was asked for.
     @State private var mediaIsGone = false
 
-    /// The recording it's from, when it's one on this Mac.
+    /// The recording it's from.
     private var recording: Recording? { sample.recordingID.flatMap { recordings[$0] } }
     private var title: String { recording?.title ?? sample.meetingTitle }
     private var audio: URL { root.appendingPathComponent(sample.meetingID).appendingPathComponent(MeetingStorage.audioFile(sample.track)) }
     /// A recording's own file is only looked for once it's asked for: it can be on a disk that takes a while to answer.
     private var hasAudio: Bool { sample.recordingID == nil ? FileManager.default.fileExists(atPath: audio.path) : recording != nil && !mediaIsGone }
     private var whyNoAudio: String {
-        if sample.recordingID != nil, recording != nil { return "This recording's file isn't where it was; the voiceprint stays." }
-        return sample.recordingID == nil && MeetingStore.wasRecordedHere(audio.deletingLastPathComponent())
+        if sample.recordingID != nil { return "This recording's file isn't where it was; the voiceprint stays." }
+        return MeetingStore.wasRecordedHere(audio.deletingLastPathComponent())
             ? "This meeting's audio is gone; the voiceprint stays."
             : "This voice was heard on another device. Its audio isn't on this Mac; the voiceprint is here."
     }
@@ -261,8 +282,7 @@ private struct SampleRow: View {
                 .contentShape(.rect)
             }
             .buttonStyle(.plain)
-            .disabled(isElsewhere)
-            .help(sample.recordingID == nil ? "Open this meeting" : isElsewhere ? "This recording isn't on this Mac" : "Open this recording")
+            .help(sample.recordingID == nil ? "Open this meeting" : "Open this recording")
             Button(action: onRemove) { Image(systemName: "trash").font(.system(size: 11)) }
                 .buttonStyle(.borderless)
                 .opacity(hovering ? 1 : 0)
@@ -273,12 +293,10 @@ private struct SampleRow: View {
         // The trash button only shows on hover, which VoiceOver never does.
         .accessibilityAction(named: "Remove Sample", onRemove)
         .contextMenu {
-            Button(sample.recordingID == nil ? "Open Meeting" : "Open Recording", action: onOpen).disabled(isElsewhere)
+            Button(sample.recordingID == nil ? "Open Meeting" : "Open Recording", action: onOpen)
             Button("Remove Sample", role: .destructive, action: onRemove)
         }
     }
-
-    private var isElsewhere: Bool { sample.recordingID != nil && recording == nil }
 
     private func toggle() {
         if isPlaying { player.stop(); playing = nil; return }

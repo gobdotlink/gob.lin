@@ -352,7 +352,7 @@ public enum MeetingPostProcessor {
             if let voiceOptions, let heard = microphoneHeard, let microphoneSamples {
                 // You without this meeting's own earlier sample, which would only match itself.
                 let id = directory.lastPathComponent
-                let samples = voiceOptions.people.people().first(where: \.isMe)?.samples.filter { $0.meetingID != id }.map(\.embedding) ?? []
+                let samples = voiceOptions.people.people().first(where: \.isMe)?.meetingSamples.filter { $0.meetingID != id }.map(\.embedding) ?? []
                 do {
                     let split = try await microphoneTurns(microphone, spans: heard, system: remote, systemSpans: spans,
                                                           audio: microphoneSamples, excluded: muted + dictations, yourSamples: samples,

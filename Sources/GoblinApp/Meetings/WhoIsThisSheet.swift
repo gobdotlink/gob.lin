@@ -3,11 +3,10 @@ import SwiftUI
 
 /// Naming a voice, in a popover over the meeting's or recording's page so the transcript stays in reach: three clips to
 /// listen to, names it could be and why, and a name field that completes from People and the call's list, with a menu of
-/// everyone it could be. With more than one
-/// voice to name it walks through them ("1 of 3"), longest talker first. Renaming a named voice uses the same view
-/// with the field ready. On a call that listed fewer people than I heard, the shared-laptop case waits behind a
-/// disclosure. In person there's no participant list, so it offers That's Me first, as it does for someone heard
-/// beside you on a call's mic.
+/// everyone it could be. With more than one voice to name it walks through them ("1 of 3"), longest talker first. Renaming
+/// a named voice uses the same view with the field ready. On a call that listed fewer people than I heard, the
+/// shared-laptop case waits behind a disclosure. In person there's no participant list, so it offers That's Me first, as it
+/// does for someone heard beside you on a call's mic.
 struct WhoIsThisView: View {
     /// Nil for a voice in a recording, which came through no call and has no list of who was there.
     let meeting: StoredMeeting?
@@ -21,6 +20,10 @@ struct WhoIsThisView: View {
     var people: [String] = []
     /// Remember voices is on, so the name given here is learned.
     var remembersVoices = false
+    /// What becomes of the voice once it's named, where that's not as in a meeting.
+    var footnote: String? = nil
+    /// Takes the answer to whether voices in recordings are remembered too; nil when there's nothing to ask.
+    var onRememberVoices: ((Bool) -> Void)? = nil
     /// Renaming a voice that already has a name: no suggestions, the field filled in.
     var renaming = false
     /// "1 of 3" while walking through several voices; nil for one.
@@ -120,6 +123,7 @@ struct WhoIsThisView: View {
             }
             if extraVoices > 0 { sharedLaptopLine.padding(.top, 12) }
             nameField.padding(.top, 14)
+            if let onRememberVoices { rememberOffer(onRememberVoices).padding(.top, 14) }
             footer.padding(.top, 14)
         }
         .padding(18)
@@ -268,10 +272,29 @@ struct WhoIsThisView: View {
         .onChange(of: sharedLaptop) { _, open in if open, laptopOwner.isEmpty { laptopOwner = owners.first ?? "" } }
     }
 
+    /// Asked where it matters, once: Remember voices was turned on for meetings, which says nothing about recordings.
+    private func rememberOffer(_ answer: @escaping (Bool) -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Hairline()
+            Text("Remember voices in recordings too?").font(.row.weight(.semibold)).padding(.top, 6)
+            Text("I'd make voiceprints from this recording, and from others as you add or open them, to suggest names. They stay on this Mac, even with Sync Meetings on.")
+                .font(.meta).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                Button("Remember") { answer(true) }
+                Button("Only Meetings") { answer(false) }
+            }
+            Hairline().padding(.top, 6)
+        }
+        .accessibilityElement(children: .contain)
+    }
+
     private var footer: some View {
         HStack(spacing: 10) {
-            Text(remembersVoices ? "I'll remember this voice for next time." : "Remember voices is off, so I'll ask again next time.")
-                .font(.meta).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            // While it's still being asked, there's nothing to say yet.
+            if onRememberVoices == nil {
+                Text(footnote ?? (remembersVoices ? "I'll remember this voice for next time." : "Remember voices is off, so I'll ask again next time."))
+                    .font(.meta).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             Spacer(minLength: 8)
             if renaming, let onRemoveName { Button("Remove Name", action: onRemoveName) }
             if let onSkip, let position, position.count > 1 {

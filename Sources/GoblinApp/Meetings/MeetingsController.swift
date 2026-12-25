@@ -366,7 +366,7 @@ final class MeetingsController: ObservableObject {
                                  rememberVoices: { rememberVoices.value }, voiceModelDownload: relay.send)
         let people = library.people
         // Names in People read right in every transcript, even meetings they weren't matched in.
-        MeetingVocabulary.peopleNames = { rememberVoices.value ? people.people().map(\.name) : [] }
+        MeetingVocabulary.peopleNames = { rememberVoices.value ? people.namesFromMeetings() : [] }
         if servicesEnabled {
             MeetingDetector.removeLog(at: root.deletingLastPathComponent().appendingPathComponent("detection.jsonl"),
                                       unless: defaults.bool(forKey: MeetingStorage.debugLogKey))
@@ -756,6 +756,8 @@ final class MeetingsController: ObservableObject {
             voiceCleanupFailure = nil
             learnFromRecordedMeetings()
         } else {
+            // A yes for recordings was given on top of this one: turned on again, they're asked about again.
+            if defaults.bool(forKey: RecordingsController.rememberVoicesKey) { defaults.removeObject(forKey: RecordingsController.rememberVoicesKey) }
             defaults.removeObject(forKey: Self.learningPendingKey)
             // Learning still running stops first, so it can't write voiceprints back after they're deleted.
             let learning = voiceLearning
@@ -1943,7 +1945,7 @@ extension MeetingsController {
 /// Carries the speaker model's download progress from the store's worker back to the controller, which doesn't
 /// exist yet when the store is made.
 /// A Bool in UserDefaults read from background work. UserDefaults is thread-safe; it just isn't marked Sendable.
-private final class DefaultsFlag: @unchecked Sendable {
+final class DefaultsFlag: @unchecked Sendable {
     private let defaults: UserDefaults
     private let key: String
 

@@ -8,8 +8,10 @@ public struct RecordingVoiceHints: Sendable, Equatable {
     public var likely: [String: String] = [:]
     /// Names to pick from: everyone in People, then the ones given in other recordings.
     public var people: [String] = []
-    /// Remember voices is on, so a name given here is learned.
+    /// Voices in recordings are remembered, so a name given here is learned.
     public var remembered = false
+    /// Remember voices is on, so recordings can have it too.
+    public var canRemember = false
 
     public init() {}
 
@@ -30,10 +32,9 @@ public struct RecordingVoiceHints: Sendable, Equatable {
 }
 
 enum RecordingVoiceprints {
-    /// Makes a recording's voiceprints from its transcript and media, once, while Remember voices is on. Nothing to do
-    /// for a recording with one voice.
+    /// Makes a recording's voiceprints from its transcript and media, once, while voices in recordings are remembered.
     static func make(_ id: UUID, in store: RecordingStore, pause: @escaping RecordingPause) async throws {
-        guard let options = store.voices, let transcript = await store.transcriptForVoices(id) else { return }
+        guard let options = store.remembering, let transcript = await store.transcriptForVoices(id) else { return }
         // shortcut: holds the whole track, as telling the voices apart does and with the same limit. Reading only the
         // stretches used would do, if memory ever matters here.
         let limit = Int(RecordingTranscriber.longestForVoices * MeetingAudio.sampleRate)

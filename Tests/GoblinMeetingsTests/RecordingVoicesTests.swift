@@ -9,7 +9,8 @@ private final class Bench: Sendable {
     let folder: URL
     let people: PeopleStore
     let store: RecordingStore
-    let remembers = Mutex(true)
+    /// Remember voices, and the separate yes for recordings.
+    let remembers = Mutex(true), recordingsToo = Mutex(true)
 
     init() throws {
         folder = try Fixtures.temporaryDirectory()
@@ -18,7 +19,7 @@ private final class Bench: Sendable {
         store = RecordingStore(root: folder.appendingPathComponent("Recordings"),
                                voices: MeetingVoiceOptions(enabled: { on.bench?.remembers.withLock { $0 } ?? false }, embed: { samples in
             Bench.print(Int((samples.reduce(0, +) / Float(max(1, samples.count)) * 10).rounded()))
-        }, people: people))
+        }, people: people), remembersVoices: { on.bench?.recordingsToo.withLock { $0 } ?? false })
         on.bench = self
     }
 
@@ -42,13 +43,13 @@ private final class Bench: Sendable {
         return recording.id
     }
 
-    static func transcript(_ lengths: [Double]) -> RecordingTranscript {
+    static func transcript(_ lengths: [Double], note: String? = nil) -> RecordingTranscript {
         var start = 0.0
         let turns = lengths.enumerated().map { index, seconds in
             defer { start += seconds }
             return TranscriptTurn(speaker: "Speaker \(index + 1)", label: "Speaker \(index + 1)", track: .system, start: start, end: start + seconds, text: "some words said")
         }
-        return RecordingTranscript(turns: turns, engine: "scripted", hasWordTimes: false)
+        return RecordingTranscript(turns: turns, engine: "scripted", hasWordTimes: false, speakersNote: note)
     }
 
     func makeVoiceprints(_ id: UUID, pause: @escaping RecordingPause = {}) async throws { try await RecordingVoiceprints.make(id, in: store, pause: pause) }
@@ -170,6 +171,77 @@ private final class Bench: Sendable {
     #expect(await bench.store.speakerNames(id) == ["Speaker 1": "Mira"])
     let hints = await bench.store.voiceHints(try await bench.recording([(1, 10), (2, 6)]))
     #expect(hints.people == ["Mira"] && !hints.remembered && hints.suggestions.isEmpty)
+}
+
+@Test func rememberingVoicesFromMeetingsCoversNoRecording() async throws {
+    let bench = try Bench()
+    bench.recordingsToo.withLock { $0 = false }
+    try bench.people.learn(meetingID: "m1", title: "Standup", startedAt: Date(), inPerson: false,
+                           voices: [MeetingVoice(label: "Speaker 1", track: .system, seconds: 20, clipStart: 0, clipEnd: 5, embedding: Bench.print(1))],
+                           names: ["Speaker 1": "Mira"], me: nil)
+    let known = bench.people.people()
+    let id = try await bench.recording([(1, 10), (2, 6)])
+    // Not made, by the page or the worker, and a name isn't learned. People's names are still there to pick from.
+    #expect(await !bench.store.needsVoiceprints(id))
+    try await bench.makeVoiceprints(id)
+    try await bench.store.nameSpeakers(id, ["Speaker 2": "Sam"])
+    #expect(!bench.hasVoiceprints(id) && bench.people.people() == known)
+    var hints = await bench.store.voiceHints(id)
+    #expect(hints.canRemember && !hints.remembered && hints.suggestions.isEmpty && hints.people == ["Mira"])
+
+    // Yes: this one's voices are compared, and the name it already has is learned.
+    bench.recordingsToo.withLock { $0 = true }
+    try await bench.makeVoiceprints(id)
+    hints = await bench.store.voiceHints(id)
+    #expect(hints.remembered && hints.likely == ["Speaker 1": "Mira"])
+    try await bench.store.nameSpeakers(id, ["Speaker 1": "Mira"])
+    #expect(bench.people.people().map(\.name) == ["Mira", "Sam"])
+
+    // Taken back: only what recordings taught goes.
+    bench.recordingsToo.withLock { $0 = false }
+    try await bench.store.forgetVoices()
+    #expect(!bench.hasVoiceprints(id) && bench.people.people() == known)
+    #expect(await bench.store.speakerNames(id) == ["Speaker 1": "Mira", "Speaker 2": "Sam"])
+}
+
+@Test func theOnlyVoiceCanBeNamedWhenItWasReallyToldApart() async throws {
+    let bench = try Bench()
+    let id = try await bench.recording([(1, 10)])
+    try await bench.makeVoiceprints(id)
+    #expect(await bench.store.transcript(id)?.voices == ["Speaker 1"])
+    // Without a name there's nobody to tell it from, so its text doesn't say who talks.
+    #expect(RecordingPlainText.words(try #require(await bench.store.transcript(id))) == "some words said")
+    try await bench.store.nameSpeakers(id, ["Speaker 1": "Mira"])
+    #expect(bench.people.people().map(\.name) == ["Mira"])
+    #expect(RecordingPlainText.words(try #require(await bench.store.transcript(id))) == "Mira: some words said")
+    #expect(try await bench.store.markdown(id).contains("speakers:\n  - \"Mira\""))
+
+    // Everyone under one label isn't a voice.
+    try await bench.store.save(Bench.transcript([10], note: "I couldn't tell the voices apart."), for: id)
+    #expect(await bench.store.transcript(id)?.voices == [])
+    #expect(await !bench.store.needsVoiceprints(id))
+}
+
+@Test func recordingsDontPushOutWhatMeetingsTaughtOrBecomeYourVoiceOnACall() throws {
+    let bench = try Bench()
+    func learn(_ meeting: String, _ track: MeetingTrack, _ label: String, daysAgo: Double, level: Int, names: [String: String]) throws {
+        try bench.people.learn(meetingID: meeting, title: meeting, startedAt: Date(timeIntervalSince1970: 1_800_000_000 - daysAgo * 86_400), inPerson: false,
+                               voices: [MeetingVoice(label: label, track: track, seconds: 20, clipStart: 0, clipEnd: 5, embedding: Bench.print(level))],
+                               names: names, me: nil)
+    }
+    // A full set of meetings, all older than the recordings.
+    for index in 0..<PeopleStore.samplesPerPerson { try learn("m\(index)", .system, "Speaker 1", daysAgo: 100 + Double(index), level: 1, names: ["Speaker 1": "Mira"]) }
+    for _ in 0..<3 { try learn(VoiceSample.meetingID(ofRecording: UUID()), .system, "Speaker 1", daysAgo: 1, level: 1, names: ["Speaker 1": "Mira"]) }
+    #expect(bench.people.people().first?.meetingIDs.count == PeopleStore.samplesPerPerson)
+    #expect(bench.people.people().first?.recordingIDs.count == 3)
+
+    // Named You in three recordings, someone doesn't settle what your voice on a call has to sound like.
+    for _ in 0..<PeopleStore.yourVoiceSettled { try learn(VoiceSample.meetingID(ofRecording: UUID()), .system, "Speaker 1", daysAgo: 1, level: 2, names: ["Speaker 1": "You"]) }
+    try learn("call", .microphone, "You", daysAgo: 0, level: 3, names: [:])
+    #expect(bench.people.people().first(where: \.isMe)?.meetingIDs == ["call"])
+    // Nor does a name given only in a recording correct a meeting's transcript.
+    try learn(VoiceSample.meetingID(ofRecording: UUID()), .system, "Speaker 1", daysAgo: 1, level: 4, names: ["Speaker 1": "Jonas"])
+    #expect(bench.people.people().map(\.name).contains("Jonas") && !bench.people.namesFromMeetings().contains("Jonas"))
 }
 
 @Test func theWorkerMakesVoiceprintsAfterTheTranscript() async throws {
