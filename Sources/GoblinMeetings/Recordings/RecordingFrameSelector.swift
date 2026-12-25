@@ -205,6 +205,9 @@ struct RecordingFrameSelector {
         end(at: time)
         forget()
         secondAgo = nil
+        previous = nil
+        wide = 0
+        pace = 0
         brokeAt = time
     }
 
@@ -380,6 +383,7 @@ struct RecordingFrameSelector {
             if pick.within.start < brokeAt {
                 // Across an unread gap neither motion mask can tell us what stayed the same.
                 distance = Self.differing(pick.look, look, in: Self.allTiles)
+                guard distance == 0 else { continue }
             } else {
                 distance = Self.differing(pick.look, look, in: moving && !pick.moving ? pick.still : still,
                                           and: moving == pick.moving ? pick.still : nil)
@@ -397,13 +401,13 @@ struct RecordingFrameSelector {
                         moving: stretch.held == nil, look: look, still: still)
         if pick.moving || still.count(where: { $0 == 0 }) >= 2 * Self.newScreen {
             pick.like = picks.first { other in
-                guard other.like == nil, Self.differingBlocks(other.look, look) <= Self.alike else { return false }
+                guard other.within.start >= brokeAt, other.like == nil, Self.differingBlocks(other.look, look) <= Self.alike else { return false }
                 let tiles = Self.differingTiles(other.look, look, in: still)
                 return tiles.count <= Self.pointer || tiles.allSatisfy { Self.isBesideBusy($0, in: still) }
             }?.id
         }
         // Not only the one just before: a message can have covered it for a moment.
-        for index in picks.indices.suffix(4) where !pick.moving && Self.adds(look, to: picks[index].look, in: still) {
+        for index in picks.indices.suffix(4) where !pick.moving && picks[index].within.start >= brokeAt && Self.adds(look, to: picks[index].look, in: still) {
             pick.carried = max(pick.carried, picks[index].worth)
             picks[index].addedTo = true
         }

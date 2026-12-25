@@ -361,6 +361,7 @@ struct RecordingDownloadTests {
 
 @Test func copiedAddressesKeepPairedEmphasisOutsideTheCode() {
     #expect(RecordingSummaryMarkdown.plain("**https://example.com**.") == "**`https://example.com`**.")
+    #expect(RecordingSummaryMarkdown.plain("See*https://example.com/report*.") == "See*`https://example.com/report`*.")
     #expect(RecordingSummaryMarkdown.plain("source_https://example.com/report_") == "source_`https://example.com/report_`")
     #expect(RecordingSummaryMarkdown.plain("_https://example.com/report_") == "_`https://example.com/report`_")
     #expect(RecordingSummaryMarkdown.plain("https://example.com/a_") == "`https://example.com/a_`")

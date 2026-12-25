@@ -261,11 +261,31 @@ private func choose(_ duration: Double, fps: Double = 5, limit: Int = 100, _ loo
         let picks = selector.finish(at: 14)
         #expect(picks.contains { near($0.within, 0, 10) } && picks.contains { near($0.within, 12, 14) })
 
-        var reversed = RecordingFrameSelector(duration: 14, limit: 100)
+        var reversed = RecordingFrameSelector(duration: 13, limit: 100)
         reversed.observe(board(20), at: 0)
         reversed.interrupt(at: 2)
-        for frame in 0..<100 { reversed.observe(ticking[frame % 2], at: 4 + Double(frame) / 10) }
-        #expect(reversed.finish(at: 14).contains { $0.within.start >= 4 })
+        for frame in 0..<100 { reversed.observe(ticking[frame % 2], at: 3 + Double(frame) / 10) }
+        let recovered = reversed.finish(at: 13)
+        #expect(recovered.contains { $0.within.start >= 3 })
+        #expect(recovered.allSatisfy { $0.like == nil })
+    }
+
+    @Test func movingScreensAcrossAGapNeedAnExactMatch() {
+        var selector = RecordingFrameSelector(duration: 5, limit: 10)
+        for start in [0, 3] {
+            if start == 3 { selector.interrupt(at: 2) }
+            for frame in 0..<20 {
+                let screen = page(1) { tile, light in
+                    if tile < 8 { light = start == 0 ? 30 : 200 }
+                    if tile % ScreenSignature.columns >= 120, tile / ScreenSignature.columns >= 65 { light = frame % 2 == 0 ? 100 : 180 }
+                }
+                selector.observe(screen, at: Double(start) + Double(frame) / 10)
+            }
+        }
+        let picks = selector.finish(at: 5)
+        #expect(picks.map(\.within.start) == [0, 3])
+        let trimmed = RecordingFrameSelector.trim(picks, over: 5, limit: 1)
+        #expect(trimmed.first?.spans.count == 1)
     }
 }
 
