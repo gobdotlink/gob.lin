@@ -875,7 +875,7 @@ struct SettingsCapture {
     }
 
     /// Ask on a meeting and on a recording, in the window as it's used: before the first question, answered, what an answer
-    /// would change, changed, and back from a citation with a draft still in the field; then what stops it.
+    /// would change, changed, written again since, and back from a citation with a draft still in the field; then what stops it.
     @MainActor private static func captureAsk(_ model: AppModel, weekly: String, files: URL, size: NSSize, defaults: UserDefaults,
                                               shoot: (String, AnyView, NSSize, Bool) async throws -> Void) async throws {
         guard let notes = model.meetings.notes else { return }
@@ -945,9 +945,14 @@ struct SettingsCapture {
                 thread.apply(source, undo: nil)
                 Task { try? await Task.sleep(for: .milliseconds(300)); NotificationCenter.default.post(name: .meetingsEdited, object: nil) }
             }
-            // Out again, or the next shots would start with it.
             let changed = SourceChat.read(folder).first?.applied
             precondition(changed?.changes.count == 2, "Applying must change the notes")
+            // A meeting's page says this after a real write only, so the line is shown by itself, at the page's width.
+            let line = MeetingChangeLine(message: "Rewrote the notes: “Only the action items”.", warning: notes.ask.thread(folder).left(in: try await meetings.notes(weekly)!),
+                                         action: "Save as Template…", onAction: {}, onUndo: {})
+            try await shoot("ask-meeting-rewritten" + (dark ? "-dark" : ""), AnyView(line.padding(24).frame(maxHeight: .infinity).background(GoblinBrand.plate)),
+                            NSSize(width: 649, height: 130), dark)
+            // Out again, or the next shots would start with it.
             _ = try await meetings.editNotes(weekly, changed!.reversed)
 
             try await window("ask-recording", .recordings, video, videoAsked, dark: dark) { $0.open() }
@@ -956,6 +961,22 @@ struct SettingsCapture {
                 thread.open()
                 thread.preview = .init(answer: videoAsked[0].id, edit: .adding(videoAsked[0], to: summary, names: videoEvidence.names, sameVoices: true))
             }
+            // Written again over what an answer put in: the page sees the new version arrive, and offers the one it replaced.
+            var added = videoAsked[0], again = summary
+            added.applied = try await recordings.store.editSummary(recording, .adding(added, to: summary, names: videoEvidence.names, sameVoices: true))
+            (again.written.ask, again.written.createdAt) = ("Make it shorter", Date())
+            try await window("ask-recording-rewritten", .recordings, video, [added], dark: dark) { [again] _ in
+                Task {
+                    try? await recordings.store.save(again, for: recording)
+                    // Changes nothing, and has the page read the store again.
+                    _ = try? await recordings.editSummary(recording, SummaryEdit(changes: []))
+                }
+            }
+            let replaced = await recordings.store.earlierSummaries(recording).first { added.applied!.isIn($0.summary) }
+            precondition(replaced != nil, "The version a rewrite replaced must keep what an answer put in")
+            try await recordings.store.restoreSummary(replaced!.id, for: recording)
+            _ = try await recordings.store.editSummary(recording, added.applied!.reversed)
+
             let next = "What happens to a folder while it's grey?"
             try await window("ask-recording-working", .recordings, video, Array(videoAsked.prefix(1)), dark: dark) { thread in
                 thread.work = .asking(next)

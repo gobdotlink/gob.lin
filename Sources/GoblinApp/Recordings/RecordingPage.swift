@@ -33,6 +33,10 @@ import UniformTypeIdentifiers
 
     struct Change {
         var message: String
+        /// A second sentence, when there's more to say.
+        var warning: String?
+        /// Its Undo waits while the summary is written again, which would land on top of the version it brings back.
+        var isRewrite = false
         var undo: () -> Void
     }
 
@@ -128,7 +132,11 @@ import UniformTypeIdentifiers
         }
         guard !Task.isCancelled else { return }
         // A new summary makes undoing an edit to the last one wrong.
-        if summary?.written != self.summary?.written { forget() }
+        var replaced: RecordingStore.EarlierSummary?
+        if summary?.written != self.summary?.written {
+            forget()
+            if let summary, let before = self.summary { replaced = RecordingStore.replaced(before, by: summary, known: self.earlier, earlier: earlier) }
+        }
         let marked = { (moments: [RecordingMoment]) in moments.filter { $0.reason == .marked }.count }
         if loaded, marked(moments) > marked(self.moments) { flashKept() }
         self.names = names
@@ -150,6 +158,7 @@ import UniformTypeIdentifiers
         player.load(media, at: recording.source.link?.startAt ?? 0)
         self.original = original
         loaded = true
+        if let replaced { rewrote(replaced) }
     }
 
     static func rows(_ turns: [TranscriptTurn], _ moments: [RecordingMoment], named: Bool) -> [Row] {
@@ -265,10 +274,33 @@ import UniformTypeIdentifiers
 
     // MARK: Undo
 
-    private func changed(_ message: String, undo: @escaping () -> Void) {
+    /// Being written, from the moment it's asked for.
+    var isWriting: Bool { controller.progress[id]?.stage == .summary || [.waiting, .running].contains(recording.summary.status) }
+
+    /// The summary was written again in place of `version`.
+    private func rewrote(_ version: RecordingStore.EarlierSummary) {
+        let message = summary?.written.ask.map { "Rewrote the summary: “\($0)”." } ?? "Rewrote the summary."
+        let left = controller.notes.ask.thread(store.directory(id)).left(in: version.summary)
+        changed(message, warning: left, isRewrite: true) { [controller, id] in controller.restoreSummary(version.id, of: id) }
+        // It took a while, so the person may be anywhere by now.
+        AccessibilityNotification.Announcement([message, left].compactMap { $0 }.joined(separator: " ")).post()
+    }
+
+    private func changed(_ message: String, warning: String? = nil, isRewrite: Bool = false, undo: @escaping () -> Void) {
         undoManager?.removeAllActions(withTarget: self)
-        change = Change(message: message, undo: undo)
-        undoManager?.registerUndo(withTarget: self) { page in MainActor.assumeIsolated { page.undoChange() } }
+        change = Change(message: message, warning: warning, isRewrite: isRewrite, undo: undo)
+        registerUndo()
+    }
+
+    private func registerUndo() {
+        let isRewrite = change?.isRewrite == true
+        undoManager?.registerUndo(withTarget: self) { page in
+            MainActor.assumeIsolated {
+                // Edit › Undo already took it off the stack, so it goes back on for later, once the stack is done.
+                if isRewrite, page.isWriting { Task { page.registerUndo() } } else { page.undoChange() }
+            }
+        }
+        if isRewrite { undoManager?.setActionName("Rewrite Summary") }
     }
 
     func undoChange() {

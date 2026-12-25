@@ -24,7 +24,8 @@ public struct SourceAnswer: Codable, Sendable, Equatable, Identifiable {
     /// Token ("S2") → the voice's label, and label → its name then.
     public var speakers: [String: String]
     public var names: [String: String]
-    /// What was changed in the summary from this answer, to undo it by.
+    /// What was last changed in the summary from this answer, to undo it by. It counts only while the summary has it
+    /// (`SummaryEdit.isIn`), and is kept when it doesn't: writing the summary again drops it, going back brings it back.
     public var applied: SummaryEdit?
 
     /// `[S2]` → the voice's name: the current one, or, once the transcript was made again, the one it had then.

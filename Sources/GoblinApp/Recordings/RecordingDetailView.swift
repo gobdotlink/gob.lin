@@ -176,7 +176,10 @@ private struct RecordingPageView: View {
             RecordingHeader(page: page, recording: recording)
             if page.loaded {
                 RecordingVoices(page: page).padding(.top, page.hasVoices ? 12 : 0)
-                if let change = page.change { MeetingChangeLine(message: change.message, onUndo: { page.undoChange() }).padding(.top, 14) }
+                if let change = page.change {
+                    MeetingChangeLine(message: change.message, warning: change.warning, onUndo: { page.undoChange() },
+                                      undoDisabled: change.isRewrite && writing).padding(.top, 14)
+                }
                 if case .missing(let why, let changed) = page.original { missing(why, changed: changed).padding(.top, 14) }
                 // Reconnecting runs what failed for want of the file again, so the notice above covers it.
                 if recording.isUnfinished || !page.isMissing {

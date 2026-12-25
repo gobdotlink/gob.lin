@@ -288,6 +288,13 @@ public actor RecordingStore {
         public let summary: RecordingSummary
     }
 
+    /// The version `now` was written in place of, to go back to; nil when `now` was itself among the `known` earlier ones,
+    /// and so was gone back to instead. `earlier` are the ones there are now.
+    public static func replaced(_ before: RecordingSummary, by now: RecordingSummary, known: [EarlierSummary], earlier: [EarlierSummary]) -> EarlierSummary? {
+        guard before.written != now.written, !known.contains(where: { $0.summary.written == now.written }) else { return nil }
+        return earlier.first { $0.summary.written == before.written }
+    }
+
     /// Newest first.
     public func earlierSummaries(_ id: UUID) -> [EarlierSummary] {
         let folder = directory(id).appendingPathComponent(Self.earlierFolder, isDirectory: true)

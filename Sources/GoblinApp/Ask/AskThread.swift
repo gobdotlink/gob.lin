@@ -253,15 +253,22 @@ import os
         }
     }
 
+    /// Takes out what an answer put in. What was applied is remembered all the same: whether it's in the summary is seen
+    /// from the summary (`applied`), which can be another version by now, or go back to the one that has it.
     func undo(_ id: UUID, _ source: AskSource, _ manager: UndoManager?) {
-        guard let index = answers.firstIndex(where: { $0.id == id }), let applied = answers[index].applied else { return }
+        guard let applied = answers.first(where: { $0.id == id })?.applied else { return }
         manager?.removeAllActions(withTarget: self)
+        failure = nil
         Task {
             do {
-                _ = try await source.edit(applied.reversed)
-                if let index = answers.firstIndex(where: { $0.id == id }) { answers[index].applied = nil }
-                save()
+                guard try await source.edit(applied.reversed).changes.isEmpty else { return }
+                failure = Failure(work: nil, message: "That isn't in the \(source.summaryName) anymore, so there was nothing to undo. An earlier version can still have it.")
             } catch { failure = Failure(work: nil, message: error.localizedDescription) }
         }
+    }
+
+    /// Said beside a rewrite's Undo when the version it replaced has something from an answer, which no rewrite carries over.
+    func left(in version: any EditableSummary) -> String? {
+        answers.contains { $0.applied?.isIn(version) ?? false } ? "What you put in from an answer stayed in the earlier version. Undo brings it back." : nil
     }
 }
