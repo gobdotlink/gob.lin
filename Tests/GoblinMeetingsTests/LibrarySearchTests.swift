@@ -48,6 +48,23 @@ import Testing
 
     private func texts(_ result: LibraryResult?) -> [String] { result?.places.map { $0.excerpt.map(\.text).joined() } ?? [] }
 
+    @Test func whatIsntAVoiceIsFoundWithoutASpeaker() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        guard case .recording(let id) = try await video() else { return }
+        let turns = [("Speaker 1", "Thanks for watching."), ("Speaker 2", "Ooh, la la evermore.")].enumerated().map { index, said in
+            TranscriptTurn(speaker: said.0, label: said.0, track: .system, start: Double(index) * 5, end: Double(index) * 5 + 4, text: said.1)
+        }
+        try await recordings.save(RecordingTranscript(turns: turns, engine: "scripted", hasWordTimes: true), for: id)
+        await library.refresh(meetings: true)
+        #expect(await library.search("evermore").first?.places.first?.speaker == "Speaker 2")
+        // Read again for the mark alone.
+        try await recordings.markNotVoices(id, ["Speaker 2"], true)
+        await library.refresh(meetings: true)
+        let place = try #require(await library.search("evermore").first?.places.first)
+        #expect(place.speaker == nil && place.at == 5)
+        #expect(await library.search("watching").first?.places.first?.speaker == "Speaker 1")
+    }
+
     @Test func findsEverySourceInBothKindsWithItsMoment() async throws {
         defer { try? FileManager.default.removeItem(at: root) }
         let weekly = try meeting("Weekly sync", day: 1, [turn("Mira Sol", "The pricing page isn't ready.", 62)], notes: "## Decisions\n- **Launch** Kestrel on Thursday. [00:01:02]\n")

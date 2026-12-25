@@ -352,6 +352,7 @@ struct RecordingVoices: View {
                             Circle().strokeBorder(color, style: StrokeStyle(lineWidth: voice.needsName ? 1.5 : 4.5, dash: voice.needsName ? [2, 1.5] : []))
                                 .frame(width: 9, height: 9)
                             Text(voice.name).font(.status.weight(.medium)).lineLimit(1)
+                                .foregroundStyle(page.notVoices.contains(voice.name) ? .secondary : .primary)
                             Text(MeetingTimeline.length(voice.talkSeconds)).font(.meta).foregroundStyle(.secondary).monospacedDigit()
                             if voice.needsName {
                                 Text(page.hints.likely[voice.name].map { "\($0)?" } ?? "Who's This?")
@@ -380,11 +381,14 @@ struct VoiceNameButton<Face: View>: View {
             naming = true
         } label: { face.contentShape(Rectangle()) }
             .buttonStyle(.plain)
-            .help("Name this voice").accessibilityLabel(voice).accessibilityHint(hint)
+            .help(notVoice ? "Change this back to a voice" : "Name this voice").accessibilityLabel(voice).accessibilityHint(hint)
             .popover(isPresented: $naming, arrowEdge: .bottom) { RecordingWhoIsThis(voice: voice, page: page) { naming = false } }
     }
 
-    private var hint: String { page.hints.likely[voice].map { "Sounds like \($0). Names this voice" } ?? "Names this voice" }
+    private var notVoice: Bool { page.notVoices.contains(voice) }
+    private var hint: String {
+        notVoice ? "Changes this back to a voice" : page.hints.likely[voice].map { "Sounds like \($0). Names this voice" } ?? "Names this voice"
+    }
 }
 
 /// Who's This? for a recording's voice.
@@ -395,11 +399,16 @@ struct RecordingWhoIsThis: View {
 
     var body: some View {
         if let lane = page.voices.first(where: { $0.name == voice }) {
-            WhoIsThisView(meeting: nil, lane: lane, lanes: page.voices, turns: page.turns, participants: MeetingParticipants(),
+            let notVoice = page.notVoices.contains(voice)
+            // What isn't a voice is nobody to be the same as.
+            WhoIsThisView(meeting: nil, lane: lane, lanes: page.voices.filter { !page.notVoices.contains($0.name) }, turns: page.turns,
+                          participants: MeetingParticipants(),
                           voiceSuggestions: page.hints.suggestions[voice] ?? [], people: page.hints.people,
                           remembersVoices: page.hints.remembered, footnote: footnote,
                           onRememberVoices: page.asksToRemember ? { page.rememberVoices($0) } : nil,
-                          renaming: !lane.needsName, player: page.clips,
+                          onNotVoice: lane.needsName ? { onClose(); page.markNotVoice(voice, true) } : nil,
+                          onIsVoice: notVoice ? { onClose(); page.markNotVoice(voice, false) } : nil,
+                          renaming: !lane.needsName && !notVoice, player: page.clips,
                           onName: { onClose(); page.rename(voice, to: $0) },
                           onRemoveName: { onClose(); page.rename(voice, to: "") },
                           // The line can be where this came from, which would scroll away under it.

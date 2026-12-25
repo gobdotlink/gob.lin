@@ -1,6 +1,7 @@
 import AppKit
 import GoblinMeetings
 import Observation
+import SwiftUI
 import UniformTypeIdentifiers
 
 /// What a recording's page shows and does: everything read from the store, the player, and find. The views take this
@@ -52,11 +53,13 @@ import UniformTypeIdentifiers
     private(set) var file: URL?
     private(set) var transcript: RecordingTranscript?
     private(set) var rows: [Row] = []
-    /// One lane per voice, named ones first by how long they talked.
+    /// One lane per voice, named ones first by how long they talked, and what isn't a voice last.
     private(set) var voices: [MeetingLane] = []
+    /// The lanes the person said aren't a voice, by the name they're shown under.
+    private(set) var notVoices: Set<String> = []
     /// Voices were told apart, one or more, even if they share a name now, so the name can still be changed.
     private(set) var hasVoices = false
-    private(set) var colors = VoiceColors([])
+    private var palette = VoiceColors([])
     private(set) var names: [String: String] = [:]
     /// Who the voices without a name sound like, and names to pick from.
     private(set) var hints = RecordingVoiceHints()
@@ -129,7 +132,7 @@ import UniformTypeIdentifiers
     func load(_ recording: Recording) async {
         self.recording = recording
         let transcript = await store.transcript(id), names = await store.speakerNames(id), moments = await store.moments(id)
-        let hints = await store.voiceHints(id)
+        let hints = await store.voiceHints(id), notVoices = await store.notVoices(id)
         let summary = await store.summary(id), earlier = await store.earlierSummaries(id), evidence = await store.evidenceRevision(id)
         var original = Original.opening, media: URL?
         do {
@@ -158,9 +161,11 @@ import UniformTypeIdentifiers
         if transcript != self.transcript || moments != self.moments || !loaded {
             self.transcript = transcript
             self.moments = moments
-            voices = MeetingTimeline.lanes(turns)
+            self.notVoices = Set(turns.filter { notVoices.contains($0.label ?? $0.speaker) }.map(\.speaker))
+            let lanes = MeetingTimeline.lanes(turns)
+            voices = lanes.filter { !self.notVoices.contains($0.name) } + lanes.filter { self.notVoices.contains($0.name) }
             hasVoices = transcript?.voices.isEmpty == false
-            colors = VoiceColors(turns.map(\.speaker))
+            palette = VoiceColors(turns.map(\.speaker))
             rows = Self.rows(turns, moments, named: hasVoices)
             player.follow(turns, moments)
             preview.items = moments.map { ScreenPreview.Item(id: $0.id, url: imageURL($0), title: title($0)) }
@@ -270,6 +275,9 @@ import UniformTypeIdentifiers
 
     // MARK: Voices
 
+    /// A voice's colour. What isn't a voice has none, and still takes its turn, so the others keep theirs.
+    func colors(_ voice: String) -> Color? { notVoices.contains(voice) ? nil : palette(voice) }
+
     /// Every label shown under `name`: naming two voices the same joins them on the page.
     private func labels(_ name: String) -> [String] {
         turns.reduce(into: []) { labels, turn in
@@ -314,6 +322,16 @@ import UniformTypeIdentifiers
         changed(message) { [weak self] in
             guard let self else { return }
             controller.nameSpeakers(id, before)
+        }
+    }
+
+    /// Says a voice is music or another sound, so I stop asking who it is, or takes that back.
+    func markNotVoice(_ voice: String, _ on: Bool) {
+        let labels = labels(voice)
+        guard let first = labels.first else { return }
+        controller.markNotVoices(id, labels, on)
+        changed(on ? "Marked \(voice) as not a voice." : "\(first) is a voice again.") { [controller, id] in
+            controller.markNotVoices(id, labels, !on)
         }
     }
 

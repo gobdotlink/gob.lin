@@ -108,6 +108,59 @@ private final class Bench: Sendable {
     #expect(bench.people.people().first?.recordingIDs == [first, second])
 }
 
+@Test func whatIsntAVoiceStopsAskingInItsRecordingOnlyUntilTakenBack() async throws {
+    let bench = try Bench(), files = FileManager.default
+    let known = try await bench.recording([(1, 10)]), other = try await bench.recording([(1, 6), (2, 6)])
+    // Someone named, music that sounds like someone known, and the known voice itself.
+    let id = try await bench.recording([(2, 10), (1, 6), (1, 6)])
+    for recording in [known, other, id] { try await bench.makeVoiceprints(recording) }
+    try await bench.store.nameSpeakers(known, ["Speaker 1": "Mira"])
+    try await bench.store.nameSpeakers(id, ["Speaker 1": "Sam"])
+    func file(_ name: String) throws -> Data { try Data(contentsOf: bench.store.directory(id).appendingPathComponent(name)) }
+    let before = try [RecordingStore.transcriptFile, RecordingStore.speakersFile, RecordingStore.voicesFile].map(file)
+    let people = bench.people.people(), revision = await bench.store.evidenceRevision(id), otherHints = await bench.store.voiceHints(other)
+    #expect(await bench.store.voiceHints(id).likely == ["Speaker 2": "Mira", "Speaker 3": "Mira"])
+
+    try await bench.store.markNotVoices(id, ["Speaker 2"], true)
+    // Read again from disk, as after a relaunch.
+    let reopened = RecordingStore(root: bench.store.root)
+    let transcript = try #require(await reopened.transcript(id))
+    #expect(transcript.turns.map(\.speaker) == ["Sam", "Speaker 2 (not a voice)", "Speaker 3"])
+    #expect(transcript.turns.map(\.label) == ["Speaker 1", "Speaker 2", "Speaker 3"])
+    #expect(MeetingTimeline.lanes(transcript.turns).filter(\.needsName).map(\.name) == ["Speaker 3"])
+    // Offered to nobody, nor as someone's other half; the voice beside it is still asked about.
+    let hints = await bench.store.voiceHints(id)
+    #expect(hints.likely == ["Speaker 3": "Mira"])
+    #expect(hints.suggestions.mapValues { $0.map(\.name) } == ["Speaker 3": ["Mira"]])
+    let markdown = try await bench.store.markdown(id)
+    #expect(markdown.contains("Speaker 2 (not a voice)") && markdown.components(separatedBy: "Speaker 2").count == 2)
+    // Nothing else moved: the words, the names, People and other recordings.
+    #expect(try [RecordingStore.transcriptFile, RecordingStore.speakersFile, RecordingStore.voicesFile].map(file) == before)
+    #expect(bench.people.people() == people)
+    #expect(await bench.store.evidenceRevision(id) == revision)
+    #expect(await bench.store.voiceHints(other) == otherHints)
+    #expect(await bench.store.notVoices(other).isEmpty)
+
+    // Naming someone else teaches People that person alone.
+    try await bench.store.nameSpeakers(id, ["Speaker 3": "Mira"])
+    #expect(bench.people.people().flatMap(\.samples).filter { $0.recordingID == id }.map(\.label).sorted() == ["Speaker 1", "Speaker 3"])
+    try await bench.store.nameSpeakers(id, ["Speaker 3": ""])
+
+    // Taken back, it's asked about as before.
+    try await bench.store.markNotVoices(id, ["Speaker 2"], false)
+    #expect(await bench.store.transcript(id)?.turns.map(\.speaker) == ["Sam", "Speaker 2", "Speaker 3"])
+    #expect(await bench.store.voiceHints(id).likely == ["Speaker 2": "Mira", "Speaker 3": "Mira"])
+
+    // A name wins over it, and voices told apart another way start over.
+    try await bench.store.markNotVoices(id, ["Speaker 1", "Speaker 2"], true)
+    #expect(await bench.store.notVoices(id) == ["Speaker 2"])
+    try await bench.store.save(Bench.transcript([10, 6, 6]), for: id)
+    #expect(await bench.store.notVoices(id) == ["Speaker 2"])
+    try await bench.store.save(Bench.transcript([10, 6]), for: id)
+    #expect(await bench.store.notVoices(id).isEmpty)
+    #expect(!files.fileExists(atPath: bench.store.directory(id).appendingPathComponent(RecordingStore.notVoicesFile).path))
+}
+
 @Test func aMeetingAsksAboutAVoiceItKnowsOnlyFromRecordings() {
     func sample(_ place: String) -> VoiceSample {
         VoiceSample(meetingID: place, meetingTitle: "Earlier", label: "Speaker 1", track: .system, heardAt: Date(timeIntervalSince1970: 1_700_000_000),

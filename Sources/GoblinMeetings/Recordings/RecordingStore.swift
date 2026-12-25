@@ -7,6 +7,7 @@ public actor RecordingStore {
     static let recordFile = "recording.json"
     static let transcriptFile = "transcript.json"
     static let speakersFile = "speakers.json"
+    static let notVoicesFile = "not-voices.json"
     static let voicesFile = "voices.json"
     static let momentsFile = "moments.json"
     static let summaryFile = "summary.json"
@@ -55,20 +56,25 @@ public actor RecordingStore {
     public nonisolated func framesDirectory(_ id: UUID) -> URL { directory(id).appendingPathComponent(Self.framesFolder, isDirectory: true) }
     public nonisolated func imageURL(_ moment: RecordingMoment, of id: UUID) -> URL { framesDirectory(id).appendingPathComponent(moment.file) }
 
-    /// The transcript with the names the person gave its voices.
+    /// The transcript with the names the person gave its voices, and what they said isn't one shown as that.
     public func transcript(_ id: UUID) -> RecordingTranscript? {
         guard var transcript = read(RecordingTranscript.self, Self.transcriptFile, id) else { return nil }
-        let names = speakerNames(id)
+        let names = speakerNames(id), notVoices = notVoices(id)
         for index in transcript.turns.indices {
-            let label = transcript.turns[index].label ?? transcript.turns[index].speaker
+            let label = transcript.turns[index].label ?? transcript.turns[index].speaker, shown = names[label] ?? label
             transcript.turns[index].label = label
-            transcript.turns[index].speaker = names[label] ?? label
+            transcript.turns[index].speaker = notVoices.contains(label) ? RecordingTranscript.notVoice(shown) : shown
         }
         return transcript
     }
 
     /// Voice label → the name the person gave it.
     public func speakerNames(_ id: UUID) -> [String: String] { read([String: String].self, Self.speakersFile, id) ?? [:] }
+    /// Labels the person said aren't a voice, such as an outro's music. A name given since wins.
+    public func notVoices(_ id: UUID) -> Set<String> {
+        let names = speakerNames(id)
+        return Set(read([String].self, Self.notVoicesFile, id) ?? []).filter { VoiceMatching.waitsForName($0, names: names) }
+    }
     public func moments(_ id: UUID) -> [RecordingMoment] { (read([RecordingMoment].self, Self.momentsFile, id) ?? []).sorted { ($0.at, $0.id) < ($1.at, $1.id) } }
     public func summary(_ id: UUID) -> RecordingSummary? { read(RecordingSummary.self, Self.summaryFile, id) }
 
@@ -233,12 +239,20 @@ public actor RecordingStore {
         try learnVoices(id)
     }
 
-    /// Replaces the transcript at once. The one before stays whole until then. Names stay only when the voices were
-    /// told apart the same way, since "Speaker 2" of another pass can be someone else.
+    /// Says labels aren't a voice, or takes that back. For this recording only: the transcript stays as it was, and People
+    /// hears nothing of it.
+    public func markNotVoices(_ id: UUID, _ labels: [String], _ on: Bool) throws {
+        _ = try recording(id)
+        let marked = Set(read([String].self, Self.notVoicesFile, id) ?? [])
+        try write((on ? marked.union(labels) : marked.subtracting(labels)).sorted(), Self.notVoicesFile, id)
+    }
+
+    /// Replaces the transcript at once. The one before stays whole until then. Names, and what isn't a voice, stay only
+    /// when the voices were told apart the same way, since "Speaker 2" of another pass can be someone else.
     public func save(_ transcript: RecordingTranscript, for id: UUID) throws {
         _ = try recording(id)
         if let before = read(RecordingTranscript.self, Self.transcriptFile, id), before.labels != transcript.labels {
-            try? FileManager.default.removeItem(at: directory(id).appendingPathComponent(Self.speakersFile))
+            for file in [Self.speakersFile, Self.notVoicesFile] { try? FileManager.default.removeItem(at: directory(id).appendingPathComponent(file)) }
             try? voices?.people.forget(meetingID: VoiceSample.meetingID(ofRecording: id))
         }
         // The voiceprints were the old transcript's voices.
@@ -335,7 +349,8 @@ public actor RecordingStore {
             // This recording's own samples would only match themselves.
             for index in people.indices { people[index].samples.removeAll { $0.recordingID == id } }
             if remembering != nil, let made = read([MeetingVoice].self, Self.voicesFile, id) {
-                hints = RecordingVoiceHints(made, names: speakerNames(id), people: people)
+                let notVoices = notVoices(id)
+                hints = RecordingVoiceHints(made.filter { !notVoices.contains($0.label) }, names: speakerNames(id), people: people)
             }
             hints.canRemember = true
             hints.remembered = remembering != nil
@@ -494,7 +509,7 @@ public actor RecordingStore {
     /// The recording as Markdown: front matter, the summary, then the transcript.
     public func markdown(_ id: UUID, summary includesSummary: Bool = true, transcript includesTranscript: Bool = true) throws -> String {
         let recording = try recording(id)
-        let transcript = transcript(id)
+        let transcript = transcript(id), notVoices = notVoices(id)
         let summary = includesSummary ? summary(id).map { RecordingSummaryMarkdown.export($0, moments: moments(id), names: speakerNames(id)) } : nil
         let turns = includesTranscript ? transcript?.turns ?? [] : []
         if !includesTranscript { return ["# \(RecordingSummaryMarkdown.plain(recording.title))", summary].compactMap { $0 }.joined(separator: "\n\n") + "\n" }
@@ -504,7 +519,7 @@ public actor RecordingStore {
         return MeetingMarkdown.export(title: recording.title, date: recording.addedAt, duration: recording.media?.duration ?? 0,
                                       app: recording.source.link?.page.absoluteString ?? recording.source.name, participants: [],
                                       speakers: transcript.map { transcript in
-                                          transcript.showsSpeakers ? transcript.labels.map { speakerNames(id)[$0] ?? $0 } : []
+                                          transcript.showsSpeakers ? transcript.labels.filter { !notVoices.contains($0) }.map { speakerNames(id)[$0] ?? $0 } : []
                                       } ?? [], turns: turns, notes: notes)
     }
 

@@ -24,6 +24,10 @@ struct WhoIsThisView: View {
     var footnote: String? = nil
     /// Takes the answer to whether voices in recordings are remembered too; nil when there's nothing to ask.
     var onRememberVoices: ((Bool) -> Void)? = nil
+    /// Says it's music or another sound, for good, unlike Not Now; nil where that can't be said.
+    var onNotVoice: (() -> Void)? = nil
+    /// Takes that back. Set once it was said, and then there's nobody to name.
+    var onIsVoice: (() -> Void)? = nil
     /// Renaming a voice that already has a name: no suggestions, the field filled in.
     var renaming = false
     /// "1 of 3" while walking through several voices; nil for one.
@@ -112,18 +116,7 @@ struct WhoIsThisView: View {
                     clipRow(clip)
                 }
             }
-            if !choices.isEmpty {
-                CapsHeader("Could be").padding(.top, 14).padding(.bottom, 4)
-                VStack(spacing: 0) {
-                    ForEach(Array(choices.enumerated()), id: \.offset) { index, choice in
-                        if index > 0 { Hairline() }
-                        choiceRow(choice, index: index)
-                    }
-                }
-            }
-            if extraVoices > 0 { sharedLaptopLine.padding(.top, 12) }
-            nameField.padding(.top, 14)
-            if let onRememberVoices { rememberOffer(onRememberVoices).padding(.top, 14) }
+            if onIsVoice == nil { naming }
             footer.padding(.top, 14)
         }
         .padding(18)
@@ -141,10 +134,27 @@ struct WhoIsThisView: View {
         .onDisappear { player.stop() }
     }
 
+    /// Who it could be, and what else can be said about it.
+    @ViewBuilder private var naming: some View {
+        if !choices.isEmpty {
+            CapsHeader("Could be").padding(.top, 14).padding(.bottom, 4)
+            VStack(spacing: 0) {
+                ForEach(Array(choices.enumerated()), id: \.offset) { index, choice in
+                    if index > 0 { Hairline() }
+                    choiceRow(choice, index: index)
+                }
+            }
+        }
+        if extraVoices > 0 { sharedLaptopLine.padding(.top, 12) }
+        nameField.padding(.top, 14)
+        if let onNotVoice { notVoiceLine(onNotVoice).padding(.top, 14) }
+        if let onRememberVoices { rememberOffer(onRememberVoices).padding(.top, onNotVoice == nil ? 14 : 10) }
+    }
+
     private var header: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(renaming ? "Rename \(lane.name)" : "Who's This?").font(.cardTitle)
+                Text(onIsVoice != nil ? "Not a Voice" : renaming ? "Rename \(lane.name)" : "Who's This?").font(.cardTitle)
                 Text(lead).font(.status).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
@@ -156,6 +166,7 @@ struct WhoIsThisView: View {
 
     private var lead: String {
         let talked = MeetingTimeline.length(lane.talkSeconds)
+        if onIsVoice != nil { return "Heard for \(talked). I don't ask who it is, suggest names or remember it." }
         // A lane someone merged from both tracks came through neither alone.
         let mixed = Set(lane.stretches.map(\.track)).count > 1
         return meeting == nil || inPerson || mixed ? "\(lane.name) talked for \(talked)."
@@ -254,6 +265,24 @@ struct WhoIsThisView: View {
         }
     }
 
+    /// Apart from Not Now, which only closes this, and from what the footer says about naming.
+    private func notVoiceLine(_ mark: @escaping () -> Void) -> some View {
+        VStack(spacing: 10) {
+            Hairline()
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Music or another sound?").font(.status)
+                    Text("I won't ask about it again in this recording.").font(.meta).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                Button("Not a Voice", action: mark)
+            }
+            // The question after it brings its own.
+            if onRememberVoices == nil { Hairline() }
+        }
+        .accessibilityElement(children: .contain)
+    }
+
     /// The rare case of two people on one laptop: a quiet line until it's wanted.
     private var sharedLaptopLine: some View {
         DisclosureGroup(isExpanded: $sharedLaptop) {
@@ -293,16 +322,17 @@ struct WhoIsThisView: View {
     private var footer: some View {
         HStack(spacing: 10) {
             // While it's still being asked, there's nothing to say yet.
-            if onRememberVoices == nil {
+            if onRememberVoices == nil, onIsVoice == nil {
                 Text(footnote ?? (remembersVoices ? "I'll remember this voice for next time." : "Remember voices is off, so I'll ask again next time."))
                     .font(.meta).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
+            if let onIsVoice { Button("This Is a Voice", action: onIsVoice) }
             if renaming, let onRemoveName { Button("Remove Name", action: onRemoveName) }
             if let onSkip, let position, position.count > 1 {
                 Button("Skip", action: onSkip)
             }
-            Button(position.map { $0.count > 1 } == true ? "Done" : "Not Now", action: onClose).keyboardShortcut(.cancelAction)
+            Button(onIsVoice != nil || position.map { $0.count > 1 } == true ? "Done" : "Not Now", action: onClose).keyboardShortcut(.cancelAction)
         }
     }
 }

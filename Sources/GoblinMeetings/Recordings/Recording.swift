@@ -211,6 +211,9 @@ public struct RecordingTranscript: Codable, Sendable, Equatable {
     /// "Speaker 1" then stands for everyone.
     public var voices: [String] { speakersNote == nil ? labels : [] }
 
+    /// What isn't a voice, as shown: neither a name nor one still waiting for a name.
+    static func notVoice(_ shown: String) -> String { "\(shown) (not a voice)" }
+
     /// Whether text of it says who's talking: more than one voice, or one with a name.
     var showsSpeakers: Bool { labels.count > 1 || turns.contains { $0.speaker != $0.label ?? $0.speaker } }
 }
