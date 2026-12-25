@@ -406,22 +406,22 @@ private final class DownloadFixtureProtocol: URLProtocol, @unchecked Sendable {
             precondition(request.value(forHTTPHeaderField: "Range") == "bytes=3-", "Interrupted transfer did not resume")
             return .init(status: 206, body: data.dropFirst(3), headers: ["Content-Range": "bytes 3-6/7"])
         }
-        try await ModelAssetDownload.download(asset, to: destination, configuration: configuration, progress: { _ in })
+        try await ModelAssetDownload.download(asset, to: destination, connection: .init(configuration: configuration), progress: { _ in })
         try expect(try Data(contentsOf: destination) == data, "Range resume duplicated or lost bytes")
         try FileManager.default.removeItem(at: destination)
         try data.prefix(3).write(to: partial)
         DownloadFixtureProtocol.respond { _ in .init(status: 200, body: data) }
-        try await ModelAssetDownload.download(asset, to: destination, configuration: configuration, progress: { _ in })
+        try await ModelAssetDownload.download(asset, to: destination, connection: .init(configuration: configuration), progress: { _ in })
         try expect(try Data(contentsOf: destination) == data, "Ignored Range did not restart safely")
         try FileManager.default.removeItem(at: destination)
         try data.write(to: partial)
         DownloadFixtureProtocol.respond { _ in .init(status: 400, body: Data()) }
-        try await ModelAssetDownload.download(asset, to: destination, configuration: configuration, progress: { _ in })
+        try await ModelAssetDownload.download(asset, to: destination, connection: .init(configuration: configuration), progress: { _ in })
         try expect(try Data(contentsOf: destination) == data, "Complete partial was not verified locally")
         try FileManager.default.removeItem(at: destination)
         DownloadFixtureProtocol.respond { _ in .init(status: 200, body: Data("changed".utf8)) }
         do {
-            try await ModelAssetDownload.download(asset, to: destination, configuration: configuration, progress: { _ in })
+            try await ModelAssetDownload.download(asset, to: destination, connection: .init(configuration: configuration), progress: { _ in })
             throw CheckFailure(message: "Wrong upstream hash was accepted")
         } catch ModelAssetDownloadError.invalidDigest { }
         try expect(!FileManager.default.fileExists(atPath: partial.path) && !FileManager.default.fileExists(atPath: destination.path), "Corrupt transfer was promoted or retained")
@@ -438,12 +438,12 @@ private final class DownloadFixtureProtocol: URLProtocol, @unchecked Sendable {
             precondition(request.value(forHTTPHeaderField: "Range") == "bytes=196608-", "Short response was discarded")
             return .init(status: 206, body: stream.dropFirst(196_608), headers: ["Content-Range": "bytes 196608-262143/262144"])
         }
-        try await ModelAssetDownload.download(streamAsset, to: destination, configuration: configuration, progress: { _ in })
+        try await ModelAssetDownload.download(streamAsset, to: destination, connection: .init(configuration: configuration), progress: { _ in })
         try expect(try Data(contentsOf: destination) == stream, "Short response did not resume correctly")
         try FileManager.default.removeItem(at: destination)
         let streamedPrefix = 65_536
         DownloadFixtureProtocol.respond { _ in .init(status: 200, body: stream.prefix(streamedPrefix), headers: ["Content-Length": "262144"], suspend: true) }
-        let cancel = Task { try await ModelAssetDownload.download(streamAsset, to: destination, configuration: configuration, progress: { _ in }) }
+        let cancel = Task { try await ModelAssetDownload.download(streamAsset, to: destination, connection: .init(configuration: configuration), progress: { _ in }) }
         let deadline = ContinuousClock.now.advanced(by: .seconds(2))
         while ModelAssetDownload.fileSize(partial) != Int64(streamedPrefix), ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(5))
@@ -453,7 +453,7 @@ private final class DownloadFixtureProtocol: URLProtocol, @unchecked Sendable {
         catch is CancellationError { }
         try expect(try Data(contentsOf: partial) == stream.prefix(streamedPrefix), "Cancellation discarded received bytes")
         DownloadFixtureProtocol.respond { _ in .init(status: 206, body: stream.dropFirst(streamedPrefix), headers: ["Content-Range": "bytes 65536-262143/262144"]) }
-        try await ModelAssetDownload.download(streamAsset, to: destination, configuration: configuration, progress: { _ in })
+        try await ModelAssetDownload.download(streamAsset, to: destination, connection: .init(configuration: configuration), progress: { _ in })
         try expect(try Data(contentsOf: destination) == stream, "Cancelled transfer could not resume")
         let outside = root.appendingPathComponent("outside.bin")
         try data.write(to: outside)

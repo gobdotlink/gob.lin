@@ -102,6 +102,7 @@ actor SpeechArtifactCache {
         let total = manifest.files.reduce(Int64(0)) { $0 + $1.size }
         var complete: Int64 = 0
         var downloaded = false
+        let connection = ModelDownloadConnection(configuration: configuration)
         for (index, file) in manifest.files.enumerated() {
             try Task.checkCancellation()
             let destination = try safeDestination(file)
@@ -118,7 +119,7 @@ actor SpeechArtifactCache {
                 let prior = complete
                 let component = "Downloading \(index + 1) of \(manifest.files.count) files"
                 progress(.init(phase: .downloading, fractionCompleted: total == 0 ? nil : Double(prior) / Double(total), component: component))
-                try await ModelAssetDownload.download(file, to: destination, configuration: configuration) { bytes in
+                try await ModelAssetDownload.download(file, to: destination, connection: connection) { bytes in
                     progress(.init(phase: .downloading, fractionCompleted: total == 0 ? nil : Double(prior + bytes) / Double(total),
                                    component: component))
                 }
