@@ -31,7 +31,7 @@ enum MCPFind {
         // Only what's asked for and switched on is opened.
         let meetings = scope != "recordings" && context.meetingsEnabled(), recordings = scope != "meetings" && context.recordingsEnabled()
         let off: [MCPLibraryAccess.Source] = (scope != "recordings" && !meetings ? [.meetings] : []) + (scope != "meetings" && !recordings ? [.recordings] : [])
-        let refusal = off.compactMap { MCPLibraryAccess.refusal($0, meetings: false, recordings: false, imports: false) }.joined(separator: " ")
+        let refusal = off.compactMap(context.refusal).joined(separator: " ")
         guard meetings || recordings else { throw MeetingQuery.Failure.badArgument(refusal) }
         // ponytail: another scope reads its files again; keep both in memory if switching between them gets slow.
         await context.search.refresh(meetings: meetings, recordings: recordings)
