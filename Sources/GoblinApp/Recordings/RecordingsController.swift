@@ -20,6 +20,8 @@ final class RecordingsController: ObservableObject {
     @Published private(set) var yielding: Set<UUID> = []
     /// Bumped whenever a recording's transcript, pictures, names or summary change on disk, so a page reads them again.
     @Published private(set) var revisions: [UUID: Int] = [:]
+    /// Bumped when I found out what's on some pictures. Only Search shows that, so no page reads anything again.
+    @Published private(set) var sights = 0
     /// The recording the page should select when it opens.
     @Published var focusedID: UUID?
     /// Something that went wrong with an import or an edit, as a sentence for an alert. `RecordingsView` shows it.
@@ -329,13 +331,16 @@ final class RecordingsController: ObservableObject {
     private func look(at ids: [UUID]) {
         guard servicesEnabled, !quitting else { return }
         let before = looking
-        looking = Task(priority: .utility) { [store, logger] in
+        looking = Task(priority: .utility) { [weak self, store, logger] in
             await before?.value
             var looked = 0
             for id in ids where looked < 20 {
                 let found = await RecordingSights.fill(id, in: store, pause: { [weak self] in try await self?.mayLook(at: id) },
                                                        log: { logger.info("\($0, privacy: .private)") })
-                if found { looked += 1 }
+                if found {
+                    looked += 1
+                    self?.sights += 1
+                }
             }
         }
     }

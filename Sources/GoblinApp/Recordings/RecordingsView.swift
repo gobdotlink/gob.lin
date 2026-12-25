@@ -50,7 +50,7 @@ struct RecordingsView: View {
     private var shown: [Recording] {
         let query = search.trimmingCharacters(in: .whitespaces)
         return list.filter { recording in
-            matches(recording, filter) && categories.matches(recording) && (query.isEmpty || [recording.title, recording.source.name, recording.source.link?.channel ?? ""]
+            matches(recording, filter) && categories.matches(recording) && (query.isEmpty || ([recording.title, recording.source.name, recording.source.link?.channel ?? ""] + (recording.categories?.words ?? []))
                 .contains { $0.localizedCaseInsensitiveContains(query) })
         }
     }
@@ -136,7 +136,7 @@ struct RecordingsView: View {
                     filters
                     Group {
                         if shown.isEmpty, recordings.loaded {
-                            if !search.isEmpty { ContentUnavailableView.search(text: search) }
+                            if !search.isEmpty { NothingInList(text: search) { model.searchLibrary(search) } }
                             else { Text(!categories.isEmpty ? "Nothing in those categories here." : filter == .unfinished ? "Everything finished." : filter == .working ? "I'm not working on anything." : "Nothing like that here yet.")
                                 .font(.status).foregroundStyle(.secondary) }
                         } else { recordingList }
@@ -148,7 +148,8 @@ struct RecordingsView: View {
                 Rectangle().fill(.primary.opacity(0.1)).frame(width: 1)
                 Group {
                     if let recording = selected {
-                        RecordingDetailView(recording: recording, controller: recordings, deleting: $deleting) { model.openSettings(.meetingRecording) }
+                        RecordingDetailView(recording: recording, controller: recordings, deleting: $deleting, openNotesSettings: { model.openSettings(.meetingRecording) },
+                                            moment: model.libraryMoment.flatMap { $0.id == .recording(recording.id) ? $0 : nil }, onShownMoment: { model.libraryMoment = nil })
                             .id(recording.id)
                     } else {
                         ContentUnavailableView("Pick a recording", systemImage: SettingsSection.recordings.symbol)

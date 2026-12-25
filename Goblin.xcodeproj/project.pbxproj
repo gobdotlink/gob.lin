@@ -69,6 +69,7 @@
 		8324A6FD9C45E3E9A8633FBA /* MeetingNotifications.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1C7D3AC909F0109DF6A61C5B /* MeetingNotifications.swift */; };
 		8416436293597290804FB2C4 /* UpdateSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 844116D65927D5C258B7A0C5 /* UpdateSettingsView.swift */; };
 		8501CDDB453B7273A240B88A /* KeyboardLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = 86CA786E7971062A617DCC40 /* KeyboardLayout.swift */; };
+		8555C36E2DF8CD29E49A3610 /* LibrarySearchModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5366F5FD048D813F4922BED /* LibrarySearchModel.swift */; };
 		90BA4272E95E7192F6993A4E /* GoblinApplicationDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = F6C202A50D173370B735918F /* GoblinApplicationDelegate.swift */; };
 		94815388F584D4E2E822E3C0 /* DiagnosticsModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 37BC44B5352BC52AFF2D6019 /* DiagnosticsModel.swift */; };
 		94BAFF89F5A0076613420B93 /* ShortcutRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B3FAD4AE834447412676E24 /* ShortcutRecorder.swift */; };
@@ -92,6 +93,7 @@
 		CE9F4BEADE15689EDA5731C1 /* GoblinCore in Frameworks */ = {isa = PBXBuildFile; productRef = 7BE4BFC2CC19C75E54AB9178 /* GoblinCore */; };
 		CEDC38008C707265024AF6CA /* StatusMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = C6772E9F3CB47679C0B563E6 /* StatusMenu.swift */; };
 		CFC68E05996D328C4634FCA0 /* ProjectDetector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E0ADADE58660178A1B647AE /* ProjectDetector.swift */; };
+		D044AC9AAFD0DFE4CDA30FD1 /* LibrarySearchView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 406115273B30ABED02A2108A /* LibrarySearchView.swift */; };
 		D3D42EB4371D6BA94FD4F2B8 /* UpdateChecker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 119D82C80CFD2C6D04B8785E /* UpdateChecker.swift */; };
 		D7433EA8D565620758565350 /* MeetingHotkey.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3699A2BAA2C801376EB38A71 /* MeetingHotkey.swift */; };
 		D762EA37F9BE0EFAFE1BF66B /* DictationSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B97C70FB8CDF62EED1E5526 /* DictationSession.swift */; };
@@ -132,6 +134,7 @@
 		393D22D7144941D86253A4A9 /* MeetingTimelineView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingTimelineView.swift; sourceTree = "<group>"; };
 		3C6A96744AA996E489A81E25 /* PostPasteWatcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostPasteWatcher.swift; sourceTree = "<group>"; };
 		3EB7B000EB328973988FFF26 /* PopoverMeeting.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PopoverMeeting.swift; sourceTree = "<group>"; };
+		406115273B30ABED02A2108A /* LibrarySearchView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibrarySearchView.swift; sourceTree = "<group>"; };
 		4374169E91AE14749E0F15F1 /* MeetingPlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingPlayer.swift; sourceTree = "<group>"; };
 		451CAE065F64DB5E635BF53C /* Goblin.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Goblin.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		4740B2E14FC110A8510E92CB /* OverlayController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OverlayController.swift; sourceTree = "<group>"; };
@@ -195,6 +198,7 @@
 		D40DF691A163112E69EB817B /* RecordingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordingsView.swift; sourceTree = "<group>"; };
 		D422522C33BE326A5AF1D962 /* RecordingDrop.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordingDrop.swift; sourceTree = "<group>"; };
 		D4D4D5A3221C946F986470B7 /* ProfileRouter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileRouter.swift; sourceTree = "<group>"; };
+		D5366F5FD048D813F4922BED /* LibrarySearchModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibrarySearchModel.swift; sourceTree = "<group>"; };
 		D61CB02F720D7AE745147AE0 /* DictationOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DictationOverlay.swift; sourceTree = "<group>"; };
 		D6B44F440C37D56DCC03C439 /* DiagnosticsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagnosticsView.swift; sourceTree = "<group>"; };
 		DDB1197B94259F10AEFE3EFC /* Assets */ = {isa = PBXFileReference; lastKnownFileType = folder; name = Assets; path = Sources/GoblinApp/Assets; sourceTree = SOURCE_ROOT; };
@@ -371,6 +375,15 @@
 			path = Menu;
 			sourceTree = "<group>";
 		};
+		DF7DD4EE7DFA3D67552DF363 /* Search */ = {
+			isa = PBXGroup;
+			children = (
+				D5366F5FD048D813F4922BED /* LibrarySearchModel.swift */,
+				406115273B30ABED02A2108A /* LibrarySearchView.swift */,
+			);
+			path = Search;
+			sourceTree = "<group>";
+		};
 		DF7F3C1710AEBA19D2F4A3EA /* Resources */ = {
 			isa = PBXGroup;
 			children = (
@@ -411,6 +424,7 @@
 				40EA8A05ACABDE4CA467032E /* Overlay */,
 				63D6A1534597FB8FF39193BB /* Permissions */,
 				FA5003A612004E367DCA44D6 /* Recordings */,
+				DF7DD4EE7DFA3D67552DF363 /* Search */,
 				148979F2473089BBF41C17BC /* Settings */,
 				208911D9D23652C3053961C2 /* Updates */,
 			);
@@ -574,6 +588,8 @@
 				70A43218ED3899143DB3A8C9 /* InsertionSettingsView.swift in Sources */,
 				5C55A7CF565ECAD05E937128 /* InsightsView.swift in Sources */,
 				8501CDDB453B7273A240B88A /* KeyboardLayout.swift in Sources */,
+				8555C36E2DF8CD29E49A3610 /* LibrarySearchModel.swift in Sources */,
+				D044AC9AAFD0DFE4CDA30FD1 /* LibrarySearchView.swift in Sources */,
 				6019AF073FFAC0F4A8AF790E /* MeetingDetailView.swift in Sources */,
 				D7433EA8D565620758565350 /* MeetingHotkey.swift in Sources */,
 				F47985FE2DF9234FEEC64208 /* MeetingLine.swift in Sources */,

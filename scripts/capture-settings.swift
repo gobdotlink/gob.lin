@@ -521,6 +521,11 @@ struct SettingsCapture {
                         try await shoot(name, view, size: size, dark: dark, settle: .milliseconds(1_200))
                     }
                 }
+                if wanted("search") {
+                    try await captureSearch(model, files: directory, size: compactSize ?? NSSize(width: 1180, height: 860)) { name, view, size, dark in
+                        try await shoot(name, view, size: size, dark: dark, settle: .milliseconds(1_200))
+                    }
+                }
                 if wanted("overlay") {
                     for (name, overlay) in overlayPhases() {
                         try await shoot("overlay-\(name)", ZStack { Wallpaper(); DictationOverlay(model: overlay) },
@@ -894,6 +899,52 @@ struct SettingsCapture {
             try await page("no-notes-model", samples.memo, height: 560)
             recordings.notes.usePreview(tools: SampleMeetings.notesTools, models: SampleMeetings.notesModels)
         }
+    }
+
+    /// Search: nothing asked yet, words found in both kinds, what a picture looks like, found by meaning, and nothing found
+    /// with and without a notes model. The model's answers are written here and nothing is sent.
+    @MainActor private static func captureSearch(_ model: AppModel, files: URL, size: NSSize,
+                                                 shoot: (String, AnyView, NSSize, Bool) async throws -> Void) async throws {
+        let recordings = model.recordings, search = model.librarySearch
+        let notes: MeetingNotesModel = model.meetings.notes
+        if recordings.recordings.isEmpty { _ = try await SampleRecordings.write(in: recordings.store, files: files) }
+        try await SampleRecordings.writeCar(in: recordings.store)
+        await recordings.reload()
+        model.meetings.refreshList()
+        try await Task.sleep(for: .milliseconds(600))
+        model.settingsSelection = .search
+        for dark in [false, true] {
+            func page(_ name: String) async throws {
+                try await shoot("search" + name + (dark ? "-dark" : ""), AnyView(SettingsView(model: model, speechModels: model.speechModels)), size, dark)
+            }
+            await search.usePreview("", meetings: true)
+            try await page("-empty")
+            await search.usePreview("thursday", meetings: true)
+            precondition(Set(search.results.map { if case .meeting = $0.id { "meeting" } else { "recording" } }).count == 2, "Search must find both kinds")
+            // As it is on coming back from a moment.
+            search.selection = search.results.first.map { .init(item: $0.id, place: 0) }
+            try await page("")
+            await search.usePreview("technology", meetings: true)
+            precondition(search.results.contains { $0.matched == ["Technology"] }, "Search must find a recording by its category")
+            try await page("-category")
+            await search.usePreview("red car", meetings: true)
+            precondition(search.results.map { $0.places.map(\.unchecked) } == [[["red"]]], "Nobody checked what colour the car is")
+            try await page("-picture")
+            await search.usePreview("disabled visitors", meetings: true) { library in
+                let found = try? await LibraryMeaning.find("disabled visitors", in: library, settings: NotesSettings(tool: .codex, model: "gpt-6.2-sol")) { request in
+                    Data((request.input.contains("<excerpts>") ? #"{"matches":[1,2,3,4]}"# : #"{"wordings":["someone in a wheelchair","handrail stops short"]}"#).utf8)
+                }
+                return .found(found ?? [], by: "GPT-6.2-Sol")
+            }
+            if case .found(let found, _) = search.meaning { precondition(!found.isEmpty && search.results.isEmpty, "Only the meaning is in there, not the words") }
+            try await page("-meaning")
+            await search.usePreview("zeppelin", meetings: true)
+            try await page("-nothing")
+            notes.usePreview(tools: [.codex: .notInstalled, .claudeCode: .notInstalled], models: [:])
+            try await page("-no-notes-model")
+            notes.usePreview(tools: SampleMeetings.notesTools, models: SampleMeetings.notesModels)
+        }
+        await search.usePreview("", meetings: true)
     }
 
     /// A Hoard some weeks in: most of it found before the Hoard, the rest found lately, two of them still new.
@@ -1561,6 +1612,25 @@ private enum SampleRecordings {
 
         return Samples(tutorial: full, stale: stale, silent: silent, short: short, memo: memo, gone: gone, working: working, waiting: waiting,
                        missing: lost, failed: failed, writing: writing)
+    }
+
+    /// A video nobody speaks in, with a car on its one picture and that word for it, as a look at the picture would leave.
+    static func writeCar(in store: RecordingStore) async throws {
+        var recording = Recording(title: "Weekend drive", addedAt: Date().addingTimeInterval(-5 * 86_400), source: RecordingSource(name: "Weekend drive.mov"))
+        recording.media = RecordingMediaFacts(duration: 95, hasAudio: false, hasVideo: true, width: 1600, height: 1000)
+        recording.transcript = RecordingWork(.skipped, message: "This video has no sound.")
+        recording.pictures = RecordingWork(.done)
+        try await store.add(recording)
+        let road = canvas(1600, 1000, 0xBFD9EA) { context in
+            SampleMeetings.box(0, 640, 1600, 360, 0x5B6166, radius: 0, in: context)
+            SampleMeetings.box(420, 480, 760, 190, 0x2F6FB3, radius: 60, in: context)
+            SampleMeetings.box(580, 370, 430, 170, 0x2F6FB3, radius: 70, in: context)
+            SampleMeetings.box(620, 400, 350, 100, 0xDCEBF5, radius: 40, in: context)
+            for x in [520.0, 940] { SampleMeetings.box(x, 600, 140, 140, 0x1C1E20, radius: 70, in: context) }
+        }
+        try await add([Screen(image: road, spans: [12..<40], text: "")], to: recording.id, in: store)
+        let words = Dictionary(uniqueKeysWithValues: await store.moments(recording.id).map { ($0.file, ["car", "road"]) })
+        try JSONEncoder().encode(words).write(to: store.directory(recording.id).appendingPathComponent("sights.json"))
     }
 
     // MARK: Words

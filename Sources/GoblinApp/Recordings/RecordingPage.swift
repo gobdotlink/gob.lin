@@ -328,6 +328,15 @@ import UniformTypeIdentifiers
         }
     }
 
+    /// Where Search sent someone: the playhead there, paused, and the transcript at the line or the picture.
+    func show(at: Double?, picture: Int?) {
+        let moment = picture.flatMap(moment)
+        guard let at = moment?.at ?? at else { return }
+        following = false
+        if original == .here { player.seek(at) }
+        reveal = moment.map { .picture($0.id) } ?? (turns.last { $0.start <= at } ?? turns.first).map { .line($0.id) }
+    }
+
     // MARK: Copy and export
 
     enum Part { case words, summary, everything }

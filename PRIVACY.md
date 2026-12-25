@@ -64,6 +64,12 @@ Pasting a link contacts that site from your Mac, which discloses your IP address
 
 The app writes a summary when you request one or enable automatic summaries for new recordings. That starts with the ones still being worked on when you turn it on, never the ones already done, and it turns itself off when the notes model changes. It is separate from automatic meeting notes: turning those on sends no recordings. The app uses the notes model you chose for meetings, or the best one available if you haven't chosen, through your own Codex or Claude Code sign-in. With Another Model changes the recipient for that request. The separate `goblin recordings summarize` command uses Claude Code by default. Its `--tool` option selects Claude Code or Codex independently of the app setting. It sends the title, which starts as a file's name, the link's site, the length, the transcript with times and speaker names, chapter titles, kept pictures, frames looked up around them, their text, your dictionary spellings, and any instructions you give when rewriting a summary or using `--ask` on the command line, including on the first summary. The same answer suggests the recording's format and topics, which are kept on this Mac; topics you add yourself aren't sent. The media itself and where it is on your Mac are never sent. The provider's own privacy and retention terms apply.
 
+## Search
+
+Search looks through your meetings and recordings on this Mac. It reads them into memory while the page is open and for up to five minutes after, and writes no index or copy.
+
+Search by Meaning runs only when you click it, with the notes model you chose for meetings, or the best one available if you haven't chosen, through your own Codex or Claude Code sign-in. The page names the company first. It sends your question, and gets back other ways to say it. gob.lin looks for those on this Mac, then sends the question with up to 40 matching excerpts of up to about 400 characters each, from transcripts, notes, typed notes, summaries and text on screen. Each goes with its title, date, time, kind and speaker. Nothing is sent about meetings and recordings that don't match, and the words for what a picture seems to show are never sent. A click covers that one search: it turns on neither automatic notes nor automatic summaries. The provider's own privacy and retention terms apply.
+
 ## Other
 
 gob.lin does not include analytics or telemetry. No account is needed for local dictation.

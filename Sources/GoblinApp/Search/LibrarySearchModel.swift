@@ -1,0 +1,194 @@
+import Foundation
+import GoblinMeetings
+import os
+
+/// Somewhere in a meeting or a recording to open its page at, once.
+struct LibraryMoment: Equatable {
+    var id: LibraryItemID
+    /// Nil opens the page at its top.
+    var at: Double?
+    /// The shared screen or key picture to show there.
+    var picture: Int?
+}
+
+/// The Search page. It lives with the app and not with the page, so the words, the results and the place someone was at
+/// are still there when they come back from one.
+@MainActor final class LibrarySearchModel: ObservableObject {
+    /// Looking for what a question means, with the notes model. Always for the words in the field now.
+    enum Meaning: Equatable {
+        case idle, looking
+        /// With the model's name, for the line that says who picked them.
+        case found([LibraryResult], by: String)
+        case failed(String)
+    }
+
+    /// What the arrow keys move through: a meeting or a recording, then its places.
+    struct Row: Hashable {
+        var item: LibraryItemID
+        /// Nil: the meeting or the recording itself.
+        var place: Int?
+        /// In what the model picked, not in what the words found.
+        var byMeaning = false
+    }
+
+    @Published var query = "" { didSet { if query != oldValue { typed() } } }
+    @Published private(set) var results: [LibraryResult] = []
+    /// The words `results` are for; nil until something was looked for.
+    @Published private(set) var searched: String?
+    @Published private(set) var meaning = Meaning.idle
+    @Published var selection: Row?
+    /// Showing every place instead of the first few.
+    @Published var unfolded: Set<Row> = []
+
+    let notes: MeetingNotesModel
+    private let library: LibrarySearch
+    private let servicesEnabled: Bool
+    /// Nothing is in memory, so finding nothing would say nothing.
+    private var unread = true
+    private var reading: Task<Void, Never>?
+    private var readAgain = false
+    private var searching: Task<Void, Never>?
+    private var asking: Task<Void, Never>?
+    private var resting: Task<Void, Never>?
+    private let logger = Logger(subsystem: "app.goblin.dictation", category: "search")
+
+    init(library: LibrarySearch, notes: MeetingNotesModel, servicesEnabled: Bool) {
+        self.library = library
+        self.notes = notes
+        self.servicesEnabled = servicesEnabled
+    }
+
+    var words: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    // MARK: On this Mac
+
+    /// Reads what changed, then looks again. While it's reading, another call waits and is done once.
+    func refresh(meetings: Bool) {
+        resting?.cancel()
+        guard reading == nil else { readAgain = true; return }
+        reading = Task {
+            repeat {
+                readAgain = false
+                await library.refresh(meetings: meetings)
+            } while readAgain
+            (reading, unread) = (nil, false)
+            look()
+        }
+    }
+
+    /// The page went away. What was read goes a little later, unless someone comes back; the results stay.
+    func rest() {
+        resting?.cancel()
+        resting = Task {
+            try? await Task.sleep(for: .seconds(300))
+            guard !Task.isCancelled, reading == nil else { return }
+            unread = true
+            await library.clear()
+        }
+    }
+
+    private func typed() {
+        asking?.cancel()
+        meaning = .idle
+        selection = nil
+        unfolded = []
+        look(after: .milliseconds(80))
+    }
+
+    private func look(after pause: Duration = .zero) {
+        searching?.cancel()
+        guard !words.isEmpty else { (results, searched) = ([], nil); return }
+        // `refresh` looks once it's done.
+        guard !unread else {
+            if searched != words { (results, searched) = ([], nil) }
+            return
+        }
+        let query = query, words = words
+        searching = Task {
+            if pause > .zero { try? await Task.sleep(for: pause) }
+            guard !Task.isCancelled else { return }
+            let found = await library.search(query)
+            guard !Task.isCancelled else { return }
+            if found != results { results = found }
+            searched = words
+        }
+    }
+
+    // MARK: By meaning
+
+    /// Sends the question, then the closest excerpts, to the notes model. Only ever called from its button: that click is
+    /// the yes, for this question alone. It doesn't turn on anything that sends by itself.
+    func lookForMeaning() {
+        guard servicesEnabled, meaning != .looking, !words.isEmpty, var settings = notes.settings,
+              case .ready(let install) = notes.tools[settings.tool] else { return }
+        // Picking from a short list needs no long thought.
+        if let model = settings.model, notes.option(settings.tool, model)?.efforts.contains("low") == true { settings.effort = "low" }
+        let question = words, name = notes.modelName(settings), tool = settings.tool, model = settings.model, notes = notes
+        meaning = .looking
+        asking = Task { [settings] in
+            do {
+                let found = try await LibraryMeaning.find(question, in: library, settings: settings, runner: NotesTools.runner(install)) {
+                    // Still the model the page named, or None was chosen meanwhile.
+                    await MainActor.run { !Task.isCancelled && notes.settings?.tool == tool && notes.settings?.model == model }
+                }
+                guard !Task.isCancelled else { return }
+                meaning = .found(found, by: name)
+            } catch {
+                guard !Task.isCancelled else { return }
+                meaning = error is CancellationError ? .failed("The notes model changed, so I stopped.") : .failed(Self.why(error))
+                // The tool's own message can hold anything it chose to say back, so it stays private in the log.
+                logger.error("search by meaning failed: \(error.localizedDescription, privacy: .private)")
+            }
+        }
+    }
+
+    func stopLooking() {
+        asking?.cancel()
+        meaning = .idle
+    }
+
+    private static func why(_ error: any Error) -> String {
+        switch error as? MeetingNotesError {
+        case .failed(let tool, let message): "\(tool.title) couldn't search: \(message)"
+        case .unreadableAnswer: "The answer came back in a shape I couldn't read."
+        default: error.localizedDescription
+        }
+    }
+
+    // MARK: Screenshots
+
+    /// Words already looked for, with what a model would have picked. Nothing is sent.
+    func usePreview(_ words: String, meetings: Bool, meaning: (LibrarySearch) async -> Meaning = { _ in .idle }) async {
+        await library.refresh(meetings: meetings)
+        unread = false
+        query = words
+        searching?.cancel()
+        results = words.isEmpty ? [] : await library.search(words)
+        searched = words.isEmpty ? nil : words
+        self.meaning = await meaning(library)
+    }
+}
+
+extension AppModel {
+    /// The Meetings page is there, so what's in it can be searched and opened.
+    var showsMeetings: Bool { meetings.enabled || meetingsSync.isOn }
+
+    /// Opens a meeting's or a recording's page at a moment, paused.
+    func openLibrary(_ id: LibraryItemID, at: Double? = nil, picture: Int? = nil) {
+        libraryMoment = LibraryMoment(id: id, at: at, picture: picture)
+        switch id {
+        case .meeting(let meeting):
+            meetings.show(meetingID: meeting)
+            openSettings(.meetings)
+        case .recording(let recording):
+            recordings.focusedID = recording
+            openSettings(.recordings)
+        }
+    }
+
+    /// Opens Search with these words.
+    func searchLibrary(_ text: String) {
+        librarySearch.query = text
+        openSettings(.search)
+    }
+}

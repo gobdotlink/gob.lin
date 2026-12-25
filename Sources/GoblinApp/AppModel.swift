@@ -42,6 +42,10 @@ final class AppModel: ObservableObject {
     let updates = UpdateChecker()
     @Published var mascotState: MascotState = .idle
     @Published var settingsSelection: SettingsSection? = .general
+    /// Where the Meetings or Recordings page should open, once it's there; see `openLibrary`.
+    @Published var libraryMoment: LibraryMoment?
+    private(set) lazy var librarySearch = LibrarySearchModel(library: LibrarySearch(meetings: meetings.library.store, recordings: recordings.store),
+                                                             notes: meetings.notes, servicesEnabled: servicesEnabled)
     /// The profile the Cleanup page opens on; see `openProfile`.
     @Published var cleanupProfileFocus: String?
     /// New for each request, so asking for the same profile again reopens it on that profile.

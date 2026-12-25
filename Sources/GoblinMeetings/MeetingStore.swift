@@ -40,6 +40,8 @@ public struct MeetingSummary: Codable, Sendable, Identifiable, Hashable {
     /// A call, or a conversation in the room recorded from the mic alone. Sessions from before in-person
     /// recording existed are calls.
     public var kind: MeetingKind = .call
+    /// What it was recorded from, as lists say it: "Zoom", "In person".
+    public var sourceName: String { kind == .inPerson ? "In person" : source.isEmpty ? "Call" : source }
     /// How many shared screens were kept (`MeetingScreens`); nil or 0 when nobody shared.
     public var screens: Int? = nil
     /// The meeting came from another device and was never recorded on this one. Its recording stayed there, so there
