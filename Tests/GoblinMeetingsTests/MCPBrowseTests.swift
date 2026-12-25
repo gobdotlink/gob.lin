@@ -166,6 +166,26 @@ private struct Library {
         }
     }
 
+    @Test func aTimeGivesThePictureThatCameUpThenAndSaysWhenNoneWasOn() async throws {
+        let library = try await Library()
+        defer { try? FileManager.default.removeItem(at: library.root) }
+        // 6 was kept by hand, so it's a moment and not a stretch.
+        let spans = [(1, 100.0, 200.0), (2, 200, 260), (3, 400, 482.4), (4, 482.4, 500), (5, 560, 580), (6, 450, 450)]
+        try JSONEncoder().encode(spans.map { id, start, end in
+            RecordingMoment(id: id, file: "none.heic", at: id == 4 ? 499 : start, spans: [.init(start: start, end: end)], width: 10, height: 10, reason: .scene)
+        }).write(to: library.store.directory(library.id).appendingPathComponent(RecordingStore.momentsFile))
+        func ask(_ at: Double) async throws -> (first: String, nearest: Bool) {
+            let text = library.text(try await library.read("get_key_pictures", ["at": .number(at), "limit": 1]))
+            return (String(try #require(text.firstMatch(of: /picture_id (\d+)/)).1), text.contains("None of the key pictures was on screen at"))
+        }
+        // One ends as the next begins, also within the second a rounded time stands for. A fraction is taken as it is.
+        for (at, first) in [(199, "1"), (200, "2"), (481, "3"), (482, "4"), (482.3, "3"), (482.4, "4"), (450, "6"), (451, "3")] {
+            #expect(try await ask(at) == (first, false), "\(at)")
+        }
+        for (at, first) in [(50.0, "1"), (260, "2"), (500, "4"), (550, "5"), (590, "5")] { #expect(try await ask(at) == (first, true), "\(at)") }
+        #expect(!library.text(try await library.read("get_key_pictures", ["picture_ids": [5]])).contains("nearest"))
+    }
+
     @Test func aPictureOutsideTheRecordingIsNeverOpened() async throws {
         let library = try await Library()
         defer { try? FileManager.default.removeItem(at: library.root) }

@@ -166,16 +166,20 @@ enum MCPBrowse {
         guard at == nil || ids == nil else { throw MeetingQuery.Failure.badArgument("Give either picture_ids or at, not both.") }
         let moments = await store.moments(recording.id)
         guard !moments.isEmpty else { return [text("This recording has no key pictures.\n\n" + describe(recording, people: []))] }
-        var order = moments, missing: [Int] = []
+        var order = moments, missing: [Int] = [], gap: [String] = []
         if let ids {
             order = ids.compactMap { id in moments.first { $0.id == id } }
             missing = ids.filter { id in !moments.contains { $0.id == id } }
         } else if let at {
-            // What was on screen then, and after that whatever was on nearest to it.
-            func away(_ moment: RecordingMoment) -> (Double, Double) {
-                (moment.spans.map { max($0.start - at, at - $0.end, 0) }.min() ?? .infinity, abs(moment.at - at))
+            // What was on screen then, the last to come up first, and after that whatever was on nearest to it.
+            func away(_ moment: RecordingMoment) -> (Int, Double, Double) {
+                if let start = lastStart(moment, at) { return (0, -start, abs(moment.at - at)) }
+                return (1, moment.spans.map { max($0.start - at, at - $0.end) }.min() ?? .infinity, abs(moment.at - at))
             }
             order.sort { away($0) < away($1) }
+            if !moments.contains(where: { lastStart($0, at) != nil }) {
+                gap = ["None of the key pictures was on screen at \(MeetingQuery.clock(at)), so these are the nearest."]
+            }
         }
         let limit = try reader.integer("limit", default: ids == nil ? 3 : mostPictures, range: 1...mostPictures)
         let offset = try reader.integer("offset", default: 0, range: 0...Int.max), shown = order.dropFirst(offset).prefix(limit)
@@ -183,13 +187,20 @@ enum MCPBrowse {
         guard !shown.isEmpty else { throw MeetingQuery.Failure.badArgument(unknown.first ?? "There are only \(order.count) pictures.") }
 
         let rest = more(offset + shown.count, of: order.count, "get_key_pictures", " and the same arguments")
-        var blocks = [text((["\(title(recording)): \(shown.count) of \(moments.count) key pictures"] + unknown + rest).joined(separator: "\n\n"))]
+        var blocks = [text((["\(title(recording)): \(shown.count) of \(moments.count) key pictures"] + unknown + gap + rest).joined(separator: "\n\n"))]
         for moment in shown {
             let image = isOwn(moment.file) ? jpeg(store.imageURL(moment, of: recording.id), most: mostImageCharacters / shown.count) : nil
             blocks.append(text(caption(moment) + (image == nil ? "\nThe picture itself can't be opened." : "")))
             if let image { blocks.append(["type": "image", "data": .string(image), "mimeType": "image/jpeg"]) }
         }
         return blocks
+    }
+
+    /// When the showing that's on at a time began; nil when none is. A showing ends as the next begins, so it isn't on at
+    /// its end. Times are given out as whole seconds, rounded down, so one of those stands for all of its second.
+    private static func lastStart(_ moment: RecordingMoment, _ at: Double) -> Double? {
+        let isWhole = at == at.rounded(.down)
+        return moment.spans.filter { ($0.start <= at || isWhole && $0.start < at + 1) && (at < $0.end || at <= $0.start) }.map(\.start).max()
     }
 
     /// Everything a model that takes no images still learns from it.
