@@ -15,6 +15,9 @@ concurrency:
 
 jobs:
   package:
+    # A release commit changes only the version. scripts/release.sh has already built and tested it, and the
+    # Release workflow compiles it again.
+    if: ${{ !startsWith(github.event.head_commit.message, 'Release v') }}
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
@@ -74,6 +77,7 @@ jobs:
           exit "$failed"
 
   xcode:
+    if: ${{ !startsWith(github.event.head_commit.message, 'Release v') }}
     name: ${{ matrix.job }}
     runs-on: macos-26
     strategy:
