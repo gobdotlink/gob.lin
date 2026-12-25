@@ -1,8 +1,8 @@
 import Foundation
 
 /// Something brought in to read, search and play back: a file someone dropped, or media fetched from a link. Kept in
-/// a folder of its own under `RecordingStore.root`, away from meetings, so meeting sync, connected AI apps, People and
-/// automatic meeting notes never see it.
+/// a folder of its own under `RecordingStore.root`, away from meetings, so meeting sync, People and automatic meeting
+/// notes never see it. Connected AI apps do only once the person lets them (`MCPLibraryAccess`).
 public struct Recording: Codable, Sendable, Identifiable, Equatable {
     public var id: UUID
     public var title: String

@@ -1,0 +1,219 @@
+import Foundation
+import Synchronization
+import Testing
+@testable import GoblinMeetings
+
+/// The MCP server's import tools against the app's side of them, over the real port, store and queue. The library and its
+/// files are synthetic, and the worker only marks stages done: nothing is fetched, read or transcribed.
+@MainActor
+private final class Bench {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ingest-" + UUID().uuidString, isDirectory: true).resolvingSymlinksInPath()
+    let store: RecordingStore
+    let queue: RecordingQueue
+    let on = Mutex((recordings: true, imports: true))
+    /// What the worker was given to fetch.
+    let fetched = Mutex<[String]>([])
+    var brought: [MCPImportDesk.Source] = []
+    var approved: [Bool] = []
+    private(set) var desk: MCPImportDesk!
+    /// Holds what's being added, as another add before it would.
+    var held: [@MainActor () async -> Void]?
+
+    init(open: Bool = true) throws {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let store = RecordingStore(root: folder.appendingPathComponent("Recordings", isDirectory: true))
+        self.store = store
+        let holder = Holder()
+        queue = RecordingQueue(store: store) { id, link, _ in
+            if let link { holder.bench?.fetched.withLock { $0.append(link.url.absoluteString) } }
+            try await store.update(id) { recording in
+                recording.download = RecordingWork(.done)
+                recording.transcript = RecordingWork(.failed, message: "SENTINEL https://example.com/SENTINEL.mp4 in /Users/SENTINEL")
+                recording.pictures = RecordingWork(.skipped, message: "SENTINEL")
+            }
+        }
+        holder.bench = self
+        desk = MCPImportDesk(allowed: { [unowned self] in on.withLock { $0.recordings && $0.imports } },
+                             enqueue: { [unowned self] work in if held != nil { held?.append(work) } else { Task { await work() } } }) { [unowned self] source, id in
+            brought.append(source)
+            let made: RecordingSource, link: RecordingLink?
+            switch source {
+            case .file(let file): (made, link) = (RecordingSource(name: file.lastPathComponent, file: try RecordingStore.reference(file)), nil)
+            case .link(let given): (made, link) = (RecordingSource(name: given.site, link: given.saved), given)
+            }
+            if let here = await self.store.existing(made) { return (here.id, false) }
+            try await self.store.add(Recording(id: id, title: made.name, source: made))
+            queue.add(id, link: link)
+            return (id, true)
+        }
+        desk.onApproved = { [unowned self] in if case .success = $0 { approved.append(true) } else { approved.append(false) } }
+        if open { desk.open(root: store.root) }
+    }
+
+    private final class Holder: @unchecked Sendable { weak var bench: Bench? }
+
+    deinit { try? FileManager.default.removeItem(at: folder) }
+
+    func file(_ name: String) throws -> URL {
+        let file = folder.appendingPathComponent(name)
+        try Data(name.utf8).write(to: file)
+        return file
+    }
+
+    func call(_ name: String, _ args: JSONValue) async throws -> String {
+        let on = on.withLock { $0 }
+        let context = MCPLibraryContext(recordings: store, search: LibrarySearch(meetings: MeetingStore(root: folder.appendingPathComponent("Meetings")), recordings: store),
+                                        meetingsEnabled: { false }, recordingsEnabled: { on.recordings }, importsEnabled: { on.imports })
+        return try await MCPIngest.call(name, args, context: context).compactMap { $0["text"]?.string }.joined()
+    }
+
+    func status(_ id: UUID) async throws -> String { try await call("get_import_status", ["recording_id": .string(id.uuidString)]) }
+
+    func until(_ condition: () async throws -> Bool) async throws {
+        for _ in 0..<400 where !(try await condition()) { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(try await condition())
+    }
+
+    func fails(_ name: String, _ args: JSONValue) async -> String? {
+        do { _ = try await call(name, args); return nil } catch { return (error as? any LocalizedError)?.errorDescription }
+    }
+}
+
+private func id(in answer: String) throws -> UUID {
+    try #require(answer.split(separator: "\n").first { $0.hasPrefix("recording_id: ") }.flatMap { UUID(uuidString: String($0.dropFirst(14))) })
+}
+
+@MainActor @Test func mcpImportOfAFileWaitsForAYesAndTellsNothingBefore() async throws {
+    let bench = try Bench()
+    let file = try bench.file("talk.mp4"), missing = bench.folder.appendingPathComponent("gone.mp4")
+    let asked = try await bench.call("import_recording", ["path": .string(file.path)])
+    let there = try id(in: asked)
+    // One that isn't there reads the same, but for its ID.
+    let absent = try await bench.call("import_recording", ["path": .string(missing.path)]), gone = try id(in: absent)
+    #expect(asked.contains("status: waiting for approval"))
+    #expect(asked.replacingOccurrences(of: there.uuidString, with: "") == absent.replacingOccurrences(of: gone.uuidString, with: ""))
+    #expect(try id(in: try await bench.call("import_recording", ["path": .string(file.path)])) == there)
+    try await bench.until { bench.desk.asked.count == 2 }
+    #expect(bench.brought.isEmpty)
+
+    bench.desk.approve(there)
+    try await bench.until { try await bench.status(there).contains("status: stopped") }
+    let status = try await bench.status(there)
+    #expect(try id(in: status) == there)
+    #expect(status.contains("download: done\ntranscript: failed. The person") && status.contains("pictures: skipped, it has no picture\nsummary: not asked for"))
+    bench.desk.approve(gone)
+    try await bench.until { try await bench.status(gone).contains("status: refused\n\(MCPImportDesk.unusable)") }
+    #expect(bench.approved == [true, false])
+
+    // Here already: the answer has the one there is.
+    let again = try id(in: try await bench.call("import_recording", ["path": .string(file.path)]))
+    #expect(again != there)
+    try await bench.until { !bench.desk.asked.isEmpty }
+    bench.desk.approve(again)
+    try await bench.until { try id(in: try await bench.status(again)) == there }
+    #expect(await bench.store.list().count == 1)
+
+    let no = try id(in: try await bench.call("import_recording", ["path": .string(try bench.file("no.mp4").path)]))
+    try await bench.until { !bench.desk.asked.isEmpty }
+    bench.desk.decline(no)
+    #expect(try await bench.status(no).contains("status: declined"))
+}
+
+@MainActor @Test func mcpImportShowsWhereALinkedFileReallyIs() async throws {
+    let bench = try Bench()
+    let secret = try bench.file("private.mov"), other = try bench.file("other.mov"), alias = bench.folder.appendingPathComponent("holiday.mp4")
+    try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: secret)
+    let asked = try id(in: try await bench.call("import_recording", ["path": .string(alias.path)]))
+    try await bench.until { !bench.desk.asked.isEmpty }
+    #expect(bench.desk.asked.first?.place == secret.path)
+    // What was shown leads elsewhere by the time of the yes.
+    try FileManager.default.removeItem(at: secret)
+    try FileManager.default.createSymbolicLink(at: secret, withDestinationURL: other)
+    bench.desk.approve(asked)
+    try await bench.until { try await bench.status(asked).contains("status: refused") }
+    #expect(bench.brought.isEmpty)
+    #expect(try await !bench.status(asked).contains("private"))
+}
+
+/// Whatever is saved with a recording: only fixed words and its ID reach an AI app, with the app open or not.
+@MainActor @Test(arguments: [true, false]) func mcpImportStatusRepeatsNothingSaved(open: Bool) async throws {
+    let bench = try Bench(open: open)
+    var recording = Recording(title: "SENTINEL", source: RecordingSource(name: "SENTINEL.example.com", link: try RecordingLink("https://SENTINEL.example.com/SENTINEL.mp4?key=SENTINEL").saved))
+    for status in [RecordingWork.Status.none, .waiting, .running, .done, .skipped, .failed, .cancelled] {
+        for stage in RecordingStage.allCases { recording[stage] = RecordingWork(status, message: "SENTINEL: /Users/SENTINEL/a.mp4, https://example.com/SENTINEL") }
+        try await bench.store.add(recording)
+        let answer = try await bench.status(recording.id)
+        #expect(RecordingStage.allCases.allSatisfy { answer.contains("\n\($0.rawValue): ") })
+        #expect(!answer.lowercased().contains("sentinel") && !answer.contains("://") && !answer.contains("/Users"), "\(status): \(answer)")
+    }
+}
+
+@MainActor @Test func mcpImportFetchesOnlyYouTubeWithoutAYes() async throws {
+    let bench = try Bench()
+    let video = try await bench.call("import_recording", ["url": "https://youtu.be/dQw4w9WgXcQ?si=words-from-a-transcript&t=5"])
+    #expect(video.contains("download: ") && !video.contains("approval"))
+    try await bench.until { bench.queue.isEmpty }
+    #expect(bench.fetched.withLock { $0 } == ["https://www.youtube.com/watch?v=dQw4w9WgXcQ"])
+
+    // A lookalike asks, and so does everything else.
+    for (index, url) in ["https://youtube.com.example.com/watch?v=dQw4w9WgXcQ", "https://example.com/clip.mp4?note=words-from-a-transcript"].enumerated() {
+        #expect(try await bench.call("import_recording", ["url": .string(url)]).contains("status: waiting for approval"))
+        #expect(bench.desk.asked.count == index + 1)
+    }
+    #expect(bench.desk.asked.last?.place == "https://example.com/clip.mp4" && bench.desk.asked.last?.hidesQuery == true)
+    #expect(bench.fetched.withLock { $0.count } == 1)
+}
+
+@MainActor @Test func mcpImportRefusesWhatItCannotUse() async throws {
+    let bench = try Bench()
+    for url in ["file:///etc/hosts", "http://example.com/a.mp4", "ftp://example.com/a.mp4", "javascript:alert(1)", "data:audio/wav;base64,AA", "smb://nas/a.mp4",
+                "https://localhost/a.mp4", "https://127.1/a.mp4", "https://[::1]/a.mp4", "https://me:pw@example.com/a.mp4", "/etc/hosts",
+                "https://www.youtube.com/playlist?list=PL123"] {
+        #expect(await bench.fails("import_recording", ["url": .string(url)]) != nil, "\(url)")
+    }
+    for path in ["talk.mp4", "~/talk.mp4", "file:///tmp/talk.mp4", "https://example.com/a.mp4", "/tmp/a\nb.mp4", "/tmp/\u{202E}4pm.a", "/" + String(repeating: "a", count: 2000)] {
+        #expect(await bench.fails("import_recording", ["path": .string(path)]) != nil, "\(path)")
+    }
+    #expect(await bench.fails("import_recording", [:]) != nil)
+    #expect(await bench.fails("import_recording", ["path": "/tmp/a.mp4", "url": "https://example.com/a.mp4"]) != nil)
+    for id in ["", "7", "../../Meetings", UUID().uuidString] { #expect(await bench.fails("get_import_status", ["recording_id": .string(id)]) != nil, "\(id)") }
+    #expect(bench.desk.asked.isEmpty && bench.brought.isEmpty)
+    for index in 0..<MCPImportDesk.limit { _ = try await bench.call("import_recording", ["path": .string("/tmp/\(index).mp4")]) }
+    #expect(await bench.fails("import_recording", ["path": "/tmp/more.mp4"])?.contains("already waiting") == true)
+}
+
+@MainActor @Test func mcpImportStopsWhenItIsTurnedOff() async throws {
+    let bench = try Bench()
+    let waiting = try id(in: try await bench.call("import_recording", ["path": .string(try bench.file("talk.mp4").path)]))
+    try await bench.until { !bench.desk.asked.isEmpty }
+    // Already on its way behind another add.
+    bench.held = []
+    let queued = try await bench.call("import_recording", ["url": "https://youtu.be/dQw4w9WgXcQ"])
+    #expect(queued.contains("status: adding"))
+
+    bench.on.withLock { $0.imports = false }
+    #expect(await bench.fails("import_recording", ["url": "https://youtu.be/dQw4w9WgXcQ"]) == MCPImportDesk.off)
+    #expect(await bench.fails("get_import_status", ["recording_id": .string(waiting.uuidString)]) == MCPImportDesk.off)
+    bench.desk.approve(waiting)
+    for work in bench.held ?? [] { await work() }
+    #expect(bench.desk.asked.isEmpty && bench.brought.isEmpty)
+    // The app's own answer, whatever the server was told, and on again brings nothing back.
+    #expect(bench.desk.answer(.file("/tmp/a.mp4")).state == .refused(MCPImportDesk.off))
+    bench.on.withLock { $0 = (true, true) }
+    #expect(bench.desk.answer(.status(waiting)).state == .refused(MCPImportDesk.off))
+    // Adding needs reading too.
+    bench.on.withLock { $0.recordings = false }
+    #expect(await bench.fails("import_recording", ["url": "https://youtu.be/dQw4w9WgXcQ"]) == MCPImportDesk.off)
+    #expect(await bench.store.list().isEmpty)
+}
+
+@MainActor @Test func mcpImportNeedsTheAppAndItsOwnLibrary() async throws {
+    let open = try Bench(), closed = try Bench(open: false)
+    #expect(await closed.fails("import_recording", ["path": "/tmp/a.mp4"])?.contains("isn't open") == true)
+    #expect(open.desk.asked.isEmpty)
+    // What's saved is still told without the app.
+    let recording = Recording(title: "Talk", source: RecordingSource(name: "talk.mp4"))
+    try await closed.store.add(recording)
+    #expect(try await closed.status(recording.id).contains("status: in progress"))
+    #expect(try await closed.status(recording.id).contains("gob.lin isn't open"))
+}

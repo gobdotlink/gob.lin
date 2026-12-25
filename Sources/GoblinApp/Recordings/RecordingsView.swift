@@ -60,7 +60,10 @@ struct RecordingsView: View {
     }
 
     var body: some View {
-        content
+        VStack(spacing: 0) {
+            if let ask = recordings.importDesk.asked.first { ImportRequestRow(ask: ask, desk: recordings.importDesk, summariesGoTo: recordings.newSummariesGoTo) }
+            content
+        }
             .toolbar {
                 ToolbarTitle(title: "Recordings", subtitle: subtitle, leading: 16)
                 ToolbarSpacer(.flexible)
@@ -269,6 +272,48 @@ struct RecordingsView: View {
         case .recording(let recording): "Delete \(recording.title)?"
         case nil: ""
         }
+    }
+}
+
+/// A file or a link a connected AI app wants added, with where it is. One at a time; the next shows once this is answered.
+struct ImportRequestRow: View {
+    let ask: MCPImportDesk.Ask
+    let desk: MCPImportDesk
+    /// The company new recordings go to for a summary by themselves; nil when none do.
+    var summariesGoTo: String?
+    /// The one whose buttons answer: not in its first moment, when a click was meant for what was there before.
+    @State private var ready: UUID?
+
+    var body: some View {
+        StatusRow(.waiting, Text("\(wish) \(rest)")) {
+            HStack(spacing: 8) {
+                Button("Don't Add") { desk.decline(ask.id) }
+                Button("Add") { desk.approve(ask.id) }
+            }
+            .foregroundStyle(.primary).disabled(ready != ask.id)
+        }
+        .padding(.horizontal, 16).padding(.vertical, 10)
+        .overlay(alignment: .bottom) { Divider() }
+        .task(id: ask.id) {
+            try? await Task.sleep(for: .seconds(1))
+            if !Task.isCancelled { ready = ask.id }
+        }
+    }
+
+    private var wish: Text {
+        let place = Text(verbatim: ask.place).fontWeight(.semibold)
+        return switch ask.source {
+        case .file: Text("An AI app wants to add \(place).")
+        case .link: Text("An AI app wants me to fetch \(place).")
+        }
+    }
+
+    private var rest: String {
+        let more = desk.asked.count - 1
+        return [ask.hidesQuery ? "I don't show the rest of the address, since it can be a password." : nil,
+                "I transcribe it on this Mac, and AI apps can read what I make of it.",
+                summariesGoTo.map { "Its transcript and pictures then go to \($0) for a summary." },
+                more > 0 ? "\(more) more after this." : nil].compactMap(\.self).joined(separator: " ")
     }
 }
 
