@@ -502,7 +502,9 @@ private struct AskLine: ViewModifier {
     func body(content: Content) -> some View {
         let place = thread?.shown.firstIndex { $0.text == text && $0.at == at }
         content.background {
-            RoundedRectangle(cornerRadius: Radius.control, style: .continuous).fill(GoblinBrand.selection)
+            // The bar points it out. The whole selection tint would leave the small moss times under 4.5:1 in light.
+            RoundedRectangle(cornerRadius: Radius.control, style: .continuous).fill(GoblinBrand.selection.opacity(0.35))
+                .overlay(alignment: .leading) { Capsule().fill(GoblinBrand.mossText).frame(width: 3) }
                 // Two in a row stay two.
                 .padding(.horizontal, -8).padding(.vertical, 1).opacity(place == nil ? 0 : 1).animation(.easeOut(duration: 0.5), value: place == nil)
             if place == 0 { Color.clear.id(AskScroller.shown) }
