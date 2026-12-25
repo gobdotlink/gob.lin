@@ -141,8 +141,10 @@ public actor LibrarySearch {
         for recording in includesRecordings ? await recordings.list() : [] {
             let stamp = MeetingQuery.Stamp.of([RecordingStore.transcriptFile, RecordingStore.speakersFile, RecordingStore.notVoicesFile,
                                                RecordingStore.momentsFile, RecordingStore.summaryFile, RecordingSights.file], in: recordings.directory(recording.id))
-            let names = await recordings.speakerNames(recording.id)
-            let item = Self.item(recording, title: forAIApps ? MCPBrowse.title(recording) : recording.title, names: names)
+            let names = await recordings.speakerNames(recording.id), notVoices = await recordings.notVoices(recording.id)
+            // What isn't a voice can still have another voice's label, from when the two were joined.
+            let item = Self.item(recording, title: forAIApps ? MCPBrowse.title(recording) : recording.title,
+                                 names: names.filter { !notVoices.contains($0.key) })
             if let known = known(item, stamp) { current[item.id] = known } else {
                 changed.append { [recordings] in
                     let moments = await recordings.moments(recording.id)

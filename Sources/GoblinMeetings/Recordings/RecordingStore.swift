@@ -138,6 +138,9 @@ public actor RecordingStore {
         return (resolved ?? URL(fileURLWithPath: file.path)).standardizedFileURL
     }
 
+    /// Still so for this one, some time after a list said it.
+    public func hasMediaHere(_ id: UUID) -> Bool { (try? recording(id)).map { hasMediaHere($0) } ?? false }
+
     /// The media can be read without fetching any of it: it's not on a server, nor only in iCloud or another cloud drive.
     private func hasMediaHere(_ recording: Recording) -> Bool {
         if let file = recording.source.file {
@@ -370,7 +373,8 @@ public actor RecordingStore {
     /// Someone is being forgotten: recordings that name them and haven't been learned from mustn't bring them back.
     public func leaveOut(_ person: Person) throws {
         guard let voices else { return }
-        let names = [person.name] + person.samples.compactMap(\.learnedAs)
+        // A recording can also call the person at this Mac "You", which People learns as them.
+        let names = [person.name] + person.samples.compactMap(\.learnedAs) + (person.isMe ? [MeetingPostProcessor.microphoneLabel] : [])
         try voices.people.decline(list().flatMap { recording -> [String] in
             guard !hasVoiceprints(recording.id) else { return [] }
             return speakerNames(recording.id).filter { given in names.contains { PeopleStore.sameName($0, given.value) } }

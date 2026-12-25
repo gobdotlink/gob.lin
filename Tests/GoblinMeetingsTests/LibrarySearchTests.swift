@@ -63,6 +63,10 @@ import Testing
         let place = try #require(await library.search("evermore").first?.places.first)
         #expect(place.speaker == nil && place.at == 5)
         #expect(await library.search("watching").first?.places.first?.speaker == "Speaker 1")
+        // Joined to another voice first, it doesn't lend the recording that voice's name.
+        try await recordings.nameSpeaker(id, label: "Speaker 2", "Speaker 3")
+        await library.refresh(meetings: true)
+        #expect(await library.search("evermore").first?.item.people == [])
     }
 
     @Test func findsEverySourceInBothKindsWithItsMoment() async throws {

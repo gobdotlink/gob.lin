@@ -251,7 +251,8 @@ private struct AskPreview<Times: View>: View {
             } else {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Not in the \(source.summaryName) yet").font(.row.weight(.semibold)).accessibilityAddTraits(.isHeader)
-                    Text(source.place(preview.edit.changes)).font(.status).foregroundStyle(GoblinBrand.plateDetail).fixedSize(horizontal: false, vertical: true)
+                    // With nothing ticked there's no Apply, and the page stays as it is.
+                    Text(source.place(preview.chosen.changes.isEmpty ? preview.edit.changes : preview.chosen.changes)).font(.status).foregroundStyle(GoblinBrand.plateDetail).fixedSize(horizontal: false, vertical: true)
                 }
                 let new = preview.edit.changes.filter { $0.before == nil }, reworded = preview.edit.changes.filter { $0.before != nil }
                 part(reworded.isEmpty ? nil : "New lines", new)
@@ -555,6 +556,8 @@ struct AskScroller: View {
     let source: AskSource
     let thread: AskThread
     let proxy: ScrollViewProxy
+    /// It's about to scroll the page, so nothing else there should scroll it on.
+    var onScroll: () -> Void = {}
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     static let shown = "ask-shown"
@@ -569,12 +572,14 @@ struct AskScroller: View {
         .onChange(of: confirmed) { _, place in
             guard let place else { return }
             thread.confirming = nil
+            onScroll()
             DispatchQueue.main.async { proxy.scrollTo(place) }
         }
     }
 
     /// A question just sent, or a line just lit, is on the page after this pass.
     private func go(to place: String, _ anchor: UnitPoint? = nil) {
+        onScroll()
         DispatchQueue.main.async { withAnimation(reduceMotion ? nil : .easeOut(duration: 0.25)) { proxy.scrollTo(place, anchor: anchor) } }
     }
 

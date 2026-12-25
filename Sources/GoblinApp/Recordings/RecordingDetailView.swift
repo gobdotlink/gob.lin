@@ -71,8 +71,10 @@ private struct RecordingPageView: View {
             // Sound alone reads down one page. Beside a video, only where the page keeps a readable width.
             let fits = page.hasVideo && page.hasScript && geometry.size.width - RecordingTranscriptPanel.width >= 380
             let beside = fits && wantsBeside
+            let width = geometry.size.width - (beside ? RecordingTranscriptPanel.width : 0)
             HStack(spacing: 0) {
-                document(beside: beside, narrow: geometry.size.width - (beside ? RecordingTranscriptPanel.width : 0) < 520)
+                // In the middle, the way back to an answer would run into Show Current Line, or be under the small video.
+                document(beside: beside, narrow: width < 520, wayBackAside: width < (page.isDocked ? 640 : 520))
                 if beside { RecordingTranscriptPanel(page: page).transition(.opacity) }
             }
             .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: beside)
@@ -101,7 +103,7 @@ private struct RecordingPageView: View {
         .background { Button("Find") { page.find(beside: page.transcriptBeside) }.keyboardShortcut("f").disabled(!page.hasScript).opacity(0).accessibilityHidden(true) }
     }
 
-    private func document(beside: Bool, narrow: Bool) -> some View {
+    private func document(beside: Bool, narrow: Bool, wayBackAside: Bool) -> some View {
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
                 ScrollView {
@@ -126,12 +128,15 @@ private struct RecordingPageView: View {
                 .scrollEdgeEffectStyle(.hard, for: .top)
                 .onScrollPhaseChange { _, phase in if !beside, phase == .interacting || phase == .tracking { page.following = false } }
                 .background { if !beside { RecordingScroller(page: page, proxy: proxy) } }
-                .background { AskScroller(source: askSource, thread: ask, proxy: proxy) }
-                .overlay(alignment: .bottom) { AskWayBack(thread: ask).padding(12) }
+                .background { AskScroller(source: askSource, thread: ask, proxy: proxy) { if !beside { page.following = false } } }
+                .overlay(alignment: .bottom) { if !wayBackAside { AskWayBack(thread: ask).padding(12) } }
                 .environment(ask)
                 .overlay(alignment: .bottom) {
                     HStack(alignment: .bottom) {
-                        if !beside { ShowCurrentLineButton(page: page) }
+                        VStack(alignment: .leading, spacing: 8) {
+                            if wayBackAside { AskWayBack(thread: ask) }
+                            if !beside { ShowCurrentLineButton(page: page) }
+                        }
                         Spacer(minLength: 8)
                         RecordingDockedVideo(page: page) {
                             // Or the next line said would scroll the page away again.

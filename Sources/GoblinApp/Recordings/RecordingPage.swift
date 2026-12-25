@@ -132,7 +132,8 @@ import UniformTypeIdentifiers
         guard let before = renaming else { return }
         renaming = nil
         let typed = title.trimmingCharacters(in: .whitespacesAndNewlines), now = (controller[id] ?? recording).title
-        if typed.isEmpty || typed == before { title = now } else if typed != now { controller.rename(id, to: typed) }
+        // A title from a file's name can have a space at either end.
+        if typed.isEmpty || typed == before.trimmingCharacters(in: .whitespacesAndNewlines) { title = now } else if typed != now { controller.rename(id, to: typed) }
     }
 
     /// Ask is about to take the keyboard, and what's typed next can be waiting already. A title still on its way to being
