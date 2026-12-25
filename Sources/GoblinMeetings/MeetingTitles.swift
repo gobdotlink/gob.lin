@@ -54,8 +54,9 @@ public enum MeetingTitles {
         text = text.replacingOccurrences(of: "^(#+\\s*|title\\s*:\\s*)", with: "", options: [.regularExpression, .caseInsensitive])
         text = text.trimmingCharacters(in: CharacterSet(charactersIn: "\"'“”‘’`*_ ."))
         let words = text.split(separator: " ")
+        // A title is kept as plain text, where a speaker token would stay "[S2]" for good.
         guard !text.isEmpty, text.uppercased() != "<EMPTY>", text.count <= 80, (1...10).contains(words.count),
-              !isGeneric(text) else { return nil }
+              !isGeneric(text), MeetingNotesPrompt.tokenPattern.matches(in: text).isEmpty else { return nil }
         return text
     }
 }

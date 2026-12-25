@@ -14,10 +14,15 @@ public enum RecordingSummaryWriter {
         /// Pictures looked up in the original that the summary uses, their images in the folder given. Saved with
         /// `RecordingStore.publish`, which can give them other IDs.
         public var added: [RecordingMoment]
+        /// What kind of recording it is and what it's about, from the same answer.
+        public var format: RecordingFormat?
+        public var topics: [String]
 
-        public init(summary: RecordingSummary, added: [RecordingMoment]) {
+        public init(summary: RecordingSummary, added: [RecordingMoment], format: RecordingFormat? = nil, topics: [String] = []) {
             self.summary = summary
             self.added = added
+            self.format = format
+            self.topics = topics
         }
     }
 
@@ -69,7 +74,10 @@ public enum RecordingSummaryWriter {
         try Task.checkCancellation()
         // Evidence that changed meanwhile, such as a new transcript, leaves the summary marked out of date, not lost.
         let summary = try await store.publish(written, imagesIn: scratch, for: id)
-        if let title = summary.title { try await store.update(id) { if !$0.titled, $0.source.link == nil { $0.title = title } } }
+        try await store.update(id) { recording in
+            if let title = summary.title, !recording.titled, recording.source.link == nil { recording.title = title }
+            recording.categorize(format: written.format, topics: written.topics)
+        }
         return summary
     }
 }
@@ -149,7 +157,7 @@ struct RecordingSummaryJob: Sendable {
             evidence: evidence.revision, speakers: material.speakers, gaps: gaps, promptVersion: RecordingSummaryPrompt.version))
         let cited = Set(RecordingStore.cited(summary))
         log("summary in \(Int(summary.written.seconds)) s: \(requests) requests, \(images) images, \(gaps.count) gaps")
-        return .init(summary: summary, added: added.filter { cited.contains($0.id) })
+        return .init(summary: summary, added: added.filter { cited.contains($0.id) }, format: whole.format, topics: whole.topics)
     }
 
     // MARK: Steps

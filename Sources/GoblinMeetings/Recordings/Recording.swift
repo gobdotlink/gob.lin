@@ -18,6 +18,8 @@ public struct Recording: Codable, Sendable, Identifiable, Equatable {
     public var summary: RecordingWork
     /// The person typed the title, so nothing found later replaces it.
     public var titled: Bool
+    /// Its format and topics; nil until a summary or the person gives it some.
+    public var categories: RecordingCategories?
 
     public init(id: UUID = UUID(), title: String, addedAt: Date = Date(), source: RecordingSource) {
         self.id = id

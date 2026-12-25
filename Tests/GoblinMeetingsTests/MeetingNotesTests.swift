@@ -313,6 +313,7 @@ private let settings = NotesSettings(tool: .codex, model: "gpt-6.2-sol", effort:
     #expect(MeetingTitles.sanitize("<EMPTY>") == nil)
     #expect(MeetingTitles.sanitize("Call with Dana") == nil)
     #expect(MeetingTitles.sanitize("Meeting") == nil)
+    #expect(MeetingTitles.sanitize("[S2] on the clinic pilot") == nil)
     #expect(MeetingTitles.sanitize(String(repeating: "word ", count: 12)) == nil)
 }
 

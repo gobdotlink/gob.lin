@@ -72,8 +72,9 @@ private func chapter(_ title: String, line: Int? = nil, picture: String? = nil, 
     ["title": title, "line": orNull(line), "picture": orNull(picture), "points": points, "pictures": pictures]
 }
 
-private func written(_ overview: String = "What it is.", points: [[String: Any]] = [], chapters: [[String: Any]] = []) -> Data {
-    json(["title": "Import fails after choosing a folder", "overview": overview, "keyPoints": points, "chapters": chapters])
+private func written(_ overview: String = "What it is.", title: String = "Import fails after choosing a folder", points: [[String: Any]] = [],
+                     chapters: [[String: Any]] = [], format: String? = nil, topics: [String] = []) -> Data {
+    json(["title": title, "overview": overview, "keyPoints": points, "chapters": chapters, "format": orNull(format), "topics": topics])
 }
 
 private enum Step { case review, write, merge }
@@ -287,13 +288,16 @@ private func longTalk() throws -> Scene {
         log.add(request)
         if step(request) == .merge {
             let note = request.input.firstMatch(of: /N(\d+): Lemons/).flatMap { Int($0.1) }
-            return json(["title": "Shipping and lemons", "overview": "Shipping, then lemons.", "continues": [2, 99],
+            return json(["title": "Shipping and lemons", "overview": "Shipping, then lemons.", "continues": [2, 99], "format": "talk", "topics": ["Business"],
                          "keyPoints": [["text": "Forty two crates of lemons.", "note": orNull(note)], ["text": "Unbacked.", "note": 999]]])
         }
         let numbers = lines(request), late = request.input.contains("lemons")
         return written(points: [point(late ? "Lemons at the end." : "Shipping.", line: late ? 891 : numbers[0])],
-                       chapters: [chapter("Part", line: numbers[0], points: [point("Out of this part.", line: numbers[0] == 1 ? 900 : 1)])])
+                       chapters: [chapter("Part", line: numbers[0], points: [point("Out of this part.", line: numbers[0] == 1 ? 900 : 1)])],
+                       format: "podcast", topics: ["Food"])
     }
+    // Of the whole recording, not of one part.
+    #expect(result.format == .talk && result.topics == ["Business"])
     let parts = log.all.filter { step($0) == .write }
     #expect(parts.count >= 3 && log.all.count == parts.count + 1)
     // Every line belongs to one part, and the neighbours' come along without a number.
@@ -316,8 +320,9 @@ private func longTalk() throws -> Scene {
         log.add(request)
         if step(request) == .merge { throw MeetingNotesError.timedOut(.codex) }
         if request.instructions.contains("This is part 2 of") { throw MeetingNotesError.failed(.codex, "busy") }
-        return written("Part.", chapters: [chapter("Part", line: lines(request)[0])])
+        return written("Part.", chapters: [chapter("Part", line: lines(request)[0])], format: "podcast", topics: ["Business"])
     }
+    #expect(result.format == .podcast && result.topics == ["Business"])
     let gap = try #require(result.summary.written.gaps.first)
     #expect(result.summary.written.gaps.count == 1 && result.summary.chapters.allSatisfy { $0.end <= gap.start || $0.start >= gap.end })
     #expect(result.summary.chapters.contains { $0.end == gap.start } && result.summary.chapters.contains { $0.start == gap.end })
@@ -385,6 +390,66 @@ private func longTalk() throws -> Scene {
     let late = try #require(await store.summary(id))
     #expect(late.overview == "Late." && late.written.evidence == revision)
     #expect(await store.evidenceRevision(id) != revision)
+}
+
+@Test func theSummarysOwnAnswerSortsARecordingAndThePersonsChoicesStay() async throws {
+    var scene = try Scene()
+    defer { scene.remove() }
+    scene.say("The new roadster corners well, and it's in the racing game too.", at: 1)
+    let store = RecordingStore(root: scene.folder.appendingPathComponent("store", isDirectory: true)), id = scene.recording.id
+    try await store.add(scene.recording)
+    try await store.save(RecordingTranscript(turns: scene.turns, engine: "test", hasWordTimes: false), for: id)
+    let log = RequestLog()
+    func write(_ format: String?, _ topics: [String]) async throws -> RecordingCategories? {
+        try await RecordingSummaryWriter.write(id, in: store, settings: NotesSettings(tool: .codex), vocabulary: [], runner: { request in
+            log.add(request)
+            return written(format: format, topics: topics)
+        })
+        return try await store.recording(id).categories
+    }
+    #expect(try await write("review", ["Cars", "Motorbikes", "Cars", "Gaming"]) == .init(format: .review, topics: ["Cars", "Gaming"]))
+    #expect(try await write("news", ["Technology"]) == .init(format: .news, topics: ["Technology"]))
+    #expect(try await write("mixtape", []) == .init(format: .news, topics: ["Technology"]))
+    // Never a request of its own.
+    #expect(log.all.count == 3 && log.all.allSatisfy { step($0) == .write })
+
+    try await store.setTopic("  road   trips ", true, of: id)
+    try await store.setTopic("technology", false, of: id)
+    #expect(try await write("vlog", ["Gaming"]) == .init(format: .vlog, topics: ["road trips"], topicsEdited: true))
+    try await store.setFormat(nil, of: id)
+    try await store.setTopic("road trips", false, of: id)
+    #expect(try await write("vlog", ["Gaming"]) == .init(format: nil, topics: [], formatEdited: true, topicsEdited: true))
+
+    // One topic is spelled one way in the whole library.
+    var other = Recording(title: "Other", source: RecordingSource(name: "other.m4a"))
+    other.categories = .init(topics: ["Road Trips"])
+    try await store.add(other)
+    try await store.setTopic("ROAD trips", true, of: id)
+    #expect(try await store.recording(id).categories?.topics == ["Road Trips"])
+}
+
+@Test func aVoiceIsATokenThatTakesTheNameItGetsLater() async throws {
+    var scene = try Scene()
+    defer { scene.remove() }
+    scene.say("The brakes are fine.", at: 1)
+    scene.say("I'm Dana, and they fade.", at: 6, voice: "Speaker 2")
+    let store = RecordingStore(root: scene.folder.appendingPathComponent("store", isDirectory: true)), id = scene.recording.id
+    try await store.add(scene.recording)
+    try await store.save(RecordingTranscript(turns: scene.turns, engine: "test", hasWordTimes: false), for: id)
+    let log = RequestLog()
+    let runner: NotesModelRunner = { log.add($0); return written("The brakes hold up, though [S2] disagrees.", title: "[S2] on brakes") }
+    try await RecordingSummaryWriter.write(id, in: store, settings: NotesSettings(tool: .codex), vocabulary: [], runner: runner)
+    // No label to repeat, and nothing said counts as a name.
+    #expect(log.all[0].input.contains("S1: a voice nobody has named\nS2: a voice nobody has named") && !log.all[0].input.contains("Speaker "))
+    // A title is plain text, so one with a token in it isn't used.
+    #expect(try await store.recording(id).title == "Import problem")
+
+    try await store.nameSpeaker(id, label: "Speaker 2", "Priya")
+    let saved = try #require(await store.summary(id))
+    #expect(saved.resolve(saved.overview, names: await store.speakerNames(id)) == "The brakes hold up, though Priya disagrees.")
+    #expect(try await store.markdown(id, transcript: false).contains("though Priya disagrees"))
+    try await RecordingSummaryWriter.write(id, in: store, settings: NotesSettings(tool: .codex), vocabulary: [], runner: runner)
+    #expect(log.all[1].input.contains("S2: Priya\n"))
 }
 
 @Test func cancellingStopsFurtherRequests() async throws {

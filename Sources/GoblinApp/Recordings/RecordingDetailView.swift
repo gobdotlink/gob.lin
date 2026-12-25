@@ -174,6 +174,9 @@ private struct RecordingPageView: View {
                         .padding(.top, 22)
                 }
                 if let soon { Text(soon).font(.status).foregroundStyle(GoblinBrand.plateDetail).padding(.top, 16) }
+                if recording.isUnfinished, page.summary == nil {
+                    RecordingAutomaticSummaries(controller: controller, notes: controller.notes)
+                }
                 // Without speech the pictures are the transcript, and are all there with the text on them.
                 if !page.moments.isEmpty, !page.turns.isEmpty || !page.hasScript { RecordingPicturesSection(page: page, narrow: narrow).padding(.top, 26) }
                 if let nothing { Text(nothing).font(.status).foregroundStyle(GoblinBrand.plateDetail).padding(.top, 20) }
@@ -288,6 +291,7 @@ private struct RecordingHeader: View {
                 }
             }
             .padding(.top, 6)
+            RecordingCategoriesButton(recording: recording, controller: page.controller)
         }
         .onAppear { title = recording.title }
         // Picking another recording while typing keeps what was typed.

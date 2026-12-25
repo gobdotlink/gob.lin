@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		04AF5635D5A602F79C15CD07 /* DictionarySettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5AA1870FC89E1C74D1665B49 /* DictionarySettingsView.swift */; };
+		073DF9AC69C191D941E31E3F /* RecordingCategoriesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02BD2792EBF5011CF003C980 /* RecordingCategoriesView.swift */; };
 		0745599998E6D035622CAFD4 /* MeetingRecordingSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5498C4D566A2894F856CF53D /* MeetingRecordingSettingsView.swift */; };
 		0A50440437E4C60ACD3A7BAF /* GoblinMeetings in Frameworks */ = {isa = PBXBuildFile; productRef = 7668B0461E3C03B8258B001C /* GoblinMeetings */; };
 		0E51A6DB10B8E5B08AD4251B /* SidekickPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 170941D68E687F08630A7E30 /* SidekickPanel.swift */; };
@@ -108,6 +109,7 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		02BD2792EBF5011CF003C980 /* RecordingCategoriesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordingCategoriesView.swift; sourceTree = "<group>"; };
 		0EA3683EB4F0B59961D31DCD /* DictionaryBrowser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DictionaryBrowser.swift; sourceTree = "<group>"; };
 		1144E95CE11BE97CAC17825D /* PasteHistoryPicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PasteHistoryPicker.swift; sourceTree = "<group>"; };
 		119D82C80CFD2C6D04B8785E /* UpdateChecker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateChecker.swift; sourceTree = "<group>"; };
@@ -419,6 +421,7 @@
 		FA5003A612004E367DCA44D6 /* Recordings */ = {
 			isa = PBXGroup;
 			children = (
+				02BD2792EBF5011CF003C980 /* RecordingCategoriesView.swift */,
 				1A35E7A78197E1A5D1EFC842 /* RecordingDetailView.swift */,
 				D422522C33BE326A5AF1D962 /* RecordingDrop.swift */,
 				35801CAD16B394995313EF02 /* RecordingInput.swift */,
@@ -605,6 +608,7 @@
 				CD1A018583C8E250C08C159D /* PostPasteWatcher.swift in Sources */,
 				A0E54AF1D6E2C206D7DDACAE /* ProfileRouter.swift in Sources */,
 				CFC68E05996D328C4634FCA0 /* ProjectDetector.swift in Sources */,
+				073DF9AC69C191D941E31E3F /* RecordingCategoriesView.swift in Sources */,
 				E5490D8D5043A76159887FEB /* RecordingDetailView.swift in Sources */,
 				44F1EF6A30CE8D5E2CD8EB5B /* RecordingDrop.swift in Sources */,
 				17F059306FFA661D9E7607A9 /* RecordingInput.swift in Sources */,
