@@ -39,14 +39,22 @@ for raw in git("ls-files", "-z").split(b"\0"):
             inspect(path, file.read_bytes(), "working tree")
 
 objects = git("rev-list", "--objects", "--all").splitlines()
-for row in objects:
-    parts = row.split(b" ", 1)
-    if len(parts) != 2:
-        continue
-    oid, raw_path = parts
-    if git("cat-file", "-t", oid.decode()).strip() != b"blob":
-        continue
-    inspect(raw_path.decode("utf-8", "surrogateescape"), git("cat-file", "blob", oid.decode()), "history")
+# One git process answers for every object. Starting one or two per object took minutes.
+with subprocess.Popen(
+    ["git", "-C", str(ROOT), "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+) as batch:
+    for row in objects:
+        parts = row.split(b" ", 1)
+        if len(parts) != 2:
+            continue
+        oid, raw_path = parts
+        batch.stdin.write(oid + b"\n")
+        batch.stdin.flush()
+        # A missing object answers with two words, so this raises rather than passing over it.
+        _, kind, size = batch.stdout.readline().split()
+        data = batch.stdout.read(int(size) + 1)[:-1]
+        if kind == b"blob":
+            inspect(raw_path.decode("utf-8", "surrogateescape"), data, "history")
 
 for path, source, kind in sorted(issues):
     print(f"{source}: {path}: {kind}", file=sys.stderr)
