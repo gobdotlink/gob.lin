@@ -328,6 +328,18 @@ import UniformTypeIdentifiers
         }
     }
 
+    /// Shows what was being said or shown at a time, without playing it.
+    func show(_ at: Double) {
+        query = ""
+        following = false
+        reveal = rows.last { row in
+            switch row {
+            case .line(let turn, _): turn.start <= at + 0.5
+            case .picture(let moment): (moment.spans.first?.start ?? moment.at) <= at + 0.5
+            }
+        }?.id
+    }
+
     // MARK: Copy and export
 
     enum Part { case words, summary, everything }

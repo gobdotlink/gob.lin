@@ -200,7 +200,9 @@ public struct MeetingNotes: Codable, Sendable, Equatable {
 
     /// `[S2]` → the voice's current name: speakers.json's name for its label, else the label. The unnamed
     /// recorder reads "you" inside a sentence and "You" at its start.
-    public func resolve(_ text: String, names: [String: String]) -> String {
+    public func resolve(_ text: String, names: [String: String]) -> String { Self.resolve(text, speakers: speakers, names: names) }
+
+    static func resolve(_ text: String, speakers: [String: String], names: [String: String]) -> String {
         MeetingNotesPrompt.tokenPattern.matches(in: text).reversed().reduce(into: text) { result, match in
             guard let token = match.token, let label = speakers[token] else { return }
             var name = names[label] ?? label

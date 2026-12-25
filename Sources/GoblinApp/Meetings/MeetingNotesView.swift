@@ -223,15 +223,7 @@ struct MeetingNotesSection: View {
         .padding(.vertical, 3)
     }
 
-    private func timeButton(_ at: Double) -> some View {
-        Button { onMoment(at) } label: {
-            Text(MeetingTimeline.clock(at)).font(.meta).monospacedDigit().foregroundStyle(GoblinBrand.mossText)
-                .padding(.horizontal, 5).padding(.vertical, 2).contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help("Play from here and show it in the transcript")
-        .accessibilityLabel("Play from \(MeetingTimeline.clock(at))")
-    }
+    private func timeButton(_ at: Double) -> some View { MeetingTimeButton(at: at) { onMoment(at) } }
 
     /// What the person typed during the call, as typed, marked as theirs with a moss edge.
     private func yourNotes(_ text: String) -> some View {
@@ -309,6 +301,22 @@ struct MeetingNotesSection: View {
     }
 }
 
+/// A time in a meeting that plays from there and shows it in the transcript.
+struct MeetingTimeButton: View {
+    let at: Double
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(MeetingTimeline.clock(at)).font(.meta).monospacedDigit().foregroundStyle(GoblinBrand.mossText)
+                .padding(.horizontal, 5).padding(.vertical, 2).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Play from here and show it in the transcript")
+        .accessibilityLabel("Play from \(MeetingTimeline.clock(at))")
+    }
+}
+
 /// The goblin writing: look down with the quill, and one line on what it's doing.
 struct MeetingWritingLine: View {
     let text: String
@@ -357,7 +365,8 @@ struct MeetingPlaceholderLines: View {
 
 // MARK: - The bar under the page
 
-/// Under a meeting's page: the player strip, then the template the notes follow and a field to say what to change.
+/// Under a meeting's page: the player strip, then the template the notes follow and a field to say what to change, or,
+/// while Ask is open, the field to ask in instead: one field at a time.
 /// Picking a template rewrites the notes with it; an ask rewrites them with those words on top of the template.
 /// Every rewrite can be undone from the page.
 struct MeetingAskBar<Strip: View>: View {
@@ -365,6 +374,8 @@ struct MeetingAskBar<Strip: View>: View {
     let notes: MeetingNotes?
     @ObservedObject var model: MeetingNotesModel
     let strip: Strip
+    let source: AskSource
+    let thread: AskThread
     let onWrite: (_ template: NotesTemplate?, _ ask: String?) -> Void
     let onEditTemplates: () -> Void
 
@@ -380,6 +391,17 @@ struct MeetingAskBar<Strip: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             strip
+            if thread.isOpen { AskComposer(source: source, thread: thread, notes: model) } else { changes }
+        }
+        .animation(.easeOut(duration: 0.14), value: focused)
+        .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 12)
+        .frame(maxWidth: .infinity)
+        .background(.bar)
+        .overlay(alignment: .top) { Hairline() }
+    }
+
+    private var changes: some View {
+        VStack(alignment: .leading, spacing: 8) {
             if focused, ask.isEmpty, canWrite {
                 HStack(spacing: 6) {
                     ForEach(Self.suggestions, id: \.self) { suggestion in
@@ -397,11 +419,6 @@ struct MeetingAskBar<Strip: View>: View {
                 Text(MeetingNotesModel.sharingDescription(to: settings.tool.company)).font(.meta).foregroundStyle(.secondary)
             }
         }
-        .animation(.easeOut(duration: 0.14), value: focused)
-        .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 12)
-        .frame(maxWidth: .infinity)
-        .background(.bar)
-        .overlay(alignment: .top) { Hairline() }
     }
 
     private var templateMenu: some View {

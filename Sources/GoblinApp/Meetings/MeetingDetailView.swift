@@ -3,8 +3,9 @@ import GoblinMeetings
 import SwiftUI
 
 /// One meeting, as a document: its title, when and how long, a line with each voice, what waits on the person (voices
-/// to name, words to check), then the notes. A bar under the page holds the player strip, the template and a field to
-/// say what to change; the transcript opens beside the page. Every name, rewrite and spelling change can be undone.
+/// to name, words to check), then the notes and the questions asked about it. A bar under the page holds the player
+/// strip, the template and a field to say what to change, or to ask in; the transcript opens beside the page. Every
+/// name, rewrite and spelling change can be undone.
 struct MeetingDetailView: View {
     let meeting: StoredMeeting
     let store: MeetingStore
@@ -81,6 +82,18 @@ struct MeetingDetailView: View {
     private var you: Set<String> { Set(lanes.filter(\.isYou).map(\.name)) }
     private var voiceColors: VoiceColors { VoiceColors(turns.map(\.speaker), you: you) }
     private var inPerson: Bool { meeting.kind == .inPerson }
+    private var ask: AskThread { notesModel.ask.thread(meeting.directory) }
+    private var askSource: AskSource {
+        AskSource(kind: .meeting, directory: meeting.directory, notes: notesModel, summary: savedNotes, summaryIsStale: notesStale,
+                  summaryIsBusy: notesModel.writing.contains(meeting.id), names: detail?.speakerNames ?? [:],
+                  evidence: { [store, id = meeting.id] in try await store.askEvidence(id) },
+                  edit: { change in
+                      let made = try await store.editNotes(meeting.id, change)
+                      reloads += 1
+                      onEdited()
+                      return made
+                  })
+    }
     /// Voices waiting for a name, longest talker first: the order Who's This? walks them in.
     private var unnamed: [MeetingLane] {
         meeting.state == .ready ? lanes.filter(\.needsName).sorted { $0.talkSeconds > $1.talkSeconds } : []
@@ -119,6 +132,8 @@ struct MeetingDetailView: View {
                     if showsTranscript, beside { Color.clear.frame(width: MeetingTranscriptPanel.width) }
                 }
                 .frame(width: geometry.size.width, height: geometry.size.height)
+                // Ask is under the panel where that lies over the page.
+                Color.clear.frame(width: 0, height: 0).onChange(of: ask.returns) { if !beside { showsTranscript = false } }
                 if showsTranscript {
                     transcriptPanel(colors, shared)
                         .frame(width: MeetingTranscriptPanel.width, height: geometry.size.height)
@@ -131,6 +146,7 @@ struct MeetingDetailView: View {
         // The meeting's state too: processing that finishes in the background brings the transcript and voices.
         .task(id: "\(revision)-\(reloads)-\(meeting.state.rawValue)-\(notesModel.writing.contains(meeting.id))") {
             await load()
+            await ask.load()
             if askWho {
                 if !unnamed.isEmpty { who(nil) }
                 if !lanes.isEmpty { onAskedWho() }
@@ -174,6 +190,7 @@ struct MeetingDetailView: View {
                 .onChange(of: naming?.lane) { _, lane in
                     if lane != nil { withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { proxy.scrollTo("cast", anchor: .top) } }
                 }
+                .background { AskScroller(thread: ask, proxy: proxy) }
             }
             if meeting.state != .recording, detail != nil {
                 MeetingAskBar(meeting: meeting, notes: savedNotes, model: notesModel,
@@ -181,7 +198,7 @@ struct MeetingDetailView: View {
                                                         player: player, screens: shared,
                                                         audioDeleted: detail.map { $0.microphoneAudio == nil && $0.systemAudio == nil } ?? false,
                                                         recordedElsewhere: meeting.recordedElsewhere),
-                              onWrite: write, onEditTemplates: { editingTemplates = true })
+                              source: askSource, thread: ask, onWrite: write, onEditTemplates: { editingTemplates = true })
             }
         }
         .frame(maxWidth: .infinity)
@@ -226,6 +243,7 @@ struct MeetingDetailView: View {
                                         }
                                     }, screens: shared)
                     .padding(.top, 26)
+                AskSection(source: askSource, thread: ask, notes: notesModel) { at in MeetingTimeButton(at: at) { showMoment(at) } }
             }
         }
     }

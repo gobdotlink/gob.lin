@@ -47,6 +47,9 @@ final class MeetingNotesModel: ObservableObject {
     @Published private(set) var failedRequests: [String: NotesSettings] = [:]
     @Published private(set) var customTemplates: [NotesTemplate] = []
 
+    /// The questions asked about meetings and recordings, answered with the same model.
+    let ask = AskThreads()
+
     private let defaults: UserDefaults
     private let store: MeetingStore
     private let vocabulary: @MainActor () -> [String]

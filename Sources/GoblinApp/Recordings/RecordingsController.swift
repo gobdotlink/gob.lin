@@ -392,6 +392,7 @@ final class RecordingsController: ObservableObject {
     /// let go is deleted after.
     func delete(_ id: UUID) {
         guard removals[id] == nil else { return }
+        notes.ask.forget(store.directory(id))
         recordings.removeAll { $0.id == id }
         removals[id] = Task {
             try? await store.delete(id)
@@ -432,6 +433,13 @@ final class RecordingsController: ObservableObject {
                 if summary.chapters.indices.contains(chapter) { summary.chapters[chapter].moments.removeAll { $0 == moment } }
             }
         }
+    }
+
+    /// Puts an answer's lines into the summary, or takes them out again. Returns what was changed.
+    func editSummary(_ id: UUID, _ edit: SummaryEdit) async throws -> SummaryEdit {
+        let made = try await store.editSummary(id, edit)
+        await changed(id)
+        return made
     }
 
     func restoreSummary(_ earlier: String, of id: UUID) {
@@ -565,6 +573,7 @@ final class RecordingsController: ObservableObject {
         guard servicesEnabled, !quitting else { return }
         quitting = true
         for summary in summaries.values { summary.cancel() }
+        notes.ask.cancelAll()
         let closing = Task {
             await queue.quit()
             for summary in summaries.values { await summary.value }
