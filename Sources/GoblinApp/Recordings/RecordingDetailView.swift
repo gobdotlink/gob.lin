@@ -21,7 +21,7 @@ struct RecordingDetailView: View {
 
     var body: some View {
         // Another recording is another page: its player stops and its find and scroll start over.
-        RecordingPageView(recording: recording, controller: controller, revision: controller.revisions[recording.id] ?? 0,
+        RecordingPageView(recording: recording, controller: controller, revision: (controller.revisions[recording.id] ?? 0) + controller.voicesRevision,
                           progress: controller.progress[recording.id], page: previewPage, deleting: deleting, openNotesSettings: openNotesSettings,
                           moment: moment, onShownMoment: onShownMoment)
             .id(recording.id)
@@ -31,7 +31,7 @@ struct RecordingDetailView: View {
 private struct RecordingPageView: View {
     let recording: Recording
     let controller: RecordingsController
-    /// Bumped when anything of this recording changed on disk.
+    /// Bumped when anything of this recording changed on disk, or People learned or forgot a voice from any.
     let revision: Int
     let progress: RecordingProgress?
     @Binding var deleting: RecordingsView.Deletion?

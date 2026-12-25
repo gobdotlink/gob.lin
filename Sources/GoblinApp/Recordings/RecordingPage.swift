@@ -63,8 +63,14 @@ import UniformTypeIdentifiers
     private(set) var names: [String: String] = [:]
     /// Who the voices without a name sound like, and names to pick from.
     private(set) var hints = RecordingVoiceHints()
-    /// Remember voices is on, and nobody has said whether it's for recordings too.
-    private(set) var asksToRemember = false
+    /// What's still to be answered about remembering voices in recordings, while Remember voices is on.
+    private(set) var voiceQuestion: VoiceQuestion?
+    enum VoiceQuestion: Equatable {
+        /// Whether it's for recordings too.
+        case recordings
+        /// A yes from before I asked about these: whether it's for this many others, named and not learned from, too.
+        case named(Int)
+    }
     /// Plays Who's This?'s clips, so listening to a voice leaves the page's playhead where it is.
     let clips = MeetingPlayer()
     @ObservationIgnored private var media: URL?
@@ -140,6 +146,7 @@ import UniformTypeIdentifiers
         self.recording = recording
         let transcript = await store.transcript(id), names = await store.speakerNames(id), moments = await store.moments(id)
         let hints = await store.voiceHints(id), notVoices = await store.notVoices(id)
+        let left = controller.remembersVoices == true && controller.coversNamed == nil ? await store.unlearned().filter { $0 != id }.count : 0
         let summary = await store.summary(id), earlier = await store.earlierSummaries(id), evidence = await store.evidenceRevision(id)
         var original = Original.opening, media: URL?
         do {
@@ -161,7 +168,7 @@ import UniformTypeIdentifiers
         if loaded, marked(moments) > marked(self.moments) { flashKept() }
         self.names = names
         self.hints = hints
-        asksToRemember = hints.canRemember && controller.remembersVoices == nil
+        voiceQuestion = !hints.canRemember ? nil : controller.remembersVoices == nil ? .recordings : left > 0 && controller.coversNamed == nil ? .named(left) : nil
         self.summary = summary
         self.earlier = earlier
         isStale = summary.map { $0.written.evidence != evidence } ?? false
@@ -299,9 +306,11 @@ import UniformTypeIdentifiers
         clips.load(microphone: nil, system: original == .here ? media : nil)
     }
 
-    /// The answer to whether voices in recordings are remembered too. A yes starts with this one.
+    /// The answer to `voiceQuestion`. A yes to recordings starts with this one.
     func rememberVoices(_ on: Bool) {
-        asksToRemember = false
+        let asked = voiceQuestion
+        voiceQuestion = nil
+        if case .named = asked { return controller.setCoversNamed(on) }
         controller.setRemembersVoices(on)
         askedForVoiceprints = false
         reloads += 1

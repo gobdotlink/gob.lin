@@ -46,7 +46,10 @@ struct PeopleSettingsView: View {
                         Button("Forget", role: .destructive) {
                             if let person = forgetting {
                                 stopPlaying(any: person.samples)
-                                meetings.editPeople { try $0.remove(person.id) }
+                                Task {
+                                    try? await recordings.store.leaveOut(person)
+                                    meetings.editPeople { try $0.remove(person.id) }
+                                }
                             }
                             forgetting = nil
                         }
@@ -153,13 +156,22 @@ struct PeopleSettingsView: View {
 /// Whether voices in recordings are remembered too, once there are recordings: what a recording's Who's This? asks once.
 private struct RecordingVoicesRow: View {
     @ObservedObject var recordings: RecordingsController
+    /// Recordings with names I haven't learned from, which a yes from before I asked about them isn't for.
+    @State private var leftOut = 0
 
     var body: some View {
+        let asOpened = recordings.remembersVoices == true && recordings.coversNamed != true
         if recordings.remembersVoices != nil || !recordings.recordings.isEmpty {
             Toggle(isOn: Binding(get: { recordings.remembersVoices == true }, set: { recordings.setRemembersVoices($0) })) {
                 Text("Remember voices in recordings")
-                Text("I make voiceprints from recordings as you add or open them, to suggest names. They stay on this Mac, even with Sync Meetings on.").rowDetail()
+                Text("I make voiceprints from recordings \(asOpened ? "" : "where you've already named voices, and from others ")as you add or open them, to suggest names. They stay on this Mac, even with Sync Meetings on.").rowDetail()
                 Text("Deleting a recording forgets what it taught me. Turning this off deletes every recording's voiceprints. Names you gave stay.")
+            }
+            .task(id: [asOpened ? 1 : 0, recordings.voicesRevision]) { leftOut = asOpened ? await recordings.store.unlearned().count : 0 }
+            if asOpened, leftOut > 0 {
+                StatusRow(.off, Text("Voices you named in \(leftOut == 1 ? "1 earlier recording" : "\(leftOut) earlier recordings") aren't included.")) {
+                    Button("Include Them") { recordings.setCoversNamed(true) }
+                }
             }
             if recordings.remembersVoices != true, let failure = recordings.voicesFailure {
                 StatusRow(.problem, Text("I couldn't delete every voiceprint. \(failure)")) {
