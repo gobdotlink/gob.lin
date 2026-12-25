@@ -369,6 +369,22 @@ struct SettingsCapture {
                     }
                     // Back to the ordinary fixture, without the failure, for the captures after this.
                     model.meetings.aiApps.usePreview([.claudeCode: .connected, .codex: .notConnected, .claudeDesktop: .notInstalled])
+                    // Settings › Meeting Recording › Notes when Codex adds the person's own instructions: before they've
+                    // said it may, and after. Then with Codex set to another provider, and when it couldn't be checked.
+                    let notes: MeetingNotesModel = model.meetings.notes
+                    for (name, provider, included) in [("asks", "openai", false), ("included", "openai", true), ("provider", "acme", false), ("unchecked", nil, false)] {
+                        guard case .ready(var codex) = SampleMeetings.notesTools[.codex] else { break }
+                        codex.route = provider.map { CodexRoute(provider: $0, addsInstructions: true) }
+                        notes.usePreview(tools: SampleMeetings.notesTools.merging([.codex: .ready(codex)]) { $1 }, models: SampleMeetings.notesModels)
+                        notes.includesCodexInstructions = included
+                        let section = Form { MeetingNotesSettingsSection(model: notes) }.formStyle(PlateFormStyle())
+                            .frame(width: 760).background(GoblinBrand.caseBackground)
+                        for dark in [false, true] {
+                            try await shoot("settings-notes-codex-\(name)" + (dark ? "-dark" : ""), section, size: NSSize(width: 760, height: 560), dark: dark)
+                        }
+                    }
+                    notes.includesCodexInstructions = false
+                    notes.usePreview(tools: SampleMeetings.notesTools, models: SampleMeetings.notesModels)
                     // The notes on their own, and a meeting without them, as the Notes tab shows them.
                     for (name, id) in [("meetings-notes", sampleMeetings.weekly), ("meetings-notes-offer", sampleMeetings.design)] {
                         let detail = try await store.detail(id)
@@ -844,6 +860,9 @@ struct SettingsCapture {
                 precondition($0.matches.count == 3 && $0.player.picture == 5, "Find must land on what was only on screen")
             }
             try await page("out-of-date", samples.stale, height: 1_900)
+            var paused = samples.stale
+            paused.summary = RecordingWork(.failed, message: MeetingNotesError.codexAddsInstructions.localizedDescription)
+            try await page("paused", paused, height: 2_150)
             try await page("silent", samples.silent, height: 1_900)
             try await page("short", samples.short, height: 1_500)
             try await page("memo", samples.memo, height: 1_100)
@@ -1157,9 +1176,14 @@ private enum SampleMeetings {
         return IDs(weekly: weekly, inPerson: inPerson, stopped: stopped, design: design)
     }
 
+    private static let codex: NotesToolInstall = {
+        var codex = NotesToolInstall(tool: .codex, executable: URL(fileURLWithPath: "/usr/local/bin/codex"), version: "0.169.0", signedIn: true, signIn: "ChatGPT")
+        codex.route = CodexRoute(provider: "openai", addsInstructions: false)
+        return codex
+    }()
+
     static let notesTools: [NotesTool: MeetingNotesModel.ToolState] = [
-        .codex: .ready(NotesToolInstall(tool: .codex, executable: URL(fileURLWithPath: "/usr/local/bin/codex"), version: "0.169.0",
-                                        signedIn: true, signIn: "ChatGPT")),
+        .codex: .ready(codex),
         .claudeCode: .signedOut(NotesToolInstall(tool: .claudeCode, executable: URL(fileURLWithPath: "/usr/local/bin/claude"), version: "2.1.323",
                                                  signedIn: false, signIn: nil)),
     ]

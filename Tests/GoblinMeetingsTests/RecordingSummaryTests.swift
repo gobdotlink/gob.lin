@@ -333,6 +333,33 @@ private func longTalk() throws -> Scene {
     #expect(asked.all.count == 1)
 }
 
+/// The person took back their yes while a long recording was being written up.
+@Test func aSummaryStoppedPartwayKeepsWhatWasWrittenAndSaysWhy() async throws {
+    let scene = try longTalk()
+    defer { scene.remove() }
+    let store = RecordingStore(root: scene.folder.appendingPathComponent("store", isDirectory: true)), id = scene.recording.id
+    try await store.add(scene.recording)
+    try await store.save(RecordingTranscript(turns: scene.turns, engine: "test", hasWordTimes: false), for: id)
+    func write(stoppingAt stop: @escaping @Sendable (NotesModelRequest) -> Bool) async throws -> (summary: RecordingSummary, last: Step?, asked: Int) {
+        let log = RequestLog()
+        await #expect(throws: MeetingNotesError.codexAddsInstructions) {
+            try await RecordingSummaryWriter.write(id, in: store, settings: NotesSettings(tool: .codex), vocabulary: [], runner: { request in
+                log.add(request)
+                if stop(request) { throw MeetingNotesError.codexAddsInstructions }
+                return written("Part.", chapters: [chapter("Part", line: lines(request)[0])])
+            })
+        }
+        #expect(try await store.recording(id).summary == RecordingWork(.failed, message: MeetingNotesError.codexAddsInstructions.localizedDescription))
+        return (try #require(await store.summary(id)), log.all.last.map(step), log.all.count)
+    }
+    // Nothing is asked for after the stop, putting the parts together included.
+    let first = try await write { $0.instructions.contains("This is part 2 of") }
+    #expect(first.asked == 2 && first.summary.overview == "Part." && first.summary.written.gaps.count == 1)
+    // Stopped at the last step: every part is there.
+    let whole = try await write { step($0) == .merge }
+    #expect(whole.last == .merge && whole.summary.written.gaps.isEmpty && whole.summary.chapters.count == whole.asked - 1)
+}
+
 @Test func nothingMakesOneRecordingTakeMoreThanItsShare() async throws {
     var scene = try Scene(length: 40_000)
     defer { scene.remove() }

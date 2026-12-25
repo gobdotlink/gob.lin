@@ -34,6 +34,16 @@ struct MeetingNotesSettingsSection: View {
                 Text(modelLine).rowDetail()
                 Text("Notes run through Codex or Claude Code as installed and signed in on this Mac, so they count toward that plan's limits. gob.lin never sees your sign-in. Best Available picks, from what's signed in, the model that kept closest to what was said when tested on real calls: GPT-6.2-Sol through Codex, or Fable through Claude Code.")
             }
+            if model.asksAboutCodexInstructions {
+                Toggle(isOn: Binding(get: { model.includesCodexInstructions }, set: { model.includesCodexInstructions = $0 })) {
+                    Text("Include my personal Codex instructions")
+                    Text("Codex sends these, such as AGENTS.md, with notes, summaries and more, to OpenAI or your gateway.").rowDetail()
+                    Text("They're what you wrote for Codex itself, such as the AGENTS.md in your .codex folder, and anything your organisation added. Codex puts them in every request, and I can't leave them out.")
+                    Text("I use Codex for meeting notes and recording summaries, whether you ask or they're automatic, and for the goblin command. Anything else I ask Codex carries them too.")
+                    Text("They go where the meeting or recording goes: to OpenAI, or to the gateway your Codex settings use for it.")
+                    Text("While this is off, I send nothing that Codex would add them to, and don't switch to another model by myself. I leave out your list of skills and the instructions in your Codex settings, unless your organisation manages either.")
+                }
+            }
             if let settings = model.settings, let modelID = settings.model, let option = model.option(settings.tool, modelID), !option.efforts.isEmpty {
                 LabeledContent {
                     Picker("Thinking", selection: Binding(get: { model.effort }, set: { model.effort = $0 })) {
@@ -94,13 +104,20 @@ struct MeetingNotesSettingsSection: View {
             if let tool = model.unlistedTool { return "\(tool.title) is signed in, but I couldn't get its models. Check Again below." }
             return "Needs Codex or Claude Code, installed and signed in."
         }
-        return "Currently using \(model.describe(settings)) through \(settings.tool.company)."
+        if model.paused != nil { return "Waiting to use \(model.describe(settings))." }
+        return "Currently using \(model.describe(settings))" + (model.codexUnchecked ? "." : " through \(settings.tool.company).")
     }
 
     @ViewBuilder private var statusRow: some View {
         let states = NotesTool.allCases.map { ($0, model.tools[$0] ?? .unknown) }
         if model.scanning && model.tools.isEmpty {
             StatusRow(.off, Text("Looking for Codex and Claude Code on this Mac…"))
+        } else if let paused = model.paused {
+            StatusRow(.waiting, Text(pausedLine(paused))) { Button("Check Again") { model.refresh() }.disabled(model.scanning) }
+        } else if model.codexUnchecked {
+            StatusRow(.waiting, Text("I couldn't check what Codex adds or where it sends things. I check again before each request, and send nothing if I can't.")) {
+                Button("Check Again") { model.refresh() }.disabled(model.scanning)
+            }
         } else if let (tool, state) = states.first(where: { if case .signedOut = $0.1 { true } else { false } }), let install = state.install {
             StatusRow(.waiting, Text("\(found(states)). \(tool.title) \(install.version ?? "") needs you to sign in: `\(tool.loginCommand)` in Terminal.")) {
                 Button("Copy Command") {
@@ -115,6 +132,13 @@ struct MeetingNotesSettingsSection: View {
                 Button("Check Again") { model.refresh() }.disabled(model.scanning)
             }
         }
+    }
+
+    private func pausedLine(_ problem: MeetingNotesError) -> String {
+        if case .codexProvider(let name) = problem {
+            return "Paused: Codex is set to use “\(name)”, and I only use it through OpenAI. Choose another notes model, or set Codex back."
+        }
+        return "Paused until you include your personal Codex instructions or choose another notes model."
     }
 
     /// "Codex 0.169.0 is signed in with ChatGPT, and Claude Code 2.1.323 with your Claude plan".
