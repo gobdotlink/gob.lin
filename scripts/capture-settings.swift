@@ -890,6 +890,36 @@ struct SettingsCapture {
                 try await shoot("recordings-" + name + suffix, AnyView(who), NSSize(width: 400, height: height), dark)
                 page.player.close()
             }
+            // An outro's music taken for a voice: asked about, then marked, on the page and in Who's This? opened again.
+            let outro = try await SampleRecordings.outro(samples.memo.source, in: recordings.store)
+            @MainActor func saved(_ marked: Bool) async throws {
+                for _ in 0..<200 where await recordings.store.notVoices(outro.id).isEmpty == marked { try await Task.sleep(for: .milliseconds(10)) }
+                let now = await recordings.store.notVoices(outro.id)
+                precondition(now == (marked ? ["Speaker 3"] : []), "Not a Voice, This Is a Voice and Undo must be saved")
+            }
+            for (name, voice, marked, height) in [("music", "Speaker 3", false, 440.0), ("not-voice", "Speaker 3 (not a voice)", true, 280)] {
+                try await page(name, outro, height: 700) { page in
+                    guard marked else { return }
+                    page.markNotVoice("Speaker 3", true)
+                    try? await saved(true)
+                    await page.load(outro)
+                }
+                let page = RecordingPage(outro, controller: recordings)
+                await page.load(outro)
+                precondition(page.voices.map(\.needsName) == [false, false, !marked] && page.voices.last?.name == voice, "Music must stop waiting for a name once marked")
+                page.listen()
+                let who = RecordingWhoIsThis(voice: voice, page: page) {}.background(Color(nsColor: .windowBackgroundColor))
+                try await shoot("recordings-who-" + name + suffix, AnyView(who), NSSize(width: 400, height: height), dark)
+                if marked {
+                    page.markNotVoice(voice, false)
+                    try await saved(false)
+                    page.undoChange()
+                    try await saved(true)
+                }
+                page.player.close()
+            }
+            try await recordings.store.delete(outro.id)
+            await recordings.reload()
             try await page("tutorial-wide", samples.tutorial, width: 1_000) { $0.player.seek(246) }
             try await page("find", samples.tutorial, width: 1_000) {
                 $0.query = "unavailable"
@@ -1813,6 +1843,23 @@ private enum SampleRecordings {
             let stop = min(next - 0.4, line.1 + Double(line.2.split(separator: " ").count) * 0.38)
             return TranscriptTurn(speaker: line.0, label: line.0, track: .system, start: line.1, end: stop, text: line.2, words: words(line.2, line.1, stop))
         }
+    }
+
+    /// Two people with names, then music that was taken for a third voice.
+    static func outro(_ source: RecordingSource, in store: RecordingStore) async throws -> Recording {
+        var recording = Recording(title: "Northwind Sync, the short version", source: source)
+        recording.media = RecordingMediaFacts(duration: 96, hasAudio: true, hasVideo: false, width: 0, height: 0)
+        for stage in [RecordingStage.download, .transcript, .pictures] { recording[stage] = RecordingWork(.done) }
+        try await store.add(recording)
+        try await store.save(RecordingTranscript(turns: turns([
+            ("Speaker 1", 2, "Two Macs, one folder, and it still works after a restart. That's the whole of it."),
+            ("Speaker 2", 24, "And the ignore file goes at the top of the folder?"),
+            ("Speaker 1", 30, "At the top, one pattern per line. The commands are in the description. Thanks for listening."),
+            ("Speaker 3", 58, "Ooh, carry me over, carry me home."),
+            ("Speaker 3", 76, "Carry me over the water, ooh."),
+        ], until: 96), engine: "parakeet", hasWordTimes: true), for: recording.id)
+        try await store.nameSpeakers(recording.id, ["Speaker 1": "Maya", "Speaker 2": "Leo"])
+        return recording
     }
 
     static func tutorialTurns() -> [TranscriptTurn] {

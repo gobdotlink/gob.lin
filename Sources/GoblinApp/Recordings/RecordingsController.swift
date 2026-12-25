@@ -442,6 +442,9 @@ final class RecordingsController: ObservableObject {
         }
     }
 
+    /// Says voices are music or another sound, not someone, or takes that back.
+    func markNotVoices(_ id: UUID, _ labels: [String], _ on: Bool) { edit(id) { [store] in try await store.markNotVoices(id, labels, on) } }
+
     static let rememberVoicesKey = "recordings.rememberVoices"
 
     /// Voices in recordings are remembered too, while Remember voices is on. Nil until the person has said: what they
