@@ -379,7 +379,10 @@ public enum VoiceMatching {
             guard let closest = scored.first else { continue }
             // The list says who came through the call, which is nothing about who is beside you.
             func listed(_ person: Person) -> Bool { !inPerson && !besideYou && others.contains(person.name.lowercased()) }
-            let best = scored.first { listed($0.person) && closest.similarity - $0.similarity < margin } ?? closest
+            // Only someone listed who'd be offered on their own: otherwise they'd hide whoever is closer.
+            let best = scored.first {
+                listed($0.person) && $0.similarity >= suggestThreshold && closest.similarity - $0.similarity < margin
+            } ?? closest
             let onCall = listed(best.person)
             let rivals = scored.filter { $0.person.id != best.person.id }
             // Someone on the call only has to beat the others on it.
@@ -416,7 +419,9 @@ public enum VoiceMatching {
     }
 
     /// Whether the lane a voice is shown in still waits for a name: "Speaker 2", "Them", or merged into one of those.
+    /// A label naming itself doesn't: someone took my guess off it.
     public static func waitsForName(_ label: String, names: [String: String]) -> Bool {
+        guard names[label] != label else { return false }
         let shown = names[label] ?? label
         return MeetingTimeline.isUnnamed(shown) || shown == MeetingPostProcessor.unknownRemoteLabel
     }
@@ -447,9 +452,10 @@ public enum VoiceMatching {
 
 /// What voiceprints say on a meeting's page.
 public enum VoiceSuggestions {
-    /// Shown names that matching filled in, and still stand.
-    public static func namedFromVoice(_ voices: MeetingVoices, names: [String: String]) -> Set<String> {
-        Set(voices.matches.compactMap { label, match in match.named && names[label] == match.name ? match.name : nil })
+    /// Shown names that matching gave, and still stand. `given` is speakers.json's.
+    static func namedFromVoice(_ voices: MeetingVoices, given: [String: String]) -> Set<String> {
+        let atProcessing = voices.matches.filter { $0.value.named && $0.value.filled != true && given[$0.key] == $0.value.name }
+        return Set(atProcessing.values.map(\.name) + voices.guesses(beside: given).values)
     }
 
     /// For each voice still waiting for a name, who it sounds like: people in People first, then another voice of the

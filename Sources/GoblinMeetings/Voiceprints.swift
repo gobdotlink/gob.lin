@@ -194,7 +194,8 @@ public struct MeetingVoices: Codable, Sendable, Equatable {
         /// Close enough that I named the voice; otherwise it's offered in Who's this?.
         public var named: Bool
         /// Filled in by checking a saved meeting again after a name was given in another (`MeetingStore.recheckVoices`).
-        /// Each check decides it anew, and People doesn't learn from it until someone confirms it.
+        /// The name stays here and out of speakers.json: the meeting shows it, but it's nobody's word, so it isn't
+        /// synced, People doesn't learn from it, and the next check decides it anew.
         public var filled: Bool? = nil
 
         public init(personID: UUID, name: String, similarity: Float, named: Bool) {
@@ -214,16 +215,9 @@ public struct MeetingVoices: Codable, Sendable, Equatable {
         self.matches = matches
     }
 
-    /// The names still standing only on a check of saved meetings. A lane someone also put another voice in is theirs.
-    func filledIn(_ names: [String: String]) -> [String: Match] {
-        let filled = matches.filter { label, match in match.named && match.filled == true && names[label] == match.name }
-        return filled.filter { _, match in !names.contains { $0.value == match.name && filled[$0.key] == nil } }
-    }
-
-    /// The voices People may learn from: all but those whose name was only filled in.
-    func taught(_ names: [String: String]) -> [MeetingVoice] {
-        let filled = filledIn(names)
-        return voices.filter { filled[$0.label] == nil }
+    /// The names a check filled in, label → name, for the labels speakers.json (`given`) says nothing about.
+    func guesses(beside given: [String: String]) -> [String: String] {
+        matches.filter { $0.value.filled == true && given[$0.key] == nil }.mapValues(\.name)
     }
 
     public static func read(_ directory: URL) -> MeetingVoices? {

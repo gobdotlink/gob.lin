@@ -221,8 +221,9 @@ public enum SpeakerSuggestions {
         // "Speaker 2" is another voice of this meeting, which no list would have.
         let lookalikes = heard.filter { !MeetingTimeline.isUnnamed($0.name) && !contains(participants.all, $0.name) }
         let likely = heard.filter { !lookalikes.contains($0) }
-        // Two at most, so whoever it sounds like is still offered.
-        let result = likely + new.prefix(2) + lookalikes + rest.filter { !new.prefix(2).contains($0) }
+        // Two at most, and always room for whoever it sounds like.
+        let first = new.prefix(lookalikes.isEmpty ? 2 : max(0, min(2, limit - 1 - likely.count)))
+        let result = likely + first + lookalikes + rest.filter { !first.contains($0) }
         return Array(result.prefix(limit))
     }
 

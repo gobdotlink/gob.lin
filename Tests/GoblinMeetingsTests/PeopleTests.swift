@@ -129,6 +129,8 @@ private func store(_ root: URL) -> PeopleStore { PeopleStore(meetingsRoot: root.
     #expect(match(close, listed: ["Jonas Berg"])?.name == "Jonas Berg")
     #expect(match(close, listed: [])?.name == "Mira Patel")
     #expect(match(close, listed: [])?.named == false)
+    // Someone listed but too far off to offer doesn't hide whoever is closer.
+    #expect(match(voice(0.68, 0.64), listed: ["Jonas Berg"])?.name == "Mira Patel")
     // The list doesn't turn a clearly closer voice into someone else.
     #expect(match(voice(0.9, 0.2), listed: ["Jonas Berg"])?.name == "Mira Patel")
 }
@@ -176,7 +178,7 @@ private func threeCalls(in root: URL) async throws -> (store: MeetingStore, peop
     defer { try? FileManager.default.removeItem(at: root) }
     let (store, people, ids) = try await threeCalls(in: root)
     func speakers(_ id: String) async throws -> Set<String> { Set(try await store.detail(id).turns.map(\.speaker)) }
-    // The voiceprints are enough: the audio is long gone.
+    // The voiceprints are enough: the call's audio is long gone.
     for id in ids {
         try FileManager.default.removeItem(at: root.appendingPathComponent("Meetings/\(id)/\(MeetingStorage.audioFile(.system))"))
     }
@@ -222,14 +224,13 @@ private func threeCalls(in root: URL) async throws -> (store: MeetingStore, peop
     func guessed(_ id: String) async throws -> Set<String> { try await store.detail(id).namedFromVoice }
     func taughtMira() -> Set<String> { Set(people.people().filter { $0.name == "Mira" }.flatMap(\.samples).map(\.meetingID)) }
 
-    let edited = MeetingSyncRecord.newest("transcript", in: folder(ids[1]))
     try await store.renameSpeaker(ids[0], from: "Speaker 1", to: "Mira")
     try await store.recheckVoices(after: ids[0])
     #expect(try await guessed(ids[1]) == ["Mira"])
     #expect(taughtMira() == [ids[0]])
-    // Synced as barely newer than the last edit, so a name given by hand elsewhere since then wins.
-    let filled = try #require(MeetingSyncRecord.newest("transcript", in: folder(ids[1])))
-    #expect(filled > edited! && filled.timeIntervalSince(edited!) < 0.1)
+    // It's nobody's word, so it isn't among the names saved and synced.
+    #expect(try await store.speakerNames(ids[1]).isEmpty)
+    #expect((MeetingSyncRecord.parts(in: folder(ids[1]))["transcript"]?["speakers"] as? [String: String])?.isEmpty == true)
 
     // Processed again once People no longer knows the voice, the guess isn't carried over as a name.
     try await store.setSpeakerNames(ids[0], [:])
@@ -251,16 +252,46 @@ private func threeCalls(in root: URL) async throws -> (store: MeetingStore, peop
     #expect(try await guessed(ids[1]) == ["Mira"])
     #expect(taughtMira() == [ids[0]])
 
-    // Taken off, it stays off, whichever meeting is named next.
+    // Taken off, it stays off, whichever meeting is named next; undone, it's a guess again.
     try await store.renameSpeaker(ids[1], from: "Mira", to: "")
     try await store.recheckVoices(after: ids[1])
     try await store.recheckVoices(after: ids[0])
     #expect(try await speakers(ids[1]) == ["Speaker 1", "Speaker 2"])
+    try await store.setSpeakerNames(ids[1], before)
+    #expect(try await guessed(ids[1]) == ["Mira"])
 
     // A page read before the guess still names the voice it showed, and that name is the person's.
     try await store.renameSpeaker(ids[2], from: "Speaker 1", to: "Mira")
     #expect(try await guessed(ids[2]).isEmpty)
     #expect(taughtMira() == [ids[0], ids[2]])
+
+    // Forgetting the person takes the guess with them; the names someone gave stay.
+    try people.remove(try #require(people.people().first { $0.name == "Mira" }).id)
+    try await store.recheckVoices()
+    #expect(try await speakers(ids[1]) == ["Speaker 1", "Speaker 2"])
+    #expect(try await speakers(ids[2]) == ["Mira", "Speaker 2"])
+}
+
+@Test(.timeLimit(.minutes(1))) func aGuessNeverJoinsTwoVoicesAndGoesWithRememberVoices() async throws {
+    let root = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let (store, _, ids) = try await threeCalls(in: root)
+    func speakers(_ id: String) async throws -> Set<String> { Set(try await store.detail(id).turns.map(\.speaker)) }
+    // Both voices of the second call sound like the one named in the first.
+    let folder = root.appendingPathComponent("Meetings/\(ids[1])", isDirectory: true)
+    var voices = try #require(MeetingVoices.read(folder))
+    let first = try #require(voices.voices.first { $0.label == "Speaker 1" }).embedding
+    for index in voices.voices.indices { voices.voices[index].embedding = first }
+    try voices.write(folder)
+
+    try await store.renameSpeaker(ids[0], from: "Speaker 1", to: "Mira")
+    try await store.recheckVoices(after: ids[0])
+    let shown = try await speakers(ids[1])
+    #expect(shown.count == 2 && shown.contains("Mira"))
+
+    try await store.forgetVoices()
+    #expect(try await speakers(ids[1]) == ["Speaker 1", "Speaker 2"])
+    #expect(try await speakers(ids[0]) == ["Mira", "Speaker 2"])
 }
 
 @Test func aNewNameOnTheCallComesBeforeALookalikeItDidntList() {
@@ -276,6 +307,10 @@ private func threeCalls(in root: URL) async throws -> (store: MeetingStore, peop
     // Everyone listed is known, or more voices than names came through: who it sounds like stays first.
     #expect(names(known: ["Mira Patel", "Jonas Berg", "Priya Shah"], participants: participants).first == "Mira Patel")
     #expect(names(known: ["Mira Patel"], sharedRoom: true, participants: participants).first == "Mira Patel")
+    // Another voice of this meeting that sounds the same takes a choice, but never hers.
+    let same = SpeakerSuggestion(name: "Speaker 2", reason: "Sounds like the same voice as Speaker 2 in this meeting.")
+    let three = SpeakerSuggestions.ordered(heard: heard + [same], listed: listed, participants: participants, known: ["Mira Patel"], sharedRoom: false)
+    #expect(three.map(\.name) == ["Speaker 2", "Jonas Berg", "Mira Patel"])
     // Listed herself, she isn't a lookalike.
     #expect(names(known: ["Mira Patel"], participants: MeetingParticipants(all: participants.all + ["Mira Patel"], me: "Ana Ruiz")).first == "Mira Patel")
 }

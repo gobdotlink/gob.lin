@@ -198,8 +198,10 @@ import Testing
     collector.add(page, snapshot: page)
     #expect(collector.participants.all == ["Jordan Lee", "Sam Personal"])
     // The pointer over your own tile: its controls say which name is yours, whatever this Mac's user is called.
-    collector.add(["16 AXButton: Reframe | Reframe", "16 AXButton: Backgrounds and effects | Backgrounds and effects",
-                   "17 AXPopUpButton: More options for Sam Personal | More options for Sam Personal"], snapshot: page)
+    // A pass cut short had already read the first of them, so only the second is new.
+    let controls = ["16 AXButton: Reframe | Reframe", "16 AXButton: Backgrounds and effects | Backgrounds and effects",
+                    "17 AXPopUpButton: More options for Sam Personal | More options for Sam Personal"]
+    collector.add([controls[2]], snapshot: Array(page.prefix(8)) + controls + page.dropFirst(8))
     #expect(collector.participants.me == "Sam Personal")
     #expect(collector.participants.others == ["Jordan Lee"])
 

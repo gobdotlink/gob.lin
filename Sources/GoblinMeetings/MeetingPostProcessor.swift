@@ -385,13 +385,12 @@ public enum MeetingPostProcessor {
         // never leaves old voiceprints beside new labels. Recognition below makes them again when it's on.
         // Who else People knew before this meeting's samples went: a name the whole microphone had may be one of theirs.
         let others = voiceOptions?.people.people().filter { !$0.isMe }.map(\.name) ?? []
-        // Names only filled in from People go with the voiceprints they stood on; the new ones are matched afresh.
-        let filled = MeetingVoices.read(directory)?.filledIn(speakerNames(directory)) ?? [:]
         try invalidateVoiceprints(directory, people: options.voices?.people)
         let attributedURL = directory.appendingPathComponent(MeetingStorage.attributedFile)
         var namesCleared: [String] = []
-        let names = speakerNames(directory).filter { filled[$0.key] == nil }
-        if !(names.isEmpty && filled.isEmpty), let data = try? Data(contentsOf: attributedURL),
+        // A label naming itself (a guess taken off) says nothing about the voices of this run.
+        let names = speakerNames(directory).filter { $0.key != $0.value }
+        if !names.isEmpty, let data = try? Data(contentsOf: attributedURL),
            let previous = try? JSONDecoder.meeting.decode([TranscriptTurn].self, from: data) {
             let carried = carryNames(names, from: previous, to: turns, others: others)
             namesCleared = carried.cleared
@@ -609,7 +608,14 @@ public enum MeetingPostProcessor {
 
     /// speakers.json: diarized label → name. Labels are only stable for one diarization run; a re-run
     /// with another preset may number voices differently.
+    /// Those someone gave or processing did, and beside them the ones only filled in from another meeting's.
     public static func speakerNames(_ directory: URL) -> [String: String] {
+        let given = givenNames(directory)
+        return (MeetingVoices.read(directory)?.guesses(beside: given) ?? [:]).merging(given) { _, given in given }
+    }
+
+    /// speakers.json alone: what to change and save, sync and learn from.
+    static func givenNames(_ directory: URL) -> [String: String] {
         guard let data = try? Data(contentsOf: directory.appendingPathComponent(MeetingStorage.speakersFile)),
               let names = try? JSONDecoder().decode([String: String].self, from: data) else { return [:] }
         return names.filter { !$0.value.trimmingCharacters(in: .whitespaces).isEmpty }

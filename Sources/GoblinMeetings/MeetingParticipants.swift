@@ -86,13 +86,14 @@ public struct MeetingParticipants: Codable, Sendable, Hashable {
             where S.Element == String {
             let entries = Array(entries)
             if site == .teams { addTeams(entries, snapshot: snapshot ?? entries) }
-            else { Self.meetTileNames(snapshot ?? entries).forEach { add(name: $0) } }
-            var afterOwnControl = false
+            else {
+                Self.meetTileNames(snapshot ?? entries).forEach { add(name: $0) }
+                me = Self.meetOwnName(snapshot ?? entries) ?? me
+            }
             for entry in entries {
                 guard let colon = entry.range(of: ": ") else { continue }
                 let role = entry[..<colon.lowerBound]
                 let value = String(entry[colon.upperBound...])
-                if let name = Self.meetOwnName(role: role, value: value, afterOwnControl: &afterOwnControl) { me = name }
                 if role.hasSuffix("AXTabGroup"), let range = value.range(of: ", Computer audio") ?? value.range(of: ", No audio connected") {
                     add(name: String(value[..<range.lowerBound]))
                 }
@@ -139,23 +140,28 @@ public struct MeetingParticipants: Codable, Sendable, Hashable {
         /// Your own name from your Meet tile, the only one with "Backgrounds and effects" on it, which comes right before
         /// its "More options for <name>": as two buttons, or read as one group ending "More options for <name> <name>".
         /// Whatever account the call was joined with, the name is yours, so it beats this Mac's user name.
-        private static func meetOwnName(role: Substring, value: String, afterOwnControl: inout Bool) -> String? {
-            let part = value.components(separatedBy: " | ").first ?? ""
-            let follows = afterOwnControl
-            afterOwnControl = role.hasSuffix("AXButton") && part == "Backgrounds and effects"
-            let named: String
-            if follows, part.hasPrefix("More options for ") {
-                named = String(part.dropFirst("More options for ".count))
-            } else if role.hasSuffix("AXGroup"), let range = part.range(of: "Backgrounds and effects More options for ") {
-                let words = part[range.upperBound...].split(separator: " ")
-                guard words.count.isMultiple(of: 2), words.prefix(words.count / 2) == words.suffix(words.count / 2) else { return nil }
-                named = words.prefix(words.count / 2).joined(separator: " ")
-            } else {
-                return nil
+        private static func meetOwnName(_ lines: [String]) -> String? {
+            var afterOwnControl = false
+            for line in lines {
+                let (role, value) = element(line)
+                let part = value.components(separatedBy: " | ").first ?? ""
+                let follows = afterOwnControl
+                afterOwnControl = role == "AXButton" && part == "Backgrounds and effects"
+                let named: String
+                if follows, part.hasPrefix("More options for ") {
+                    named = String(part.dropFirst("More options for ".count))
+                } else if role == "AXGroup", let range = part.range(of: "Backgrounds and effects More options for ") {
+                    let words = part[range.upperBound...].split(separator: " ")
+                    guard words.count.isMultiple(of: 2), words.prefix(words.count / 2) == words.suffix(words.count / 2) else { continue }
+                    named = words.prefix(words.count / 2).joined(separator: " ")
+                } else {
+                    continue
+                }
+                // Cut at a comma, as the same button's name is for the list.
+                let name = (named.components(separatedBy: ",").first ?? "").trimmingCharacters(in: .whitespaces)
+                if !name.isEmpty, !name.contains("…") { return name }
             }
-            // Cut at a comma, as the same button's name is for the list.
-            let name = (named.components(separatedBy: ",").first ?? "").trimmingCharacters(in: .whitespaces)
-            return name.isEmpty || name.contains("…") ? nil : name
+            return nil
         }
 
         private static func depth(_ line: String) -> Int? { Int(line.prefix { $0 != " " }) }
