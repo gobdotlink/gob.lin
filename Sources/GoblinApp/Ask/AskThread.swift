@@ -37,7 +37,11 @@ import os
     }
 
     /// The meeting or recording was deleted, and its folder with it.
-    func forget(_ directory: URL) { threads.removeValue(forKey: directory.path)?.cancel() }
+    func forget(_ directory: URL) {
+        let thread = threads.removeValue(forKey: directory.path)
+        thread?.cancel()
+        thread?.leave()
+    }
 
     func cancelAll() { for thread in threads.values { thread.cancel() } }
 }
@@ -66,6 +70,13 @@ import os
         var chosen: SummaryEdit { SummaryEdit(changes: edit.changes.filter { !skipped.contains($0.id) }) }
     }
 
+    /// Something an answer put in, as ⌘Z has it: each on its own, so undoing one leaves the others to undo.
+    private final class Applied {
+        let answer: UUID
+        let edit: SummaryEdit
+        init(answer: UUID, edit: SummaryEdit) { (self.answer, self.edit) = (answer, edit) }
+    }
+
     let directory: URL
     private(set) var answers: [SourceAnswer] = []
     private(set) var loaded = false
@@ -83,6 +94,10 @@ import os
     var work: Work?
     var failure: Failure?
     var preview: Preview?
+    /// The window's, while this conversation's page is showing.
+    @ObservationIgnored weak var undoManager: UndoManager?
+    /// What ⌘Z can still take out, oldest first. Kept here, as an undo manager doesn't keep its targets.
+    @ObservationIgnored private var undoable: [Applied] = []
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var saving: Task<Void, Never>?
     @ObservationIgnored private let logger = Logger(subsystem: "app.goblin.dictation", category: "ask")
@@ -109,6 +124,15 @@ import os
     }
 
     func close() { isOpen = false }
+
+    /// The page went. ⌘Z on the next one mustn't change this one's summary; the Undo under each answer still can.
+    func leave() {
+        isInView = false
+        for change in undoable { undoManager?.removeAllActions(withTarget: change) }
+        undoable = []
+        undoManager = nil
+    }
+
     func cancel() { task?.cancel() }
 
     // MARK: Asking
@@ -232,7 +256,7 @@ import os
         }
     }
 
-    func apply(_ source: AskSource, undo manager: UndoManager?) {
+    func apply(_ source: AskSource) {
         guard let preview, !source.summaryIsBusy, !preview.chosen.changes.isEmpty else { return }
         self.preview = nil
         Task {
@@ -246,29 +270,40 @@ import os
                 save()
                 let left = preview.chosen.changes.count - made.changes.count
                 if left > 0 { failure = Failure(work: nil, message: "\(left == 1 ? "One line" : "\(left) lines") changed meanwhile, so I left \(left == 1 ? "it" : "them") alone.") }
-                // Goes when the page's own Undo is used, or it would try twice.
-                manager?.registerUndo(withTarget: self) { thread in MainActor.assumeIsolated { thread.undo(preview.answer, source, manager) } }
-                manager?.setActionName("Change \(source.summaryName.capitalized)")
+                guard let undoManager else { return }
+                let change = Applied(answer: preview.answer, edit: made)
+                undoable.append(change)
+                undoManager.registerUndo(withTarget: change) { change in MainActor.assumeIsolated { self.undo(change, source) } }
+                undoManager.setActionName("Change \(source.summaryName.capitalized)")
             } catch { failure = Failure(work: nil, message: error.localizedDescription) }
         }
     }
 
-    /// Takes out what an answer put in. What was applied is remembered all the same: whether it's in the summary is seen
-    /// from the summary (`applied`), which can be another version by now, or go back to the one that has it.
-    func undo(_ id: UUID, _ source: AskSource, _ manager: UndoManager?) {
+    /// Takes out what an answer put in last.
+    func undo(_ id: UUID, _ source: AskSource) {
         guard let applied = answers.first(where: { $0.id == id })?.applied else { return }
-        manager?.removeAllActions(withTarget: self)
+        undo(undoable.last { $0.answer == id } ?? Applied(answer: id, edit: applied), source)
+    }
+
+    /// What was applied is remembered all the same: whether it's in the summary is seen from the summary (`applied`),
+    /// which can be another version by now, or go back to the one that has it.
+    private func undo(_ change: Applied, _ source: AskSource) {
         failure = nil
         Task {
             do {
-                guard try await source.edit(applied.reversed).changes.isEmpty else { return }
-                failure = Failure(work: nil, message: "That isn't in the \(source.summaryName) anymore, so there was nothing to undo. An earlier version can still have it.")
+                guard try await source.edit(change.edit.reversed).changes.isEmpty else {
+                    // Done, so ⌘Z moves on to the change before it.
+                    undoable.removeAll { $0 === change }
+                    undoManager?.removeAllActions(withTarget: change)
+                    return
+                }
+                failure = Failure(work: nil, message: "That isn't in the \(source.summaryName) anymore. An earlier version can still have it.")
             } catch { failure = Failure(work: nil, message: error.localizedDescription) }
         }
     }
 
     /// Said beside a rewrite's Undo when the version it replaced has something from an answer, which no rewrite carries over.
     func left(in version: any EditableSummary) -> String? {
-        answers.contains { $0.applied?.isIn(version) ?? false } ? "What you put in from an answer stayed in the earlier version. Undo brings it back." : nil
+        answers.contains { $0.applied?.isIn(version) ?? false } ? "Edits from Ask are in the previous version." : nil
     }
 }
