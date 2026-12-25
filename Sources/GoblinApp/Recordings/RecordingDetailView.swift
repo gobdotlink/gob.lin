@@ -80,7 +80,6 @@ private struct RecordingPageView: View {
             .toolbar { tools(fits: fits) }
         }
         .task(id: LoadKey(recording: recording, revision: revision, reloads: page.reloads)) {
-            page.undoManager = undoManager
             await page.load(recording)
             // Before the moment, which is under what was asked when the transcript is on the page.
             await ask.load()
@@ -90,7 +89,11 @@ private struct RecordingPageView: View {
                 onShownMoment()
             }
         }
-        .onDisappear { page.player.close() }
+        .onChange(of: undoManager, initial: true) { page.undoManager = $1 }
+        .onDisappear {
+            page.player.close()
+            page.undoManager = nil
+        }
         .background { QuickLookAnchor(preview: page.preview, items: page.preview.items) }
         .background { RecordingInput(page: page) }
         // Here and not beside the field, which isn't there to hear it while it's far down the page.
@@ -316,24 +319,43 @@ private struct RecordingCopyMenu: View {
 
 // MARK: - The top of the page
 
-/// The title, renamed in place, then when it was added, how long it is, where it came from, and the way back there.
+/// The title, renamed in place once asked to, then when it was added, how long it is, where it came from, and the way
+/// back there.
 private struct RecordingHeader: View {
     let page: RecordingPage
     let recording: Recording
     @State private var title = ""
-    /// The title when the field was clicked, so one that arrives meanwhile isn't put back by leaving it.
-    @State private var before: String?
     @FocusState private var focused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            TextField("Title", text: $title, axis: .vertical)
-                .textFieldStyle(.plain).font(.hero).lineLimit(1...3)
-                .focused($focused)
-                .onSubmit { focused = false }
-                .onChange(of: focused) { _, focused in if focused { before = title } else { save() } }
-                .accessibilityLabel("Recording title")
-                .help("Click to rename the recording")
+            Group {
+                if page.renaming != nil {
+                    TextField("Title", text: $title, axis: .vertical)
+                        .textFieldStyle(.plain).focused($focused)
+                        .onAppear { focused = true }
+                        .onSubmit(save)
+                        .onExitCommand(perform: cancel)
+                        .onChange(of: focused) { _, focused in if !focused { save() } }
+                        .accessibilityLabel("Recording title")
+                        .background {
+                            RoundedRectangle(cornerRadius: Radius.control, style: .continuous).strokeBorder(GoblinBrand.moss).padding(-4)
+                        }
+                } else {
+                    Button { page.renaming = title } label: {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(title).multilineTextAlignment(.leading)
+                            IconButtonLabel(symbol: "pencil")
+                        }
+                        .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Rename the recording")
+                    .accessibilityLabel(title).accessibilityHint("Renames the recording")
+                    .accessibilityInputLabels(["Rename", title]).accessibilityAddTraits(.isHeader)
+                }
+            }
+            .font(.hero).lineLimit(1...3)
             Text(details).font(.status).foregroundStyle(.secondary).monospacedDigit().lineLimit(1).truncationMode(.middle).help(details)
             // The way back to the original has a line of its own, and a link keeps it once its media is gone.
             Group {
@@ -350,7 +372,7 @@ private struct RecordingHeader: View {
         .onAppear { title = recording.title }
         // Picking another recording while typing keeps what was typed.
         .onDisappear { save() }
-        .onChange(of: recording.title) { _, now in if !focused { title = now } }
+        .onChange(of: recording.title) { _, now in if page.renaming == nil { title = now } }
     }
 
     private var details: String {
@@ -359,9 +381,14 @@ private struct RecordingHeader: View {
             .compactMap { $0 }.joined(separator: " · ")
     }
 
+    private func cancel() {
+        page.renaming = nil
+        title = recording.title
+    }
+
     private func save() {
-        guard let before else { return }
-        self.before = nil
+        guard let before = page.renaming else { return }
+        page.renaming = nil
         let typed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         if typed.isEmpty || typed == before { title = recording.title } else if typed != recording.title { page.controller.rename(recording.id, to: typed) }
     }
