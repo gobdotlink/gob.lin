@@ -161,6 +161,37 @@ import Testing
         }
     }
 
+    /// "12.mp3" and "video.mp4" are no secret, and a summary uses those words for other things. Only the file's name goes.
+    @Test func anOrdinaryFileNameLeavesASummarysOwnWordsAlone() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let context = MCPLibraryContext(recordings: recordings, search: library, meetingsEnabled: { true }, recordingsEnabled: { true }, importsEnabled: { false })
+        for (file, said, overview, shown) in [
+            ("12.mp3", "We raised twelve million.", "The potter raised $12 million, 12% over plan (12.mp3).", "The potter raised $12 million, 12% over plan (….mp3)."),
+            ("3.mp4", "Up three point five percent.", "The potter's margin rose 3.5%, with 3 risks.", "The potter's margin rose 3.5%, with 3 risks."),
+            ("video.mp4", "Welcome to the workshop.", "The video shows a potter at work.", "The video shows a potter at work."),
+            ("episode-12.mp3", "Hello again.", "In episode 12 a potter fires a kiln (Episode-12.MP3).", "In episode 12 a potter fires a kiln (….MP3)."),
+            // The word being said doesn't make the file's name public.
+            ("video.mp4", "Welcome to my video.", "A potter's video, from video.mp4.", "A potter's video, from ….mp4."),
+            // As short, but these can be a secret: a code, a longer number, a letter, two numbers, a word that isn't for the media.
+            ("4821.mp4", "Load it cold.", "A potter opens 4821 kilns.", "A potter opens … kilns."),
+            ("142.mp3", "Load it cold.", "A potter opens 142 kilns.", "A potter opens … kilns."),
+            ("k7.mp4", "Load it cold.", "A potter opens K7.", "A potter opens …."),
+            ("12-34.mp4", "Load it cold.", "A potter opens 12 34.", "A potter opens …."),
+            ("kiln.mp4", "Load it cold.", "A potter opens the kiln.", "A potter opens the …."),
+            ("video-k7.mp4", "Load it cold.", "A potter opens video K7.", "A potter opens …."),
+        ] {
+            let id = try await recording((file as NSString).deletingPathExtension, [("Speaker 1", said)], overview: overview, link: "https://files.example.com/share/\(file)?key=1")
+            for title in [nil, "Clay night"] {
+                if let title { try await recordings.rename(#require(UUID(uuidString: id)), to: title) }
+                let read = try await MCPBrowse.call("get_recording", ["recording_id": .string(id)], context: context).compactMap { $0["text"]?.string }.joined()
+                let found = try await find(["query": "potter"]).replacingOccurrences(of: "**", with: "")
+                #expect(read.contains("\n\(shown)\n") && found.contains("summary: \(shown)"), "\(file)\n\(read)\n\(found)")
+                #expect(!(read + found).localizedCaseInsensitiveContains(file) && !(read + found).contains("share/"), "\(file)")
+            }
+            try await recordings.delete(#require(UUID(uuidString: id)))
+        }
+    }
+
     @Test func pagesThroughWhatMatches() async throws {
         defer { try? FileManager.default.removeItem(at: root) }
         for day in 1...5 { try meeting("Call \(day)", day: day, Array(repeating: ("You", "Kestrel again."), count: 8)) }

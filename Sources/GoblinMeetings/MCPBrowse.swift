@@ -113,12 +113,19 @@ enum MCPBrowse {
 
     /// A summary was written knowing the title, so it can say a private link's file name, also after a rename. That's taken
     /// out as whole words, however they're joined: "q3-board_review" is also "Q3 board review". A name that the title, a
-    /// voice's name or what was said has too, as "talk.mp4" can, gives nothing away and stays.
+    /// voice's name or what was said has too, as "talk.mp4" can, gives nothing away and stays. Of an ordinary name, such as
+    /// "12.mp3" or "video.mp4", only the whole file name is taken out: "$12 million" and "the video" aren't about the file.
     static func shared(_ summary: RecordingSummary, of recording: Recording, _ transcript: RecordingTranscript?, names: [String: String]) -> RecordingSummary {
         guard let link = recording.source.link, page(recording) == nil,
               title(recording) != recording.title || (try? RecordingLink(link.page.absoluteString))?.kind == .media else { return summary }
-        let words = link.page.deletingPathExtension().lastPathComponent.split { !$0.isLetter && !$0.isNumber }
-        let name = "(?<![\\p{L}\\p{N}])" + words.joined(separator: "[^\\p{L}\\p{N}]*") + "(?![\\p{L}\\p{N}])"
+        let file = link.page.deletingPathExtension().lastPathComponent, ending = link.page.pathExtension
+        let words = file.split { !$0.isLetter && !$0.isNumber }
+        var name = "(?<![\\p{L}\\p{N}])" + words.joined(separator: "[^\\p{L}\\p{N}]*") + "(?![\\p{L}\\p{N}])"
+        // Few enough that anyone could try them all. A longer number, or any other word, can be a secret however short.
+        if file.wholeMatch(of: #/(?i)(?:(?:audio|clip|episode|movie|podcast|recording|video)[ _-]?)?[0-9]{0,2}/#) != nil {
+            guard !ending.isEmpty else { return summary }
+            name += "(?=\\.\(NSRegularExpression.escapedPattern(for: ending))(?![\\p{L}\\p{N}]))"
+        }
         let known = [title(recording)] + names.values + (transcript?.turns ?? []).map(\.text)
         guard !words.isEmpty, !known.contains(where: { $0.range(of: name, options: [.regularExpression, .caseInsensitive]) != nil }) else { return summary }
         func clean(_ text: String) -> String {
