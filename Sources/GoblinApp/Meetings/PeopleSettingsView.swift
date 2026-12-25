@@ -166,7 +166,7 @@ private struct RecordingVoicesRow: View {
         if recordings.remembersVoices != nil || !recordings.recordings.isEmpty {
             Toggle(isOn: Binding(get: { recordings.remembersVoices == true }, set: { recordings.setRemembersVoices($0) })) {
                 Text("Remember voices in recordings")
-                Text("I make voiceprints from recordings \(asOpened ? "" : "where you've already named voices, and from others ")as you add or open them, to suggest names. They stay on this Mac, even with Sync Meetings on.").rowDetail()
+                Text("I make voiceprints from recordings \(asOpened ? "" : "where you've already named voices, and from others ")as you add or open them, to name voices I know and ask when I'm not sure. They stay on this Mac, even with Sync Meetings on.").rowDetail()
                 Text("Deleting a recording forgets what it taught me. Turning this off deletes every recording's voiceprints. Names you gave stay.")
             }
             .task(id: [asOpened ? 1 : 0, recordings.voicesRevision, people]) { leftOut = asOpened ? await recordings.store.unlearned().count : 0 }

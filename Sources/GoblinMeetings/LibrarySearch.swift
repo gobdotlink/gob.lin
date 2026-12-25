@@ -61,6 +61,8 @@ public actor LibrarySearch {
     private struct Entry: Sendable {
         var item: LibraryResult.Item
         var stamp: [MeetingQuery.Stamp]
+        /// A recording's voices, which People can name without any of its files changing.
+        var names: [String: String]
         /// The title, the source, people and categories: found by themselves, and with any line's words ("mira pricing").
         var facts: [(text: String, words: [Int32])]
         var lines: [Line]
@@ -85,6 +87,7 @@ public actor LibrarySearch {
     private struct Read: Sendable {
         var item: LibraryResult.Item
         var stamp: [MeetingQuery.Stamp]
+        var names: [String: String] = [:]
         var passages: [MeetingQuery.Passage]
         var sights: [(moment: RecordingMoment, things: [String])] = []
     }
@@ -145,11 +148,11 @@ public actor LibrarySearch {
             // What isn't a voice can still have another voice's label, from when the two were joined.
             let item = Self.item(recording, title: forAIApps ? MCPBrowse.title(recording) : recording.title,
                                  names: names.filter { !notVoices.contains($0.key) })
-            if let known = known(item, stamp) { current[item.id] = known } else {
+            if let known = known(item, stamp, names) { current[item.id] = known } else {
                 changed.append { [recordings] in
                     let moments = await recordings.moments(recording.id)
                     let things = RecordingSights.load(moments, in: recordings.directory(recording.id))
-                    return Read(item: item, stamp: stamp, passages: await Self.passages(recording, moments, names: names, forAIApps: forAIApps, in: recordings),
+                    return Read(item: item, stamp: stamp, names: names, passages: await Self.passages(recording, moments, names: names, forAIApps: forAIApps, in: recordings),
                                 sights: moments.compactMap { moment in things[moment.id].map { (moment, $0) } })
                 }
             }
@@ -171,15 +174,15 @@ public actor LibrarySearch {
         (entries, words, numbers, speakers) = ([:], [], [:], [:])
     }
 
-    private func known(_ item: LibraryResult.Item, _ stamp: [MeetingQuery.Stamp]) -> Entry? {
+    private func known(_ item: LibraryResult.Item, _ stamp: [MeetingQuery.Stamp], _ names: [String: String] = [:]) -> Entry? {
         // Another title can change what is taken out of a summary.
-        guard var entry = entries[item.id], entry.stamp == stamp, entry.item.title == item.title else { return nil }
+        guard var entry = entries[item.id], entry.stamp == stamp, entry.names == names, entry.item.title == item.title else { return nil }
         if entry.item != item { (entry.item, entry.facts) = (item, facts(item)) }
         return entry
     }
 
     private func entry(_ read: Read) -> Entry {
-        Entry(item: read.item, stamp: read.stamp, facts: facts(read.item), lines: read.passages.map { passage in
+        Entry(item: read.item, stamp: read.stamp, names: read.names, facts: facts(read.item), lines: read.passages.map { passage in
             if let speaker = passage.speaker, speakers[speaker] == nil { speakers[speaker] = number(SearchScorer.words(speaker)) }
             return Line(source: passage.source, speaker: passage.speaker, at: passage.start, picture: passage.picture, text: passage.text,
                         words: number(passage.words))

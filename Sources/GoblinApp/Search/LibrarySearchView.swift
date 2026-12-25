@@ -59,6 +59,7 @@ struct LibrarySearchView: View {
         .onChange(of: meetings.meetings) { search.refresh() }
         .onChange(of: recordings.revisions) { search.refresh() }
         .onChange(of: recordings.sights) { search.refresh() }
+        .onChange(of: recordings.voicesRevision) { search.refresh() }
         .onChange(of: recordings.recordings) { search.refresh() }
         .onReceive(NotificationCenter.default.publisher(for: .meetingsEdited)) { _ in search.refresh() }
     }
