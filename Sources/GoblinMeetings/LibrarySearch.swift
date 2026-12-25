@@ -119,8 +119,9 @@ public actor LibrarySearch {
 
     // MARK: Reading
 
-    /// Reads what's new or changed since the last time and lets go of what was deleted. One call at a time.
-    public func refresh(meetings includesMeetings: Bool) async {
+    /// Reads what's new or changed since the last time and lets go of what was deleted. One call at a time. What isn't
+    /// included is let go of too, and none of its files are opened.
+    public func refresh(meetings includesMeetings: Bool, recordings includesRecordings: Bool = true) async {
         var current: [LibraryItemID: Entry] = [:]
         var changed: [@Sendable () async -> Read] = []
         for meeting in includesMeetings ? await meetings.list() : [] {
@@ -132,7 +133,7 @@ public actor LibrarySearch {
                 }
             }
         }
-        for recording in await recordings.list() {
+        for recording in includesRecordings ? await recordings.list() : [] {
             let stamp = MeetingQuery.Stamp.of([RecordingStore.transcriptFile, RecordingStore.speakersFile, RecordingStore.notVoicesFile,
                                                RecordingStore.momentsFile, RecordingStore.summaryFile, RecordingSights.file], in: recordings.directory(recording.id))
             let names = await recordings.speakerNames(recording.id)
@@ -241,13 +242,14 @@ public actor LibrarySearch {
     /// The best matches, best first. Any word can match and more of them rank higher; "quoted phrases" must appear as
     /// written; the last word also matches as the start of one while it isn't a word of its own here ("pric" finds pricing,
     /// "car" never finds card), since it may still be being typed. What pictures look like
-    /// comes last, whatever it matches.
-    public func search(_ text: String) -> [LibraryResult] {
+    /// comes last, whatever it matches. `characters` is how long an excerpt gets. For a `question`, what counts is how telling
+    /// the words found are, not how many: "might" and "our" are everywhere.
+    public func search(_ text: String, characters: Int = 180, question: Bool = false) -> [LibraryResult] {
         let query = SearchQuery(text)
         let typing = text.last.map { $0.isLetter || $0.isNumber } ?? false
         let weights = weights(query, fuzzy: true, completing: typing)
         var found: [LibraryItemID: (facts: Double, lines: [Hit])] = [:]
-        for hit in rank(query, weights) {
+        for hit in rank(query, weights, question: question) {
             if hit.line == nil { found[hit.id, default: (0, [])].facts = hit.score } else { found[hit.id, default: (0, [])].lines.append(hit) }
         }
         let sights = sights(query, weights)
@@ -261,7 +263,7 @@ public actor LibrarySearch {
             let names = entry.item.people + entry.item.labels
             return LibraryResult(item: entry.item,
                                  matched: found[id]!.facts > 0 ? entry.facts.filter { fact in names.contains(fact.text) && fact.words.contains { !weights[Int($0)].isEmpty } }.map(\.text) : [],
-                                 places: lines.prefix(Self.placeLimit).map { place(entry.lines[$0.line!], query, weights, limit: 180) }
+                                 places: lines.prefix(Self.placeLimit).map { place(entry.lines[$0.line!], query, weights, limit: characters) }
                                      + looks.prefix(max(0, Self.placeLimit - lines.count)),
                                  placeCount: lines.count + looks.count)
         }
@@ -351,7 +353,7 @@ public actor LibrarySearch {
 
     /// Lines and titles that match, best first, scored as `SearchScorer.rank` does. A line has to match by itself; its
     /// speaker and its meeting's title and people then count for the words it lacks.
-    private func rank(_ query: SearchQuery, _ weights: [[Double]]) -> [Hit] {
+    private func rank(_ query: SearchQuery, _ weights: [[Double]], question: Bool = false) -> [Hit] {
         let terms = query.terms.count, parts = Double(terms + query.phrases.count)
         let phrases = query.phrases.map { $0.compactMap { numbers[$0] } }
         // A quoted word that was never said anywhere.
@@ -383,13 +385,15 @@ public actor LibrarySearch {
         let average = max(1, length / max(1, total))
         let rarity = frequency.map { log(1 + (total - $0 + 0.5) / ($0 + 0.5)) }
         let phraseScore = query.phrases.reduce(0) { $0 + 3 * Double($1.count) }
+        // How much of what was asked for each word is.
+        let shares = question ? rarity.map { $0 / rarity.reduce(0, +) * Double(terms) } : [Double](repeating: 1, count: terms)
 
         var known: [LibraryItemID: [Double]] = [:]
         var hits: [Hit] = []
         for (id, entry) in entries {
             let facts = best(entry.facts.flatMap(\.words))
             known[id] = facts
-            let found = Double(facts.count { $0 > 0 } + phrases.count)
+            let found = zip(facts, shares).reduce(Double(phrases.count)) { $1.0 > 0 ? $0 + $1.1 : $0 }
             guard found > 0, phrases.allSatisfy({ phrase in entry.facts.contains { SearchScorer.contains($0.words, phrase) } }) else { continue }
             let score = zip(facts, rarity).reduce(phraseScore) { $0 + $1.0 * $1.1 * 2.2 }
             hits.append(Hit(id: id, line: nil, score: score * pow(found / parts, 2)))
@@ -407,7 +411,7 @@ public actor LibrarySearch {
                 } else if facts[term] > 0 {
                     score += rarity[term] * facts[term] * 0.5
                 } else { continue }
-                found += 1
+                found += shares[term]
             }
             hits.append(Hit(id: id, line: index, score: score * pow(found / parts, 2)))
         }
