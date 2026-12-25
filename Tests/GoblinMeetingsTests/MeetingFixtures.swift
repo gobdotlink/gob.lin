@@ -26,6 +26,13 @@ enum Fixtures {
 
     static func silence(seconds: Double) -> [Float] { [Float](repeating: 0, count: Int(seconds * MeetingAudio.sampleRate)) }
 
+    /// The same file `writeWAV` makes of silence, as zero bytes: a closure per sample is slow unoptimized, and every
+    /// meeting has two silent tracks.
+    static func writeSilence(seconds: Double, to url: URL) throws {
+        let bytes = Int(seconds * MeetingAudio.sampleRate) * 2
+        try (WAVFile.header(dataBytes: bytes) + Data(count: bytes)).write(to: url)
+    }
+
     /// A 16 kHz mono 16-bit WAV. `finished: false` leaves the header's sizes at zero, as a crash does.
     static func writeWAV(_ samples: [Float], to url: URL, finished: Bool = true) throws {
         var data = WAVFile.header(dataBytes: finished ? samples.count * 2 : 0)
@@ -45,8 +52,8 @@ enum Fixtures {
         if ended { info.endedAt = startedAt.addingTimeInterval(seconds) }
         try JSONEncoder.pretty.encode(info).write(to: directory.appendingPathComponent(MeetingStorage.sessionFile))
         try writeSegments(segments, to: directory)
-        try writeWAV(silence(seconds: seconds), to: directory.appendingPathComponent(MeetingStorage.audioFile(.system)))
-        try writeWAV(silence(seconds: seconds), to: directory.appendingPathComponent(MeetingStorage.audioFile(.microphone)))
+        try writeSilence(seconds: seconds, to: directory.appendingPathComponent(MeetingStorage.audioFile(.system)))
+        try writeSilence(seconds: seconds, to: directory.appendingPathComponent(MeetingStorage.audioFile(.microphone)))
         return directory
     }
 

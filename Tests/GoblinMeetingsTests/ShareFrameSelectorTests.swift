@@ -30,8 +30,13 @@ private func signature(_ width: Int = 320, _ height: Int = 180, _ pixel: (Int, I
     }
 }
 
-private func hash(_ values: Int...) -> Int {
-    values.reduce(17) { ($0 &* 31 &+ $1 &* 2_654_435_761) & 0x7fff_ffff } >> 7
+/// Written out for three numbers: it runs for every pixel, and an array and a closure per call are slow enough
+/// unoptimized to hold up every other test on a small CI machine.
+private func hash(_ a: Int, _ b: Int, _ c: Int) -> Int {
+    var value = (17 * 31 &+ a &* 2_654_435_761) & 0x7fff_ffff
+    value = (value &* 31 &+ b &* 2_654_435_761) & 0x7fff_ffff
+    value = (value &* 31 &+ c &* 2_654_435_761) & 0x7fff_ffff
+    return value >> 7
 }
 
 /// Page `page`: blocks of colour on a 37×21 grid laid out relative to the frame, so it scales with the window. The
