@@ -162,4 +162,31 @@ import Testing
             #expect(Set(found.prefix(2)) == ["Phone app planning", "Typing by voice, reviewed"], "\(question): \(found)")
         }
     }
+
+    /// Meetings full of a question's everyday words, others about words that only look like its subject, and one clip on it.
+    @Test func aLongQuestionPutsItsSubjectBeforeSmallTalkAndLookalikes() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let talk = ["That might be really useful for our team.", "I think we could add some features later.", "What would help people is more time.", "Some good things in there, we could use them.",
+                    "We should make it better for our people.", "I want to know what you think about our place.", "It might help, but I really don't know.", "Lunch is at noon.", "Can you hear me now?"]
+        func said(_ day: Int, with lines: [String] = []) -> [(String, String)] {
+            (0..<24).map { ("Sam Okafor", talk[($0 * 5 + day) % talk.count] + " " + talk[($0 * 7 + day * 3) % talk.count]) } + (lines + lines).map { ("Sam Okafor", $0) }
+        }
+        let subjects = [(clip: "Phone typing", lines: ["The keyboard has a mic button.", "Dictation keeps going between apps."], lookalikes: ["Each keyword needs a citation.", "Another citation, another keyword."],
+                         question: "Features that might be useful for our goblin dictation keyboard on ios", short: "keyboard dictation"),
+                        (clip: "Toner", lines: ["The printer contract runs three years.", "Paper isn't in the contract."], lookalikes: ["The painter wants more contrast.", "More contrast, said the painter."],
+                         question: "What should we really know about the printer contract we might want for our place", short: "printer contract")]
+        for day in 1...8 { try meeting("Call \(day)", day: day, said(day)) }
+        for (index, subject) in subjects.enumerated() {
+            try meeting("Lookalikes \(index)", day: 9 + index, said(index, with: subject.lookalikes))
+            try await recording(subject.clip, subject.lines.map { ("Speaker 1", $0) })
+        }
+        for subject in subjects {
+            #expect(try await titles(find(["query": .string(subject.question)])).first == subject.clip)
+            // A few words are taken as they were: close spellings count nearly as much.
+            #expect(try await Set(titles(find(["query": .string(subject.short)])).prefix(2)).contains(subject.clip))
+        }
+        // Misheard everywhere, it's still what the question finds.
+        try await recording("Bread", [("Speaker 1", "Feed the sourdoh twice a day."), ("Speaker 1", "Sourdoh likes a warm kitchen.")])
+        #expect(try await titles(find(["query": "What might really help our sourdough get better"])).first == "Bread")
+    }
 }
