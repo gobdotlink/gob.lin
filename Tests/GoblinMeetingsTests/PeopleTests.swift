@@ -98,14 +98,249 @@ private func store(_ root: URL) -> PeopleStore { PeopleStore(meetingsRoot: root.
     #expect(suggested["Speaker 4"]?.name == "Mira Patel")
 }
 
-@Test func aCallsVoicesAreOnlyMatchedToItsParticipantsAndNeverToYou() {
+@Test func someoneTheCallDidntListIsStillNamedAndNoRemoteVoiceIsYou() {
     let people = [Voices.person("Mira Patel", Voices.print(1)), Voices.person("Ana Ruiz", Voices.print(5), isMe: true)]
     let voices = [Voices.voice("Speaker 1", Voices.print(1)), Voices.voice("Speaker 2", Voices.print(5))]
-    let elsewhere = VoiceMatching.match(voices, people: people, participants: MeetingParticipants(all: ["Sam Okafor", "Ana Ruiz"], me: "Ana Ruiz"),
-                                        inPerson: false)
-    #expect(elsewhere.isEmpty)
-    let invited = VoiceMatching.match(voices, people: people, participants: MeetingParticipants(all: ["Mira Patel"]), inPerson: false)
-    #expect(invited.keys.sorted() == ["Speaker 1"])
+    // A meeting room joins as one name; the people in it aren't on the list.
+    let room = VoiceMatching.match(voices, people: people, participants: MeetingParticipants(all: ["Room 4", "Ana Ruiz"], me: "Ana Ruiz"),
+                                   inPerson: false)
+    #expect(room.keys.sorted() == ["Speaker 1"])
+    #expect(room["Speaker 1"]?.name == "Mira Patel")
+    #expect(room["Speaker 1"]?.named == true)
+}
+
+@Test func theCallsListLowersTheBarAndDecidesBetweenTwoWhoSoundAlike() {
+    func voice(_ mira: Float, _ jonas: Float) -> [MeetingVoice] {
+        var vector = [Float](repeating: 0, count: VoiceprintModel.dimensions)
+        vector[1] = mira
+        vector[2] = jonas
+        vector[9] = (1 - mira * mira - jonas * jonas).squareRoot()
+        return [Voices.voice("Speaker 1", vector)]
+    }
+    let people = [Voices.person("Mira Patel", Voices.print(1)), Voices.person("Jonas Berg", Voices.print(2))]
+    func match(_ voices: [MeetingVoice], listed: [String]) -> MeetingVoices.Match? {
+        VoiceMatching.match(voices, people: people, participants: MeetingParticipants(all: listed), inPerson: false)["Speaker 1"]
+    }
+    // Between the two bars: named only when the call listed them too.
+    #expect(match(voice(0.76, 0.1), listed: ["Mira Patel"])?.named == true)
+    #expect(match(voice(0.76, 0.1), listed: ["Room 4"])?.named == false)
+    // Too close to call: whoever the call listed. With neither listed, only suggested.
+    let close = voice(0.69, 0.66)
+    #expect(match(close, listed: ["Jonas Berg"])?.name == "Jonas Berg")
+    #expect(match(close, listed: [])?.name == "Mira Patel")
+    #expect(match(close, listed: [])?.named == false)
+    // Someone listed but too far off to offer doesn't hide whoever is closer.
+    #expect(match(voice(0.68, 0.64), listed: ["Jonas Berg"])?.name == "Mira Patel")
+    // The list doesn't turn a clearly closer voice into someone else.
+    #expect(match(voice(0.9, 0.2), listed: ["Jonas Berg"])?.name == "Mira Patel")
+}
+
+@Test func aWeakMatchIsOfferedOnlyWhenItStandsOut() {
+    let mira = Voices.person("Mira Patel", Voices.print(1)), jonas = Voices.person("Jonas Berg", Voices.print(2))
+    func voice(_ mira: Float, _ jonas: Float) -> MeetingVoice {
+        var vector = [Float](repeating: 0, count: VoiceprintModel.dimensions)
+        vector[1] = mira
+        vector[2] = jonas
+        vector[9] = (1 - mira * mira - jonas * jonas).squareRoot()
+        return Voices.voice("Speaker 1", vector)
+    }
+    func match(_ voice: MeetingVoice, _ people: [Person]) -> MeetingVoices.Match? {
+        VoiceMatching.match([voice], people: people, participants: MeetingParticipants(), inPerson: false)["Speaker 1"]
+    }
+    let weak = match(voice(0.62, 0.3), [mira, jonas])
+    #expect(weak?.name == "Mira Patel")
+    #expect(weak?.named == false)
+    let voices = MeetingVoices(voices: [voice(0.62, 0.3)], matches: weak.map { ["Speaker 1": $0] } ?? [:])
+    #expect(VoiceSuggestions.suggestions(voices, names: [:], people: [mira, jonas])["Speaker 1"]?.first?.reason.hasPrefix("Might be Mira") == true)
+    // A bit like two people, too far off, or nobody else to compare with: no guess.
+    #expect(match(voice(0.62, 0.59), [mira, jonas]) == nil)
+    #expect(match(voice(0.55, 0.1), [mira, jonas]) == nil)
+    #expect(match(voice(0.62, 0.3), [mira]) == nil)
+}
+
+/// Three processed calls of the same two voices, nobody named, and the People they teach.
+private func threeCalls(in root: URL) async throws -> (store: MeetingStore, people: PeopleStore, ids: [String]) {
+    let meetings = root.appendingPathComponent("Meetings", isDirectory: true)
+    let people = PeopleStore(meetingsRoot: meetings)
+    let store = MeetingStore(root: meetings, options: voiceOptions(people))
+    var ids: [String] = []
+    for day in 16...18 {
+        let directory = try twoVoiceCall(in: meetings, name: "2026-11-\(day) 100000 Sync", participants: ["Room 4", "Jonas Berg"])
+        try Fixtures.age(directory)
+        _ = try await store.process(directory.lastPathComponent)
+        ids.append(directory.lastPathComponent)
+    }
+    return (store, people, ids)
+}
+
+@Test(.timeLimit(.minutes(1))) func namingAVoiceNamesItInTheOtherMeetingsAndUndoTakesThemBack() async throws {
+    let root = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let (store, people, ids) = try await threeCalls(in: root)
+    func speakers(_ id: String) async throws -> Set<String> { Set(try await store.detail(id).turns.map(\.speaker)) }
+    // The voiceprints are enough: the call's audio is long gone.
+    for id in ids {
+        try FileManager.default.removeItem(at: root.appendingPathComponent("Meetings/\(id)/\(MeetingStorage.audioFile(.system))"))
+    }
+
+    try await store.renameSpeaker(ids[0], from: "Speaker 1", to: "Mira")
+    var found = await store.recheckVoices(after: ids[0])
+    #expect(found.changed == 2 && found.named == ["Mira": 2])
+    #expect(try await speakers(ids[1]) == ["Mira", "Speaker 2"])
+    #expect(try await store.detail(ids[1]).namedFromVoice == ["Mira"])
+    found = await store.recheckVoices(after: ids[0])
+    #expect(found.changed == 0 && found.named.isEmpty)
+
+    // Someone says yes in one of them: that name is theirs now.
+    try await store.confirmVoice(ids[2], name: "Mira")
+    // A typo corrected where it was made leaves two people with one voice, so nobody is guessed.
+    try await store.renameSpeaker(ids[0], from: "Mira", to: "Mira Patel")
+    await store.recheckVoices(after: ids[0])
+    #expect(try await speakers(ids[1]) == ["Speaker 1", "Speaker 2"])
+    #expect(try await speakers(ids[2]) == ["Mira", "Speaker 2"])
+
+    // Undo where nobody else knows the voice: the guess goes, and People forgets it.
+    try await store.renameSpeaker(ids[2], from: "Mira", to: "")
+    found = await store.recheckVoices(after: ids[2])
+    #expect(found.named == ["Mira Patel": 1])
+    try await store.setSpeakerNames(ids[0], [:])
+    await store.recheckVoices(after: ids[0])
+    #expect(try await speakers(ids[1]) == ["Speaker 1", "Speaker 2"])
+    #expect(people.people().filter { !$0.isMe }.isEmpty)
+
+    // Known from another meeting, the voice un-named here is offered, never named behind the person's back.
+    try await store.renameSpeaker(ids[1], from: "Speaker 1", to: "Mira Patel")
+    await store.recheckVoices(after: ids[0])
+    #expect(try await speakers(ids[0]) == ["Speaker 1", "Speaker 2"])
+    #expect(try await store.detail(ids[0]).voiceSuggestions["Speaker 1"]?.first?.name == "Mira Patel")
+}
+
+@Test(.timeLimit(.minutes(1))) func aFilledInNameStaysAGuessUntilSomeoneConfirmsIt() async throws {
+    let root = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let (store, people, ids) = try await threeCalls(in: root)
+    func folder(_ id: String) -> URL { root.appendingPathComponent("Meetings/\(id)", isDirectory: true) }
+    func speakers(_ id: String) async throws -> Set<String> { Set(try await store.detail(id).turns.map(\.speaker)) }
+    func guessed(_ id: String) async throws -> Set<String> { try await store.detail(id).namedFromVoice }
+    func taughtMira() -> Set<String> { Set(people.people().filter { $0.name == "Mira" }.flatMap(\.samples).map(\.meetingID)) }
+
+    try await store.renameSpeaker(ids[0], from: "Speaker 1", to: "Mira")
+    await store.recheckVoices(after: ids[0])
+    #expect(try await guessed(ids[1]) == ["Mira"])
+    #expect(taughtMira() == [ids[0]])
+    // It's nobody's word, so it isn't among the names saved and synced.
+    #expect(try await store.speakerNames(ids[1]).isEmpty)
+    #expect((MeetingSyncRecord.parts(in: folder(ids[1]))["transcript"]?["speakers"] as? [String: String])?.isEmpty == true)
+
+    // Processed again once People no longer knows the voice, the guess isn't carried over as a name.
+    try await store.setSpeakerNames(ids[0], [:])
+    _ = try await store.process(ids[1])
+    #expect(try await speakers(ids[1]) == ["Speaker 1", "Speaker 2"])
+    try await store.renameSpeaker(ids[0], from: "Speaker 1", to: "Mira")
+    await store.recheckVoices(after: ids[0])
+
+    // Merging another voice into it makes it the person's; undone, or renamed and undone, it's a guess again.
+    let before = try await store.speakerNames(ids[1])
+    try await store.renameSpeaker(ids[1], from: "Speaker 2", to: "Mira")
+    #expect(taughtMira() == [ids[0], ids[1]])
+    try await store.setSpeakerNames(ids[1], before)
+    #expect(taughtMira() == [ids[0]])
+    try await store.renameSpeaker(ids[1], from: "Mira", to: "Jonas Berg")
+    await store.recheckVoices(after: ids[1])
+    try await store.setSpeakerNames(ids[1], before)
+    await store.recheckVoices(after: ids[1])
+    #expect(try await guessed(ids[1]) == ["Mira"])
+    #expect(taughtMira() == [ids[0]])
+
+    // Merged into a voice without a name, it waits for the Undo.
+    try await store.renameSpeaker(ids[1], from: "Mira", to: "Speaker 2")
+    await store.recheckVoices(after: ids[1])
+    try await store.setSpeakerNames(ids[1], before)
+    await store.recheckVoices(after: ids[1])
+    #expect(try await guessed(ids[1]) == ["Mira"])
+
+    // Taken off, it stays off, whichever meeting is named next; undone, it's a guess again.
+    try await store.renameSpeaker(ids[1], from: "Mira", to: "")
+    await store.recheckVoices(after: ids[1])
+    await store.recheckVoices(after: ids[0])
+    #expect(try await speakers(ids[1]) == ["Speaker 1", "Speaker 2"])
+    try await store.setSpeakerNames(ids[1], before)
+    #expect(try await guessed(ids[1]) == ["Mira"])
+
+    // A page read before the guess still names the voice it showed, and that name is the person's.
+    try await store.renameSpeaker(ids[2], from: "Speaker 1", to: "Mira")
+    #expect(try await guessed(ids[2]).isEmpty)
+    #expect(taughtMira() == [ids[0], ids[2]])
+
+    // Undoing an older change leaves a guess confirmed since, and a name that arrives for another voice hides the guess.
+    try await store.renameSpeaker(ids[1], from: "Speaker 2", to: "Jonas Berg")
+    let after = try await store.speakerNames(ids[1])
+    try await store.confirmVoice(ids[1], name: "Mira")
+    try await store.undoSpeakerNames(ids[1], before: before, after: after)
+    #expect(try await speakers(ids[1]) == ["Mira", "Speaker 2"])
+    var guess = MeetingVoices.Match(personID: UUID(), name: "Mira", similarity: 0.9, named: true)
+    guess.filled = true
+    #expect(MeetingVoices(matches: ["Speaker 1": guess]).guesses(beside: [:]) == ["Speaker 1": "Mira"])
+    #expect(MeetingVoices(matches: ["Speaker 1": guess]).guesses(beside: ["Speaker 2": "Mira"]).isEmpty)
+    #expect(MeetingVoices(matches: ["Speaker 1": guess]).guesses(beside: ["Speaker 2": "Speaker 1"]).isEmpty)
+    try await store.setSpeakerNames(ids[1], before)
+    await store.recheckVoices()
+
+    // Forgetting the person takes the guess with them; the names someone gave stay.
+    try people.remove(try #require(people.people().first { $0.name == "Mira" }).id)
+    await store.recheckVoices()
+    #expect(try await speakers(ids[1]) == ["Speaker 1", "Speaker 2"])
+    #expect(try await speakers(ids[2]) == ["Mira", "Speaker 2"])
+}
+
+@Test(.timeLimit(.minutes(1))) func aGuessNeverJoinsTwoVoicesAndGoesWithRememberVoices() async throws {
+    let root = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let (store, _, ids) = try await threeCalls(in: root)
+    func speakers(_ id: String) async throws -> Set<String> { Set(try await store.detail(id).turns.map(\.speaker)) }
+    // Both voices of the second call sound like the one named in the first.
+    let folder = root.appendingPathComponent("Meetings/\(ids[1])", isDirectory: true)
+    var voices = try #require(MeetingVoices.read(folder))
+    let first = try #require(voices.voices.first { $0.label == "Speaker 1" }).embedding
+    for index in voices.voices.indices { voices.voices[index].embedding = first }
+    try voices.write(folder)
+
+    try await store.renameSpeaker(ids[0], from: "Speaker 1", to: "Mira")
+    await store.recheckVoices(after: ids[0])
+    let shown = try await speakers(ids[1])
+    #expect(shown.count == 2 && shown.contains("Mira"))
+
+    // The name arriving for the other voice hides the guess, and learning from saved meetings doesn't turn it into a name.
+    let other = try #require(shown.first { $0 != "Mira" })
+    try MeetingPostProcessor.writeSpeakerNames([other: "Mira"], to: folder)
+    try await store.learnVoices()
+    #expect(try await store.speakerNames(ids[1]) == [other: "Mira"])
+    try await store.setSpeakerNames(ids[1], [:])
+
+    try await store.forgetVoices()
+    #expect(try await speakers(ids[1]) == ["Speaker 1", "Speaker 2"])
+    #expect(try await speakers(ids[0]) == ["Mira", "Speaker 2"])
+}
+
+@Test func aNewNameOnTheCallComesBeforeALookalikeItDidntList() {
+    let heard = [SpeakerSuggestion(name: "Mira Patel", reason: "Sounds like Mira, from 2 meetings.")]
+    let listed = ["Jonas Berg", "Priya Shah"].map { SpeakerSuggestion(name: $0, reason: "On the call.") }
+    let participants = MeetingParticipants(all: ["Ana Ruiz", "Jonas Berg", "Priya Shah"], me: "Ana Ruiz")
+    func names(known: [String], sharedRoom: Bool = false, participants: MeetingParticipants) -> [String] {
+        SpeakerSuggestions.ordered(heard: heard, listed: listed, participants: participants, known: known, sharedRoom: sharedRoom).map(\.name)
+    }
+    // Priya is new to People, so this may be her: Mira only sounds alike.
+    #expect(names(known: ["Mira Patel", "Jonas Berg"], participants: participants) == ["Priya Shah", "Mira Patel", "Jonas Berg"])
+    #expect(names(known: ["Mira Patel"], participants: participants) == ["Jonas Berg", "Priya Shah", "Mira Patel"])
+    // Everyone listed is known, or more voices than names came through: who it sounds like stays first.
+    #expect(names(known: ["Mira Patel", "Jonas Berg", "Priya Shah"], participants: participants).first == "Mira Patel")
+    #expect(names(known: ["Mira Patel"], sharedRoom: true, participants: participants).first == "Mira Patel")
+    // Another voice of this meeting that sounds the same takes a choice, but never hers.
+    let same = SpeakerSuggestion(name: "Speaker 2", reason: "Sounds like the same voice as Speaker 2 in this meeting.")
+    let three = SpeakerSuggestions.ordered(heard: heard + [same], listed: listed, participants: participants, known: ["Mira Patel"], sharedRoom: false)
+    #expect(three.map(\.name) == ["Speaker 2", "Jonas Berg", "Mira Patel"])
+    // Listed herself, she isn't a lookalike.
+    #expect(names(known: ["Mira Patel"], participants: MeetingParticipants(all: participants.all + ["Mira Patel"], me: "Ana Ruiz")).first == "Mira Patel")
 }
 
 @Test func inTheRoomYourVoiceIsRecognisedAsYou() {

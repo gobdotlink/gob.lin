@@ -837,6 +837,17 @@ final class MeetingsController: ObservableObject {
         }
         refreshPeople()
         NotificationCenter.default.post(name: .meetingsEdited, object: nil)
+        recheckVoices()
+    }
+
+    /// People changed from outside a meeting's page (a sample removed, a meeting deleted): the names filled in from it
+    /// are decided again.
+    func recheckVoices() {
+        Task {
+            guard await library.store.recheckVoices().changed > 0 else { return }
+            refreshList()
+            NotificationCenter.default.post(name: .meetingsEdited, object: nil)
+        }
     }
 
     // MARK: Screenshots

@@ -193,6 +193,10 @@ public struct MeetingVoices: Codable, Sendable, Equatable {
         public var similarity: Float
         /// Close enough that I named the voice; otherwise it's offered in Who's this?.
         public var named: Bool
+        /// Filled in by checking a saved meeting again after a name was given in another (`MeetingStore.recheckVoices`).
+        /// The name stays here and out of speakers.json: the meeting shows it, but it's nobody's word, so it isn't
+        /// synced, People doesn't learn from it, and the next check decides it anew.
+        public var filled: Bool? = nil
 
         public init(personID: UUID, name: String, similarity: Float, named: Bool) {
             self.personID = personID
@@ -209,6 +213,15 @@ public struct MeetingVoices: Codable, Sendable, Equatable {
     public init(voices: [MeetingVoice] = [], matches: [String: Match] = [:]) {
         self.voices = voices
         self.matches = matches
+    }
+
+    /// The names a check filled in, label → name, for the labels speakers.json (`given`) says nothing about. One never
+    /// joins two voices: it stands back when the name is given to another, or another was merged into its label.
+    func guesses(beside given: [String: String]) -> [String: String] {
+        let taken = Set(given.values)
+        return matches.filter { label, match in
+            match.filled == true && given[label] == nil && !taken.contains(match.name) && !taken.contains(label)
+        }.mapValues(\.name)
     }
 
     public static func read(_ directory: URL) -> MeetingVoices? {

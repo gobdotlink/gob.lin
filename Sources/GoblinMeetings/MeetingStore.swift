@@ -157,6 +157,8 @@ public actor MeetingStore {
     /// everything ended.
     var peopleSkipped = false
     private(set) var processing: Set<String> = []
+    /// Counts `recheckVoices` passes: only the newest goes on.
+    private var rechecks = 0
     /// A nil speaker list means the transcript did not decode. Never keep the transcript itself.
     private var transcriptChecks: [String: (stamp: TranscriptStamp, speakers: [String]?)] = [:]
 
@@ -203,11 +205,12 @@ public actor MeetingStore {
         }
         let names = MeetingPostProcessor.speakerNames(directory)
         let voices = MeetingVoices.read(directory)
+        let given = MeetingPostProcessor.givenNames(directory)
         let people = options.voices?.people.people() ?? []
         return MeetingDetail(summary: summary, turns: turns, participants: MeetingParticipants.read(directory),
                              microphoneAudio: audio(.microphone), systemAudio: audio(.system), report: report,
                              speakerNames: names, marks: MeetingMark.read(directory), typedNotes: MeetingTypedNotes.read(from: directory),
-                             namedFromVoice: voices.map { VoiceSuggestions.namedFromVoice($0, names: names) } ?? [],
+                             namedFromVoice: voices.map { VoiceSuggestions.namedFromVoice($0, given: given) } ?? [],
                              voiceSuggestions: voices.map { VoiceSuggestions.suggestions($0, names: names, people: people) } ?? [:])
     }
 
@@ -300,11 +303,23 @@ public actor MeetingStore {
         }
         let base = try JSONDecoder.meeting.decode([TranscriptTurn].self,
                                                   from: Data(contentsOf: directory.appendingPathComponent(MeetingStorage.attributedFile)))
-        var names = MeetingPostProcessor.speakerNames(directory)
-        let labels = Set(base.compactMap(\.label)).filter { (names[$0] ?? $0) == currentName }
+        var names = MeetingPostProcessor.givenNames(directory)
+        let voices = MeetingVoices.read(directory)
+        let guesses = voices?.guesses(beside: names) ?? [:]
+        var labels = Set(base.compactMap(\.label)).filter { (names[$0] ?? guesses[$0] ?? $0) == currentName }
+        // A check of saved meetings may have named this voice since the page was read: it's still the one meant.
+        if labels.isEmpty, guesses[currentName] != nil { labels = [currentName] }
         guard !labels.isEmpty else { throw MeetingStoreError.speakerNotFound(currentName) }
+        // A check under way started from the names as they were; the page starts the next.
+        rechecks += 1
         let name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
-        for label in labels { names[label] = name.isEmpty || name == label ? nil : name }
+        for label in labels {
+            // Taking off a name I gave leaves the label naming itself, so I don't give it again.
+            let unnamed = voices?.matches[label]?.named == true ? label : nil
+            names[label] = name.isEmpty || name == label ? unnamed : name
+        }
+        // Another voice put under a guess: that name is the person's word now.
+        for (label, guess) in guesses where guess == name && !labels.contains(label) { names[label] = guess }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(names).write(to: directory.appendingPathComponent(MeetingStorage.speakersFile), options: .atomic)
@@ -313,13 +328,14 @@ public actor MeetingStore {
         return try learnThenRender(directory)
     }
 
-    /// speakers.json as it stands: diarized label → name. Pair with `setSpeakerNames` to undo a rename or merge.
+    /// speakers.json as it stands, without the names only filled in: diarized label → name. Pair with `setSpeakerNames`
+    /// to undo a rename or merge.
     public func speakerNames(_ id: String) throws -> [String: String] {
         let directory = try directory(for: id)
         guard !processing.contains(id) else { throw MeetingStoreError.busy(id) }
         // Names a cut-off run left in relabel.json belong to the attribution there, so they're the current ones.
         try MeetingPostProcessor.finishRelabel(directory)
-        return MeetingPostProcessor.speakerNames(directory)
+        return MeetingPostProcessor.givenNames(directory)
     }
 
     /// Replaces every speaker name at once and re-renders the transcript; the undo for `renameSpeaker`.
@@ -327,7 +343,8 @@ public actor MeetingStore {
     public func setSpeakerNames(_ id: String, _ names: [String: String]) throws -> [TranscriptTurn] {
         let directory = try directory(for: id)
         guard !processing.contains(id) else { throw MeetingStoreError.busy(id) }
-        let kept = names.filter { !$0.value.trimmingCharacters(in: .whitespaces).isEmpty && $0.key != $0.value }
+        rechecks += 1
+        let kept = names.filter { !$0.value.trimmingCharacters(in: .whitespaces).isEmpty }
         // First, so a pending relabel can't overwrite these names afterwards.
         try MeetingPostProcessor.finishRelabel(directory)
         let encoder = JSONEncoder()
@@ -337,19 +354,34 @@ public actor MeetingStore {
         return try learnThenRender(directory)
     }
 
+    /// Undoes one change of names, from `before` to `after`: the labels it changed go back, and a name given to another
+    /// voice since (a guess confirmed) stays.
+    @discardableResult
+    public func undoSpeakerNames(_ id: String, before: [String: String], after: [String: String]) throws -> [TranscriptTurn] {
+        var names = try speakerNames(id)
+        for label in Set(before.keys).union(after.keys) where before[label] != after[label] { names[label] = before[label] }
+        return try setSpeakerNames(id, names)
+    }
+
     // MARK: Voices
 
-    /// The person says a voice I named from People is right: it stops reading as a guess. The name, and what People
-    /// learned from it, stay as they are.
+    /// The person says a voice I named from People is right: it stops reading as a guess, and People learns from one
+    /// that was only filled in.
     public func confirmVoice(_ id: String, name: String) throws {
         let directory = try directory(for: id)
         guard var voices = MeetingVoices.read(directory) else { return }
-        let names = MeetingPostProcessor.speakerNames(directory)
+        var names = MeetingPostProcessor.givenNames(directory)
+        let filled = voices.guesses(beside: names).filter { $0.value == name }
         // Only the guesses of this very name: a voice merged in under another guess keeps its own.
         let guessed = voices.matches.filter { label, match in match.named && match.name == name && names[label] == name }.map(\.key)
-        guard !guessed.isEmpty else { return }
-        for label in guessed { voices.matches[label] = nil }
+        guard !(guessed.isEmpty && filled.isEmpty) else { return }
+        if !filled.isEmpty {
+            names.merge(filled) { _, new in new }
+            try MeetingPostProcessor.writeSpeakerNames(names, to: directory)
+        }
+        for label in guessed + filled.keys { voices.matches[label] = nil }
         try voices.write(directory)
+        try relearn(directory)
     }
 
     /// People learns the meeting's names as they now stand, from its voiceprints; nothing without Remember voices.
@@ -369,7 +401,7 @@ public actor MeetingStore {
         let id = directory.lastPathComponent
         try voices.people.learn(meetingID: id, title: MeetingMetadata.read(directory).title ?? session?.title ?? MeetingStorage.title(fromFolderName: id),
                                  startedAt: session?.startedAt ?? Date(), inPerson: session?.kind == .inPerson, voices: saved.voices,
-                                 names: MeetingPostProcessor.speakerNames(directory), me: MeetingParticipants.read(directory).me)
+                                 names: MeetingPostProcessor.givenNames(directory), me: MeetingParticipants.read(directory).me)
     }
 
     /// Remember voices just turned on: voiceprints for every finished meeting that still has its audio, People learning
@@ -379,7 +411,7 @@ public actor MeetingStore {
         guard let voiceOptions = options.voices else { return 0 }
         let meetings = list().filter { $0.state == .ready && !recording.contains($0.id) && !processing.contains($0.id) }
         // Named voices first, oldest meeting first, so every meeting can be matched against all of them.
-        var prepared: [(MeetingSummary, MeetingVoices, TranscriptStamp)] = []
+        var prepared: [(MeetingSummary, TranscriptStamp)] = []
         for meeting in meetings.reversed() {
             try Task.checkCancellation()
             let directory = meeting.directory
@@ -411,29 +443,32 @@ public actor MeetingStore {
                 try saved?.write(directory)
             }
             guard let saved else { continue }
-            prepared.append((meeting, saved, attribution))
+            prepared.append((meeting, attribution))
             try voiceOptions.people.learn(meetingID: meeting.id, title: meeting.title, startedAt: meeting.startedAt,
                                           inPerson: meeting.kind == .inPerson, voices: saved.voices,
-                                          names: MeetingPostProcessor.speakerNames(directory), me: MeetingParticipants.read(directory).me)
+                                          names: MeetingPostProcessor.givenNames(directory), me: MeetingParticipants.read(directory).me)
         }
         var named = 0
-        for (meeting, saved, attribution) in prepared {
+        for (meeting, attribution) in prepared {
             try Task.checkCancellation()
             guard voiceOptions.enabled() else { return named }
             guard isCurrent(meeting.id, attribution) else { continue }
             let directory = meeting.directory
-            var names = MeetingPostProcessor.speakerNames(directory)
+            // Read again: a name given meanwhile may have filled some in.
+            guard let saved = MeetingVoices.read(directory) else { continue }
+            var names = MeetingPostProcessor.givenNames(directory)
             let people = voiceOptions.people.people().map { person in
                 var person = person
                 person.samples.removeAll { $0.meetingID == meeting.id }
                 return person
             }
-            let open = saved.voices.filter { VoiceMatching.waitsForName($0.label, names: names) }
+            // A guess stays one, shown or not: this would save its name.
+            let open = saved.voices.filter { VoiceMatching.waitsForName($0.label, names: names) && saved.matches[$0.label]?.filled != true }
             let matches = VoiceMatching.bestPerLane(VoiceMatching.match(open, people: people, participants: MeetingParticipants.read(directory),
                                                                         inPerson: meeting.kind == .inPerson), names: names)
             var updated = saved
-            // Names given from a voice before keep their mark while the meeting still uses them.
-            let standing = saved.matches.filter { label, match in match.named && names[label] == match.name }
+            // Names given from a voice before keep their mark, for an Undo too.
+            let standing = saved.matches.filter(\.value.named)
             updated.matches = standing.merging(matches) { _, new in new }
             try updated.write(directory)
             let newlyNamed = matches.filter(\.value.named)
@@ -448,6 +483,70 @@ public actor MeetingStore {
         }
         log("learned voices from \(prepared.count) meetings; named \(named) voices")
         return named
+    }
+
+    /// Someone named, renamed or un-named a voice in `id`, or changed People (nil): every saved meeting's voices without
+    /// a name are matched again from their voiceprints, so it works once the audio is gone. One name can fill in several
+    /// meetings, as guesses (`MeetingVoices.Match.filled`), and one People no longer bears out goes. `id` itself only
+    /// gets suggestions: the person is on its page, and a voice they just un-named mustn't be named again. A newer check
+    /// takes over from this one. Returns how many meetings changed, and how many took each new name.
+    @discardableResult
+    public func recheckVoices(after id: String? = nil) async -> (changed: Int, named: [String: Int]) {
+        var changed = 0, named: [String: Int] = [:]
+        guard let voiceOptions = options.voices else { return (changed, named) }
+        rechecks += 1
+        let check = rechecks
+        for meeting in list() where meeting.state == .ready {
+            // Other work on the store gets its turn between meetings, and may have started on this one.
+            await Task.yield()
+            guard check == rechecks, voiceOptions.enabled() else { break }
+            // A damaged meeting or People file says so where it's edited; here it only leaves the names as they are.
+            guard !recording.contains(meeting.id), !processing.contains(meeting.id),
+                  let new = try? fillIn(meeting, from: voiceOptions.people, onlySuggest: meeting.id == id) else { continue }
+            changed += 1
+            for name in new { named[name, default: 0] += 1 }
+        }
+        return (changed, named)
+    }
+
+    /// One meeting's part of `recheckVoices`. Returns the names it shows for the first time, or nil when nothing changed.
+    private func fillIn(_ meeting: MeetingSummary, from people: PeopleStore, onlySuggest: Bool) throws -> Set<String>? {
+        let directory = meeting.directory
+        guard let saved = MeetingVoices.read(directory) else { return nil }
+        let names = MeetingPostProcessor.givenNames(directory)
+        let before = saved.guesses(beside: names)
+        // A guess merged into a voice without a name waits as it is, for an Undo.
+        let open = saved.voices.filter {
+            VoiceMatching.waitsForName($0.label, names: names) && !(names[$0.label] != nil && saved.matches[$0.label]?.filled == true)
+        }
+        guard !open.isEmpty else { return nil }
+        let others = try people.saved().map { person in
+            var person = person
+            person.samples.removeAll { $0.meetingID == meeting.id }
+            return person
+        }
+        // The list as saved: reading a raw log again takes seconds, and it's only a hint here.
+        var matches = VoiceMatching.bestPerLane(VoiceMatching.match(open, people: others, participants: MeetingParticipants.saved(directory) ?? MeetingParticipants(),
+                                                                    inPerson: meeting.kind == .inPerson), names: names)
+        // A guess never joins two voices, or a voice to a name someone gave: that's only suggested.
+        var taken = Set(names.values)
+        for (label, match) in matches.sorted(by: { $0.value.similarity > $1.value.similarity }) where match.named {
+            let merged = names[label] != nil || names.values.contains(label)
+            if merged || (onlySuggest && before[label] != match.name) || !taken.insert(match.name).inserted {
+                matches[label]?.named = false
+            } else {
+                matches[label]?.filled = true
+            }
+        }
+        var updated = saved
+        let openLabels = Set(open.map(\.label))
+        // A voice with a name keeps its match, so undoing a rename finds the guess it was.
+        updated.matches = saved.matches.filter { !openLabels.contains($0.key) }.merging(matches) { _, new in new }
+        guard updated != saved else { return nil }
+        try updated.write(directory)
+        let now = updated.guesses(beside: names)
+        if now != before { try MeetingPostProcessor.render(directory: directory) }
+        return Set(now.values).subtracting(names.values).subtracting(before.values)
     }
 
     /// attributed.json's size and modification time: which attribution a meeting's voiceprints were made from.
@@ -469,14 +568,20 @@ public actor MeetingStore {
         return list().contains { FileManager.default.fileExists(atPath: $0.directory.appendingPathComponent(MeetingStorage.voicesFile).path) }
     }
 
-    /// Remember voices turned off: every voiceprint goes, from People and from each meeting. Names already given stay.
+    /// Remember voices turned off: every voiceprint goes, from People and from each meeting. Names already given stay;
+    /// those only filled in go.
     public func forgetVoices() throws {
         // Every file is tried even when one fails, so a single stuck folder doesn't leave the rest behind.
         var failures: [String] = []
         for meeting in list() {
             let url = meeting.directory.appendingPathComponent(MeetingStorage.voicesFile)
             guard FileManager.default.fileExists(atPath: url.path) else { continue }
-            do { try FileManager.default.removeItem(at: url) } catch { failures.append(meeting.title) }
+            let guessed = MeetingVoices.read(meeting.directory)?.guesses(beside: MeetingPostProcessor.givenNames(meeting.directory)).isEmpty == false
+            do {
+                try FileManager.default.removeItem(at: url)
+                // The names that stood only on the voiceprints go with them.
+                if guessed { try MeetingPostProcessor.render(directory: meeting.directory) }
+            } catch { failures.append(meeting.title) }
         }
         do { try options.voices?.people.removeAll() } catch { failures.append("People") }
         if !failures.isEmpty { throw MeetingStoreError.voicesNotForgotten(failures) }

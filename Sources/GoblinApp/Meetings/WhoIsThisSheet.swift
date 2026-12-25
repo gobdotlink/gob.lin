@@ -41,10 +41,10 @@ struct WhoIsThisView: View {
     private var clips: [TranscriptTurn] { MeetingTimeline.clips(of: lane.name, in: turns) }
     private var suggestions: [SpeakerSuggestion] {
         guard !renaming else { return [] }
-        // A voice that sounds like someone comes first; the participant list fills in the rest.
-        let listed = inPerson || besideYou ? [] : SpeakerSuggestions.suggestions(lanes: lanes, participants: participants)
-        let heard = voiceSuggestions.filter { $0.name != lane.name }
-        return Array((heard + listed.filter { item in !heard.contains { $0.name == item.name } }).prefix(3))
+        let listed = inPerson || besideYou ? []
+            : SpeakerSuggestions.suggestions(lanes: lanes, participants: participants, limit: participants.all.count)
+        return SpeakerSuggestions.ordered(heard: voiceSuggestions.filter { $0.name != lane.name }, listed: listed,
+                                          participants: participants, known: people, sharedRoom: extraVoices > 0)
     }
     private var extraVoices: Int {
         renaming || inPerson || besideYou ? 0 : SpeakerSuggestions.extraVoices(lanes: lanes, participants: participants)
