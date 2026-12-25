@@ -59,7 +59,7 @@ struct RecordingInput: NSViewRepresentable {
                     guard stayed else { return }
                     text.setSelectedRange(NSRange(location: text.selectedRange().location, length: 0))
                 }
-                try? await Task.sleep(for: .seconds(min(NSEvent.doubleClickInterval, 0.25)))
+                try? await Task.sleep(for: .seconds(NSEvent.doubleClickInterval))
                 if !Task.isCancelled { page.play(from: start, lead: 0, inScript: true) }
             }
         }

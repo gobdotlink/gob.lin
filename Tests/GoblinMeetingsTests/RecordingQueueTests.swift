@@ -29,7 +29,7 @@ private final class Bench {
             }, progress: progress)
         }
         holder.bench = self
-        queue.onEmpty = { [unowned self] in emptied += 1 }
+        queue.onEmpty = { [weak self] in self?.emptied += 1 }
     }
 
     private final class Holder: @unchecked Sendable { weak var bench: Bench? }

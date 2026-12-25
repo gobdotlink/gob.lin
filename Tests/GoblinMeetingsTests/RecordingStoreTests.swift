@@ -70,6 +70,10 @@ private func summary(citing moments: [Int]) -> RecordingSummary {
     let store = RecordingStore(root: folder.appendingPathComponent("Recordings"))
     let (recording, original) = try await imported(store, in: folder)
 
+    let other = folder.appendingPathComponent("other.mov")
+    try Data(repeating: 1, count: Data(contentsOf: original).count).write(to: other)
+    await #expect(throws: RecordingError.differentFile("other.mov")) { try await store.reconnect(recording.id, to: other, duration: 1) }
+
     let moved = folder.appendingPathComponent("renamed.mov")
     try FileManager.default.moveItem(at: original, to: moved)
     #expect(try await store.mediaURL(recording.id).lastPathComponent == "renamed.mov")
@@ -105,6 +109,32 @@ private func summary(citing moments: [Int]) -> RecordingSummary {
     let kept = try FileManager.default.contentsOfDirectory(atPath: store.framesDirectory(recording.id).path).sorted()
     #expect(kept == moments.map(\.file).sorted())
     #expect(try String(contentsOf: store.imageURL(moments[1], of: recording.id), encoding: .utf8) == "picture at 2.0")
+}
+
+@Test func picturesThatCantBeSavedDontStayBehind() async throws {
+    let folder = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let store = RecordingStore(root: folder.appendingPathComponent("Recordings"))
+    let (recording, _) = try await imported(store, in: folder)
+    let first = try scanned([1], in: folder)
+    let kept = try await store.addMoments(first.0, imagesIn: first.1, for: recording.id).map(\.file)
+    func files() throws -> [String] { try FileManager.default.contentsOfDirectory(atPath: store.framesDirectory(recording.id).path) }
+
+    // The second image can't be moved.
+    let broken = try scanned([2, 3], in: folder)
+    try FileManager.default.removeItem(at: broken.1.appendingPathComponent(broken.0[1].file))
+    await #expect(throws: (any Error).self) { try await store.replaceMoments(broken.0, imagesIn: broken.1, for: recording.id) }
+    #expect(try files() == kept)
+    #expect(await store.moments(recording.id).map(\.file) == kept)
+
+    // The list of pictures can't be saved: a folder is in its place.
+    try await store.replaceMoments([], imagesIn: folder, for: recording.id)
+    let list = store.directory(recording.id).appendingPathComponent(RecordingStore.momentsFile)
+    try FileManager.default.removeItem(at: list)
+    try FileManager.default.createDirectory(at: list, withIntermediateDirectories: false)
+    let found = try scanned([4], in: folder)
+    await #expect(throws: (any Error).self) { try await store.addMoments(found.0, imagesIn: found.1, for: recording.id) }
+    #expect(try files().isEmpty)
 }
 
 @Test func namesStayWithTheirVoicesOnly() async throws {
@@ -164,12 +194,48 @@ private func summary(citing moments: [Int]) -> RecordingSummary {
     try Data("media".utf8).write(to: media)
     await store.recover(now: recording.addedAt.addingTimeInterval(10 * 86_400))
     #expect(try await store.mediaURL(recording.id) == media)
+
+    // Media that can't be deleted keeps its reference, so it goes another time.
+    try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: media.path)
+    await #expect(throws: (any Error).self) { try await store.deleteFetchedMedia(recording.id) }
+    #expect(try await store.mediaURL(recording.id) == media)
+    try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: media.path)
     await store.recover(now: recording.addedAt.addingTimeInterval(17 * 86_400))
     #expect(!FileManager.default.fileExists(atPath: media.path))
 
-    // A name that leads out of the folder is never followed.
+    // A name that leads out of the folder is never followed, even to a file that's there.
+    try Data("the person's own bytes".utf8).write(to: folder.appendingPathComponent("interview.mov"))
     try await store.update(recording.id) { $0.source.link?.mediaFile = "../../interview.mov" }
     await #expect(throws: RecordingError.mediaMissing("A talk")) { try await store.mediaURL(recording.id) }
+}
+
+@Test func mediaFetchedAgainHasToMatchWhatWasMadeFromIt() async throws {
+    let folder = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let store = RecordingStore(root: folder.appendingPathComponent("Recordings"))
+    let processor = RecordingProcessor(store: store, engine: ScriptedEngine(), diarizer: nil)
+    let link = RecordingSource.Link(identity: "https://x.example/talk.wav", page: URL(string: "https://x.example/talk.wav")!)
+    let id = UUID()
+    try await store.add(Recording(id: id, title: "A talk", source: RecordingSource(name: "x.example", link: link)))
+    func fetched(seconds: Double) throws -> RecordingDownloader.Fetched {
+        let file = folder.appendingPathComponent("fetched.wav")
+        try Fixtures.writeWAV(Fixtures.silence(seconds: seconds), to: file)
+        return .init(file: file)
+    }
+
+    // The file and the end of the stage are saved together.
+    try await store.update(id) { $0.download = RecordingWork(.running) }
+    try await processor.keep(fetched(seconds: 6), for: id)
+    #expect(try await store.recording(id).download.status == .done)
+    try await store.save(transcript([turn("Speaker 1", "hello", at: 5)]), for: id)
+    try await store.deleteFetchedMedia(id)
+
+    // A shorter edit under the same address changes nothing.
+    let before = try await store.recording(id)
+    await #expect(throws: RecordingError.self) { try await processor.keep(fetched(seconds: 2), for: id) }
+    #expect(try await store.recording(id) == before)
+    try await processor.keep(fetched(seconds: 6.5), for: id)
+    #expect(try await store.mediaURL(id).lastPathComponent == "media.wav")
 }
 
 @Test func anEarlierSummaryCanComeBack() async throws {
@@ -221,11 +287,12 @@ private func summary(citing moments: [Int]) -> RecordingSummary {
     let (recording, _) = try await imported(store, in: folder)
     try await store.rename(recording.id, to: "![x](https://x.example/a.png)")
     var written = summary(citing: [])
-    written.overview = #"<img src=x> \[a](https://x.example)"#
+    written.overview = #"<img src=x> \[a](https://x.example) or `www.x.example/?a=b."#
     try await store.save(written, for: recording.id)
     let text = try await store.markdown(recording.id, transcript: false)
-    #expect(text.hasPrefix(#"# !\[x](https://x.example/a.png)"#))
-    #expect(text.contains(#"\<img src=x> \\\[a](https://x.example)"#))
+    // A bare address would be a link in many apps, so it's code, and no backtick of the recording's can end that early.
+    #expect(text.hasPrefix(#"# !\[x](`https://x.example/a.png`)"#))
+    #expect(text.contains(#"\<img src=x> \\\[a](`https://x.example`) or \``www.x.example/?a=b`."#))
 }
 
 @Test func aSilentVideosExportSaysWhatWasOnScreen() async throws {

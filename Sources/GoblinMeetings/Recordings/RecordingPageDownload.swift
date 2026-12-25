@@ -212,7 +212,10 @@ final class PageRun: Sendable {
             throw RecordingError.download("I couldn't find a video on that page.")
         }
         let file = folder.appendingPathComponent(name)
-        guard RecordingDownloader.bytes(of: file) > 0 else { throw RecordingError.download(Self.unexplained) }
+        let size = RecordingDownloader.bytes(of: file)
+        guard size > 0 else { throw RecordingError.download(Self.unexplained) }
+        // The watch only looks now and then, and not at all while joining.
+        guard size <= limits.bytes else { throw RecordingError.tooLarge(limits.bytes) }
         let chapters = state.about?.chapters?.compactMap { chapter in chapter.start_time.map { RecordingChapter(title: chapter.title ?? "", start: $0) } }
         return RecordingDownloader.Fetched(file: file, title: state.about?.title, channel: state.about?.channel ?? state.about?.uploader, chapters: chapters)
     }

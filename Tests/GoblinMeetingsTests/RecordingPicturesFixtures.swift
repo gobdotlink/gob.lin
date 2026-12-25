@@ -49,7 +49,10 @@ struct DrawnVideo {
         for (start, scene) in timeline {
             let first = Int((start * fps).rounded(.up)), end = Int((scene.until * fps).rounded(.up))
             for frame in first..<(onlyChanges ? min(first + 1, end) : end) {
-                while !input.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(1)) }
+                while !input.isReadyForMoreMediaData {
+                    guard writer.status == .writing else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
+                    try await Task.sleep(for: .milliseconds(2))
+                }
                 var made: CVPixelBuffer?
                 CVPixelBufferPoolCreatePixelBuffer(nil, adaptor.pixelBufferPool!, &made)
                 let buffer = made!, time = Double(frame) / fps
@@ -61,13 +64,13 @@ struct DrawnVideo {
                                             bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)!
                     scene.draw(Canvas(context: context, width: Double(width), height: Double(height)), time - start)
                 }
-                adaptor.append(buffer, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: CMTimeScale(fps)))
+                guard adaptor.append(buffer, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: CMTimeScale(fps))) else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
             }
         }
         input.markAsFinished()
         writer.endSession(atSourceTime: CMTime(seconds: duration, preferredTimescale: 600))
         await writer.finishWriting()
-        if let error = writer.error { throw error }
+        guard writer.status == .completed else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
     }
 }
 

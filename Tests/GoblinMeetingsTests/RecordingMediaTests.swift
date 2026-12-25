@@ -30,13 +30,16 @@ private func movie(in directory: URL, sound: [Float]? = nil, delay: Double = 0, 
     for track in tracks { writer.add(track.input) }
     // Each track is written whole before the next, so none may wait for the others to keep up.
     for input in [picture] + tracks.map(\.input) { input.expectsMediaDataInRealTime = true }
-    #expect(writer.startWriting())
+    guard writer.startWriting() else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
     writer.startSession(atSourceTime: .zero)
     for second in 0..<6 {
         var pixels: CVPixelBuffer?
         CVPixelBufferCreate(nil, 64, 32, kCVPixelFormatType_32BGRA, nil, &pixels)
-        while !picture.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(2)) }
-        #expect(frames.append(try #require(pixels), withPresentationTime: CMTime(value: CMTimeValue(second), timescale: 1)))
+        while !picture.isReadyForMoreMediaData {
+            guard writer.status == .writing else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        guard frames.append(try #require(pixels), withPresentationTime: CMTime(value: CMTimeValue(second), timescale: 1)) else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
     }
     picture.markAsFinished()
     for (sound, track) in tracks {
@@ -48,13 +51,16 @@ private func movie(in directory: URL, sound: [Float]? = nil, delay: Double = 0, 
         let samples = try CMSampleBuffer(dataBuffer: nil, dataReady: false, formatDescription: format.formatDescription,
                                          numSamples: sound.count, sampleTimings: [timing], sampleSizes: []) { _ in noErr }
         try samples.setDataBuffer(fromAudioBufferList: buffer.audioBufferList)
-        while !track.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(2)) }
-        #expect(track.append(samples))
+        while !track.isReadyForMoreMediaData {
+            guard writer.status == .writing else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        guard track.append(samples) else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
         track.markAsFinished()
     }
     writer.endSession(atSourceTime: CMTime(value: 6, timescale: 1))
     await writer.finishWriting()
-    #expect(writer.status == .completed)
+    guard writer.status == .completed else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
     return url
 }
 
@@ -233,4 +239,45 @@ private func transcribe(_ url: URL, engine: OnsetEngine = OnsetEngine(), diarize
     #expect(timed[1].words == [TranscriptWord(text: "And", start: 2, end: 3)])
     // An engine without word times still claims none.
     #expect(RecordingTranscriber.timed([lone, lone]) == [lone, lone])
+}
+
+@Test func stereoAt48kKeepsBothChannelsOnThePlaybackClock() async throws {
+    let directory = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appendingPathComponent("stereo.wav")
+    let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
+    let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 144_000))
+    buffer.frameLength = buffer.frameCapacity
+    for channel in 0..<2 {
+        for frame in 0..<144_000 {
+            let audible = (24_000..<48_000).contains(frame - channel * 48_000)
+            buffer.floatChannelData![channel][frame] = audible ? 0.3 * sin(Float(frame) * 0.03) : 0
+        }
+    }
+    var settings = format.settings
+    settings[AVLinearPCMIsNonInterleaved] = false
+    try AVAudioFile(forWriting: url, settings: settings).write(from: buffer)
+    var reader = try await RecordingAudioReader.open(url)
+    var samples: [Float] = []
+    while let block = try reader.next() { samples += block }
+    try #require(abs(samples.count - 48_000) < 16)
+    for second in 0..<2 {
+        let start = second * 16_000
+        #expect(samples[start + 1_000...start + 6_000].allSatisfy { abs($0) < 0.001 })
+        #expect(samples[start + 9_000...start + 14_000].contains { abs($0) > 0.05 })
+    }
+}
+
+@Test func anImportGivesUpItsTurnWhenAMeetingStartsDuringModelLookup() async throws {
+    let gate = SpeechPriorityGate()
+    let speech = OnsetEngine()
+    actor Meeting {
+        var active = true
+        func check() -> Bool { defer { active = false }; return active }
+    }
+    let meeting = Meeting()
+    let engine = MeetingSpeechEngine(gate: gate, dictationEngine: { speech }, shouldYield: { await meeting.check() })
+    _ = try await engine.transcribe(samples: [0], options: .init())
+    #expect(gate.snapshot.backgroundJobs == 2)
+    #expect(speech.calls.withLock { $0 } == [1])
 }

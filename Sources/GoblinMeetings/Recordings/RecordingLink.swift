@@ -52,7 +52,7 @@ public struct RecordingLink: Sendable, Equatable {
             return
         }
 
-        let query = parts.queryItems ?? []
+        let query = parts.percentEncodedQueryItems ?? []
         guard let url = parts.url else { throw RecordingError.notALink }
         parts.query = nil
         guard let bare = parts.url else { throw RecordingError.notALink }
@@ -137,15 +137,17 @@ public struct RecordingLink: Sendable, Equatable {
 
     /// Two addresses are one recording when their paths match and so does everything in the query but a storage
     /// signature. Elsewhere the query can be what picks the media ("/download.mp4?id=5"), so addresses that differ
-    /// there stay apart. What's left of the query is kept only as a digest, since it can hold a secret.
+    /// there stay apart, also in its order: a site can take the first of two "part"s. What's left of the query is kept
+    /// only as a digest, since it can hold a secret. `query` is still percent-encoded, so no two read the same.
     private static func identity(_ bare: URL, _ query: [URLQueryItem]) -> String {
-        let signed = query.contains { ["x-amz-signature", "x-goog-signature", "signature", "sig"].contains($0.name.lowercased()) }
+        func name(_ item: URLQueryItem) -> String { (item.name.removingPercentEncoding ?? item.name).lowercased() }
+        let signed = query.contains { ["x-amz-signature", "x-goog-signature", "signature", "sig"].contains(name($0)) }
         let telling = query.filter { item in
-            let name = item.name.lowercased()
+            let name = name(item)
             return !signed || !(signing.contains(name) || ["x-amz-", "x-goog-", "response-content-"].contains { name.hasPrefix($0) })
         }
         guard !telling.isEmpty else { return bare.absoluteString }
-        let text = telling.map { "\($0.name)=\($0.value ?? "")" }.sorted().joined(separator: "\n")
+        let text = telling.map { $0.name + ($0.value.map { "=" + $0 } ?? "") }.joined(separator: "&")
         return bare.absoluteString + "#" + SHA256.hash(data: Data(text.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
     }
 }

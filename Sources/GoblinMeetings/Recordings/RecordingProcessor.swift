@@ -82,20 +82,7 @@ public struct RecordingProcessor: Sendable {
             guard let source = try await store.recording(id).source.link else { return RecordingWork(.done) }
             guard let link = try link ?? RecordingLink(saved: source) else { throw RecordingError.freshLinkNeeded }
             let fetched = try await RecordingDownloader.fetch(link, into: scratch, progress: progress, log: log)
-            // Checked before it's kept: a page or a broken file never becomes a recording.
-            let facts = try await RecordingMedia.inspect(fetched.file)
-            let name = "media." + (fetched.file.pathExtension.isEmpty ? "mp4" : fetched.file.pathExtension)
-            let kept = store.directory(id).appendingPathComponent(name)
-            try? FileManager.default.removeItem(at: kept)
-            try FileManager.default.moveItem(at: fetched.file, to: kept)
-            try await store.update(id) { recording in
-                recording.source.link?.mediaFile = name
-                recording.source.link?.fetchedAt = Date()
-                if let channel = fetched.channel { recording.source.link?.channel = channel }
-                recording.media = facts
-                if let chapters = fetched.chapters, !chapters.isEmpty { recording.chapters = chapters }
-                if let title = fetched.title, !title.isEmpty, !recording.titled { recording.title = title }
-            }
+            try await keep(fetched, for: id)
             return RecordingWork(.done)
 
         case .transcript:
@@ -117,6 +104,34 @@ public struct RecordingProcessor: Sendable {
 
         case .summary:
             return RecordingWork(.none)
+        }
+    }
+
+    /// Makes fetched media the recording's own. Everything that can refuse it comes first, and the stage is done in the
+    /// same save as the file, so a quit never leaves media that has to be fetched again.
+    func keep(_ fetched: RecordingDownloader.Fetched, for id: UUID) async throws {
+        // A page or a broken file never becomes a recording.
+        let facts = try await RecordingMedia.inspect(fetched.file)
+        // Fetched again, it has to fit the times saved from it before. Another encoding of it can differ a little in length.
+        let before = try await store.evidence(id), hasTimes = before.transcript?.turns.isEmpty == false || !before.moments.isEmpty
+        if hasTimes, let known = before.recording.media,
+           abs(known.duration - facts.duration) > 2 || (known.hasAudio && !facts.hasAudio) || (known.hasVideo && !facts.hasVideo) {
+            throw RecordingError.download("What's at that link now doesn't match this recording, so I kept what I had. "
+                + "For the new version, delete this recording and add the link again.")
+        }
+        let name = "media." + (fetched.file.pathExtension.isEmpty ? "mp4" : fetched.file.pathExtension)
+        let kept = store.directory(id).appendingPathComponent(name)
+        try Task.checkCancellation()
+        try? FileManager.default.removeItem(at: kept)
+        try FileManager.default.moveItem(at: fetched.file, to: kept)
+        try await store.update(id) { recording in
+            recording.source.link?.mediaFile = name
+            recording.source.link?.fetchedAt = Date()
+            if let channel = fetched.channel { recording.source.link?.channel = channel }
+            recording.media = facts
+            if let chapters = fetched.chapters, !chapters.isEmpty { recording.chapters = chapters }
+            if let title = fetched.title, !title.isEmpty, !recording.titled { recording.title = title }
+            recording.download = RecordingWork(.done)
         }
     }
 

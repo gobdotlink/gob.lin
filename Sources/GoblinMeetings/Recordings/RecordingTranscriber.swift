@@ -11,6 +11,7 @@ public enum RecordingTranscriber {
         // Opened first, so a file that can't be read says so before a model loads or downloads.
         var audio = try await RecordingAudioReader.open(url)
         progress(RecordingProgress(stage: .transcript, detail: "Getting the speech model ready"))
+        try await pause()
         try await engine.prepare()
 
         let started = Date()
@@ -101,15 +102,16 @@ public enum RecordingTranscriber {
                                log: @escaping @Sendable (String) -> Void) async throws -> (spans: [DiarizedSpan], note: String?) {
         let unsplit = "I couldn't tell the voices apart, so every line has the same speaker."
         guard let diarizer else { return ([], unsplit) }
-        guard seconds <= longestForVoices else {
-            return ([], "It's too long for me to tell the voices apart, so every line has the same speaker.")
-        }
+        let tooLong = "It's too long for me to tell the voices apart, so every line has the same speaker."
+        guard seconds <= longestForVoices else { return ([], tooLong) }
+        let limit = Int(longestForVoices * MeetingAudio.sampleRate)
         do {
             // Decoded again rather than kept from the first pass, which can take hours when it keeps giving way.
             var audio = try await RecordingAudioReader.open(url)
             var samples: [Float] = []
             samples.reserveCapacity(Int((seconds + 1) * MeetingAudio.sampleRate))
             while let block = try audio.next() {
+                guard block.count <= limit - samples.count else { return ([], tooLong) }
                 samples += block
                 try await pause()
             }

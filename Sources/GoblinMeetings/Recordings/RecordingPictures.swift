@@ -1,7 +1,7 @@
 import AVFoundation
 import CoreGraphics
 import Foundation
-import Synchronization
+import os
 import ImageIO
 import UniformTypeIdentifiers
 
@@ -25,18 +25,19 @@ public enum RecordingPictures {
         var selector = RecordingFrameSelector(duration: facts.duration, limit: limit + limit / 2)
         var reported = 0.0
         let read = try await look(through: asset, named: url.lastPathComponent, pause: pause) { signature, time in
+            guard let signature else { return selector.end(at: time) }
             selector.observe(signature, at: time)
             // The scan is most of the work; the pictures it chose are the rest. Not for every frame: hundreds a second.
             guard facts.duration > 0, time - reported >= facts.duration / 200 else { return }
             reported = time
             progress(min(1, time / facts.duration) * scanShare)
         }
-        if let stopped = read.stopped { log("pictures: couldn't read past \(Int(stopped)) s") }
-        let picks = selector.finish(at: max(facts.duration, read.end))
+        for gap in read.gaps { log("pictures: skipped unreadable video at \(Int(gap)) s") }
+        let picks = selector.finish(at: read.end)
         let scanned = clock.now
 
         // Reading one takes about half a second and hardly slows the others down, so a few go at once.
-        let next = Mutex(0), done = Mutex(0)
+        let next = OSAllocatedUnfairLock(initialState: 0), done = OSAllocatedUnfairLock(initialState: 0)
         let found = try await withThrowingTaskGroup(of: [(index: Int, picture: Found)].self) { group in
             for _ in 0..<min(6, max(2, ProcessInfo.processInfo.activeProcessorCount / 2)) {
                 group.addTask {
@@ -55,8 +56,10 @@ public enum RecordingPictures {
                         } else {
                             log("pictures: nothing readable at \(Int(pick.at)) s")
                         }
-                        let count = done.withLock { count in count += 1; return count }
-                        progress(scanShare + (1 - scanShare) * Double(count) / Double(picks.count))
+                        done.withLock { count in
+                            count += 1
+                            progress(scanShare + (1 - scanShare) * Double(count) / Double(picks.count))
+                        }
                     }
                 }
             }
@@ -66,7 +69,7 @@ public enum RecordingPictures {
         let told = distinct(found)
         let kept = joined(RecordingFrameSelector.trim(told.map(\.pick), over: facts.duration, limit: limit).compactMap { pick in
             told.first { $0.pick.id == pick.id }.map { var picture = $0; picture.pick = pick; return picture }
-        })
+        }, gaps: read.gaps)
         let files = Set(kept.map(\.file))
         for picture in found where !files.contains(picture.file) { try? FileManager.default.removeItem(at: picture.file) }
         log(String(format: "pictures: %d frames, %d looked at closely, %d kept; decoding %.1f s, comparing %.1f s, pictures and text %.1f s, "
@@ -118,14 +121,14 @@ public enum RecordingPictures {
 
     /// Sample on the playback clock so a half-second warning gets several looks even at high frame rates.
     private static func look(through asset: AVURLAsset, named name: String, pause: RecordingPause,
-                             _ each: (ScreenSignature, Double) -> Void) async throws -> (frames: Int, end: Double, comparing: Duration, stopped: Double?) {
+                             _ each: (ScreenSignature?, Double) -> Void) async throws -> (frames: Int, end: Double, comparing: Duration, gaps: [Double]) {
         guard let track = try await RecordingMedia.videoTrack(in: asset.loadTracks(withMediaType: .video)) else { throw RecordingError.unreadable(name) }
 
         let signatures = ScreenSignatureReader(), clock = ContinuousClock()
         var frames = 0, last = -Double.infinity, comparing = Duration.zero, paused = clock.now
-        var start = CMTime.zero, stopped: Double?
+        var start = CMTime.zero, end = 0.0, gaps: [Double] = []
         // Resizing every frame costs more than comparing just the samples at native size.
-        let size = try await track.load(.naturalSize)
+        let (size, range) = try await track.load(.naturalSize, .timeRange)
         var pixels: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
         if size.width < CGFloat(2 * ScreenSignature.columns) || size.height < CGFloat(2 * ScreenSignature.rows) {
             pixels[kCVPixelBufferWidthKey as String] = 640
@@ -140,6 +143,7 @@ public enum RecordingPictures {
             reader.add(output)
             reader.timeRange = CMTimeRange(start: start, duration: .positiveInfinity)
             defer { reader.cancelReading() }
+            let before = frames
             var more = reader.startReading()
             while more {
                 if clock.now - paused > .milliseconds(500) {
@@ -151,7 +155,10 @@ public enum RecordingPictures {
                     guard let sample = output.copyNextSampleBuffer() else { return false }
                     let time = sample.presentationTimeStamp.seconds
                     // A sparse recording can hold a frame for seconds even if it starts just after the last sample.
-                    guard time.isFinite, time >= 0, floor(time * 10) > floor(last * 10) || sample.duration.seconds >= 0.1,
+                    guard time.isFinite, time >= start.seconds else { return true }
+                    let duration = sample.duration.seconds
+                    end = max(end, time + (duration.isFinite && duration > 0 ? duration : 0.001))
+                    guard floor(time * 10) > floor(last * 10) || duration >= 0.1,
                           let buffer = sample.imageBuffer else { return true }
                     let began = clock.now
                     if let signature = signature(of: buffer, with: signatures) { each(signature, time) }
@@ -161,12 +168,15 @@ public enum RecordingPictures {
                     return true
                 }
             }
-            guard reader.status == .failed else { return (frames, max(0, last), comparing, stopped) }
-            stopped = max(last, start.seconds)
-            start = CMTime(seconds: stopped! + 1, preferredTimescale: 600)
+            if reader.status == .completed, frames > before { return (frames, max(end, range.end.seconds), comparing, gaps) }
+            guard reader.status == .failed else { break }
+            if frames > before {
+                each(nil, end)
+                gaps.append(end)
+            }
+            start = CMTime(seconds: max(end, start.seconds) + 1, preferredTimescale: 600)
         }
-        guard frames > 0 else { throw RecordingError.damaged(name, at: nil) }
-        return (frames, last, comparing, stopped)
+        throw RecordingError.damaged(name, at: frames > 0 ? end : nil)
     }
 
     private static func signature(of buffer: CVPixelBuffer, with reader: ScreenSignatureReader) -> ScreenSignature? {
@@ -203,7 +213,8 @@ public enum RecordingPictures {
         guard within == nil, !Task.isCancelled else { return nil }
         // Past the last frame. With room to choose, the generator would take whichever earlier one is quickest to get at,
         // so that's only for a file whose own end can't be read.
-        let end = try? await generator.asset.loadTracks(withMediaType: .video).first?.load(.timeRange).end.seconds
+        let track = try? await RecordingMedia.videoTrack(in: generator.asset.loadTracks(withMediaType: .video))
+        let end = try? await track?.load(.timeRange).end.seconds
         let last = CMTime(seconds: max(0, min(seconds, (end ?? seconds) - 0.001)), preferredTimescale: 90_000)
         for tolerance in [CMTime.zero, .positiveInfinity] {
             generator.requestedTimeToleranceBefore = tolerance
@@ -263,7 +274,9 @@ public enum RecordingPictures {
                     return words.isEmpty && (a.moving || b.moving) && RecordingFrameSelector.sameShot(a, b)
                 }
                 let most = (words.count + other.words.count) / 20
-                return min(words.count, other.words.count) >= 8 && difference(words, other.words, upTo: most) <= most
+                guard min(words.count, other.words.count) >= 8, difference(words, other.words, upTo: most) <= most else { return false }
+                // OCR can miss a letter, but a changed value is a different screen.
+                return words.filter(\.hasNumber).map(\.text).sorted() == other.words.filter(\.hasNumber).map(\.text).sorted()
             }
             if let twin {
                 for span in picture.pick.spans { RecordingFrameSelector.add(span, to: &kept[twin].picture.pick.spans) }
@@ -285,12 +298,13 @@ public enum RecordingPictures {
 
     /// Makes visits one when they're moments apart with nothing kept from between: someone moved, or a menu opened and
     /// closed, and the screen was there all along.
-    static func joined(_ found: [Found]) -> [Found] {
+    static func joined(_ found: [Found], gaps: [Double] = []) -> [Found] {
         let all = found.flatMap(\.pick.spans)
         return found.map { picture in
             var picture = picture
             picture.pick.spans = picture.pick.spans.reduce(into: []) { spans, span in
                 if let last = spans.last, span.start - last.end < RecordingFrameSelector.gap,
+                   !gaps.contains(where: { last.end <= $0 && $0 < span.start }),
                    !all.contains(where: { $0.start < span.start && $0.end > last.end }) {
                     spans[spans.count - 1].end = span.end
                 } else {
@@ -339,7 +353,7 @@ public enum RecordingPictures {
         private let letters: [Character]
         /// Which letters are in it, one bit each. Rules out nearly every pair without comparing them.
         private let set: UInt64
-        private let hasNumber: Bool
+        let hasNumber: Bool
 
         init(_ text: String) {
             self.text = text

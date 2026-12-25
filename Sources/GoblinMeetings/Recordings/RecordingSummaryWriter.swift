@@ -12,7 +12,7 @@ public enum RecordingSummaryWriter {
         /// ID in the evidence so the two never mix.
         public var summary: RecordingSummary
         /// Pictures looked up in the original that the summary uses, their images in the folder given. Saved with
-        /// `RecordingStore.addMoments`, which can give them other IDs; `renumber` then follows.
+        /// `RecordingStore.publish`, which can give them other IDs.
         public var added: [RecordingMoment]
 
         public init(summary: RecordingSummary, added: [RecordingMoment]) {
@@ -60,24 +60,17 @@ public enum RecordingSummaryWriter {
     public static func write(_ id: UUID, in store: RecordingStore, settings: NotesSettings, vocabulary: [String], runner: @escaping NotesModelRunner,
                              progress: @escaping @Sendable (RecordingProgress) -> Void = { _ in },
                              log: @escaping @Sendable (String) -> Void = { _ in }) async throws -> RecordingSummary {
-        let scratch = store.summaryScratch(id)
-        try? FileManager.default.removeItem(at: scratch)
+        let evidence = try await store.evidence(id)
+        // A folder of its own: another run can be at the same recording, such as a second `summarize`.
+        let scratch = store.summaryScratch(id).appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: scratch) }
-        let evidence = Evidence(recording: try await store.recording(id), transcript: await store.transcript(id), names: await store.speakerNames(id),
-                                moments: await store.moments(id), frames: store.framesDirectory(id), media: try? await store.mediaURL(id),
-                                revision: await store.evidenceRevision(id))
-        var written = try await write(evidence, settings: settings, vocabulary: vocabulary, runner: runner, scratch: scratch, progress: progress, log: log)
+        let written = try await write(evidence, settings: settings, vocabulary: vocabulary, runner: runner, scratch: scratch, progress: progress, log: log)
         try Task.checkCancellation()
         // Evidence that changed meanwhile, such as a new transcript, leaves the summary marked out of date, not lost.
-        let unchanged = await store.evidenceRevision(id) == evidence.revision
-        let saved = try await store.addMoments(written.added, imagesIn: scratch, for: id)
-        written.summary.renumber(Dictionary(zip(written.added.map(\.id), saved.map(\.id)), uniquingKeysWith: { first, _ in first }))
-        // The pictures just added are part of what it was written from.
-        if unchanged { written.summary.written.evidence = await store.evidenceRevision(id) }
-        try await store.save(written.summary, for: id)
-        if let title = written.summary.title { try await store.update(id) { if !$0.titled, $0.source.link == nil { $0.title = title } } }
-        return written.summary
+        let summary = try await store.publish(written, imagesIn: scratch, for: id)
+        if let title = summary.title { try await store.update(id) { if !$0.titled, $0.source.link == nil { $0.title = title } } }
+        return summary
     }
 }
 
@@ -223,11 +216,20 @@ struct RecordingSummaryJob: Sendable {
     private mutating func look(_ pairs: [RecordingSummaryPrompt.Review.Pair], among pictures: [RecordingMoment],
                                _ section: Section) async throws -> [RecordingMoment] {
         guard let media = evidence.media else { return [] }
-        let times = Dictionary(pictures.map { ($0.id, $0.at) }, uniquingKeysWith: { first, _ in first })
+        // Where each one shows in this section. A picture that came back was taken the first time, which can be in another.
+        let taken = Dictionary(pictures.map { ($0.id, $0.at) }, uniquingKeysWith: { first, _ in first })
+        var times: [Int: [Double]] = [:]
+        for visit in material.visits(in: section) {
+            let at = taken[visit.picture] ?? visit.start
+            times[visit.picture, default: []].append(at >= visit.start && at <= visit.end ? at : visit.start)
+        }
         let ranges = pairs.compactMap { pair -> (start: Double, end: Double)? in
+            let firsts = times[pair.first] ?? [], lasts = times[pair.last] ?? []
+            // The two showings closest together, in the order asked.
+            let between = firsts.flatMap { first in lasts.filter { $0 > first }.map { (start: first, end: $0) } }
+            guard let nearest = between.min(by: { $0.end - $0.start < $1.end - $1.start }) else { return nil }
             // A long stretch is looked at where it ends, at what led to the second picture.
-            guard let first = times[pair.first], let last = times[pair.last], last > first else { return nil }
-            return (max(first, last - Self.lookSeconds), last)
+            return (max(nearest.start, nearest.end - Self.lookSeconds), nearest.end)
         }.prefix(Self.maximumLooks)
         guard !ranges.isEmpty else { return [] }
         report("Taking a closer look", section, step: 0.3)
@@ -243,6 +245,8 @@ struct RecordingSummaryJob: Sendable {
                 do {
                     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                     var moment = try await capture(media, time, folder)
+                    // The nearest frame that could be read can be from another part.
+                    guard section.owns(moment.at) else { continue }
                     let file = RecordingMoment.fileName(for: id)
                     try FileManager.default.moveItem(at: folder.appendingPathComponent(moment.file), to: scratch.appendingPathComponent(file))
                     moment.id = id

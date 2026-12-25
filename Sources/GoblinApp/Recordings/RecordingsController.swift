@@ -83,7 +83,6 @@ final class RecordingsController: ObservableObject {
     private var download: (model: String, fraction: Double)?
     private var reads = 0
     private var quitting = false
-    private var subscriptions: Set<AnyCancellable> = []
 
     private struct SummaryRequest {
         var override: NotesSettings?
@@ -283,7 +282,8 @@ final class RecordingsController: ObservableObject {
         }
         // As meetings transcribe what was left for later: dictation's own model when it can, else a copy that goes
         // once the queue is empty. The language is detected, since an import needn't be in the one dictation is in.
-        let engine = MeetingSpeechEngine(gate: gate, dictationEngine: { [speechModels] in try await speechModels?.backgroundEngine() },
+        let engine = MeetingSpeechEngine(gate: gate, dictationEngine: { [weak self] in try await self?.sharedEngine() },
+                                         shouldYield: { [weak self] in await self?.mustYield ?? false },
                                          onDownload: downloading("speech model"))
         let diarizer = MeetingPostProcessOptions.nemotron(preset: MeetingPostProcessOptions.defaultPreset,
                                                           modelDownload: downloading("model that tells voices apart"))
@@ -298,12 +298,21 @@ final class RecordingsController: ObservableObject {
         queue.onChange = { [weak self] id, finished in self?.moved(id, finished: finished) }
         queue.onProblem = { [weak self] error in self?.problem = error.localizedDescription }
         queue.onEmpty = { await engine.unload() }
-        // Dictation's own model can be downloading for the first time too.
-        speechModels?.$state.sink { [weak self] state in
-            if case .preparing(let progress) = state, progress.phase == .downloading { self?.modelDownload("speech model", progress.fractionCompleted ?? 0) }
-            else { self?.modelDownload("speech model", nil) }
-        }.store(in: &subscriptions)
         return queue
+    }
+
+    private func sharedEngine() async throws -> (any PCMSpeechEngine)? {
+        guard let speechModels else { return nil }
+        let subscription = speechModels.$state.sink { [weak self, weak speechModels] state in
+            if speechModels?.selectedModel.servesMeetings == true, case .preparing(let progress) = state, progress.phase == .downloading {
+                self?.modelDownload("speech model", progress.fractionCompleted ?? 0)
+            }
+        }
+        defer {
+            subscription.cancel()
+            modelDownload("speech model", nil)
+        }
+        return try await speechModels.backgroundEngine()
     }
 
     private func modelDownload(_ model: String, _ fraction: Double?) {
@@ -429,15 +438,14 @@ final class RecordingsController: ObservableObject {
     /// The model summaries go to now, as saved for `summarizesNew`.
     private var summaryModel: String? { notes.settings.map { "\($0.tool.rawValue)/\($0.model ?? "")" } }
 
+    /// Consent applies only to the model shown when automatic summaries are enabled.
     private func rememberSummaryModel() {
-        defaults.set(Date(), forKey: Self.summarizesSinceKey)
-        defaults.set(summaryModel, forKey: Self.summarizesWithKey)
-        guard summaryModel == nil else { return }
-        // Turned on before the tools were looked for.
-        Task {
-            await notes.ready()
-            if summarizesNew { defaults.set(summaryModel, forKey: Self.summarizesWithKey) }
+        guard let model = summaryModel else {
+            summarizesNew = false
+            return
         }
+        defaults.set(Date(), forKey: Self.summarizesSinceKey)
+        defaults.set(model, forKey: Self.summarizesWithKey)
     }
 
     /// A recording's background work got to the end: says so, and summarizes it if new ones are.
@@ -464,9 +472,9 @@ final class RecordingsController: ObservableObject {
         progress[id] = RecordingProgress(stage: .summary)
         summaries[id] = Task {
             await notes.ready()
-            let model = shown ?? summaryModel
+            let model = asked ? shown ?? summaryModel : defaults.string(forKey: Self.summarizesWithKey)
             let work = await write(id, request, asked: asked) { [self] in
-                guard !quitting, asked || summarizesNew else { return false }
+                guard !quitting, notes.choice != .none, asked || summarizesNew else { return false }
                 return request.override != nil || (notes.choice == choice && summaryModel == model)
             }
             // Nil when a quit cut it short: the next launch says so.

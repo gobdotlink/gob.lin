@@ -13,8 +13,9 @@ enum RecordingsCommand {
            goblin recordings show <id> [--markdown] [--root <dir>]
            goblin recordings summarize <id> --root <dir> [--tool codex|claude] [--notes-model <id>] [--thinking <level>]
              [--style concise|detailed] [--ask <text>] [--verbose]
-      import transcribes on this Mac and keeps a video's telling pictures. summarize sends the transcript and pictures
-      to Codex or Claude Code.
+      import transcribes on this Mac and keeps a video's telling pictures. import - takes the link from stdin, as in
+      "pbpaste | goblin recordings import - --root <dir>", which keeps a signed link out of the process list.
+      summarize sends the transcript and pictures to Codex or Claude Code.
     """
 
     static func needsSpeechModel(_ arguments: [String]) -> Bool { arguments.dropFirst().first == "import" }
@@ -25,6 +26,8 @@ enum RecordingsCommand {
         let moments: [RecordingMoment]
         let summary: RecordingSummary?
     }
+
+    private struct ImportFailed: LocalizedError { let errorDescription: String? }
 
     static func run(_ arguments: [String], engine: (any PCMSpeechEngine)? = nil, recognition: RecognitionOptions = .init()) async throws {
         var rest = Array(arguments.dropFirst())
@@ -67,10 +70,12 @@ enum RecordingsCommand {
             guard root != nil else { throw CommandError.usage("import needs --root, so it never writes into the app's own recordings.") }
             guard let engine else { throw RecordedAudioError.engineNotConfigured }
             let oneVoice = flag("--one-voice")
-            let text = try one()
+            let argument = try one()
+            // A signed link can hold a secret, and every process on the Mac can read another's arguments.
+            let text = argument == "-" ? readLine() ?? "" : argument
             let source: RecordingSource, title: String
             var link: RecordingLink?
-            if text.contains("://") {
+            if argument == "-" || text.contains("://") {
                 let parsed = try RecordingLink(text)
                 link = parsed
                 source = RecordingSource(name: parsed.site, link: parsed.saved)
@@ -87,9 +92,16 @@ enum RecordingsCommand {
                                                diarizer: oneVoice ? nil : MeetingPostProcessOptions.nemotron(preset: MeetingPostProcessOptions.defaultPreset),
                                                log: log)
             try await processor.run(recording.id, link: link, progress: progress)
-            try write(try await shown(recording.id))
+            let result = try await shown(recording.id)
+            try write(result)
+            // The processor saves a stage's failure and returns. What was saved is printed; the command still fails.
+            if let failed = [result.recording.download, result.recording.transcript, result.recording.pictures].first(where: { $0.status == .failed }) {
+                throw ImportFailed(errorDescription: failed.message)
+            }
         case "list":
             guard rest.isEmpty else { throw CommandError.usage(usage) }
+            // The store takes a folder it can't read for an empty library, which only the default one can be.
+            if let root { _ = try FileManager.default.contentsOfDirectory(atPath: root.path) }
             try write(await store.list())
         case "show":
             let markdown = flag("--markdown")
@@ -109,8 +121,10 @@ enum RecordingsCommand {
             guard let install = await NotesTools.find(tool) else { throw MeetingNotesError.notInstalled(tool) }
             guard install.signedIn else { throw MeetingNotesError.signedOut(tool) }
             let vocabulary = ((try? DictionaryRepository.applicationDefault.load()) ?? []).map(\.spelling)
-            try write(try await RecordingSummaryWriter.write(id, in: store, settings: settings, vocabulary: vocabulary, runner: NotesTools.runner(install),
-                                                             progress: progress, log: log))
+            let summary = try await RecordingSummaryWriter.write(id, in: store, settings: settings, vocabulary: vocabulary, runner: NotesTools.runner(install),
+                                                                 progress: progress, log: log)
+            try await store.update(id) { $0.summary = RecordingWork(.done) }
+            try write(summary)
         default:
             throw CommandError.usage(usage)
         }

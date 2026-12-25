@@ -39,7 +39,7 @@ struct RecordingDrag {
             pasteboard.readObjects(forClasses: [NSURL.self], options: options) as? [URL] ?? []
         }
         files = urls([.urlReadingFileURLsOnly: true])
-        link = files.isEmpty ? urls([:]).first { ["https", "http"].contains($0.scheme?.lowercased()) }?.absoluteString : nil
+        link = files.isEmpty ? urls([:]).map(\.absoluteString).first { (try? RecordingLink($0)) != nil } : nil
         isWanted = link != nil || !urls([.urlReadingFileURLsOnly: true, .urlReadingContentsConformToTypes: [UTType.audiovisualContent.identifier]]).isEmpty
     }
 }

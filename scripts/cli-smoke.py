@@ -13,8 +13,8 @@ binary = binary_directory / "goblin"
 fixtures = root / "Tests/EvaluationSmoke/fixtures"
 
 
-def run(*arguments, status=0):
-    result = subprocess.run([str(binary), *map(str, arguments)], capture_output=True, text=True, timeout=20)
+def run(*arguments, status=0, input=None):
+    result = subprocess.run([str(binary), *map(str, arguments)], input=input, capture_output=True, text=True, timeout=20)
     assert result.returncode == status, (arguments, result.returncode, result.stderr)
     return result
 
@@ -115,8 +115,18 @@ with tempfile.TemporaryDirectory(prefix="goblin-cli-smoke-") as temporary:
     recordings.mkdir()
     assert json.loads(run("recordings", "list", "--root", recordings).stdout) == []
     assert json.loads(run("recordings", "show", "missing", "--root", recordings, status=1).stderr)["error"]["code"] == "operation_failed"
-    assert json.loads(run("recordings", "import", scratch / "missing.mov", status=2).stderr)["error"]["code"] == "usage"
-    assert json.loads(run("recordings", "summarize", "missing", status=2).stderr)["error"]["code"] == "usage"
+    for command in ("import", "summarize"):
+        error = json.loads(run("recordings", command, "missing", status=2).stderr)["error"]
+        assert error["code"] == "usage" and f"{command} needs --root" in error["message"]
+    assert json.loads(run("recordings", "list", "--root", audio, status=1).stderr)["error"]["code"] == "operation_failed"
+    # Refused before anything is fetched, for what the link on stdin says.
+    assert "isn't secure" in run("recordings", "import", "-", "--root", recordings, status=1, input="http://example.com/a.mp4\n").stderr
+    # A stage that fails fails the command, and what was saved is still printed.
+    broken = scratch / "broken.mov"
+    broken.write_text("not a movie")
+    failed = run("recordings", "import", broken, "--root", recordings, "--one-voice", status=1)
+    assert json.loads(failed.stdout)["recording"]["transcript"]["status"] == "failed"
+    assert "broken.mov" in failed.stderr
 
     invalid = scratch / "invalid.jsonl"
     invalid.write_text("{not json}\n")

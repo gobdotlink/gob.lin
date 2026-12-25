@@ -68,6 +68,12 @@ public actor RecordingStore {
         return hash.finalize().prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 
+    /// What a summary is written from, with its revision, read in one go so nothing changes in between.
+    func evidence(_ id: UUID) throws -> RecordingSummaryWriter.Evidence {
+        .init(recording: try recording(id), transcript: transcript(id), names: speakerNames(id), moments: moments(id), frames: framesDirectory(id),
+              media: try? mediaURL(id), revision: evidenceRevision(id))
+    }
+
     /// Bytes gob.lin itself keeps for a recording.
     public func bytes(_ id: UUID) -> Int {
         let files = FileManager.default.enumerator(at: directory(id), includingPropertiesForKeys: [.fileSizeKey])
@@ -94,7 +100,8 @@ public actor RecordingStore {
             .flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
         let url = resolved ?? URL(fileURLWithPath: file.path)
         guard let now = try? Self.reference(url) else { throw RecordingError.mediaMissing(recording.source.name) }
-        guard now.bytes == file.bytes, abs(now.modified.timeIntervalSince(file.modified)) < 2 else {
+        guard now.bytes == file.bytes, abs(now.modified.timeIntervalSince(file.modified)) < 2,
+              file.sampleDigest == nil || file.sampleDigest == now.sampleDigest else {
             throw RecordingError.mediaChanged(recording.source.name)
         }
         if stale || now.path != file.path {
@@ -112,15 +119,26 @@ public actor RecordingStore {
         guard url.isFileURL, let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
               values.isRegularFile == true else { throw RecordingError.notAFile(name) }
         guard FileManager.default.isReadableFile(atPath: url.path), let bookmark = try? url.bookmarkData() else { throw RecordingError.unreadable(name) }
-        return RecordingSource.File(bookmark: bookmark, path: url.path, bytes: values.fileSize ?? 0, modified: values.contentModificationDate ?? .distantPast)
+        var file = RecordingSource.File(bookmark: bookmark, path: url.path, bytes: values.fileSize ?? 0, modified: values.contentModificationDate ?? .distantPast)
+        // Catch a different take of the same length without rereading an entire movie.
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let block = 64 * 1024
+        var hash = SHA256()
+        for offset in [0, max(0, (file.bytes - block) / 2), max(0, file.bytes - block)] {
+            try handle.seek(toOffset: UInt64(offset))
+            hash.update(data: try handle.read(upToCount: block) ?? Data())
+        }
+        file.sampleDigest = Data(hash.finalize())
+        return file
     }
 
-    /// Points a recording at its file again after it moved. The same size and length mean it's the same recording; the
-    /// caller reads `duration` from the picked file.
+    /// Reconnect a moved file. Older records only have size, modification time and duration.
     public func reconnect(_ id: UUID, to url: URL, duration: Double) throws {
         var recording = try recording(id)
         let file = try Self.reference(url)
         guard let old = recording.source.file, old.bytes == file.bytes,
+              old.sampleDigest.map({ $0 == file.sampleDigest }) ?? (abs(old.modified.timeIntervalSince(file.modified)) < 2),
               recording.media.map({ abs($0.duration - duration) < 0.5 }) ?? true else { throw RecordingError.differentFile(url.lastPathComponent) }
         recording.source.file = file
         recording.source.name = url.lastPathComponent
@@ -134,6 +152,7 @@ public actor RecordingStore {
         list().first { recording in
             if let link = source.link { return recording.source.link?.identity == link.identity }
             guard let file = source.file, let known = recording.source.file, known.bytes == file.bytes,
+                  known.sampleDigest == nil || known.sampleDigest == file.sampleDigest,
                   abs(known.modified.timeIntervalSince(file.modified)) < 2 else { return false }
             // The same path, or a file that moved: what the bookmark now resolves to.
             return known.path == file.path || (try? mediaURL(recording.id))?.path == file.path
@@ -187,8 +206,7 @@ public actor RecordingStore {
         let cited = Set((summary(id).map(Self.cited) ?? []) + earlierSummaries(id).flatMap { Self.cited($0.summary) })
         let old = moments(id)
         let kept = old.filter { $0.reason == .marked || cited.contains($0.id) }
-        let added = try move(found, from: folder, to: id, after: old.map(\.id).max() ?? 0)
-        try write((kept + added).sorted { $0.id < $1.id }, Self.momentsFile, id)
+        let added = try index(found, from: folder, beside: kept, of: id, after: old.map(\.id).max() ?? 0)
         let keep = Set((kept + added).map(\.file))
         for moment in old where !keep.contains(moment.file) { try? FileManager.default.removeItem(at: imageURL(moment, of: id)) }
     }
@@ -199,9 +217,7 @@ public actor RecordingStore {
     public func addMoments(_ found: [RecordingMoment], imagesIn folder: URL, for id: UUID) throws -> [RecordingMoment] {
         _ = try recording(id)
         let old = moments(id)
-        let added = try move(found, from: folder, to: id, after: old.map(\.id).max() ?? 0)
-        try write((old + added).sorted { $0.id < $1.id }, Self.momentsFile, id)
-        return added
+        return try index(found, from: folder, beside: old, of: id, after: old.map(\.id).max() ?? 0)
     }
 
     /// Changes one picture's text, such as after reading it again.
@@ -212,18 +228,27 @@ public actor RecordingStore {
         try write(all.sorted { $0.id < $1.id }, Self.momentsFile, id)
     }
 
-    private func move(_ found: [RecordingMoment], from folder: URL, to id: UUID, after last: Int) throws -> [RecordingMoment] {
+    /// Moves new pictures' images in and saves them beside `kept`. When either fails, the images moved so far go again,
+    /// and what was saved before still stands: `last` is past every ID in it.
+    private func index(_ found: [RecordingMoment], from folder: URL, beside kept: [RecordingMoment], of id: UUID, after last: Int) throws -> [RecordingMoment] {
         try FileManager.default.createDirectory(at: framesDirectory(id), withIntermediateDirectories: true)
-        return try found.enumerated().map { offset, moment in
-            var moment = moment
-            let source = folder.appendingPathComponent(moment.file)
-            moment.id = last + offset + 1
-            moment.file = RecordingMoment.fileName(for: moment.id)
-            let destination = imageURL(moment, of: id)
-            try? FileManager.default.removeItem(at: destination)
-            try FileManager.default.moveItem(at: source, to: destination)
-            return moment
+        var added: [RecordingMoment] = []
+        do {
+            for var moment in found {
+                let source = folder.appendingPathComponent(moment.file)
+                moment.id = last + added.count + 1
+                moment.file = RecordingMoment.fileName(for: moment.id)
+                let destination = imageURL(moment, of: id)
+                try? FileManager.default.removeItem(at: destination)
+                try FileManager.default.moveItem(at: source, to: destination)
+                added.append(moment)
+            }
+            try write((kept + added).sorted { $0.id < $1.id }, Self.momentsFile, id)
+        } catch {
+            for moment in added { try? FileManager.default.removeItem(at: imageURL(moment, of: id)) }
+            throw error
         }
+        return added
     }
 
     // MARK: Summaries
@@ -242,6 +267,18 @@ public actor RecordingStore {
             }
         }
         try write(summary, Self.summaryFile, id)
+    }
+
+    /// Saves what the writer wrote and the pictures it looked up, whose images are in `folder`, in one go. It's marked
+    /// as written from what's here now only when nothing but those pictures changed since `evidence`.
+    func publish(_ written: RecordingSummaryWriter.Written, imagesIn folder: URL, for id: UUID) throws -> RecordingSummary {
+        var summary = written.summary
+        let unchanged = evidenceRevision(id) == summary.written.evidence
+        let added = try addMoments(written.added, imagesIn: folder, for: id)
+        summary.renumber(Dictionary(zip(written.added.map(\.id), added.map(\.id)), uniquingKeysWith: { first, _ in first }))
+        if unchanged { summary.written.evidence = evidenceRevision(id) }
+        try save(summary, for: id)
+        return summary
     }
 
     public struct EarlierSummary: Sendable, Identifiable, Equatable {
@@ -287,10 +324,13 @@ public actor RecordingStore {
         try FileManager.default.removeItem(at: folder)
     }
 
-    /// Deletes media fetched from a link, keeping everything made from it.
+    /// Deletes media fetched from a link, keeping everything made from it. Media that can't be deleted keeps its
+    /// reference, so it can go another time.
     public func deleteFetchedMedia(_ id: UUID) throws {
         guard let name = try recording(id).source.link?.mediaFile else { return }
-        if let url = Self.owned(name, in: directory(id)) { try? FileManager.default.removeItem(at: url) }
+        if let url = Self.owned(name, in: directory(id)) {
+            do { try FileManager.default.removeItem(at: url) } catch CocoaError.fileNoSuchFile {}
+        }
         try update(id) { $0.source.link?.mediaFile = nil }
     }
 
@@ -323,7 +363,7 @@ public actor RecordingStore {
     /// recording takes it along. Emptied at launch.
     public nonisolated func scratch(_ id: UUID) -> URL { directory(id).appendingPathComponent("working", isDirectory: true) }
 
-    /// The same for a summary, which can be written while the worker is on another stage.
+    /// The same for summaries, which can be written while the worker is on another stage. Each run has a folder in it.
     nonisolated func summaryScratch(_ id: UUID) -> URL { directory(id).appendingPathComponent("summarizing", isDirectory: true) }
 
     // MARK: Export

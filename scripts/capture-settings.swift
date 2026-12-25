@@ -1753,7 +1753,10 @@ private enum SampleRecordings {
         guard writer.startWriting() else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
         writer.startSession(atSourceTime: .zero)
         for (image, at) in pictures {
-            while !input.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(5)) }
+            while !input.isReadyForMoreMediaData {
+                guard writer.status == .writing else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
+                try await Task.sleep(for: .milliseconds(5))
+            }
             var buffer: CVPixelBuffer?
             guard let pool = adaptor.pixelBufferPool, CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer) == kCVReturnSuccess, let buffer else { throw CocoaError(.fileWriteUnknown) }
             CVPixelBufferLockBaseAddress(buffer, [])
@@ -1761,12 +1764,12 @@ private enum SampleRecordings {
                       space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)?
                 .draw(image, in: CGRect(x: 0, y: 0, width: size.width, height: size.height))
             CVPixelBufferUnlockBaseAddress(buffer, [])
-            adaptor.append(buffer, withPresentationTime: CMTime(seconds: at, preferredTimescale: 600))
+            guard adaptor.append(buffer, withPresentationTime: CMTime(seconds: at, preferredTimescale: 600)) else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
         }
         input.markAsFinished()
         writer.endSession(atSourceTime: CMTime(seconds: length, preferredTimescale: 600))
         await writer.finishWriting()
-        if let error = writer.error { throw error }
+        guard writer.status == .completed else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
     }
 
     static func writeSilence(seconds: Int, to url: URL) throws {

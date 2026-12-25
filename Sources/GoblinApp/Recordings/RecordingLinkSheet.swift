@@ -22,7 +22,7 @@ struct RecordingLinkSheet: View {
     }
 
     var body: some View {
-        let link = Result { try RecordingLink(text) }
+        let link = Result { try checked() }
         let ready = (try? link.get()).map { $0.kind == .media || canFetchPages == true || isKnown($0) } ?? false
         VStack(alignment: .leading, spacing: 0) {
             Text(title).font(.cardTitle)
@@ -58,6 +58,15 @@ struct RecordingLinkSheet: View {
     }
 
     private var isEmpty: Bool { text.allSatisfy(\.isWhitespace) }
+
+    /// The link, when Add can use it: for one recording, only the link it came from.
+    private func checked() throws -> RecordingLink {
+        let link = try RecordingLink(text)
+        if case .again(let recording) = request, recording.source.link?.identity != link.saved.identity {
+            throw RecordingError.unsupportedLink("That isn't the link I fetched this from. To add it as a new recording, use Paste Link instead.")
+        }
+        return link
+    }
 
     /// What Add will do, or why it can't.
     private func line(_ link: Result<RecordingLink, any Error>) -> String {

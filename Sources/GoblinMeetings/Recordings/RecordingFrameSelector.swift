@@ -211,7 +211,7 @@ struct RecordingFrameSelector {
     /// A frame that's mostly new, and stands out from how much was moving anyway: a shaky camera isn't a cut a second.
     private func isCut(_ step: Double) -> Bool { step >= Self.cut && step >= 3 * pace }
 
-    private mutating func end(at time: Double) {
+    mutating func end(at time: Double) {
         holdIfSettled(at: time)
         // A held look that something had begun to replace was last seen when that began.
         let gone = pending.flatMap { $0.small || current?.held == nil ? nil : $0.since }
@@ -400,7 +400,7 @@ struct RecordingFrameSelector {
 
     /// Adds a visit, or makes the ones it touches one.
     static func add(_ span: Span, to spans: inout [Span]) {
-        let touching = spans.filter { span.start <= $0.end + 0.5 && span.end >= $0.start - 0.5 } + [span]
+        let touching = spans.filter { span.start <= $0.end && span.end >= $0.start } + [span]
         spans.removeAll { touching.contains($0) }
         spans.append(Span(start: touching.map(\.start).min()!, end: touching.map(\.end).max()!))
         spans.sort { $0.start < $1.start }

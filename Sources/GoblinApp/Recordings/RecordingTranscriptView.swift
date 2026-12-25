@@ -342,7 +342,7 @@ struct RecordingVoices: View {
     let page: RecordingPage
 
     var body: some View {
-        if page.voices.count > 1 {
+        if page.hasVoices {
             FlowRows(spacing: 4) {
                 ForEach(page.voices) { voice in
                     VoiceNameButton(voice: voice.name, page: page) {

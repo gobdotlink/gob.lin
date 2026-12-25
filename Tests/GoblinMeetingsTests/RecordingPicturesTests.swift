@@ -237,6 +237,21 @@ private func choose(_ duration: Double, fps: Double = 5, limit: Int = 100, _ loo
     }
 }
 
+@Test func movingADashboardCannotHideANewValue() {
+    let picks = choose(10) { page($0 < 5 ? 1 : 2) }
+    let pictures = picks.enumerated().map { index, pick in
+        RecordingPictures.Found(pick: pick, file: URL(fileURLWithPath: "/"), at: pick.at, width: 1, height: 1,
+                                text: String(repeating: "Orders ", count: 20) + (index == 0 ? "931" : "937"))
+    }
+    #expect(RecordingPictures.distinct(pictures).count == 2)
+}
+
+@Test func aBriefInterruptionSurvivesUntilTheFinalJoin() {
+    var spans = [Span(start: 0, end: 4)]
+    RecordingFrameSelector.add(Span(start: 4.5, end: 6), to: &spans)
+    #expect(spans.count == 2)
+}
+
 @Test func onlyWordsThatDifferMakeTwinsTwoPictures() {
     #expect(RecordingPictures.difference(RecordingPictures.words("Total 42 at 10:41"), RecordingPictures.words("Total 42 at 10:42")) == 0)
     #expect(RecordingPictures.difference(RecordingPictures.words("Total 42"), RecordingPictures.words("Total 43")) == 2)

@@ -23,8 +23,10 @@ public enum RecordingSummaryMarkdown {
         return blocks.joined(separator: "\n\n")
     }
 
-    /// Words from a recording can't become a link, a picture or HTML where the Markdown is opened.
+    /// Words from a recording can't become a link, a picture or HTML where the Markdown is opened. A web address goes in
+    /// as code, since many apps make a link of a bare one.
     static func plain(_ text: String) -> String {
-        ["\\", "<", "["].reduce(text) { $0.replacingOccurrences(of: $1, with: "\\" + $1) }
+        ["\\", "<", "[", "`"].reduce(text) { $0.replacingOccurrences(of: $1, with: "\\" + $1) }
+            .replacing(#/(?i)(?:(?:https?|ftp)://|www\.)[^\s\\]*[^\s\\.,;:!?)\]}"'”’]/#) { "`\($0.output)`" }
     }
 }

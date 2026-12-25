@@ -217,6 +217,38 @@ private func lines(_ request: NotesModelRequest) -> [Int] {
     #expect(plain.added.isEmpty && plain.summary.written.requests == 2)
 }
 
+@Test func aCloserLookStaysInItsPart() async throws {
+    var scene = try Scene(length: 1_600)
+    defer { scene.remove() }
+    let talk = String(repeating: "word ", count: 99) + "end."
+    for index in 0..<60 { scene.say(talk, at: 10 + Double(index) * 10) }
+    for index in 0..<40 { scene.say(talk, at: 1_300 + Double(index) * 6) }
+    // The first two come back in the second part, which starts at the source's chapter.
+    try scene.show(1, [0...4, 1_200...1_204])
+    try scene.show(2, [4...8, 1_204...1_208])
+    for id in 3...30 { try scene.show(id, [1_000 + Double(id) * 4...1_004 + Double(id) * 4]) }
+    scene.recording.chapters = [RecordingChapter(title: "Opening", start: 0), RecordingChapter(title: "Again", start: 1_000)]
+    let log = RequestLog(), looked = TimeLog()
+    var job = scene.job(media: URL(fileURLWithPath: "/dev/null")) { request in
+        log.add(request)
+        switch step(request) {
+        case .review: return json(["keep": [], "inspect": [["first": 1, "last": 2, "reason": "r"]]])
+        case .write: return written()
+        case .merge: return json(["title": "", "overview": "All of it.", "keyPoints": [], "continues": []])
+        }
+    }
+    job.capture = { _, time, folder in
+        looked.add(time)
+        try Scene.draw((320, 200), gray: 0.5, to: folder.appendingPathComponent("0001.heic"))
+        // The last one can't be read there, and a frame from the first part comes instead.
+        return RecordingMoment(id: 1, file: "0001.heic", at: time == 1_203 ? 3 : time, spans: [], width: 320, height: 200, reason: .inspected, text: "")
+    }
+    _ = try await job.run()
+    #expect(log.all.map(step) == [.write, .review, .write, .merge])
+    #expect(looked.all == [1_201, 1_202, 1_203])
+    #expect(log.all[2].images.map(\.label) == ["[F31]", "[F32]"])
+}
+
 @Test func contactSheetsKeepShapeOrderAndMissingPlaces() throws {
     var scene = try Scene()
     defer { scene.remove() }
@@ -337,6 +369,21 @@ private func longTalk() throws -> Scene {
     summary.keyPoints.append(.init(text: "Looked up.", at: 3, moment: 2))
     summary.renumber([2: 9])
     #expect(summary.keyPoints.map(\.moment) == [1, 9])
+
+    // Another run finishes and a picture is kept while this one writes: its folder is left alone, and it's out of date.
+    let runs = store.summaryScratch(id), later = scene.moments
+    try Scene.draw((320, 200), gray: 0.2, to: scene.folder.appendingPathComponent(later[0].file))
+    try await RecordingSummaryWriter.write(id, in: store, settings: NotesSettings(tool: .codex), vocabulary: [], runner: { [folder = scene.folder] _ in
+        let own = try FileManager.default.contentsOfDirectory(atPath: runs.path)
+        try await RecordingSummaryWriter.write(id, in: store, settings: NotesSettings(tool: .codex), vocabulary: [], runner: runner)
+        let left = try FileManager.default.contentsOfDirectory(atPath: runs.path)
+        #expect(own.count == 1 && left == own)
+        try await store.addMoments(later, imagesIn: folder, for: id)
+        return written("Late.")
+    })
+    let late = try #require(await store.summary(id))
+    #expect(late.overview == "Late." && late.written.evidence == revision)
+    #expect(await store.evidenceRevision(id) != revision)
 }
 
 @Test func cancellingStopsFurtherRequests() async throws {

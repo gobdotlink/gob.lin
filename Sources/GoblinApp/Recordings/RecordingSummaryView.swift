@@ -308,6 +308,7 @@ struct RecordingAskBar: View {
                 Text("Summarize New Recordings")
                 if let settings = notes.settings { Text(RecordingSummarySection.automatic(settings)) }
             }
+            .disabled(notes.settings == nil && !controller.summarizesNew)
             Button("Notes Settings…", action: openNotesSettings)
         } label: {
             Label(style.title, systemImage: "doc.text")

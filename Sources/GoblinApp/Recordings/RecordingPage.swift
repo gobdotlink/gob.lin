@@ -50,6 +50,8 @@ import UniformTypeIdentifiers
     private(set) var rows: [Row] = []
     /// One lane per voice, named ones first by how long they talked.
     private(set) var voices: [MeetingLane] = []
+    /// More than one voice was told apart, even if they share a name now, so the name can still be changed.
+    private(set) var hasVoices = false
     private(set) var colors = VoiceColors([])
     private(set) var names: [String: String] = [:]
     private(set) var moments: [RecordingMoment] = []
@@ -137,8 +139,9 @@ import UniformTypeIdentifiers
             self.transcript = transcript
             self.moments = moments
             voices = MeetingTimeline.lanes(turns)
+            hasVoices = (transcript?.labels.count ?? 0) > 1
             colors = VoiceColors(turns.map(\.speaker))
-            rows = Self.rows(turns, moments, named: voices.count > 1)
+            rows = Self.rows(turns, moments, named: hasVoices)
             player.follow(turns, moments)
             preview.items = moments.map { ScreenPreview.Item(id: $0.id, url: imageURL($0), title: title($0)) }
             find()

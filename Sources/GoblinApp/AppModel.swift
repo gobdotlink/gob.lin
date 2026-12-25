@@ -274,7 +274,9 @@ final class AppModel: ObservableObject {
             }
         }
         recordings.onReady = { [weak self] recording in
-            guard let self, !self.shuttingDown, !(NSApp.isActive && self.settingsSelection == .recordings) else { return }
+            guard let self, !self.shuttingDown else { return }
+            // The page shows it already, unless its window is closed, minimized or behind another.
+            if NSApp.isActive, self.settingsSelection == .recordings, NSApp.mainWindow?.identifier?.rawValue.hasPrefix("settings") == true { return }
             let part = recording.transcript.canRetry ? "pictures only" : recording.pictures.canRetry ? "transcript only" : nil
             let ready = MeetingReady(meetingID: "", recordingID: recording.id, title: recording.title,
                                      detail: part ?? MeetingTimeline.length(recording.media?.duration ?? 0))

@@ -83,6 +83,8 @@ struct RecordingLinkTests {
         let five = try RecordingLink("https://example.com/download.mp4?id=5&token=secret"), six = try RecordingLink("https://example.com/download.mp4?id=6&token=secret")
         #expect(five.saved.identity != six.saved.identity)
         #expect(five.saved.identity != (try RecordingLink("https://example.com/download.mp4")).saved.identity)
+        #expect(try RecordingLink("https://example.com/download.mp4?part=1&part=2").saved.identity
+                != RecordingLink("https://example.com/download.mp4?part=2&part=1").saved.identity)
         for link in [first, again, five, six] {
             #expect(!String(decoding: try JSONEncoder().encode(link.saved), as: UTF8.self).contains("secret"))
         }
@@ -146,6 +148,19 @@ struct RecordingDownloadTests {
 
     private func isEmpty(_ folder: URL) throws -> Bool { try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty }
 
+    @Test func aPrivateAddressNeverStartsTheRequest() async throws {
+        let root = try Fixtures.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [SiteStub.self]
+        SiteStub.asked = []
+        await #expect(throws: RecordingError.self) {
+            try await RecordingDownloader.fetchMedia(RecordingLink(page), into: root, configuration: configuration,
+                                                      lookUp: { _ in [[10, 0, 0, 1]] }, progress: { _ in })
+        }
+        #expect(SiteStub.asked.isEmpty)
+    }
+
     @Test func followsARedirectAndKeepsTheMedia() async throws {
         let root = try Fixtures.temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -198,7 +213,11 @@ struct RecordingDownloadTests {
         let root = try Fixtures.temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let task = Task { try await fetch([page: .hangs(clip)], into: root) }
-        try await waitUntil { try !isEmpty(root) }
+        // The folder is there before any of the media is.
+        try await waitUntil {
+            try FileManager.default.subpathsOfDirectory(atPath: root.path)
+                .contains { $0.hasSuffix("/media.mp4") && RecordingDownloader.bytes(of: root.appendingPathComponent($0)) > 0 }
+        }
         task.cancel()
         await #expect(throws: CancellationError.self) { try await task.value }
         #expect(try isEmpty(root))
@@ -294,6 +313,8 @@ struct RecordingDownloadTests {
             ("echo 'goblin-list 2'", "more than one video"),
             ("echo 'goblin-size 20000000000'; sleep 60", "over the"),
             (#"head -c 9000 /dev/zero > "$media/media.mp4.part"; sleep 60"#, "over the"),
+            // Done before the watch first looks.
+            (#"head -c 9000 /dev/zero > "$media/media.mp4"; echo "goblin-file \"$media/media.mp4\"""#, "over the"),
             ("sleep 60", "stopped sending"),
         ]
         for (script, reason) in cases {

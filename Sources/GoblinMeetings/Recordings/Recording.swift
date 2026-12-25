@@ -103,6 +103,7 @@ public struct RecordingSource: Codable, Sendable, Equatable {
         public var path: String
         public var bytes: Int
         public var modified: Date
+        public var sampleDigest: Data?
 
         public init(bookmark: Data, path: String, bytes: Int, modified: Date) {
             self.bookmark = bookmark

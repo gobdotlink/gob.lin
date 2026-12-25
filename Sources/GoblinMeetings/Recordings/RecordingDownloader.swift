@@ -227,8 +227,7 @@ private final class MediaTransfer: NSObject, URLSessionDataDelegate, @unchecked 
                     // On the delegate's queue, because looking a name up can take a while.
                     queue.addOperation { [self] in
                         do { try PublicHost.check(link.url, lookUp: lookUp) } catch { failure = error }
-                        task.resume()
-                        if cancelled || failure != nil { task.cancel() }
+                        if cancelled || failure != nil { task.cancel() } else { task.resume() }
                     }
                 }
             } onCancel: {

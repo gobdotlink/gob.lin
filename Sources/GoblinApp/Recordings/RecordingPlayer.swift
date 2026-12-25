@@ -82,7 +82,10 @@ import SwiftUI
     func follow(_ turns: [TranscriptTurn], _ moments: [RecordingMoment]) {
         // A line stays the current one through a short pause after it.
         lines = turns.map { Stretch(id: $0.id, start: $0.start, end: $0.end + 2) }.sorted { $0.start < $1.start }
-        visits = moments.flatMap { moment in moment.spans.map { Stretch(id: moment.id, start: $0.start, end: $0.end) } }.sorted { $0.start < $1.start }
+        // A picture kept from playback is a point in time, and would hide the one still showing.
+        visits = moments.flatMap { moment in
+            moment.spans.filter { $0.end > $0.start }.map { Stretch(id: moment.id, start: $0.start, end: $0.end) }
+        }.sorted { $0.start < $1.start }
         place()
     }
 

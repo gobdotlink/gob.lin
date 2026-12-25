@@ -109,6 +109,8 @@ private struct RecordingPageView: View {
                         if !beside { ShowCurrentLineButton(page: page) }
                         Spacer(minLength: 8)
                         RecordingDockedVideo(page: page) {
+                            // Or the next line said would scroll the page away again.
+                            if !beside { page.following = false }
                             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.25)) { proxy.scrollTo(Self.top, anchor: .top) }
                         }
                     }
@@ -135,8 +137,9 @@ private struct RecordingPageView: View {
     }
 
     @ViewBuilder private func bar(narrow: Bool) -> some View {
-        // With the media gone there are only times to open its page at, once something has a time.
-        let plays = page.original == .here || page.canPlay && (page.hasScript || page.summary != nil || !page.moments.isEmpty)
+        // With the media gone there are only times to open its page at, once something has a time, or the media to fetch again.
+        let plays = page.original == .here || page.canPlay && (page.hasScript || page.summary != nil || !page.moments.isEmpty
+            || recording.download.status == .done && !recording.isUnfinished)
         if plays || page.summary != nil {
             VStack(alignment: .leading, spacing: 8) {
                 if plays { RecordingPlayerBar(page: page, narrow: narrow) }
@@ -157,7 +160,7 @@ private struct RecordingPageView: View {
         VStack(alignment: .leading, spacing: 0) {
             RecordingHeader(page: page, recording: recording)
             if page.loaded {
-                RecordingVoices(page: page).padding(.top, page.voices.count > 1 ? 12 : 0)
+                RecordingVoices(page: page).padding(.top, page.hasVoices ? 12 : 0)
                 if let change = page.change { MeetingChangeLine(message: change.message, onUndo: { page.undoChange() }).padding(.top, 14) }
                 if case .missing(let why, let changed) = page.original { missing(why, changed: changed).padding(.top, 14) }
                 // Reconnecting runs what failed for want of the file again, so the notice above covers it.
@@ -238,7 +241,7 @@ private struct RecordingCopyMenu: View {
             Button("Copy All as Markdown") { copy(.everything) }
         }
         .menuIndicator(.hidden)
-        .disabled(page.turns.isEmpty && page.summary == nil)
+        .disabled(!page.hasScript && page.summary == nil)
         .help("Copy the transcript, the summary, or both as Markdown")
     }
 
