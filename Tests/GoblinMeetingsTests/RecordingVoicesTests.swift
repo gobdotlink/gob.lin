@@ -11,6 +11,8 @@ private final class Bench: Sendable {
     let store: RecordingStore
     /// Remember voices, and the separate yes for recordings.
     let remembers = Mutex(true), recordingsToo = Mutex(true)
+    /// How many voices the model was given.
+    let embedded = Mutex(0)
 
     init() throws {
         folder = try Fixtures.temporaryDirectory()
@@ -18,7 +20,8 @@ private final class Bench: Sendable {
         let on = On()
         store = RecordingStore(root: folder.appendingPathComponent("Recordings"),
                                voices: MeetingVoiceOptions(enabled: { on.bench?.remembers.withLock { $0 } ?? false }, embed: { samples in
-            Bench.print(Int((samples.reduce(0, +) / Float(max(1, samples.count)) * 10).rounded()))
+            on.bench?.embedded.withLock { $0 += 1 }
+            return Bench.print(Int((samples.reduce(0, +) / Float(max(1, samples.count)) * 10).rounded()))
         }, people: people), remembersVoices: { on.bench?.recordingsToo.withLock { $0 } ?? false })
         on.bench = self
     }
@@ -131,6 +134,36 @@ private final class Bench: Sendable {
     }
 }
 
+@Test func recordingsNeitherNameAMeetingsVoiceNorStandInTheWay() {
+    /// Someone whose closest sample of each kind is this much like the voice below.
+    func person(_ name: String, _ level: Int, meeting: Float? = nil, recording: Float? = nil) -> Person {
+        func sample(_ place: String, _ likeness: Float) -> VoiceSample {
+            var vector = Bench.print(level).map { $0 * (1 - likeness * likeness).squareRoot() }
+            vector[0] = likeness
+            return VoiceSample(meetingID: place, meetingTitle: "Earlier", label: "Speaker 1", track: .system, heardAt: Date(timeIntervalSince1970: 1_700_000_000),
+                               seconds: 20, clipStart: 0, clipEnd: 5, inPerson: false, embedding: vector)
+        }
+        return Person(name: name, samples: [meeting.map { sample("earlier", $0) },
+                                            recording.map { sample(VoiceSample.meetingID(ofRecording: UUID()), $0) }].compactMap { $0 })
+    }
+    func match(_ people: [Person]) -> MeetingVoices.Match? {
+        VoiceMatching.match([MeetingVoice(label: "Speaker 1", track: .system, seconds: 20, clipStart: 0, clipEnd: 5, embedding: Bench.print(0))],
+                            people: people, participants: MeetingParticipants(), inPerson: false)["Speaker 1"]
+    }
+    // Too close to call from meetings: a recording says who to offer, and doesn't settle it.
+    let tipped = match([person("Mira", 1, meeting: 0.81, recording: 0.92), person("Jonas", 2, meeting: 0.78)])
+    #expect(tipped?.name == "Mira" && tipped?.named == false)
+    // Clear from meetings: someone as close in a recording changes nothing.
+    let clear = match([person("Mira", 1, meeting: 0.9), person("Jonas", 2, recording: 0.95)])
+    #expect(clear?.name == "Mira" && clear?.named == true)
+    // Nor, in a lane of two voices, does an offer from recordings take the place of a name.
+    let sam = MeetingVoices.Match(personID: UUID(), name: "Sam", similarity: VoiceMatching.listedNameThreshold, named: true)
+    let offered = match([person("Jonas", 2, recording: 0.95)])
+    #expect(offered?.named == false && (offered?.similarity ?? 0) >= VoiceMatching.suggestThreshold)
+    let lane = VoiceMatching.bestPerLane(["Speaker 1": offered, "Speaker 2": sam].compactMapValues { $0 }, names: ["Speaker 2": "Speaker 1"])
+    #expect(lane == ["Speaker 2": sam])
+}
+
 @Test func whatARecordingTaughtGoesWithIt() async throws {
     let bench = try Bench()
     let id = try await bench.recording([(1, 10), (2, 6)]), other = try await bench.recording([(3, 10), (4, 6)])
@@ -155,7 +188,7 @@ private final class Bench: Sendable {
     let id = try await bench.recording([(1, 10), (2, 6)])
     // Turned off, then transcribed again, while they were being made.
     try await bench.makeVoiceprints(id) { bench.remembers.withLock { $0 = false } }
-    #expect(!bench.hasVoiceprints(id))
+    #expect(!bench.hasVoiceprints(id) && bench.embedded.withLock { $0 } == 0)
     bench.remembers.withLock { $0 = true }
     try await bench.makeVoiceprints(id) { try await bench.store.save(Bench.transcript([10, 6]), for: id) }
     #expect(!bench.hasVoiceprints(id))
@@ -171,6 +204,35 @@ private final class Bench: Sendable {
     #expect(await bench.store.speakerNames(id) == ["Speaker 1": "Mira"])
     let hints = await bench.store.voiceHints(try await bench.recording([(1, 10), (2, 6)]))
     #expect(hints.people == ["Mira"] && !hints.remembered && hints.suggestions.isEmpty)
+}
+
+@Test func aVoiceTakenOutStaysOutWhenRecordingsAreRememberedAgain() async throws {
+    let bench = try Bench()
+    let id = try await bench.recording([(1, 10), (2, 6)])
+    try await bench.makeVoiceprints(id)
+    try await bench.store.nameSpeakers(id, ["Speaker 1": "Mira", "Speaker 2": "Sam"])
+    let mira = try #require(bench.people.people().first { $0.name == "Mira" })
+    try bench.people.removeSample(try #require(mira.samples.first).id, from: mira.id)
+
+    bench.recordingsToo.withLock { $0 = false }
+    try await bench.store.forgetVoices()
+    #expect(bench.people.isEmpty)
+    bench.recordingsToo.withLock { $0 = true }
+    try await bench.makeVoiceprints(id)
+    #expect(bench.people.people().map(\.name) == ["Sam"])
+}
+
+@Test func aLaunchSaysWhichVoiceprintsItCouldntDelete() async throws {
+    let bench = try Bench()
+    let id = try await bench.recording([(1, 10), (2, 6)]), folder = bench.store.directory(id).path
+    try await bench.makeVoiceprints(id)
+    bench.recordingsToo.withLock { $0 = false }
+    try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder)
+    let failure = await bench.store.recover()
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder)
+    #expect(failure?.localizedDescription.contains("Interview") == true && bench.hasVoiceprints(id))
+    #expect(await bench.store.recover() == nil)
+    #expect(!bench.hasVoiceprints(id))
 }
 
 @Test func rememberingVoicesFromMeetingsCoversNoRecording() async throws {
@@ -192,10 +254,10 @@ private final class Bench: Sendable {
     // Yes: this one's voices are compared, and the name it already has is learned.
     bench.recordingsToo.withLock { $0 = true }
     try await bench.makeVoiceprints(id)
+    #expect(bench.people.people().map(\.name) == ["Mira", "Sam"])
     hints = await bench.store.voiceHints(id)
     #expect(hints.remembered && hints.likely == ["Speaker 1": "Mira"])
     try await bench.store.nameSpeakers(id, ["Speaker 1": "Mira"])
-    #expect(bench.people.people().map(\.name) == ["Mira", "Sam"])
 
     // Taken back: only what recordings taught goes.
     bench.recordingsToo.withLock { $0 = false }
@@ -244,7 +306,7 @@ private final class Bench: Sendable {
     #expect(bench.people.people().map(\.name).contains("Jonas") && !bench.people.namesFromMeetings().contains("Jonas"))
 }
 
-@Test func theWorkerMakesVoiceprintsAfterTheTranscript() async throws {
+@Test func theWorkerBackfillsVoiceprintsForAnExistingTranscript() async throws {
     let bench = try Bench()
     let id = try await bench.recording([(1, 10), (2, 6)])
     // As for a recording from before Remember voices was on: no stage is waiting.

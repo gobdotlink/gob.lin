@@ -59,7 +59,7 @@ final class HoardModel: ObservableObject {
             if count > self.ledger.dictionaryWords { self.ledger.dictionaryWords = count; self.save() }
             self.recount()
         }.store(in: &subscriptions)
-        meetings.$people.map { $0.filter { !$0.isMe }.count }.removeDuplicates().dropFirst().sink { [weak self] count in
+        meetings.$people.map { $0.filter { !$0.isMe && !$0.isOnlyFromRecordings }.count }.removeDuplicates().dropFirst().sink { [weak self] count in
             guard let self, self.ledger.started else { return }
             if count > self.ledger.people { self.ledger.people = count; self.save() }
             self.recount()

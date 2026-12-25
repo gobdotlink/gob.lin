@@ -440,13 +440,18 @@ final class RecordingsController: ObservableObject {
     func setRemembersVoices(_ on: Bool) {
         objectWillChange.send()
         defaults.set(on, forKey: Self.rememberVoicesKey)
-        guard !on else { return }
-        Task {
-            do {
-                try await store.forgetVoices()
-                voicesFailure = nil
-            } catch { voicesFailure = error.localizedDescription }
-            peopleChanged()
+        if !on { Task { try? await forgetVoices() } }
+    }
+
+    /// Deletes every recording's voiceprints, leaving the answer as it is; a failure stays in Settings until it works.
+    func forgetVoices() async throws {
+        defer { peopleChanged() }
+        do {
+            try await store.forgetVoices()
+            voicesFailure = nil
+        } catch {
+            voicesFailure = error.localizedDescription
+            throw error
         }
     }
 
@@ -658,7 +663,7 @@ final class RecordingsController: ObservableObject {
         let runs = servicesEnabled
         adding = Task {
             if runs {
-                await store.recover()
+                if let failure = await store.recover() { voicesFailure = failure.localizedDescription }
                 // Pictures from before I looked at them, or from a look a quit cut short.
                 look(at: await store.list().map(\.id))
                 for recording in await store.list().reversed() where recording.isUnfinished { queue.add(recording.id) }

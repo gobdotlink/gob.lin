@@ -451,15 +451,18 @@ public actor RecordingStore {
         try update(id) { $0.source.link?.mediaFile = nil }
     }
 
-    /// Once at launch: work a quit cut short waits again, and fetched media past its week goes.
-    public func recover(now: Date = Date()) {
+    /// Once at launch: work a quit cut short waits again, and fetched media past its week goes. Returns why voiceprints
+    /// that should be gone couldn't be deleted.
+    @discardableResult
+    public func recover(now: Date = Date()) -> (any Error)? {
         // What work still wrote after its recording was deleted, when a quit came before that could go too.
         for folder in (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
         where UUID(uuidString: folder.lastPathComponent) != nil && !FileManager.default.fileExists(atPath: folder.appendingPathComponent(Self.recordFile).path) {
             try? FileManager.default.removeItem(at: folder)
         }
         // Remembering voices was turned off, but a quit came before every voiceprint was gone.
-        if voices != nil, remembering == nil { try? forgetVoices() }
+        var failure: (any Error)?
+        if voices != nil, remembering == nil { do { try forgetVoices() } catch { failure = error } }
         for recording in list() {
             if RecordingStage.allCases.contains(where: { recording[$0].status == .running }) {
                 _ = try? update(recording.id) { recording in
@@ -476,6 +479,7 @@ public actor RecordingStore {
             // Anything half written: downloads, scans and summaries that never finished.
             for folder in [scratch(recording.id), summaryScratch(recording.id)] { try? FileManager.default.removeItem(at: folder) }
         }
+        return failure
     }
 
     /// A folder for work in progress, inside the recording's own so finishing is a rename on one disk, and deleting the

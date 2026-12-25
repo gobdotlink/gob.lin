@@ -603,7 +603,7 @@ private extension Device {
         try mac.people.learn(meetingID: recording, title: "Recording", startedAt: Date(timeIntervalSince1970: 1_800_000_000), inPerson: false,
                              voices: names.keys.map { voice($0, level) }, names: names, me: nil)
     }
-    /// Everything iCloud was ever sent of People, as text.
+    /// What iCloud has of People now, as text.
     func sent() async -> String {
         await (cloud.records(of: PeopleSync.personType) + cloud.records(of: PeopleSync.declinedType)).map { String(decoding: $0.body, as: UTF8.self) }.joined()
     }
@@ -645,6 +645,48 @@ private extension Device {
     #expect(mac.person("Mira Patel")?.samples.map(\.meetingID) == [first])
     #expect(phone.person("Mira Patel") == nil)
     #expect(await !sent().contains("Mira Patel"))
+}
+
+@Test func youNamedOnlyInARecordingStayOnTheMacOnceTakenBack() async throws {
+    let base = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: base) }
+    let mac = Device(base, "mac", remembersVoices: true), phone = Device(base, "phone", remembersVoices: true), cloud = Cloud()
+    let recording = VoiceSample.meetingID(ofRecording: UUID())
+    for names in [["Speaker 1": "You"], [:]] {
+        try mac.people.learn(meetingID: recording, title: "Recording", startedAt: Date(timeIntervalSince1970: 1_800_000_000), inPerson: false,
+                             voices: [voice("Speaker 1", 1)], names: names, me: nil)
+    }
+    let you = mac.people.people()
+    #expect(you.map(\.isMe) == [true] && you.first?.samples.isEmpty == true)
+    #expect(try await mac.sync.pendingChanges() == SyncedLibraryPending())
+    #expect(mac.people.namesFromMeetings().isEmpty)
+    // Someone else's arrival leaves them as they are.
+    try phone.people.learn(meetingID: "m1", title: "m1", startedAt: Date(timeIntervalSince1970: 1_800_000_000), inPerson: false,
+                           voices: [voice("Speaker 1", 2)], names: ["Speaker 1": "Mira Patel"], me: nil)
+    try await cloud.sync(mac, phone)
+    #expect(phone.people.people().map(\.name) == ["Mira Patel"])
+    #expect(Set(mac.people.people().map(\.name)) == ["You", "Mira Patel"])
+    #expect(mac.people.people().first(where: \.isMe) == you.first)
+}
+
+@Test func whatARecordingTaughtFollowsSomeoneMergedOnAnotherDevice() async throws {
+    let base = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: base) }
+    let mac = Device(base, "mac", remembersVoices: true), phone = Device(base, "phone", remembersVoices: true), cloud = Cloud()
+    let recording = VoiceSample.meetingID(ofRecording: UUID())
+    try mac.hear("Mira", in: "m1")
+    try mac.hear("Ana", in: "m2", level: 2)
+    try mac.people.learn(meetingID: recording, title: "Recording", startedAt: Date(timeIntervalSince1970: 1_800_000_000), inPerson: false,
+                         voices: [voice("Speaker 1", 1)], names: ["Speaker 1": "Mira"], me: nil)
+    try await cloud.sync(mac, phone)
+
+    try phone.people.merge(try #require(phone.person("Mira")).id, into: try #require(phone.person("Ana")).id)
+    try await cloud.push(phone)
+    try await cloud.pull(mac)
+    #expect(mac.person("Mira") == nil)
+    #expect(Set(mac.person("Ana")?.samples.map(\.meetingID) ?? []) == ["m1", "m2", recording])
+    try await cloud.sync(mac, phone)
+    #expect(Set(phone.person("Ana")?.samples.map(\.meetingID) ?? []) == ["m1", "m2"])
 }
 
 @Test func mergingPeopleGivesTheSameAnswerInAnyOrder() {

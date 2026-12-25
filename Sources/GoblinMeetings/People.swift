@@ -30,8 +30,9 @@ public struct Person: Codable, Sendable, Identifiable, Hashable {
     public var recordingIDs: Set<UUID> { Set(samples.compactMap(\.recordingID)) }
     /// The samples from meetings, the only ones that sync or say which voice on a call is yours.
     var meetingSamples: [VoiceSample] { samples.filter { $0.recordingID == nil } }
-    /// Known only on this Mac: no meeting has taught their voice.
-    public var isOnlyFromRecordings: Bool { !samples.isEmpty && meetingSamples.isEmpty }
+    /// Known only on this Mac: no meeting has taught their voice. So is a You left without samples once a recording's
+    /// voice was named You and then wasn't.
+    public var isOnlyFromRecordings: Bool { meetingSamples.isEmpty }
 
     public var lastHeard: Date? { samples.map(\.heardAt).max() }
     public var secondsHeard: Double { samples.reduce(0) { $0 + $1.seconds } }
@@ -259,20 +260,21 @@ public final class PeopleStore: Sendable {
         }
     }
 
-    /// Takes away everything a deleted meeting taught.
-    public func forget(meetingID: String) throws { try forget { $0.hasPrefix(meetingID + "\u{1F}") } }
+    /// Takes away everything a deleted meeting taught, and which of its voices were taken out.
+    public func forget(meetingID: String) throws { try forget(declined: true) { $0.hasPrefix(meetingID + "\u{1F}") } }
 
-    /// Takes away everything recordings taught.
-    public func forgetRecordings() throws { try forget(VoiceSample.isFromRecording) }
+    /// Takes away everything recordings taught. The recordings are still there, so a voice someone took out by hand stays
+    /// out when they're remembered again.
+    public func forgetRecordings() throws { try forget(declined: false, VoiceSample.isFromRecording) }
 
-    /// Takes away the voices whose key is `gone`, declined ones too.
-    private func forget(_ gone: (String) -> Bool) throws {
+    /// Takes away the voices whose key is `gone`, and with `declined` the note that one was taken out.
+    private func forget(declined: Bool, _ gone: (String) -> Bool) throws {
         // Nothing learned yet: don't create People just to forget nothing.
         guard FileManager.default.fileExists(atPath: url.path) else { return }
         try updateDocument { document in
             for index in document.people.indices { document.people[index].samples.removeAll { gone(Self.key($0.meetingID, $0.label)) } }
             document.people.removeAll { $0.samples.isEmpty && !$0.isMe }
-            document.declined?.removeAll(where: gone)
+            if declined { document.declined?.removeAll(where: gone) }
         }
     }
 
@@ -397,21 +399,21 @@ public enum VoiceMatching {
     /// for the people on it and decides between two who sound alike. It never rules anyone out, since a meeting room
     /// joins as one name with several people in it, and a call app doesn't always show every name.
     ///
-    /// Media is mastered and mixed, so someone known only from recordings is offered in a meeting and never named there.
+    /// Media is mastered and mixed, so a meeting's voices are named by what meetings taught alone: samples from recordings
+    /// neither name anyone there nor stand in the way of a name, they only add who to offer.
     /// `inRecording` is for a recording's own voices, where nobody is named without being asked about anyway.
     public static func match(_ voices: [MeetingVoice], people: [Person], participants: MeetingParticipants,
                              inPerson: Bool, inRecording: Bool = false) -> [String: MeetingVoices.Match] {
         let others = Set(participants.others.map { $0.lowercased() })
-        var result: [String: MeetingVoices.Match] = [:]
-        for voice in voices {
+        func best(for voice: MeetingVoice, among people: [Person]) -> MeetingVoices.Match? {
             // On a call the mic's own voice is you already; remote voices, voices in the room and anyone else heard on
             // a shared mic are matched.
             let besideYou = !inPerson && voice.track == .microphone
-            guard !besideYou || voice.label != MeetingPostProcessor.microphoneLabel else { continue }
+            guard !besideYou || voice.label != MeetingPostProcessor.microphoneLabel else { return nil }
             // Which of a call's voices is you was settled from the whole microphone, not one closest sample.
             let scored = people.filter { !$0.samples.isEmpty && (inPerson || !$0.isMe) }
                 .map { (person: $0, similarity: similarity(voice, $0)) }.sorted { $0.similarity > $1.similarity }
-            guard let closest = scored.first else { continue }
+            guard let closest = scored.first else { return nil }
             // The list says who came through the call, which is nothing about who is beside you.
             func listed(_ person: Person) -> Bool { !inPerson && !besideYou && others.contains(person.name.lowercased()) }
             // Only someone listed who'd be offered on their own: otherwise they'd hide whoever is closer.
@@ -422,17 +424,34 @@ public enum VoiceMatching {
             let rivals = scored.filter { $0.person.id != best.person.id }
             // Someone on the call only has to beat the others on it.
             let rival = rivals.first { !onCall || listed($0.person) }?.similarity ?? -1
-            var met = best.person
-            met.samples = met.meetingSamples
-            let bar = onCall ? listedNameThreshold : nameThreshold
-            let named = best.similarity >= bar && best.similarity - rival >= margin
-                && (inRecording || met.samples.count == best.person.samples.count || similarity(voice, met) >= bar)
+            let named = best.similarity >= (onCall ? listedNameThreshold : nameThreshold) && best.similarity - rival >= margin
             // With nobody else to compare with, there's no telling whether a weak match stands out.
             let standsOut = best.similarity >= weakThreshold && rivals.first.map { best.similarity - $0.similarity >= weakLead } ?? false
-            guard named || best.similarity >= suggestThreshold || standsOut else { continue }
-            result[voice.label] = MeetingVoices.Match(personID: best.person.id,
-                                                      name: best.person.isMe ? MeetingPostProcessor.microphoneLabel : best.person.name,
-                                                      similarity: best.similarity, named: named)
+            guard named || best.similarity >= suggestThreshold || standsOut else { return nil }
+            return MeetingVoices.Match(personID: best.person.id,
+                                       name: best.person.isMe ? MeetingPostProcessor.microphoneLabel : best.person.name,
+                                       similarity: best.similarity, named: named)
+        }
+        let met = people.map { person in
+            var person = person
+            person.samples = person.meetingSamples
+            return person
+        }
+        var result: [String: MeetingVoices.Match] = [:]
+        for voice in voices {
+            var match = best(for: voice, among: people)
+            if !inRecording {
+                let known = best(for: voice, among: met)
+                if let known, known.named {
+                    match = known
+                } else if let offered = match {
+                    match?.named = false
+                    // As close as recordings make it, but no closer than any name, so in a lane of several voices
+                    // (`bestPerLane`) they don't take the place of one a meeting's samples name.
+                    match?.similarity = min(offered.similarity, max(known?.similarity ?? 0, listedNameThreshold.nextDown))
+                }
+            }
+            result[voice.label] = match
         }
         return result
     }

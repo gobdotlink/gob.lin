@@ -163,7 +163,7 @@ private struct RecordingVoicesRow: View {
             }
             if recordings.remembersVoices != true, let failure = recordings.voicesFailure {
                 StatusRow(.problem, Text("I couldn't delete every voiceprint. \(failure)")) {
-                    Button("Try Again") { recordings.setRemembersVoices(false) }
+                    Button("Try Again") { Task { try? await recordings.forgetVoices() } }
                 }
             }
         }
