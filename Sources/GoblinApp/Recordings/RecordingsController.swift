@@ -73,6 +73,8 @@ final class RecordingsController: ObservableObject {
     private lazy var queue = makeQueue()
     /// Launch recovery, then each add after the one before, so the same file dropped twice is found the second time.
     private var adding: Task<Void, Never>?
+    /// Finding out what's on pictures, each look after the one before.
+    private var looking: Task<Void, Never>?
     /// The stage to run once a link has been pasted again.
     private var wantsLink: [UUID: RecordingStage] = [:]
     private var summaries: [UUID: Task<Void, Never>] = [:]
@@ -320,6 +322,31 @@ final class RecordingsController: ObservableObject {
             modelDownload("speech model", nil)
         }
         return try await speechModels.backgroundEngine()
+    }
+
+    /// Finds out what's on the pictures nobody has looked at yet, for search. Nothing waits for it. After a look at 20
+    /// recordings the rest is left for the next launch, so a big library isn't gone through all at once.
+    private func look(at ids: [UUID]) {
+        guard servicesEnabled, !quitting else { return }
+        let before = looking
+        looking = Task(priority: .utility) { [store, logger] in
+            await before?.value
+            var looked = 0
+            for id in ids where looked < 20 {
+                let found = await RecordingSights.fill(id, in: store, pause: { [weak self] in try await self?.mayLook(at: id) },
+                                                       log: { logger.info("\($0, privacy: .private)") })
+                if found { looked += 1 }
+            }
+        }
+    }
+
+    /// Waits like `yield`, without saying so on the page: nobody asked for this. Throws when it's no longer any use.
+    private func mayLook(at id: UUID) async throws {
+        while !quitting, removals[id] == nil {
+            guard mustYield else { return }
+            try await Task.sleep(for: .milliseconds(500))
+        }
+        throw CancellationError()
     }
 
     private func modelDownload(_ model: String, _ fraction: Double?) {
@@ -578,6 +605,8 @@ final class RecordingsController: ObservableObject {
         adding = Task {
             if runs {
                 await store.recover()
+                // Pictures from before I looked at them, or from a look a quit cut short.
+                look(at: await store.list().map(\.id))
                 for recording in await store.list().reversed() where recording.isUnfinished { queue.add(recording.id) }
             }
             await reload()
@@ -626,6 +655,8 @@ final class RecordingsController: ObservableObject {
         // This one first: the read of the whole list below can be overtaken by a newer one.
         if let recording = try? await store.recording(id), let index = recordings.firstIndex(where: { $0.id == id }) { recordings[index] = recording }
         revisions[id, default: 0] += 1
+        // Every way a picture is kept ends here: a scan, one the person kept, one a summary looked up.
+        look(at: [id])
         await reload()
     }
 
