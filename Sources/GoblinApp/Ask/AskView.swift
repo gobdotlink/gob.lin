@@ -15,6 +15,8 @@ struct AskSection<Times: View>: View {
 
     /// The question to come back to.
     static var latest: String { "ask-latest" }
+    /// The line under an answer that says it's in the summary.
+    static func change(_ answer: UUID) -> String { "ask-change-\(answer.uuidString)" }
 
     var body: some View {
         if !thread.isEmpty {
@@ -143,6 +145,8 @@ struct AskSection<Times: View>: View {
         } else if let edit = thread.applied(answer, source) {
             MeetingChangeLine(message: (edit.changes.contains { $0.before != nil } ? "Reworded the " : "Added to the ") + source.summaryName + ".", onUndo: { thread.undo(answer.id, source) },
                               undoDisabled: source.summaryIsBusy)
+                // What's scrolled to: the line and some room under it, clear of the bar.
+                .background { Color.clear.id(Self.change(answer.id)).padding(.bottom, -16) }
         } else {
             HStack(spacing: 14) {
                 Group {
@@ -249,6 +253,8 @@ struct AskComposer: View {
     @Bindable var thread: AskThread
     @ObservedObject var notes: MeetingNotesModel
     @FocusState private var focused: Bool
+    /// Times Ask called the keyboard here.
+    @State private var calls = 0
 
     private var suggestions: [String] {
         source.kind == .meeting ? ["What was decided, and why?", "What's still open?", "Who does what next?"]
@@ -283,6 +289,7 @@ struct AskComposer: View {
             guard starts else { return }
             thread.startsTyping = false
             focused = true
+            calls += 1
         }
         .onExitCommand { thread.close() }
         .task { await notes.ready() }
@@ -301,7 +308,7 @@ struct AskComposer: View {
             TextField(thread.answers.isEmpty ? "Ask about this \(source.kind.rawValue)…" : "Ask a follow-up…", text: $thread.draft, axis: .vertical)
                 .textFieldStyle(.plain).font(.row).lineLimit(1...5).focused($focused)
                 .onSubmit { send() }
-                .background { DraftWrap() }
+                .background { DraftWrap(calls: calls) }
                 .padding(.vertical, 7)
                 .accessibilityLabel("Question about this \(source.kind.rawValue)")
             Button(action: send) {
@@ -350,9 +357,14 @@ struct AskComposer: View {
 
 /// The system's growing field gets the right height at any width, but goes on wrapping what's being typed as it was when
 /// the keyboard came to it, and hides the words that no longer fit. Behind the field, this has them wrap again when
-/// Back to Answers comes or goes beside it, or the window is resized.
+/// Back to Answers comes or goes beside it, or the window is resized. It also has a draft come back with the caret at its
+/// end: the system selects all of it, and the next key would replace it.
 private struct DraftWrap: NSViewRepresentable {
+    let calls: Int
+
     final class Room: NSView {
+        var calls = 0
+
         override func setFrameSize(_ size: NSSize) {
             let changed = size.width != frame.width
             super.setFrameSize(size)
@@ -360,15 +372,31 @@ private struct DraftWrap: NSViewRepresentable {
             if changed { DispatchQueue.main.async { [weak self] in self?.wrap() } }
         }
 
-        private func wrap() {
+        /// What's typing in the field, while it has the keyboard.
+        private var editor: NSTextView? {
             guard let editor = window?.firstResponder as? NSTextView, editor.isFieldEditor,
-                  editor.convert(editor.bounds, to: nil).intersects(convert(bounds, to: nil)) else { return }
+                  editor.convert(editor.bounds, to: nil).intersects(convert(bounds, to: nil)) else { return nil }
+            return editor
+        }
+
+        private func wrap() {
+            guard let editor else { return }
             editor.textContainer?.size.width = editor.bounds.width
+        }
+
+        func caretToEnd() {
+            guard let editor, editor.selectedRange().length == (editor.string as NSString).length else { return }
+            editor.moveToEndOfDocument(nil)
         }
     }
 
     func makeNSView(context: Context) -> Room { Room() }
-    func updateNSView(_ room: Room, context: Context) {}
+
+    func updateNSView(_ room: Room, context: Context) {
+        guard room.calls != calls else { return }
+        room.calls = calls
+        DispatchQueue.main.async { room.caretToEnd() }
+    }
 }
 
 /// Ask in a page's toolbar, in words: the way in, and the way back from wherever a citation led.
@@ -385,8 +413,10 @@ struct AskButton: View {
 }
 
 /// Brings the latest question into view when it's asked, and when Ask is pressed. An answer that arrives doesn't move the
-/// page: someone can be reading elsewhere by then.
+/// page: someone can be reading elsewhere by then. One that goes into the summary makes it longer above, so its line with
+/// Undo is kept in view.
 struct AskScroller: View {
+    let source: AskSource
     let thread: AskThread
     let proxy: ScrollViewProxy
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -399,5 +429,15 @@ struct AskScroller: View {
                 withAnimation(reduceMotion ? nil : .easeOut(duration: 0.25)) { proxy.scrollTo(AskSection<EmptyView>.latest, anchor: .top) }
             }
         }
+        .onChange(of: confirmed) { _, answer in
+            guard let answer else { return }
+            thread.confirming = nil
+            DispatchQueue.main.async { proxy.scrollTo(AskSection<EmptyView>.change(answer)) }
+        }
+    }
+
+    /// Set once the page's summary has the change, which is when its line is there.
+    private var confirmed: UUID? {
+        thread.answers.first { $0.id == thread.confirming && thread.applied($0, source) != nil }?.id
     }
 }

@@ -376,6 +376,8 @@ struct MeetingAskBar<Strip: View>: View {
     let strip: Strip
     let source: AskSource
     let thread: AskThread
+    /// The transcript lies over the bar. Half a field to ask in would stick out from under it, so it waits; its draft stays.
+    let isCovered: Bool
     let onWrite: (_ template: NotesTemplate?, _ ask: String?) -> Void
     let onEditTemplates: () -> Void
 
@@ -391,7 +393,11 @@ struct MeetingAskBar<Strip: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             strip
-            if thread.isOpen { AskComposer(source: source, thread: thread, notes: model) } else { changes }
+            if thread.isOpen {
+                // Gone, but for its room: the page would move as the transcript comes and goes.
+                AskComposer(source: source, thread: thread, notes: model)
+                    .opacity(isCovered ? 0 : 1).disabled(isCovered).accessibilityHidden(isCovered)
+            } else { changes }
         }
         .animation(.easeOut(duration: 0.14), value: focused)
         .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 12)

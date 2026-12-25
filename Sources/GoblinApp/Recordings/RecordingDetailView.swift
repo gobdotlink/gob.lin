@@ -120,7 +120,7 @@ private struct RecordingPageView: View {
                 .scrollEdgeEffectStyle(.hard, for: .top)
                 .onScrollPhaseChange { _, phase in if !beside, phase == .interacting || phase == .tracking { page.following = false } }
                 .background { if !beside { RecordingScroller(page: page, proxy: proxy) } }
-                .background { AskScroller(thread: ask, proxy: proxy) }
+                .background { AskScroller(source: askSource, thread: ask, proxy: proxy) }
                 .overlay(alignment: .bottom) {
                     HStack(alignment: .bottom) {
                         if !beside { ShowCurrentLineButton(page: page) }

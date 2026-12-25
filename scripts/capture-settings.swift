@@ -1032,6 +1032,11 @@ struct SettingsCapture {
                 thread.draft = "Could support get the wording before"
                 thread.open()
             }) { _ in }
+            // The transcript over the page: the field waits under it, and the way back is at its foot.
+            try await window("ask-meeting-transcript", .meetings, folder, asked, transcript: true, dark: dark, before: { thread in
+                thread.draft = "Could support get the wording before"
+                thread.open()
+            }) { _ in }
             try await window("ask-meeting-rewrite", .meetings, folder, Array(asked.prefix(1)), dark: dark) { thread in
                 thread.open()
                 thread.preview = .init(answer: asked[0].id, edit: rewrite)

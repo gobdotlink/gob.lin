@@ -94,6 +94,8 @@ import os
     var work: Work?
     var failure: Failure?
     var preview: Preview?
+    /// The answer whose change just went in, until the page has its line with Undo in view.
+    var confirming: UUID?
     /// The window's, while this conversation's page is showing.
     @ObservationIgnored weak var undoManager: UndoManager?
     /// What ⌘Z can still take out, oldest first. Kept here, as an undo manager doesn't keep its targets.
@@ -128,6 +130,7 @@ import os
     /// The page went. ⌘Z on the next one mustn't change this one's summary; the Undo under each answer still can.
     func leave() {
         isInView = false
+        confirming = nil
         for change in undoable { undoManager?.removeAllActions(withTarget: change) }
         undoable = []
         undoManager = nil
@@ -267,6 +270,7 @@ import os
                     return
                 }
                 answers[index].applied = made
+                confirming = preview.answer
                 save()
                 let left = preview.chosen.changes.count - made.changes.count
                 if left > 0 { failure = Failure(work: nil, message: "\(left == 1 ? "One line" : "\(left) lines") changed meanwhile, so I left \(left == 1 ? "it" : "them") alone.") }

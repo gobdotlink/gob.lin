@@ -131,14 +131,14 @@ struct MeetingDetailView: View {
             // Concrete bounds avoid an overlay sizing pass querying the lazy transcript's content.
             ZStack(alignment: .trailing) {
                 HStack(spacing: 0) {
-                    document(colors, shared)
+                    document(colors, shared, isCovered: showsTranscript && !beside)
                     if showsTranscript, beside { Color.clear.frame(width: MeetingTranscriptPanel.width) }
                 }
                 .frame(width: geometry.size.width, height: geometry.size.height)
                 // Ask is under the panel where that lies over the page.
                 Color.clear.frame(width: 0, height: 0).onChange(of: ask.returns) { if !beside { showsTranscript = false } }
                 if showsTranscript {
-                    transcriptPanel(colors, shared)
+                    transcriptPanel(colors, shared, covers: !beside)
                         .frame(width: MeetingTranscriptPanel.width, height: geometry.size.height)
                         .shadow(color: .black.opacity(beside ? 0 : 0.18), radius: 16, x: -4)
                         .transition(.opacity)
@@ -185,7 +185,7 @@ struct MeetingDetailView: View {
         }
     }
 
-    private func document(_ colors: VoiceColors, _ shared: MeetingScreensContext?) -> some View {
+    private func document(_ colors: VoiceColors, _ shared: MeetingScreensContext?, isCovered: Bool) -> some View {
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
                 ScrollView {
@@ -198,7 +198,7 @@ struct MeetingDetailView: View {
                 .onChange(of: naming?.lane) { _, lane in
                     if lane != nil { withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { proxy.scrollTo("cast", anchor: .top) } }
                 }
-                .background { AskScroller(thread: ask, proxy: proxy) }
+                .background { AskScroller(source: askSource, thread: ask, proxy: proxy) }
             }
             if meeting.state != .recording, detail != nil {
                 MeetingAskBar(meeting: meeting, notes: savedNotes, model: notesModel,
@@ -206,18 +206,19 @@ struct MeetingDetailView: View {
                                                         player: player, screens: shared,
                                                         audioDeleted: detail.map { $0.microphoneAudio == nil && $0.systemAudio == nil } ?? false,
                                                         recordedElsewhere: meeting.recordedElsewhere),
-                              source: askSource, thread: ask, onWrite: write, onEditTemplates: { editingTemplates = true })
+                              source: askSource, thread: ask, isCovered: isCovered, onWrite: write, onEditTemplates: { editingTemplates = true })
             }
         }
         .frame(maxWidth: .infinity)
     }
 
-    private func transcriptPanel(_ colors: VoiceColors, _ shared: MeetingScreensContext?) -> some View {
+    private func transcriptPanel(_ colors: VoiceColors, _ shared: MeetingScreensContext?, covers: Bool) -> some View {
         MeetingTranscriptPanel(turns: turns, marks: detail?.marks ?? [], screens: shared, colors: colors, unnamed: Set(lanes.filter(\.needsName).map(\.name)),
                                you: you, finished: detail != nil && meeting.state == .ready,
                                player: player, summary: transcriptLine, focus: $transcriptFocus,
                                onName: { who($0) }, onCorrect: correct, onPutBack: putBack,
-                               onCopy: { try? await store.markdown(meeting.id) }, onClose: { showsTranscript = false })
+                               onCopy: { try? await store.markdown(meeting.id) }, onClose: { showsTranscript = false },
+                               covered: covers && ask.isOpen ? ask : nil)
     }
 
     // MARK: Page
