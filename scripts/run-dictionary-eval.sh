@@ -7,8 +7,8 @@
 set -eu
 DATA=${1:?dataset directory with manifest.json and glossaries/}
 OUT=${2:?output directory}
-CLI="$(swift build -c release --product goblin --show-bin-path)/goblin"
-swift build -c release --product goblin >/dev/null
+CLI="$(swift build -c release --traits Moonshine --product goblin --show-bin-path)/goblin"
+swift build -c release --traits Moonshine --product goblin >/dev/null
 mkdir -p "$OUT"
 MANIFEST="$DATA/manifest.json"
 

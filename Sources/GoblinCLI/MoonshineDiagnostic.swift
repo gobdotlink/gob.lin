@@ -1,3 +1,4 @@
+#if Moonshine
 import Foundation
 import MoonshineVoice
 
@@ -46,3 +47,4 @@ final class MoonshineDiagnostic {
             .filter { !$0.isEmpty }.joined(separator: " ")
     }
 }
+#endif
