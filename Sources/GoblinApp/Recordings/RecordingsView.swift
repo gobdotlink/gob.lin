@@ -105,8 +105,9 @@ struct RecordingsView: View {
                 categories.show(recordings[focus])
                 recordings.focusedID = nil
             }
-            .onChange(of: shown.map(\.id), initial: true) { _, ids in
-                if selectedID.map({ ids.contains($0) }) != true { selectedID = ids.first }
+            // The list as it is by now: what's above can have widened it in this same update.
+            .onChange(of: shown.map(\.id), initial: true) {
+                if !shown.contains(where: { $0.id == selectedID }) { selectedID = shown.first?.id }
             }
             .sheet(item: $recordings.linkRequest) { RecordingLinkSheet(recordings: recordings, request: $0) }
             .alert("I couldn't do that", isPresented: Binding(get: { recordings.problem != nil }, set: { if !$0 { recordings.problem = nil } })) {

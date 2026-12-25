@@ -29,7 +29,7 @@ final class RecordingsController: ObservableObject {
     /// Write a summary as soon as a new recording is ready. Off until the person turns it on, and off again once the notes
     /// model is another one: they said yes to the one they were shown. Which one it is can take a moment to find out.
     var summarizesNew: Bool {
-        get { saidYes && (summaryModel == nil || summaryModel == defaults.string(forKey: Self.summarizesWithKey)) }
+        get { saidYes && agreedModel != nil && (summaryModel == nil || summaryModel == agreedModel) }
         set {
             if newValue, let summaryModel { remember(summaryModel) }
             saidYes = newValue && summaryModel != nil
@@ -40,6 +40,8 @@ final class RecordingsController: ObservableObject {
     static let summarizesNewKey = "recordings.summarizesNew"
     private static let summarizesSinceKey = "recordings.summarizesNew.since"
     private static let summarizesWithKey = "recordings.summarizesNew.model"
+    /// The notes model the yes is for; nil once notes would have gone to another one, so choosing it again isn't a new yes.
+    private var agreedModel: String? { defaults.string(forKey: Self.summarizesWithKey) }
     private static let summarizesWorkingKey = "recordings.summarizesNew.working"
 
     /// Told to stop, and their work hasn't let go yet.
@@ -99,6 +101,7 @@ final class RecordingsController: ObservableObject {
     private var download: (model: String, fraction: Double)?
     private var reads = 0
     private var quitting = false
+    private var watching: AnyCancellable?
 
     private struct SummaryRequest {
         var override: NotesSettings?
@@ -115,6 +118,13 @@ final class RecordingsController: ObservableObject {
         self.speechModels = speechModels
         self.gate = gate
         saidYes = defaults.bool(forKey: Self.summarizesNewKey)
+        // It tells before it changes, so this looks right after.
+        watching = notes.objectWillChange.sink { [weak self] in
+            Task { @MainActor in
+                guard let self, let model = self.summaryModel, model != self.agreedModel else { return }
+                self.defaults.removeObject(forKey: Self.summarizesWithKey)
+            }
+        }
     }
 
     subscript(_ id: UUID) -> Recording? { recordings.first { $0.id == id } }
@@ -558,7 +568,7 @@ final class RecordingsController: ObservableObject {
 
     private var optIn: RecordingSummaryConsent? {
         guard saidYes, let since = defaults.object(forKey: Self.summarizesSinceKey) as? Date else { return nil }
-        return RecordingSummaryConsent(since: since, model: defaults.string(forKey: Self.summarizesWithKey),
+        return RecordingSummaryConsent(since: since, model: agreedModel,
                                        working: Set((defaults.stringArray(forKey: Self.summarizesWorkingKey) ?? []).compactMap(UUID.init(uuidString:))))
     }
 
@@ -579,10 +589,10 @@ final class RecordingsController: ObservableObject {
     /// The one summary a new recording gets by itself, when the person said yes to that.
     private func summarizeNew(_ recording: Recording) async {
         let id = recording.id
-        guard let consent = optIn, consent.wants(recording) else { return }
+        guard optIn?.wants(recording) == true else { return }
         await notes.ready()
         // Finding the tools takes a moment, in which the yes can be taken back or a summary asked for by hand.
-        guard !quitting, optIn == consent, let now = try? await store.recording(id), consent.wants(now) else { return }
+        guard !quitting, let now = try? await store.recording(id), let consent = optIn, consent.wants(now) else { return }
         if notes.choice == .none {
             await setSummary(id, RecordingWork(.cancelled, message: "The notes model was set to None, so I didn't summarize this one."))
         } else if let model = summaryModel, model != consent.model {

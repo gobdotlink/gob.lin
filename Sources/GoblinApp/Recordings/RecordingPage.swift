@@ -388,8 +388,12 @@ import UniformTypeIdentifiers
         guard case .shown(let id, let visit, _) = found.place, let moment = moment(id), moment.spans.indices.contains(visit - 1) else {
             return found.at - RecordingPlayer.lead
         }
-        let span = moment.spans[visit - 1]
-        return span.start <= moment.at && moment.at < span.end ? moment.at : min(span.start + 0.5, (span.start + span.end) / 2)
+        return still(moment, moment.spans[visit - 1])
+    }
+
+    /// The picture itself when it's from this visit, since words can come up after the visit starts.
+    private func still(_ moment: RecordingMoment, _ span: MeetingScreen.Span) -> Double {
+        span.start <= moment.at && moment.at < span.end ? moment.at : min(span.start + 0.5, (span.start + span.end) / 2)
     }
 
     func play(_ found: RecordingFind.Match) {
@@ -410,10 +414,12 @@ import UniformTypeIdentifiers
     /// Where Search sent someone: the playhead there, paused, and the transcript at the line or the picture.
     func show(at: Double?, picture: Int?) {
         let moment = picture.flatMap(moment)
-        // The time the result showed: a picture can be kept later than the words on it, or than the point it goes with.
         guard let at = at ?? moment?.at else { return }
         following = false
-        if original == .here { player.seek(at) }
+        if original == .here {
+            // Words on a picture are where it was taken, as with find; a point of the summary keeps its own time.
+            if let moment, let visit = moment.spans.first(where: { $0.start == at }) { player.seek(still(moment, visit)) } else { player.seek(at) }
+        }
         reveal = moment.map { .picture($0.id) } ?? (turns.last { $0.start <= at } ?? turns.first).map { .line($0.id) }
     }
 
