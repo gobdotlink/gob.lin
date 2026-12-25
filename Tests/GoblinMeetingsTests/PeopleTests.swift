@@ -184,33 +184,33 @@ private func threeCalls(in root: URL) async throws -> (store: MeetingStore, peop
     }
 
     try await store.renameSpeaker(ids[0], from: "Speaker 1", to: "Mira")
-    var found = try await store.recheckVoices(after: ids[0])
+    var found = await store.recheckVoices(after: ids[0])
     #expect(found.changed == 2 && found.named == ["Mira": 2])
     #expect(try await speakers(ids[1]) == ["Mira", "Speaker 2"])
     #expect(try await store.detail(ids[1]).namedFromVoice == ["Mira"])
-    found = try await store.recheckVoices(after: ids[0])
+    found = await store.recheckVoices(after: ids[0])
     #expect(found.changed == 0 && found.named.isEmpty)
 
     // Someone says yes in one of them: that name is theirs now.
     try await store.confirmVoice(ids[2], name: "Mira")
     // A typo corrected where it was made leaves two people with one voice, so nobody is guessed.
     try await store.renameSpeaker(ids[0], from: "Mira", to: "Mira Patel")
-    try await store.recheckVoices(after: ids[0])
+    await store.recheckVoices(after: ids[0])
     #expect(try await speakers(ids[1]) == ["Speaker 1", "Speaker 2"])
     #expect(try await speakers(ids[2]) == ["Mira", "Speaker 2"])
 
     // Undo where nobody else knows the voice: the guess goes, and People forgets it.
     try await store.renameSpeaker(ids[2], from: "Mira", to: "")
-    found = try await store.recheckVoices(after: ids[2])
+    found = await store.recheckVoices(after: ids[2])
     #expect(found.named == ["Mira Patel": 1])
     try await store.setSpeakerNames(ids[0], [:])
-    try await store.recheckVoices(after: ids[0])
+    await store.recheckVoices(after: ids[0])
     #expect(try await speakers(ids[1]) == ["Speaker 1", "Speaker 2"])
     #expect(people.people().filter { !$0.isMe }.isEmpty)
 
     // Known from another meeting, the voice un-named here is offered, never named behind the person's back.
     try await store.renameSpeaker(ids[1], from: "Speaker 1", to: "Mira Patel")
-    try await store.recheckVoices(after: ids[0])
+    await store.recheckVoices(after: ids[0])
     #expect(try await speakers(ids[0]) == ["Speaker 1", "Speaker 2"])
     #expect(try await store.detail(ids[0]).voiceSuggestions["Speaker 1"]?.first?.name == "Mira Patel")
 }
@@ -225,7 +225,7 @@ private func threeCalls(in root: URL) async throws -> (store: MeetingStore, peop
     func taughtMira() -> Set<String> { Set(people.people().filter { $0.name == "Mira" }.flatMap(\.samples).map(\.meetingID)) }
 
     try await store.renameSpeaker(ids[0], from: "Speaker 1", to: "Mira")
-    try await store.recheckVoices(after: ids[0])
+    await store.recheckVoices(after: ids[0])
     #expect(try await guessed(ids[1]) == ["Mira"])
     #expect(taughtMira() == [ids[0]])
     // It's nobody's word, so it isn't among the names saved and synced.
@@ -237,7 +237,7 @@ private func threeCalls(in root: URL) async throws -> (store: MeetingStore, peop
     _ = try await store.process(ids[1])
     #expect(try await speakers(ids[1]) == ["Speaker 1", "Speaker 2"])
     try await store.renameSpeaker(ids[0], from: "Speaker 1", to: "Mira")
-    try await store.recheckVoices(after: ids[0])
+    await store.recheckVoices(after: ids[0])
 
     // Merging another voice into it makes it the person's; undone, or renamed and undone, it's a guess again.
     let before = try await store.speakerNames(ids[1])
@@ -246,16 +246,23 @@ private func threeCalls(in root: URL) async throws -> (store: MeetingStore, peop
     try await store.setSpeakerNames(ids[1], before)
     #expect(taughtMira() == [ids[0]])
     try await store.renameSpeaker(ids[1], from: "Mira", to: "Jonas Berg")
-    try await store.recheckVoices(after: ids[1])
+    await store.recheckVoices(after: ids[1])
     try await store.setSpeakerNames(ids[1], before)
-    try await store.recheckVoices(after: ids[1])
+    await store.recheckVoices(after: ids[1])
     #expect(try await guessed(ids[1]) == ["Mira"])
     #expect(taughtMira() == [ids[0]])
 
+    // Merged into a voice without a name, it waits for the Undo.
+    try await store.renameSpeaker(ids[1], from: "Mira", to: "Speaker 2")
+    await store.recheckVoices(after: ids[1])
+    try await store.setSpeakerNames(ids[1], before)
+    await store.recheckVoices(after: ids[1])
+    #expect(try await guessed(ids[1]) == ["Mira"])
+
     // Taken off, it stays off, whichever meeting is named next; undone, it's a guess again.
     try await store.renameSpeaker(ids[1], from: "Mira", to: "")
-    try await store.recheckVoices(after: ids[1])
-    try await store.recheckVoices(after: ids[0])
+    await store.recheckVoices(after: ids[1])
+    await store.recheckVoices(after: ids[0])
     #expect(try await speakers(ids[1]) == ["Speaker 1", "Speaker 2"])
     try await store.setSpeakerNames(ids[1], before)
     #expect(try await guessed(ids[1]) == ["Mira"])
@@ -265,9 +272,23 @@ private func threeCalls(in root: URL) async throws -> (store: MeetingStore, peop
     #expect(try await guessed(ids[2]).isEmpty)
     #expect(taughtMira() == [ids[0], ids[2]])
 
+    // Undoing an older change leaves a guess confirmed since, and a name that arrives for another voice hides the guess.
+    try await store.renameSpeaker(ids[1], from: "Speaker 2", to: "Jonas Berg")
+    let after = try await store.speakerNames(ids[1])
+    try await store.confirmVoice(ids[1], name: "Mira")
+    try await store.undoSpeakerNames(ids[1], before: before, after: after)
+    #expect(try await speakers(ids[1]) == ["Mira", "Speaker 2"])
+    var guess = MeetingVoices.Match(personID: UUID(), name: "Mira", similarity: 0.9, named: true)
+    guess.filled = true
+    #expect(MeetingVoices(matches: ["Speaker 1": guess]).guesses(beside: [:]) == ["Speaker 1": "Mira"])
+    #expect(MeetingVoices(matches: ["Speaker 1": guess]).guesses(beside: ["Speaker 2": "Mira"]).isEmpty)
+    #expect(MeetingVoices(matches: ["Speaker 1": guess]).guesses(beside: ["Speaker 2": "Speaker 1"]).isEmpty)
+    try await store.setSpeakerNames(ids[1], before)
+    await store.recheckVoices()
+
     // Forgetting the person takes the guess with them; the names someone gave stay.
     try people.remove(try #require(people.people().first { $0.name == "Mira" }).id)
-    try await store.recheckVoices()
+    await store.recheckVoices()
     #expect(try await speakers(ids[1]) == ["Speaker 1", "Speaker 2"])
     #expect(try await speakers(ids[2]) == ["Mira", "Speaker 2"])
 }
@@ -285,7 +306,7 @@ private func threeCalls(in root: URL) async throws -> (store: MeetingStore, peop
     try voices.write(folder)
 
     try await store.renameSpeaker(ids[0], from: "Speaker 1", to: "Mira")
-    try await store.recheckVoices(after: ids[0])
+    await store.recheckVoices(after: ids[0])
     let shown = try await speakers(ids[1])
     #expect(shown.count == 2 && shown.contains("Mira"))
 

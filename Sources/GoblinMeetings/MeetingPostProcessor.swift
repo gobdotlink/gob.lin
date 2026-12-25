@@ -388,11 +388,11 @@ public enum MeetingPostProcessor {
         try invalidateVoiceprints(directory, people: options.voices?.people)
         let attributedURL = directory.appendingPathComponent(MeetingStorage.attributedFile)
         var namesCleared: [String] = []
-        // A label naming itself (a guess taken off) says nothing about the voices of this run.
-        let names = speakerNames(directory).filter { $0.key != $0.value }
+        let names = speakerNames(directory)
         if !names.isEmpty, let data = try? Data(contentsOf: attributedURL),
            let previous = try? JSONDecoder.meeting.decode([TranscriptTurn].self, from: data) {
-            let carried = carryNames(names, from: previous, to: turns, others: others)
+            // A label naming itself (a guess taken off) says nothing about the voices of this run.
+            let carried = carryNames(names.filter { $0.key != $0.value }, from: previous, to: turns, others: others)
             namesCleared = carried.cleared
             try JSONEncoder.pretty.encode(Relabel(turns: turns, names: carried.names))
                 .write(to: directory.appendingPathComponent(MeetingStorage.relabelFile), options: .atomic)

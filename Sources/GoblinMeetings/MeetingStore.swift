@@ -310,6 +310,8 @@ public actor MeetingStore {
         // A check of saved meetings may have named this voice since the page was read: it's still the one meant.
         if labels.isEmpty, guesses[currentName] != nil { labels = [currentName] }
         guard !labels.isEmpty else { throw MeetingStoreError.speakerNotFound(currentName) }
+        // A check under way started from the names as they were; the page starts the next.
+        rechecks += 1
         let name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         for label in labels {
             // Taking off a name I gave leaves the label naming itself, so I don't give it again.
@@ -341,6 +343,7 @@ public actor MeetingStore {
     public func setSpeakerNames(_ id: String, _ names: [String: String]) throws -> [TranscriptTurn] {
         let directory = try directory(for: id)
         guard !processing.contains(id) else { throw MeetingStoreError.busy(id) }
+        rechecks += 1
         let kept = names.filter { !$0.value.trimmingCharacters(in: .whitespaces).isEmpty }
         // First, so a pending relabel can't overwrite these names afterwards.
         try MeetingPostProcessor.finishRelabel(directory)
@@ -349,6 +352,15 @@ public actor MeetingStore {
         try encoder.encode(kept).write(to: directory.appendingPathComponent(MeetingStorage.speakersFile), options: .atomic)
         Self.forgetClearedNames(directory)
         return try learnThenRender(directory)
+    }
+
+    /// Undoes one change of names, from `before` to `after`: the labels it changed go back, and a name given to another
+    /// voice since (a guess confirmed) stays.
+    @discardableResult
+    public func undoSpeakerNames(_ id: String, before: [String: String], after: [String: String]) throws -> [TranscriptTurn] {
+        var names = try speakerNames(id)
+        for label in Set(before.keys).union(after.keys) where before[label] != after[label] { names[label] = before[label] }
+        return try setSpeakerNames(id, names)
     }
 
     // MARK: Voices
@@ -399,7 +411,7 @@ public actor MeetingStore {
         guard let voiceOptions = options.voices else { return 0 }
         let meetings = list().filter { $0.state == .ready && !recording.contains($0.id) && !processing.contains($0.id) }
         // Named voices first, oldest meeting first, so every meeting can be matched against all of them.
-        var prepared: [(MeetingSummary, MeetingVoices, TranscriptStamp)] = []
+        var prepared: [(MeetingSummary, TranscriptStamp)] = []
         for meeting in meetings.reversed() {
             try Task.checkCancellation()
             let directory = meeting.directory
@@ -431,13 +443,13 @@ public actor MeetingStore {
                 try saved?.write(directory)
             }
             guard let saved else { continue }
-            prepared.append((meeting, saved, attribution))
+            prepared.append((meeting, attribution))
             try voiceOptions.people.learn(meetingID: meeting.id, title: meeting.title, startedAt: meeting.startedAt,
                                           inPerson: meeting.kind == .inPerson, voices: saved.voices,
                                           names: MeetingPostProcessor.givenNames(directory), me: MeetingParticipants.read(directory).me)
         }
         var named = 0
-        for (meeting, _, attribution) in prepared {
+        for (meeting, attribution) in prepared {
             try Task.checkCancellation()
             guard voiceOptions.enabled() else { return named }
             guard isCurrent(meeting.id, attribution) else { continue }
@@ -479,7 +491,7 @@ public actor MeetingStore {
     /// gets suggestions: the person is on its page, and a voice they just un-named mustn't be named again. A newer check
     /// takes over from this one. Returns how many meetings changed, and how many took each new name.
     @discardableResult
-    public func recheckVoices(after id: String? = nil) async throws -> (changed: Int, named: [String: Int]) {
+    public func recheckVoices(after id: String? = nil) async -> (changed: Int, named: [String: Int]) {
         var changed = 0, named: [String: Int] = [:]
         guard let voiceOptions = options.voices else { return (changed, named) }
         rechecks += 1
@@ -488,11 +500,9 @@ public actor MeetingStore {
             // Other work on the store gets its turn between meetings, and may have started on this one.
             await Task.yield()
             guard check == rechecks, voiceOptions.enabled() else { break }
+            // A damaged meeting or People file says so where it's edited; here it only leaves the names as they are.
             guard !recording.contains(meeting.id), !processing.contains(meeting.id),
-                  let saved = MeetingVoices.read(meeting.directory), !saved.voices.isEmpty else { continue }
-            let people = try voiceOptions.people.saved()
-            // One damaged meeting says so on its own page; it doesn't keep the others from their names.
-            guard let new = try? fillIn(meeting, saved, people: people, onlySuggest: meeting.id == id) else { continue }
+                  let new = try? fillIn(meeting, from: voiceOptions.people, onlySuggest: meeting.id == id) else { continue }
             changed += 1
             for name in new { named[name, default: 0] += 1 }
         }
@@ -500,12 +510,17 @@ public actor MeetingStore {
     }
 
     /// One meeting's part of `recheckVoices`. Returns the names it shows for the first time, or nil when nothing changed.
-    private func fillIn(_ meeting: MeetingSummary, _ saved: MeetingVoices, people: [Person], onlySuggest: Bool) throws -> Set<String>? {
+    private func fillIn(_ meeting: MeetingSummary, from people: PeopleStore, onlySuggest: Bool) throws -> Set<String>? {
         let directory = meeting.directory
+        guard let saved = MeetingVoices.read(directory) else { return nil }
         let names = MeetingPostProcessor.givenNames(directory)
         let before = saved.guesses(beside: names)
-        let open = saved.voices.filter { VoiceMatching.waitsForName($0.label, names: names) }
-        let others = people.map { person in
+        // A guess merged into a voice without a name waits as it is, for an Undo.
+        let open = saved.voices.filter {
+            VoiceMatching.waitsForName($0.label, names: names) && !(names[$0.label] != nil && saved.matches[$0.label]?.filled == true)
+        }
+        guard !open.isEmpty else { return nil }
+        let others = try people.saved().map { person in
             var person = person
             person.samples.removeAll { $0.meetingID == meeting.id }
             return person

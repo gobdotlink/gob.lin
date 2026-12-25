@@ -215,9 +215,13 @@ public struct MeetingVoices: Codable, Sendable, Equatable {
         self.matches = matches
     }
 
-    /// The names a check filled in, label → name, for the labels speakers.json (`given`) says nothing about.
+    /// The names a check filled in, label → name, for the labels speakers.json (`given`) says nothing about. One never
+    /// joins two voices: it stands back when the name is given to another, or another was merged into its label.
     func guesses(beside given: [String: String]) -> [String: String] {
-        matches.filter { $0.value.filled == true && given[$0.key] == nil }.mapValues(\.name)
+        let taken = Set(given.values)
+        return matches.filter { label, match in
+            match.filled == true && given[label] == nil && !taken.contains(match.name) && !taken.contains(label)
+        }.mapValues(\.name)
     }
 
     public static func read(_ directory: URL) -> MeetingVoices? {

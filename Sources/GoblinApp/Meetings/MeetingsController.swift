@@ -844,7 +844,7 @@ final class MeetingsController: ObservableObject {
     /// are decided again.
     func recheckVoices() {
         Task {
-            guard let found = try? await library.store.recheckVoices(), found.changed > 0 else { return }
+            guard await library.store.recheckVoices().changed > 0 else { return }
             refreshList()
             NotificationCenter.default.post(name: .meetingsEdited, object: nil)
         }
