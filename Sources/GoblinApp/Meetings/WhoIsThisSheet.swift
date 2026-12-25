@@ -166,7 +166,7 @@ struct WhoIsThisView: View {
 
     private var lead: String {
         let talked = MeetingTimeline.length(lane.talkSeconds)
-        if onIsVoice != nil { return "Heard for \(talked). I don't ask who it is, suggest names or remember it." }
+        if onIsVoice != nil { return "Heard for \(talked). I won't ask for a name or suggest one for this sound." }
         // A lane someone merged from both tracks came through neither alone.
         let mixed = Set(lane.stretches.map(\.track)).count > 1
         return meeting == nil || inPerson || mixed ? "\(lane.name) talked for \(talked)."
