@@ -57,8 +57,8 @@ extension RecordingDownloader {
     /// it can hold a secret, and every process on the Mac can read another's arguments.
     static func pageArguments(into folder: URL, joins: Bool) -> [String] {
         // What macOS plays without converting: H.264 or HEVC (not tagged "hev1", which it refuses) with AAC, in an
-        // MP4 or MOV. "?" lets through a site that doesn't name its codecs, and "res" is the short side, so 1080p
-        // holds for an upright video too.
+        // MP4 or MOV. "?" lets through a site that doesn't name its codecs. "res~720" is 720p, or else the size nearest
+        // to it, where "res:720" would take 240p over 1080p. It's the short side, so it holds for an upright video too.
         let picture = "[ext~='^(mp4|mov|m4v)$'][vcodec~=?'^(avc1|h264|hvc1)']", aac = "[acodec~=?'^(mp4a|aac)']"
         // The last resorts are other sound with the picture, then a picture that never had any.
         let sound = "ba[ext~='^(m4a|mp4|mp3|aac)$']"
@@ -76,7 +76,7 @@ extension RecordingDownloader {
                 // One video, not a stream that's still running. A page of several says how many instead.
                 "--no-playlist", "--playlist-items", "1:2", "--match-filters", "live_status!=?is_live & live_status!=?post_live & n_entries<?2",
                 "--socket-timeout", "30", "--retries", "3", "--fragment-retries", "3", "--abort-on-unavailable-fragments", "--concurrent-fragments", "4",
-                "--format", format, "--format-sort", "res:1080", "--merge-output-format", "mp4",
+                "--format", format, "--format-sort", "res~720", "--merge-output-format", "mp4",
                 "--paths", folder.path, "--output", "media.%(ext)s",
                 "--color", "never", "--newline", "--progress", "--progress-delta", "0.5",
                 "--print", "pre_process:\(PageRun.Line.about.rawValue)%(.{title,channel,uploader,chapters,live_status})j",

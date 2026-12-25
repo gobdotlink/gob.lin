@@ -33,6 +33,8 @@ struct MeetingTranscriptPanel: View {
     let onPutBack: (TranscriptTurn.Respelling) -> Void
     let onCopy: () async -> String?
     let onClose: () -> Void
+    /// Ask, open under this where it lies over the page.
+    var covered: AskThread? = nil
 
     @State private var search = ""
     @State private var correcting: UUID?
@@ -146,6 +148,7 @@ struct MeetingTranscriptPanel: View {
                     }
                 }
             }
+            if let covered { back(to: covered) }
         }
         .frame(width: Self.width)
         .background(GoblinBrand.plate)
@@ -168,6 +171,16 @@ struct MeetingTranscriptPanel: View {
         }
         .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 8)
         .overlay(alignment: .bottom) { Hairline() }
+    }
+
+    /// The way back to what was asked, and to the draft.
+    private func back(to ask: AskThread) -> some View {
+        Button(ask.isEmpty ? "Back to Ask" : "Back to Answers", systemImage: "chevron.backward") { ask.open() }
+            .buttonStyle(.bordered).buttonBorderShape(.capsule)
+            .help("Close the transcript and go back to your questions")
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 14).padding(.vertical, 10)
+            .overlay(alignment: .top) { Hairline() }
     }
 
     /// The words, with each respelled one given a dotted underline.

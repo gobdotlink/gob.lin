@@ -31,9 +31,20 @@ public struct RecordingProcessor: Sendable {
         let run: @Sendable (RecordingStage) async throws -> Void = { try await step($0, id, link: link, pause: pause, progress: progress) }
         try await run(.download)
         // Neither needs the other: one is the sound, one is the picture.
-        async let transcript: Void = run(.transcript)
+        async let transcript: Void = {
+            try await run(.transcript)
+            try await makeVoiceprints(id, pause: pause)
+        }()
         async let pictures: Void = run(.pictures)
         _ = try await (transcript, pictures)
+    }
+
+    /// After the transcript is saved and done, so whatever goes wrong here costs the voiceprints and never the words. A
+    /// recording without them gets another try the next time it's opened.
+    private func makeVoiceprints(_ id: UUID, pause: @escaping RecordingPause) async throws {
+        do { try await RecordingVoiceprints.make(id, in: store, pause: pause) } catch where !(error is CancellationError || Task.isCancelled) {
+            log("voices: \(type(of: error))")
+        }
     }
 
     /// One stage, when it's waiting: its turn, its work, and how that ended, saved.

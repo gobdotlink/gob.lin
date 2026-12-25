@@ -20,21 +20,30 @@ final class RecordingsController: ObservableObject {
     @Published private(set) var yielding: Set<UUID> = []
     /// Bumped whenever a recording's transcript, pictures, names or summary change on disk, so a page reads them again.
     @Published private(set) var revisions: [UUID: Int] = [:]
+    /// Bumped when I found out what's on some pictures. Only Search shows that, so no page reads anything again.
+    @Published private(set) var sights = 0
     /// The recording the page should select when it opens.
     @Published var focusedID: UUID?
     /// Something that went wrong with an import or an edit, as a sentence for an alert. `RecordingsView` shows it.
     @Published var problem: String?
-    /// Write a summary as soon as a new recording is ready. Off until the person turns it on, and it turns itself off
-    /// when the notes model changes: they said yes to the one they were shown.
-    @Published var summarizesNew: Bool {
-        didSet {
-            defaults.set(summarizesNew, forKey: Self.summarizesNewKey)
-            if summarizesNew, !oldValue { rememberSummaryModel() }
+    /// Write a summary as soon as a new recording is ready. Off until the person turns it on, and off again once the notes
+    /// model is another one: they said yes to the one they were shown. Which one it is can take a moment to find out.
+    var summarizesNew: Bool {
+        get { saidYes && agreedModel != nil && (summaryModel == nil || summaryModel == agreedModel) }
+        set {
+            if newValue, let summaryModel { remember(summaryModel) }
+            saidYes = newValue && summaryModel != nil
         }
     }
+    /// To the notes model saved with it, which may not be the one chosen now.
+    @Published private var saidYes: Bool { didSet { defaults.set(saidYes, forKey: Self.summarizesNewKey) } }
     static let summarizesNewKey = "recordings.summarizesNew"
     private static let summarizesSinceKey = "recordings.summarizesNew.since"
+    private static let summarizesUntilKey = "recordings.summarizesNew.until"
     private static let summarizesWithKey = "recordings.summarizesNew.model"
+    /// The notes model the yes is for; nil once notes would have gone to another one, so choosing it again isn't a new yes.
+    private var agreedModel: String? { defaults.string(forKey: Self.summarizesWithKey) }
+    private static let summarizesWorkingKey = "recordings.summarizesNew.working"
 
     /// Told to stop, and their work hasn't let go yet.
     @Published private(set) var stopping: Set<UUID> = []
@@ -42,6 +51,8 @@ final class RecordingsController: ObservableObject {
     @Published private(set) var loaded = false
     /// What gob.lin itself keeps for every recording, in bytes.
     @Published private(set) var bytes = 0
+    /// Why voiceprints of recordings couldn't be deleted. A launch tries again.
+    @Published private(set) var voicesFailure: String?
     /// The paste sheet while it's up.
     @Published var linkRequest: LinkRequest?
 
@@ -61,6 +72,8 @@ final class RecordingsController: ObservableObject {
     var vocabulary: @MainActor () -> [String] = { [] }
     /// A recording's transcript or pictures are ready.
     var onReady: @MainActor (Recording) -> Void = { _ in }
+    /// People learned or forgot a voice from a recording, so meetings look again.
+    var peopleChanged: @MainActor () -> Void = {}
     /// The page has this recording selected and its filter still lists it. Set by the page.
     var isShowing: @MainActor (UUID) -> Bool = { _ in false }
 
@@ -72,6 +85,8 @@ final class RecordingsController: ObservableObject {
     private lazy var queue = makeQueue()
     /// Launch recovery, then each add after the one before, so the same file dropped twice is found the second time.
     private var adding: Task<Void, Never>?
+    /// Finding out what's on pictures, each look after the one before.
+    private var looking: Task<Void, Never>?
     /// The stage to run once a link has been pasted again.
     private var wantsLink: [UUID: RecordingStage] = [:]
     private var summaries: [UUID: Task<Void, Never>] = [:]
@@ -79,12 +94,15 @@ final class RecordingsController: ObservableObject {
     private var summaryRequests: [UUID: SummaryRequest] = [:]
     /// Being deleted: out of the list at once, while their work lets go.
     private var removals: [UUID: Task<Void, Never>] = [:]
+    /// In the queue only for voiceprints, which isn't news when it's done.
+    private var onlyVoiceprints: Set<UUID> = []
     /// What each worker last said, before a model's download is said instead.
     private var reported: [UUID: [RecordingStage: RecordingProgress]] = [:]
     /// A model's first download, while the worker waits for it.
     private var download: (model: String, fraction: Double)?
     private var reads = 0
     private var quitting = false
+    private var watching: AnyCancellable?
 
     private struct SummaryRequest {
         var override: NotesSettings?
@@ -100,7 +118,15 @@ final class RecordingsController: ObservableObject {
         self.notes = notes
         self.speechModels = speechModels
         self.gate = gate
-        summarizesNew = defaults.bool(forKey: Self.summarizesNewKey)
+        saidYes = defaults.bool(forKey: Self.summarizesNewKey)
+        // It tells before it changes, so this looks right after.
+        watching = notes.objectWillChange.sink { [weak self] in
+            Task { @MainActor in
+                guard let self, let agreed = self.agreedModel, let model = self.summaryModel, model != agreed else { return }
+                self.defaults.removeObject(forKey: Self.summarizesWithKey)
+                self.defaults.set(Date(), forKey: Self.summarizesUntilKey)
+            }
+        }
     }
 
     subscript(_ id: UUID) -> Recording? { recordings.first { $0.id == id } }
@@ -321,6 +347,34 @@ final class RecordingsController: ObservableObject {
         return try await speechModels.backgroundEngine()
     }
 
+    /// Finds out what's on the pictures nobody has looked at yet, for search. Nothing waits for it. After a look at 20
+    /// recordings the rest is left for the next launch, so a big library isn't gone through all at once.
+    private func look(at ids: [UUID]) {
+        guard servicesEnabled, !quitting else { return }
+        let before = looking
+        looking = Task(priority: .utility) { [weak self, store, logger] in
+            await before?.value
+            var looked = 0
+            for id in ids where looked < 20 {
+                let found = await RecordingSights.fill(id, in: store, pause: { [weak self] in try await self?.mayLook(at: id) },
+                                                       log: { logger.info("\($0, privacy: .private)") })
+                if found {
+                    looked += 1
+                    self?.sights += 1
+                }
+            }
+        }
+    }
+
+    /// Waits like `yield`, without saying so on the page: nobody asked for this. Throws when it's no longer any use.
+    private func mayLook(at id: UUID) async throws {
+        while !quitting, removals[id] == nil {
+            guard mustYield else { return }
+            try await Task.sleep(for: .milliseconds(500))
+        }
+        throw CancellationError()
+    }
+
     private func modelDownload(_ model: String, _ fraction: Double?) {
         if let fraction { download = (model, fraction) } else if download?.model == model { download = nil } else { return }
         for id in reported.keys { showProgress(id) }
@@ -356,6 +410,7 @@ final class RecordingsController: ObservableObject {
     }
 
     private func moved(_ id: UUID, finished: Bool) {
+        let quiet = !queue.contains(id) && onlyVoiceprints.remove(id) != nil
         if queue.isStopping(id) { stopping.insert(id) }
         if !queue.contains(id) { reported[id] = nil }
         Task {
@@ -363,14 +418,66 @@ final class RecordingsController: ObservableObject {
             // Only once the list has the outcome, so a row never says it's waiting its turn on the way there.
             if !queue.isStopping(id) { stopping.remove(id) }
             if !queue.contains(id), progress[id]?.stage != .summary { (progress[id], alongside[id]) = (nil, nil) }
-            if finished { await ready(id) }
+            if finished, !quiet { await ready(id) }
+            if finished { peopleChanged() }
         }
     }
 
     // MARK: Editing
 
     func rename(_ id: UUID, to title: String) { edit(id) { [store] in try await store.rename(id, to: title) } }
-    func nameSpeaker(_ id: UUID, label: String, _ name: String) { edit(id) { [store] in try await store.nameSpeaker(id, label: label, name) } }
+    func setFormat(_ id: UUID, _ format: RecordingFormat?) { edit(id) { [store] in try await store.setFormat(format, of: id) } }
+    func setTopic(_ id: UUID, _ topic: String, _ on: Bool) { edit(id) { [store] in try await store.setTopic(topic, on, of: id) } }
+
+    /// Every topic to choose from: the ones I know, and the person's own.
+    var topics: [String] {
+        Set(RecordingCategories.standardTopics + recordings.flatMap { $0.categories?.topics ?? [] }).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    /// Names voices, label → name, all at once.
+    func nameSpeakers(_ id: UUID, _ names: [String: String]) {
+        edit(id) { [self] in
+            defer { peopleChanged() }
+            try await store.nameSpeakers(id, names)
+        }
+    }
+
+    static let rememberVoicesKey = "recordings.rememberVoices"
+
+    /// Voices in recordings are remembered too, while Remember voices is on. Nil until the person has said: what they
+    /// agreed to for meetings covers no recording.
+    var remembersVoices: Bool? { defaults.object(forKey: Self.rememberVoicesKey) as? Bool }
+
+    /// Yes makes voiceprints of recordings as they're added or opened; no deletes the ones made.
+    func setRemembersVoices(_ on: Bool) {
+        objectWillChange.send()
+        defaults.set(on, forKey: Self.rememberVoicesKey)
+        if !on { Task { try? await forgetVoices() } }
+    }
+
+    /// Deletes every recording's voiceprints, leaving the answer as it is; a failure stays in Settings until it works.
+    func forgetVoices() async throws {
+        defer { peopleChanged() }
+        do {
+            try await store.forgetVoices()
+            voicesFailure = nil
+        } catch {
+            voicesFailure = error.localizedDescription
+            throw error
+        }
+    }
+
+    /// Voiceprints for a recording transcribed before its voices were remembered. Asked for as it's opened, not at launch,
+    /// so nobody's files are read without them there.
+    func makeVoiceprints(_ id: UUID) {
+        guard servicesEnabled else { return }
+        Task {
+            // One being worked on makes its own.
+            guard await store.needsVoiceprints(id), !quitting, removals[id] == nil, !queue.contains(id) else { return }
+            onlyVoiceprints.insert(id)
+            queue.add(id)
+        }
+    }
 
     /// Keeps the picture at a time in playback.
     func keepPicture(_ id: UUID, at seconds: Double) {
@@ -392,6 +499,7 @@ final class RecordingsController: ObservableObject {
     /// let go is deleted after.
     func delete(_ id: UUID) {
         guard removals[id] == nil else { return }
+        notes.ask.forget(store.directory(id))
         recordings.removeAll { $0.id == id }
         removals[id] = Task {
             try? await store.delete(id)
@@ -404,6 +512,7 @@ final class RecordingsController: ObservableObject {
                 (progress[id], alongside[id], revisions[id], summaryRequests[id], wantsLink[id]) = (nil, nil, nil, nil, nil)
             } catch { problem = "I couldn't delete that recording. \(error.localizedDescription)" }
             removals[id] = nil
+            peopleChanged()
             await reload()
         }
     }
@@ -434,6 +543,13 @@ final class RecordingsController: ObservableObject {
         }
     }
 
+    /// Puts an answer's lines into the summary, or takes them out again. Returns what was changed.
+    func editSummary(_ id: UUID, _ edit: SummaryEdit, of version: Date? = nil) async throws -> SummaryEdit {
+        let made = try await store.editSummary(id, edit, of: version)
+        await changed(id)
+        return made
+    }
+
     func restoreSummary(_ earlier: String, of id: UUID) {
         edit(id) { [store] in
             try await store.restoreSummary(earlier, for: id)
@@ -444,25 +560,25 @@ final class RecordingsController: ObservableObject {
     /// The model summaries go to now, as saved for `summarizesNew`.
     private var summaryModel: String? { notes.settings.map { "\($0.tool.rawValue)/\($0.model ?? "")" } }
 
-    /// Consent applies only to the model shown when automatic summaries are enabled.
-    private func rememberSummaryModel() {
-        guard let model = summaryModel else {
-            summarizesNew = false
-            return
-        }
+    /// Consent applies only to the model shown when automatic summaries are enabled. What's still being worked on is new
+    /// too, since its page is where most people are asked; what's done isn't.
+    private func remember(_ model: String) {
         defaults.set(Date(), forKey: Self.summarizesSinceKey)
+        defaults.removeObject(forKey: Self.summarizesUntilKey)
         defaults.set(model, forKey: Self.summarizesWithKey)
+        defaults.set(recordings.filter(\.isUnfinished).map(\.id.uuidString), forKey: Self.summarizesWorkingKey)
     }
 
-    /// The yes to automatic summaries: when, and to which model. Turned off and on again, it's another one.
-    private struct OptIn: Equatable {
-        var since: Date
-        var model: String?
+    private var optIn: RecordingSummaryConsent? {
+        guard saidYes, let since = defaults.object(forKey: Self.summarizesSinceKey) as? Date else { return nil }
+        return RecordingSummaryConsent(since: since, until: defaults.object(forKey: Self.summarizesUntilKey) as? Date, model: agreedModel,
+                                       working: Set((defaults.stringArray(forKey: Self.summarizesWorkingKey) ?? []).compactMap(UUID.init(uuidString:))))
     }
 
-    private var optIn: OptIn? {
-        guard summarizesNew, let since = defaults.object(forKey: Self.summarizesSinceKey) as? Date else { return nil }
-        return OptIn(since: since, model: defaults.string(forKey: Self.summarizesWithKey))
+    /// Who new recordings go to without being asked each time ("Anthropic"); nil while none do.
+    var newSummariesGoTo: String? {
+        guard notes.choice != .none, summarizesNew else { return nil }
+        return optIn?.model.flatMap { $0.split(separator: "/").first }.flatMap { NotesTool(rawValue: String($0)) }?.company
     }
 
     /// A recording's background work got to the end: says so, and summarizes it if new ones are.
@@ -470,19 +586,26 @@ final class RecordingsController: ObservableObject {
         guard !quitting, removals[id] == nil, let recording = try? await store.recording(id), !recording.isUnfinished,
               recording.transcript.status == .done || recording.pictures.status == .done else { return }
         onReady(recording)
-        let failed = [RecordingStage.download, .transcript, .pictures].contains { recording[$0].canRetry }
-        guard !failed, recording.summary.status == .none, let consent = optIn, recording.addedAt > consent.since else { return }
+        await summarizeNew(recording)
+    }
+
+    /// The one summary a new recording gets by itself, when the person said yes to that.
+    private func summarizeNew(_ recording: Recording) async {
+        let id = recording.id
+        guard optIn?.wants(recording) == true else { return }
         await notes.ready()
-        // A yes given meanwhile is for recordings added after it.
-        guard optIn == consent else { return }
-        if let model = summaryModel, model != consent.model {
+        // Finding the tools takes a moment, in which the yes can be taken back or a summary asked for by hand.
+        guard !quitting, let now = try? await store.recording(id), let consent = optIn, consent.wants(now) else { return }
+        if notes.choice == .none {
+            await setSummary(id, RecordingWork(.cancelled, message: "The notes model was set to None, so I didn't summarize this one."))
+        } else if let model = summaryModel, model != consent.model {
             summarizesNew = false
             await setSummary(id, RecordingWork(.cancelled, message: "The notes model changed, so I stopped summarizing new recordings by myself."))
         } else { writeSummary(id, under: consent) }
     }
 
     /// `consent` is the opt-in an automatic summary rests on; nil when the person asked for this one.
-    private func writeSummary(_ id: UUID, under consent: OptIn? = nil) {
+    private func writeSummary(_ id: UUID, under consent: RecordingSummaryConsent? = nil) {
         guard servicesEnabled, !quitting, summaries[id] == nil, removals[id] == nil else { return }
         let request = consent == nil ? summaryRequests[id] ?? SummaryRequest() : SummaryRequest()
         // Where the page said it goes. Any change of the notes model before it does stops it, as with a meeting's notes.
@@ -553,10 +676,21 @@ final class RecordingsController: ObservableObject {
         let runs = servicesEnabled
         adding = Task {
             if runs {
-                await store.recover()
+                if let failure = await store.recover() { voicesFailure = failure.localizedDescription }
+                // Pictures from before I looked at them, or from a look a quit cut short.
+                look(at: await store.list().map(\.id))
                 for recording in await store.list().reversed() where recording.isUnfinished { queue.add(recording.id) }
             }
             await reload()
+            guard runs, let consent = optIn else { return }
+            // Ready just before a quit, so nothing was sent yet. One after the other, and adding doesn't wait for them.
+            let left = recordings.filter(consent.wants).map(\.id)
+            Task {
+                for id in left {
+                    if let recording = self[id] { await summarizeNew(recording) }
+                    await summaries[id]?.value
+                }
+            }
         }
     }
 
@@ -565,7 +699,9 @@ final class RecordingsController: ObservableObject {
         guard servicesEnabled, !quitting else { return }
         quitting = true
         for summary in summaries.values { summary.cancel() }
+        notes.ask.cancelAll()
         let closing = Task {
+            await notes.ask.saved()
             await queue.quit()
             for summary in summaries.values { await summary.value }
             for removal in removals.values { await removal.value }
@@ -593,6 +729,8 @@ final class RecordingsController: ObservableObject {
         // This one first: the read of the whole list below can be overtaken by a newer one.
         if let recording = try? await store.recording(id), let index = recordings.firstIndex(where: { $0.id == id }) { recordings[index] = recording }
         revisions[id, default: 0] += 1
+        // Every way a picture is kept ends here: a scan, one the person kept, one a summary looked up.
+        look(at: [id])
         await reload()
     }
 

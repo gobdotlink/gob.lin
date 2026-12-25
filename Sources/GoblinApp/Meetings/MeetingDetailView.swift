@@ -3,8 +3,9 @@ import GoblinMeetings
 import SwiftUI
 
 /// One meeting, as a document: its title, when and how long, a line with each voice, what waits on the person (voices
-/// to name, words to check), then the notes. A bar under the page holds the player strip, the template and a field to
-/// say what to change; the transcript opens beside the page. Every name, rewrite and spelling change can be undone.
+/// to name, words to check), then the notes and the questions asked about it. A bar under the page holds the player
+/// strip, the template and a field to say what to change, or to ask in; the transcript opens beside the page. Every
+/// name, rewrite and spelling change can be undone.
 struct MeetingDetailView: View {
     let meeting: StoredMeeting
     let store: MeetingStore
@@ -20,6 +21,9 @@ struct MeetingDetailView: View {
     /// Open Who's This? on the first voice without a name once the voices load, then say so with `onAskedWho`.
     var askWho = false
     var onAskedWho: () -> Void = {}
+    /// Where Search asked to open it: shown in the transcript once that loads, paused, then `onShownMoment`.
+    var moment: LibraryMoment?
+    var onShownMoment: () -> Void = {}
     /// The transcript beside the page; the toolbar toggles it too.
     @Binding var showsTranscript: Bool
     /// Adds spellings to the Dictionary; says what happened.
@@ -36,6 +40,8 @@ struct MeetingDetailView: View {
     @State private var failure: String?
     @State private var reloads = 0
     @State private var savedNotes: MeetingNotes?
+    /// How a stored line reads in `savedNotes`, with the spelling fixes.
+    @State private var notesReading: @Sendable (String) -> String = { $0 }
     @State private var earlierNotes: [MeetingNotesHistory.Version] = []
     /// The title when the field got the keyboard: leaving it unchanged saves nothing.
     @State private var titleAtFocus: String?
@@ -81,6 +87,18 @@ struct MeetingDetailView: View {
     private var you: Set<String> { Set(lanes.filter(\.isYou).map(\.name)) }
     private var voiceColors: VoiceColors { VoiceColors(turns.map(\.speaker), you: you) }
     private var inPerson: Bool { meeting.kind == .inPerson }
+    private var ask: AskThread { notesModel.ask.thread(meeting.directory) }
+    private var askSource: AskSource {
+        AskSource(kind: .meeting, directory: meeting.directory, notes: notesModel, summary: savedNotes, summaryIsStale: notesStale,
+                  summaryIsBusy: notesModel.writing.contains(meeting.id), names: detail?.speakerNames ?? [:], reading: notesReading,
+                  evidence: { [store, id = meeting.id] in try await store.askEvidence(id) },
+                  edit: { change, version in
+                      let made = try await store.editNotes(meeting.id, change, of: version)
+                      reloads += 1
+                      onEdited()
+                      return made
+                  })
+    }
     /// Voices waiting for a name, longest talker first: the order Who's This? walks them in.
     private var unnamed: [MeetingLane] {
         meeting.state == .ready ? lanes.filter(\.needsName).sorted { $0.talkSeconds > $1.talkSeconds } : []
@@ -115,12 +133,14 @@ struct MeetingDetailView: View {
             // Concrete bounds avoid an overlay sizing pass querying the lazy transcript's content.
             ZStack(alignment: .trailing) {
                 HStack(spacing: 0) {
-                    document(colors, shared)
+                    document(colors, shared, isCovered: showsTranscript && !beside)
                     if showsTranscript, beside { Color.clear.frame(width: MeetingTranscriptPanel.width) }
                 }
                 .frame(width: geometry.size.width, height: geometry.size.height)
+                // Ask is under the panel where that lies over the page.
+                Color.clear.frame(width: 0, height: 0).onChange(of: ask.returns) { if !beside { showsTranscript = false } }
                 if showsTranscript {
-                    transcriptPanel(colors, shared)
+                    transcriptPanel(colors, shared, covers: !beside)
                         .frame(width: MeetingTranscriptPanel.width, height: geometry.size.height)
                         .shadow(color: .black.opacity(beside ? 0 : 0.18), radius: 16, x: -4)
                         .transition(.opacity)
@@ -131,9 +151,15 @@ struct MeetingDetailView: View {
         // The meeting's state too: processing that finishes in the background brings the transcript and voices.
         .task(id: "\(revision)-\(reloads)-\(meeting.state.rawValue)-\(notesModel.writing.contains(meeting.id))") {
             await load()
+            await ask.load()
             if askWho {
                 if !unnamed.isEmpty { who(nil) }
                 if !lanes.isEmpty { onAskedWho() }
+            }
+            // A load that was overtaken leaves it to the one after.
+            if let moment, detail != nil, !Task.isCancelled {
+                show(moment)
+                onShownMoment()
             }
         }
         .onDisappear { player.stop() }
@@ -161,7 +187,7 @@ struct MeetingDetailView: View {
         }
     }
 
-    private func document(_ colors: VoiceColors, _ shared: MeetingScreensContext?) -> some View {
+    private func document(_ colors: VoiceColors, _ shared: MeetingScreensContext?, isCovered: Bool) -> some View {
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
                 ScrollView {
@@ -174,6 +200,7 @@ struct MeetingDetailView: View {
                 .onChange(of: naming?.lane) { _, lane in
                     if lane != nil { withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { proxy.scrollTo("cast", anchor: .top) } }
                 }
+                .background { AskScroller(source: askSource, thread: ask, proxy: proxy) }
             }
             if meeting.state != .recording, detail != nil {
                 MeetingAskBar(meeting: meeting, notes: savedNotes, model: notesModel,
@@ -181,18 +208,19 @@ struct MeetingDetailView: View {
                                                         player: player, screens: shared,
                                                         audioDeleted: detail.map { $0.microphoneAudio == nil && $0.systemAudio == nil } ?? false,
                                                         recordedElsewhere: meeting.recordedElsewhere),
-                              onWrite: write, onEditTemplates: { editingTemplates = true })
+                              source: askSource, thread: ask, isCovered: isCovered, onWrite: write, onEditTemplates: { editingTemplates = true })
             }
         }
         .frame(maxWidth: .infinity)
     }
 
-    private func transcriptPanel(_ colors: VoiceColors, _ shared: MeetingScreensContext?) -> some View {
+    private func transcriptPanel(_ colors: VoiceColors, _ shared: MeetingScreensContext?, covers: Bool) -> some View {
         MeetingTranscriptPanel(turns: turns, marks: detail?.marks ?? [], screens: shared, colors: colors, unnamed: Set(lanes.filter(\.needsName).map(\.name)),
                                you: you, finished: detail != nil && meeting.state == .ready,
                                player: player, summary: transcriptLine, focus: $transcriptFocus,
                                onName: { who($0) }, onCorrect: correct, onPutBack: putBack,
-                               onCopy: { try? await store.markdown(meeting.id) }, onClose: { showsTranscript = false })
+                               onCopy: { try? await store.markdown(meeting.id) }, onClose: { showsTranscript = false },
+                               covered: covers && ask.isOpen ? ask : nil)
     }
 
     // MARK: Page
@@ -226,6 +254,7 @@ struct MeetingDetailView: View {
                                         }
                                     }, screens: shared)
                     .padding(.top, 26)
+                AskSection(source: askSource, thread: ask, notes: notesModel) { at in MeetingTimeButton(at: at) { showMoment(at) } }
             }
         }
     }
@@ -357,6 +386,7 @@ struct MeetingDetailView: View {
     private func load() async {
         guard let next = try? await store.detail(meeting.id) else { return }
         let notes = try? await store.notes(meeting.id)
+        let reading = try? await store.notesReading(meeting.id)
         let stale = (try? await store.notesAreStale(meeting.id)) ?? false
         let earlier = (try? await store.earlierNotes(meeting.id)) ?? []
         let fixes = (try? await store.corrections(meeting.id)) ?? []
@@ -370,6 +400,7 @@ struct MeetingDetailView: View {
         detail = next
         lanes = MeetingTimeline.lanes(next.turns, kind: meeting.kind)
         savedNotes = notes
+        if let reading { notesReading = reading }
         notesStale = stale
         earlierNotes = earlier
         corrections = fixes
@@ -577,11 +608,13 @@ struct MeetingDetailView: View {
             // Only a write that saved notes says so and can be undone: one skipped or cancelled changed nothing.
             guard wrote, rewriting else { return }
             Task {
-                guard let previous = try? await store.earlierNotes(id).first(where: { $0.notes.written.createdAt == replacing })?.id else { return }
+                guard let previous = try? await store.earlierNotes(id).first(where: { $0.notes.written.createdAt == replacing }) else { return }
                 let message = ask.map { "Rewrote the notes: “\($0)”." } ?? "Rewrote the notes with the \(settings.template.name) template."
-                undo = Undo(message: message, action: ask == nil ? nil : "Save as Template…",
-                            onAction: ask.map { asked in { saveTemplate(asked, from: settings.template) } }) { restoreNotes(previous) }
-                registerUndo("Rewrite Notes") { restoreNotes(previous) }
+                let left = self.ask.left(in: previous.notes)
+                undo = Undo(message: message, warning: left, action: ask == nil ? nil : "Save as Template…",
+                            onAction: ask.map { asked in { saveTemplate(asked, from: settings.template) } }) { restoreNotes(previous.id) }
+                registerUndo("Rewrite Notes") { restoreNotes(previous.id) }
+                AccessibilityNotification.Announcement([message, left].compactMap { $0 }.joined(separator: " ")).post()
             }
         }
     }
@@ -631,6 +664,13 @@ struct MeetingDetailView: View {
         showsTranscript = true
         transcriptFocus = MeetingTranscriptPanel.Focus(at: at, line: line)
         if play, player.hasAudio { player.play(max(0, at - 1)...(at + 30)) }
+    }
+
+    private func show(_ moment: LibraryMoment) {
+        guard let at = moment.at else { return }
+        showsTranscript = true
+        transcriptFocus = MeetingTranscriptPanel.Focus(at: at, screen: moment.picture)
+        if player.hasAudio { player.seek(at) }
     }
 
     // MARK: Screens

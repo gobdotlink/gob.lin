@@ -42,6 +42,10 @@ final class AppModel: ObservableObject {
     let updates = UpdateChecker()
     @Published var mascotState: MascotState = .idle
     @Published var settingsSelection: SettingsSection? = .general
+    /// Where the Meetings or Recordings page should open, once it's there; see `openLibrary`.
+    @Published var libraryMoment: LibraryMoment?
+    private(set) lazy var librarySearch = LibrarySearchModel(library: LibrarySearch(meetings: meetings.library.store, recordings: recordings.store),
+                                                             notes: meetings.notes, servicesEnabled: servicesEnabled) { [weak self] in self?.showsMeetings ?? false }
     /// The profile the Cleanup page opens on; see `openProfile`.
     @Published var cleanupProfileFocus: String?
     /// New for each request, so asking for the same profile again reopens it on that profile.
@@ -96,8 +100,10 @@ final class AppModel: ObservableObject {
         meetings = MeetingsController(defaults: defaults, servicesEnabled: servicesEnabled, speechModels: speechModels,
                                       gate: speechPriority,
                                       root: dataDirectory?.appendingPathComponent("Meetings", isDirectory: true) ?? MeetingStorage.root)
+        let remembersRecordings = DefaultsFlag(defaults, key: RecordingsController.rememberVoicesKey)
         recordings = RecordingsController(defaults: defaults, servicesEnabled: servicesEnabled,
-                                          store: RecordingStore(root: dataDirectory?.appendingPathComponent("Recordings", isDirectory: true) ?? RecordingStore.defaultRoot),
+                                          store: RecordingStore(root: dataDirectory?.appendingPathComponent("Recordings", isDirectory: true) ?? RecordingStore.defaultRoot,
+                                                                voices: meetings.library.voices, remembersVoices: { remembersRecordings.value }),
                                           notes: meetings.notes, speechModels: speechModels, gate: speechPriority)
         diagnostics = DiagnosticsModel(environment: diagnosticEnvironment, logDirectory: dataDirectory?.appendingPathComponent("logs", isDirectory: true))
         history = HistoryModel(directory: dataDirectory, defaults: defaults)
@@ -114,6 +120,12 @@ final class AppModel: ObservableObject {
         meetings.vocabulary = { [dictionary] in dictionary.entries.map(\.spelling) }
         recordings.vocabulary = meetings.vocabulary
         recordings.meetingIsRecording = { [meetings] in meetings.isRecording }
+        recordings.peopleChanged = { [meetings] in
+            let before = meetings.people
+            meetings.refreshPeople()
+            if meetings.people != before { meetings.recheckVoices() }
+        }
+        meetings.forgetRecordingVoices = { [recordings] in try await recordings.forgetVoices() }
         permissions = PermissionModel(snapshot: servicesEnabled ? nil : .init(microphone: .notDetermined, accessibility: false, inputMonitoring: false), monitorSystem: servicesEnabled, diagnostics: diagnostics)
         pasteboard = servicesEnabled ? .general : .withUniqueName()
         insertion = TextInsertionService(pasteboard: pasteboard, defaults: defaults, registerShortcuts: servicesEnabled)

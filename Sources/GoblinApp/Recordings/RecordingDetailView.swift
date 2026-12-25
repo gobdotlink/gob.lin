@@ -3,8 +3,9 @@ import GoblinMeetings
 import SwiftUI
 
 /// One recording, as a document to skim instead of watching it all: its title and where it came from, the video, the
-/// summary with its pictures, every picture kept, and the transcript. A bar under the page holds playback and a field to
-/// change the summary. Every time on the page goes back to that moment in the original.
+/// summary with its pictures, the questions asked about it, every picture kept, and the transcript. A bar under the page
+/// holds playback and a field to change the summary, or to ask in. Every time on the page goes back to that moment in
+/// the original.
 struct RecordingDetailView: View {
     let recording: Recording
     @ObservedObject var controller: RecordingsController
@@ -12,13 +13,17 @@ struct RecordingDetailView: View {
     var deleting: Binding<RecordingsView.Deletion?> = .constant(nil)
     /// Settings › Meeting Recording, where the notes model is chosen.
     var openNotesSettings: () -> Void = {}
+    /// Where Search asked to open it; shown once the page loads, paused, then `onShownMoment`.
+    var moment: LibraryMoment?
+    var onShownMoment: () -> Void = {}
     /// For screenshots: the page as someone left it (a find, the playhead).
     var previewPage: RecordingPage?
 
     var body: some View {
         // Another recording is another page: its player stops and its find and scroll start over.
         RecordingPageView(recording: recording, controller: controller, revision: controller.revisions[recording.id] ?? 0,
-                          progress: controller.progress[recording.id], page: previewPage, deleting: deleting, openNotesSettings: openNotesSettings)
+                          progress: controller.progress[recording.id], page: previewPage, deleting: deleting, openNotesSettings: openNotesSettings,
+                          moment: moment, onShownMoment: onShownMoment)
             .id(recording.id)
     }
 }
@@ -31,6 +36,8 @@ private struct RecordingPageView: View {
     let progress: RecordingProgress?
     @Binding var deleting: RecordingsView.Deletion?
     let openNotesSettings: () -> Void
+    let moment: LibraryMoment?
+    let onShownMoment: () -> Void
 
     @State private var page: RecordingPage
     /// The transcript beside the page, remembered like an inspector; put away, it closes the page.
@@ -39,13 +46,15 @@ private struct RecordingPageView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(recording: Recording, controller: RecordingsController, revision: Int, progress: RecordingProgress?, page: RecordingPage?,
-         deleting: Binding<RecordingsView.Deletion?>, openNotesSettings: @escaping () -> Void) {
+         deleting: Binding<RecordingsView.Deletion?>, openNotesSettings: @escaping () -> Void, moment: LibraryMoment?, onShownMoment: @escaping () -> Void) {
         self.recording = recording
         self.controller = controller
         self.revision = revision
         self.progress = progress
         _deleting = deleting
         self.openNotesSettings = openNotesSettings
+        self.moment = moment
+        self.onShownMoment = onShownMoment
         _page = State(initialValue: page ?? RecordingPage(recording, controller: controller))
     }
 
@@ -71,6 +80,13 @@ private struct RecordingPageView: View {
         .task(id: LoadKey(recording: recording, revision: revision, reloads: page.reloads)) {
             page.undoManager = undoManager
             await page.load(recording)
+            // Before the moment, which is under what was asked when the transcript is on the page.
+            await ask.load()
+            // A load that was overtaken leaves it to the one after.
+            if let moment, page.loaded, !Task.isCancelled {
+                page.show(at: moment.at, picture: moment.picture, source: moment.source)
+                onShownMoment()
+            }
         }
         .onDisappear { page.player.close() }
         .background { QuickLookAnchor(preview: page.preview, items: page.preview.items) }
@@ -104,6 +120,7 @@ private struct RecordingPageView: View {
                 .scrollEdgeEffectStyle(.hard, for: .top)
                 .onScrollPhaseChange { _, phase in if !beside, phase == .interacting || phase == .tracking { page.following = false } }
                 .background { if !beside { RecordingScroller(page: page, proxy: proxy) } }
+                .background { AskScroller(source: askSource, thread: ask, proxy: proxy) }
                 .overlay(alignment: .bottom) {
                     HStack(alignment: .bottom) {
                         if !beside { ShowCurrentLineButton(page: page) }
@@ -130,6 +147,15 @@ private struct RecordingPageView: View {
 
     private static let top = "top"
 
+    private var ask: AskThread { controller.notes.ask.thread(controller.store.directory(recording.id)) }
+    private var writing: Bool { progress?.stage == .summary || [.waiting, .running].contains(recording.summary.status) }
+    private var askSource: AskSource {
+        AskSource(kind: .recording, directory: controller.store.directory(recording.id), notes: controller.notes, summary: page.summary,
+                  summaryIsStale: page.isStale, summaryIsBusy: writing, names: page.names,
+                  evidence: { [store = controller.store, id = recording.id] in try await store.askEvidence(id) },
+                  edit: { [controller, id = recording.id] in try await controller.editSummary(id, $0, of: $1) })
+    }
+
     private func key(_ action: () -> Void) -> KeyPress.Result {
         guard page.original == .here else { return .ignored }
         action()
@@ -140,12 +166,15 @@ private struct RecordingPageView: View {
         // With the media gone there are only times to open its page at, once something has a time, or the media to fetch again.
         let plays = page.original == .here || page.canPlay && (page.hasScript || page.summary != nil || !page.moments.isEmpty
             || recording.download.status == .done && !recording.isUnfinished)
-        if plays || page.summary != nil {
+        if plays || page.summary != nil || ask.isOpen {
             VStack(alignment: .leading, spacing: 8) {
                 if plays { RecordingPlayerBar(page: page, narrow: narrow) }
-                if page.summary != nil {
+                // One field at a time: asking takes the place of changing the summary.
+                if ask.isOpen {
+                    AskComposer(source: askSource, thread: ask, notes: controller.notes)
+                } else if page.summary != nil {
                     RecordingAskBar(page: page, recording: recording, controller: controller, notes: controller.notes,
-                                    writing: progress?.stage == .summary || [.waiting, .running].contains(recording.summary.status),
+                                    writing: writing,
                                     openNotesSettings: openNotesSettings)
                 }
             }
@@ -161,7 +190,10 @@ private struct RecordingPageView: View {
             RecordingHeader(page: page, recording: recording)
             if page.loaded {
                 RecordingVoices(page: page).padding(.top, page.hasVoices ? 12 : 0)
-                if let change = page.change { MeetingChangeLine(message: change.message, onUndo: { page.undoChange() }).padding(.top, 14) }
+                if let change = page.change {
+                    MeetingChangeLine(message: change.message, warning: change.warning, onUndo: { page.undoChange() },
+                                      undoDisabled: change.isRewrite && writing).padding(.top, 14)
+                }
                 if case .missing(let why, let changed) = page.original { missing(why, changed: changed).padding(.top, 14) }
                 // Reconnecting runs what failed for want of the file again, so the notice above covers it.
                 if recording.isUnfinished || !page.isMissing {
@@ -173,7 +205,11 @@ private struct RecordingPageView: View {
                                             progress: progress?.stage == .summary ? progress : nil, openNotesSettings: openNotesSettings)
                         .padding(.top, 22)
                 }
+                AskSection(source: askSource, thread: ask, notes: controller.notes) { AskedTime(at: $0, page: page) }
                 if let soon { Text(soon).font(.status).foregroundStyle(GoblinBrand.plateDetail).padding(.top, 16) }
+                if recording.isUnfinished, page.summary == nil {
+                    RecordingAutomaticSummaries(controller: controller, notes: controller.notes)
+                }
                 // Without speech the pictures are the transcript, and are all there with the text on them.
                 if !page.moments.isEmpty, !page.turns.isEmpty || !page.hasScript { RecordingPicturesSection(page: page, narrow: narrow).padding(.top, 26) }
                 if let nothing { Text(nothing).font(.status).foregroundStyle(GoblinBrand.plateDetail).padding(.top, 20) }
@@ -208,6 +244,8 @@ private struct RecordingPageView: View {
     @ToolbarContentBuilder private func tools(fits: Bool) -> some ToolbarContent {
         // Apart from the list's Add and Cancel.
         ToolbarSpacer(.fixed)
+        ToolbarItem { AskButton(kind: .recording) { ask.open() }.disabled(!page.hasScript) }
+        ToolbarSpacer(.fixed)
         ToolbarItemGroup {
             if fits {
                 Button(wantsBeside ? "Hide Transcript Panel" : "Show Transcript Panel", systemImage: "sidebar.right") { wantsBeside.toggle() }
@@ -226,6 +264,25 @@ private struct RecordingPageView: View {
             Menu("Delete", systemImage: "trash") { RecordingDeleteItems(recording: recording, deleting: $deleting) }
                 .menuIndicator(.hidden)
                 .help("Delete the fetched media, or the whole recording")
+        }
+    }
+}
+
+/// A time an answer rests on. With nothing left to play it goes to the words themselves.
+private struct AskedTime: View {
+    let at: Double
+    let page: RecordingPage
+
+    var body: some View {
+        if page.canPlay {
+            RecordingTime(at: at, page: page).padding(.horizontal, 5)
+        } else {
+            Button { page.show(at) } label: {
+                Text(MeetingTimeline.clock(at)).font(.meta).monospacedDigit().foregroundStyle(GoblinBrand.mossText)
+                    .padding(.horizontal, 5).padding(.vertical, 2).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Show it in the transcript").accessibilityLabel("Show \(MeetingTimeline.clock(at)) in the transcript")
         }
     }
 }
@@ -277,17 +334,18 @@ private struct RecordingHeader: View {
                 .onChange(of: focused) { _, focused in if focused { before = title } else { save() } }
                 .accessibilityLabel("Recording title")
                 .help("Click to rename the recording")
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(details).font(.status).foregroundStyle(.secondary).monospacedDigit().lineLimit(1).truncationMode(.middle).help(details)
-                Group {
-                    if let link = recording.source.link {
-                        Link(destination: link.page) { Text("Open Page") }.help(link.page.absoluteString)
-                    } else if let file = page.file {
-                        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([file]) }.buttonStyle(.plain)
-                    }
+            Text(details).font(.status).foregroundStyle(.secondary).monospacedDigit().lineLimit(1).truncationMode(.middle).help(details)
+            // The way back to the original has a line of its own, and a link keeps it once its media is gone.
+            Group {
+                if let link = recording.source.link {
+                    Button("Open on \(recording.source.name)", systemImage: "arrow.up.right") { NSWorkspace.shared.open(link.page) }
+                        .help(link.page.absoluteString)
+                } else if let file = page.file {
+                    Button("Show in Finder", systemImage: "folder") { NSWorkspace.shared.activateFileViewerSelecting([file]) }
                 }
-                .font(.status).foregroundStyle(GoblinBrand.mossText).fixedSize()
             }
+            .padding(.top, 6)
+            RecordingCategoriesButton(recording: recording, controller: page.controller)
         }
         .onAppear { title = recording.title }
         // Picking another recording while typing keeps what was typed.

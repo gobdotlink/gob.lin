@@ -6,7 +6,7 @@ import ServiceManagement
 import SwiftUI
 
 enum SettingsSection: String, CaseIterable, Identifiable {
-    case history = "History", dictionary = "Dictionary", meetings = "Meetings", recordings = "Recordings", people = "People"
+    case search = "Search", history = "History", dictionary = "Dictionary", meetings = "Meetings", recordings = "Recordings", people = "People"
     case insights = "Insights", hoard = "Hoard"
     case general = "General", audio = "Audio", writing = "Writing", meetingRecording = "Meeting Recording"
     case privacy = "Privacy & Data", advanced = "Advanced"
@@ -20,8 +20,9 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         }
     }
 
-    static func sidebar(showMeetings: Bool) -> [Self] {
-        allCases.filter { $0.sidebarItem == $0 && (showMeetings || ($0 != .meetings && $0 != .people)) }
+    /// `showPeople`: recordings have voices to know people by too.
+    static func sidebar(showMeetings: Bool, showPeople: Bool = false) -> [Self] {
+        allCases.filter { $0.sidebarItem == $0 && (showMeetings || ($0 != .meetings && ($0 != .people || showPeople))) }
     }
 
     var tabs: [Self] {
@@ -40,10 +41,11 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         }
     }
 
-    /// Pages that draw their own toolbar title (a list beside a detail).
-    var ownsToolbar: Bool { self == .history || self == .meetings || self == .recordings }
+    /// Pages that draw their own toolbar title.
+    var ownsToolbar: Bool { [.search, .history, .meetings, .recordings].contains(self) }
     var symbol: String {
         switch self {
+        case .search: "magnifyingglass"
         case .insights: "chart.bar.xaxis"
         case .hoard: "trophy"
         case .general: "gearshape"
@@ -85,6 +87,7 @@ struct SettingsView: View {
             // lights. The toolbar draws no band, so the case reaches the top of the window.
             Group {
                 switch section {
+                case .search: LibrarySearchView(model: model)
                 case .history: HistoryView(model: model)
                 case .meetings: MeetingsView(model: model)
                 case .recordings: RecordingsView(model: model)
@@ -122,6 +125,7 @@ struct SettingsView: View {
         .scrollEdgeEffectStyle(.hard, for: .top)
         .frame(minWidth: 970, minHeight: 620)
         .acceptsRecordings(model.recordings) { model.settingsSelection = .recordings }
+        .background { Button("Search") { model.settingsSelection = .search }.keyboardShortcut("f", modifiers: [.command, .shift]).opacity(0).accessibilityHidden(true) }
         .defaultAppStorage(model.defaults)
     }
 
@@ -144,14 +148,17 @@ struct SettingsView: View {
                                 onSaved: { model.reloadRewriteCredentials(); model.diagnostics.resolve(.settings) },
                                 onFailure: { model.showFailure($0) })
             if section == .writing { InsertionPreferences(insertion: model.insertion, hotkeys: model.hotkeys) }
-        case .history, .insights, .hoard, .meetings, .recordings: EmptyView()
+        case .search, .history, .insights, .hoard, .meetings, .recordings: EmptyView()
         case .privacy: PrivacySettingsView(model: model)
         case .meetingRecording: MeetingRecordingSettingsView(meetings: model.meetings,
                                                              openPeople: { model.settingsSelection = .people })
         case .people:
-            PeopleSettingsView(meetings: model.meetings, syncs: model.meetingsSync.isOn, openMeeting: { id in
+            PeopleSettingsView(meetings: model.meetings, recordings: model.recordings, syncs: model.meetingsSync.isOn, openMeeting: { id in
                 model.meetings.focusedMeetingID = id
                 model.settingsSelection = .meetings
+            }, openRecording: { id in
+                model.recordings.focusedID = id
+                model.settingsSelection = .recordings
             })
         case .diagnostics: DiagnosticsView(model: model.diagnostics)
         case .about: AboutSettingsView(updates: model.updates, history: model.history, speechModels: model.speechModels, insertion: model.insertion, eyes: eyes)
@@ -167,6 +174,7 @@ private struct SettingsSidebar: View {
     @ObservedObject private var hoard: HoardModel
     let section: SettingsSection
     @State private var needsNames = 0
+    @State private var hasRecordings = false
 
     init(model: AppModel, section: SettingsSection) {
         self.model = model
@@ -177,16 +185,16 @@ private struct SettingsSidebar: View {
     }
 
     private var pages: [SettingsSection] {
-        SettingsSection.sidebar(showMeetings: meetings.enabled || meetingsSync.isOn)
+        SettingsSection.sidebar(showMeetings: meetings.enabled || meetingsSync.isOn, showPeople: hasRecordings)
     }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 1) {
                 ForEach(pages) { item in
-                    if item == .history || item == .general {
-                        CapsHeader(item == .history ? "Library" : "Settings")
-                            .padding(.horizontal, 10).padding(.top, item == .history ? 4 : 16).padding(.bottom, 4)
+                    if item == .search || item == .general {
+                        CapsHeader(item == .search ? "Library" : "Settings")
+                            .padding(.horizontal, 10).padding(.top, item == .search ? 4 : 16).padding(.bottom, 4)
                             .accessibilityAddTraits(.isHeader)
                     }
                     SidebarRow(title: item.rawValue, selected: item == section.sidebarItem, action: { model.settingsSelection = item }) {
@@ -212,6 +220,7 @@ private struct SettingsSidebar: View {
             if let page, page != section.sidebarItem { model.settingsSelection = page }
         }))
         .task(id: meetings.meetings) { await countNeedsNames() }
+        .onReceive(model.recordings.$recordings) { if hasRecordings == $0.isEmpty { hasRecordings.toggle() } }
         .onReceive(NotificationCenter.default.publisher(for: .meetingsEdited)) { _ in Task { await countNeedsNames() } }
         .onChange(of: pages) { _, pages in
             if !pages.contains(section.sidebarItem) { model.settingsSelection = .meetingRecording }

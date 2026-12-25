@@ -42,6 +42,48 @@ enum PeopleSync {
         return SyncedPerson(person: person, nameAt: nameAt, removed: removed)
     }
 
+    /// What of People goes to iCloud: what meetings taught. Voices from recordings, and people known only from them, stay
+    /// here with the recordings, and so does a You no meeting taught. `known` are the people iCloud was told of: you stay
+    /// there when recordings are all that's left of your voice, as when nothing is.
+    static func shared(_ document: PeopleStore.Document, known: [String: MeetingSyncLedger.PersonRow]) -> PeopleStore.Document {
+        var shared = document
+        shared.people = document.people.compactMap { person in
+            guard !person.isOnlyFromRecordings
+                || ((person.isMe || person.samples.isEmpty) && known[person.id.uuidString] != nil) else { return nil }
+            var person = person
+            person.samples = person.meetingSamples
+            return person
+        }
+        shared.declined?.removeAll(where: VoiceSample.isFromRecording)
+        return shared
+    }
+
+    /// `shared` as People keeps it, with what `document`'s recordings taught put back under whoever each person is now, or
+    /// on their own when nobody shared is them. `known` is what `shared(_:known:)` was asked with: a You without samples it
+    /// left out for that stays too.
+    static func joined(_ shared: PeopleStore.Document, keepingRecordingsOf document: PeopleStore.Document,
+                       known: [String: MeetingSyncLedger.PersonRow]) -> PeopleStore.Document {
+        var joined = shared
+        for person in document.people
+        where !person.recordingIDs.isEmpty || (person.samples.isEmpty && known[person.id.uuidString] == nil) {
+            let samples = person.samples.filter { $0.recordingID != nil }
+            // Merged into someone on another device, they're whoever holds what meetings taught of their voice.
+            let taught = Set(person.meetingSamples.map(\.id))
+            if let index = joined.people.firstIndex(where: { $0.id == person.id })
+                ?? joined.people.firstIndex(where: { $0.samples.contains { taught.contains($0.id) } })
+                ?? joined.people.firstIndex(where: { ($0.isMe && person.isMe) || PeopleStore.sameName($0.name, person.name) }) {
+                joined.people[index].samples += samples
+            } else {
+                var person = person
+                person.samples = samples
+                joined.people.append(person)
+            }
+        }
+        let declined = (shared.declined ?? []) + (document.declined ?? []).filter(VoiceSample.isFromRecording)
+        joined.declined = declined.isEmpty ? nil : declined
+        return joined
+    }
+
     /// Two copies of one person, or two people who turned out to be one, joined under `mine`'s ID. Samples are united
     /// by ID, less every removed one; the name is the one changed last; "me" on either side is "me".
     static func merge(_ mine: SyncedPerson, _ theirs: SyncedPerson) -> SyncedPerson {
@@ -106,7 +148,7 @@ extension MeetingStore {
         guard stamp != ledger.peopleStamp else { return }
         // A file that won't read throws here, so it's never taken for an empty People.
         let edited = (values?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? Date().timeIntervalSince1970
-        try people.updateDocument { document in note(document, edited: edited, &ledger) }
+        try people.updateDocument { document in note(PeopleSync.shared(document, known: ledger.people), edited: edited, &ledger) }
         ledger.peopleStamp = stamp
     }
 
@@ -170,7 +212,8 @@ extension MeetingStore {
                                         body: try PeopleSync.encode(SyncedDeclined(added: declined.added, removed: declined.removed)),
                                         formatVersion: 1, serverFields: declined.server, revision: declined.revision)
         }
-        guard let row = ledger.people[name], !row.deleted, let person = people.people().first(where: { $0.id.uuidString == name }) else { return nil }
+        guard let row = ledger.people[name], !row.deleted, var person = people.people().first(where: { $0.id.uuidString == name }) else { return nil }
+        person.samples = person.meetingSamples
         return SyncedOutgoingRecord(type: PeopleSync.personType,
                                     body: try PeopleSync.encode(PeopleSync.synced(person, nameAt: row.nameAt, removed: row.removed)),
                                     formatVersion: 1, serverFields: row.server, revision: row.revision)
@@ -184,7 +227,10 @@ extension MeetingStore {
         guard let people = peopleToSync(&ledger) else { peopleSkipped = true; return false }
         ledger.peopleStamp = nil
         let edited = Self.edited(people)
-        return try people.updateDocument { document in
+        return try people.updateDocument { whole in
+            let known = ledger.people
+            var document = PeopleSync.shared(whole, known: known)
+            defer { whole = PeopleSync.joined(document, keepingRecordingsOf: whole, known: known) }
             let before = document
             // What changed here since the last look gets its marks first, so nothing removed here comes back.
             note(document, edited: edited, &ledger)

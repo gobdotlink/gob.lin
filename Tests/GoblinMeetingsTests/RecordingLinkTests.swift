@@ -288,6 +288,8 @@ struct RecordingDownloadTests {
         #expect(try String(contentsOf: root.appendingPathComponent("address"), encoding: .utf8) == "https://www.youtube.com/watch?v=SkVqJ1SGeL0\n")
         #expect(arguments.suffix(2) == ["--batch-file", "-"] && !arguments.contains { $0.contains("SkVqJ1SGeL0") })
         #expect(arguments.contains("default,-generic"))
+        // 720p, or the size nearest to it when a site has none.
+        #expect(arguments.firstIndex(of: "--format-sort").map { arguments[$0 + 1] } == "res~720")
         #expect(Set(["--ignore-config", "--no-plugin-dirs", "--no-remote-components", "--no-playlist", "--no-exec"]).isSubset(of: arguments))
     }
 

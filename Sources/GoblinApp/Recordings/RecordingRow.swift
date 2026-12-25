@@ -109,10 +109,13 @@ struct RecordingRow: View {
 }
 
 /// The first picture kept from a video, an upright one whole, or a glyph for what it is.
-private struct RecordingThumbnail: View {
+struct RecordingThumbnail: View {
     let recording: Recording
     let store: RecordingStore
     let revision: Int
+    /// Another picture than the first, by its ID.
+    var showing: Int?
+    var width: CGFloat = 44
     @State private var picture: RecordingMoment?
 
     var body: some View {
@@ -120,19 +123,22 @@ private struct RecordingThumbnail: View {
         RoundedRectangle(cornerRadius: Radius.control, style: .continuous).fill(.quaternary)
             .overlay {
                 if let picture {
-                    ScreenThumbnail(url: store.imageURL(picture, of: recording.id), pixels: 96, size: .zero, aspect: shape < 1 ? shape : 44.0 / 30,
+                    ScreenThumbnail(url: store.imageURL(picture, of: recording.id), pixels: Int(width * 2.2), size: .zero, aspect: shape < 1 ? shape : 44.0 / 30,
                                     radius: shape < 1 ? 3 : Radius.control)
                 } else {
-                    Image(systemName: symbol).font(.system(size: 13, weight: .medium)).foregroundStyle(.secondary)
+                    Image(systemName: recording.symbol).font(.system(size: 13, weight: .medium)).foregroundStyle(.secondary)
                 }
             }
-        .frame(width: 44, height: 30)
+        .frame(width: width, height: (width * 30 / 44).rounded())
         .accessibilityHidden(true)
-        .task(id: revision) { picture = await store.moments(recording.id).first }
+        .task(id: [revision, showing ?? 0]) { picture = await store.moments(recording.id).first { showing == nil || $0.id == showing } }
     }
+}
 
-    private var symbol: String {
-        guard let media = recording.media else { return recording.source.link == nil ? "waveform" : "link" }
+extension Recording {
+    /// Video, sound, or a link that hasn't been fetched yet.
+    var symbol: String {
+        guard let media else { return source.link == nil ? "waveform" : "link" }
         return media.hasVideo ? "film" : "waveform"
     }
 }

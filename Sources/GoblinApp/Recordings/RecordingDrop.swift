@@ -4,21 +4,23 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 extension View {
-    /// Files and links dropped anywhere on the window become recordings. `open` brings up their page.
-    func acceptsRecordings(_ recordings: RecordingsController, open: @escaping () -> Void) -> some View {
-        modifier(RecordingDropArea(recordings: recordings, open: open))
+    /// Files and links dropped anywhere on the window or the popover become recordings. `open` brings up their page, and
+    /// `corner` is the popover's own, so the prompt stays inside it.
+    func acceptsRecordings(_ recordings: RecordingsController, corner: CGFloat = 0, open: @escaping () -> Void) -> some View {
+        modifier(RecordingDropArea(recordings: recordings, corner: corner, open: open))
     }
 }
 
 private struct RecordingDropArea: ViewModifier {
     let recordings: RecordingsController
+    let corner: CGFloat
     let open: () -> Void
     @State private var targeted = false
     @State private var isLink = false
 
     func body(content: Content) -> some View {
         content
-            .overlay { if targeted { RecordingDropPrompt(isLink: isLink).transition(.opacity) } }
+            .overlay { if targeted { RecordingDropPrompt(isLink: isLink, corner: corner).transition(.opacity) } }
             .animation(.easeOut(duration: 0.12), value: targeted)
             .onDrop(of: [.fileURL, .url], delegate: RecordingDrop(recordings: recordings, targeted: $targeted, isLink: $isLink, open: open))
     }
@@ -71,9 +73,10 @@ private struct RecordingDrop: DropDelegate {
     }
 }
 
-/// Over the whole window while a recording hangs over it.
+/// Over the whole window or popover while a recording hangs over it.
 struct RecordingDropPrompt: View {
     var isLink = false
+    var corner: CGFloat = 0
 
     var body: some View {
         let edge = RoundedRectangle(cornerRadius: Radius.module, style: .continuous)
@@ -88,6 +91,7 @@ struct RecordingDropPrompt: View {
             .background(GoblinBrand.plate, in: RoundedRectangle(cornerRadius: Radius.plate, style: .continuous))
         }
         .overlay { edge.strokeBorder(GoblinBrand.moss, lineWidth: 3).padding(8) }
+        .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
         .ignoresSafeArea()
         .allowsHitTesting(false)
         .accessibilityHidden(true)

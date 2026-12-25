@@ -45,6 +45,7 @@ struct SettingsCapture {
         defaults.set(["com.apple.FaceTime": "always"], forKey: MeetingsController.appPoliciesKey)
         defaults.set(["com.hnc.Discord"], forKey: MeetingsController.neverAskKey)
         defaults.set(true, forKey: MeetingsController.rememberVoicesKey)
+        defaults.set(true, forKey: RecordingsController.rememberVoicesKey)
         defaults.set(true, forKey: MeetingsController.keepScreensKey)
         try seedHoard(defaults)
         SystemAudioAccess.shared.override = .granted
@@ -462,6 +463,9 @@ struct SettingsCapture {
                     model.meetings.refreshList()
                     try await Task.sleep(for: .milliseconds(600))
                     model.meetings.previewUnopened(nil)
+                    let tallest = PopoverRows.header + PopoverRows.rest + PopoverRows.meetingsPlate + PopoverRows.row * 7
+                    let height = NSHostingView(rootView: MenuPopover(model: model)).fittingSize.height
+                    precondition(height <= tallest, "The popover is \(height) pt tall, over the \(tallest) that PopoverRows counts on")
                     try await shoot("popover", popover(model), size: NSSize(width: 420, height: 900))
                     try await shoot("popover-dark", popover(model), size: NSSize(width: 420, height: 900), dark: true)
                     // A call just finished: the ready card, with a voice still to name.
@@ -469,6 +473,28 @@ struct SettingsCapture {
                     try await shoot("popover-meeting-ready", popover(model), size: NSSize(width: 420, height: 1040))
                     try await shoot("popover-meeting-ready-dark", popover(model), size: NSSize(width: 420, height: 1040), dark: true)
                     model.meetings.previewUnopened(nil)
+                    // An import on its way, then one that didn't work, then a file held over the popover.
+                    for (name, download, progress) in [
+                        ("importing", RecordingWork(.running), RecordingProgress(stage: .download, fraction: 0.42)),
+                        ("import-failed", RecordingWork(.failed, message: "That video is private, so I can't fetch it."), nil),
+                    ] {
+                        let link = RecordingSource.Link(identity: "youtube:\(name)", page: URL(string: "https://www.youtube.com/watch?v=northwind07")!)
+                        var recording = Recording(title: "Sharing a folder with Northwind Sync", source: RecordingSource(name: "YouTube", link: link))
+                        recording.download = download
+                        if progress == nil { (recording.transcript, recording.pictures) = (RecordingWork(.cancelled), RecordingWork(.cancelled)) }
+                        try await model.recordings.store.add(recording)
+                        await model.recordings.reload()
+                        model.recordings.usePreview(progress: progress.map { [recording.id: $0] } ?? [:])
+                        for dark in [false, true] {
+                            try await shoot("popover-\(name)" + (dark ? "-dark" : ""), popover(model), size: NSSize(width: 420, height: 900), dark: dark)
+                        }
+                        try await model.recordings.store.delete(recording.id)
+                    }
+                    model.recordings.usePreview(progress: [:])
+                    await model.recordings.reload()
+                    for dark in [false, true] {
+                        try await shoot("popover-drop" + (dark ? "-dark" : ""), popover(model, dropping: true), size: NSSize(width: 420, height: 900), dark: dark)
+                    }
                     model.diagnostics.report(.requiredPermissionsMissing)
                     model.diagnostics.report(.rewriteConfiguration)
                     try await shoot("popover-attention-dark", popover(model), size: NSSize(width: 420, height: 720), dark: true)
@@ -508,8 +534,20 @@ struct SettingsCapture {
                     try await captureMeetings(model, to: destination) { name, view, size, dark in try await shoot(name, view, size: size, dark: dark) }
                 }
                 if wanted("recordings") {
-                    try await captureRecordings(model, empty: empty, files: directory, compactSize: compactSize) { name, view, size, dark in
+                    try await captureRecordings(model, empty: empty, defaults: defaults, files: directory, compactSize: compactSize) { name, view, size, dark in
                         try await shoot(name, view, size: size, dark: dark, settle: .milliseconds(1_200))
+                    }
+                }
+                if wanted("search") {
+                    try await captureSearch(model, files: directory, size: compactSize ?? NSSize(width: 1180, height: 860)) { name, view, size, dark in
+                        try await shoot(name, view, size: size, dark: dark, settle: .milliseconds(1_200))
+                    }
+                }
+                if wanted("ask") {
+                    try await captureAsk(model, weekly: sampleMeetings.weekly, files: directory.appendingPathComponent("ask", isDirectory: true),
+                                         size: compactSize ?? NSSize(width: 1180, height: 860), defaults: defaults) { name, view, size, dark in
+                        // Long enough for the page to load and then scroll to the question.
+                        try await shoot(name, view, size: size, dark: dark, settle: .milliseconds(1_900))
                     }
                 }
                 if wanted("overlay") {
@@ -618,10 +656,11 @@ struct SettingsCapture {
         }
     }
 
-    @MainActor private static func popover(_ model: AppModel) -> some View {
+    @MainActor private static func popover(_ model: AppModel, dropping: Bool = false) -> some View {
         ZStack(alignment: .top) {
             Wallpaper()
             MenuPopover(model: model)
+                .overlay { if dropping { RecordingDropPrompt(corner: 22) } }
                 .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(.primary.opacity(0.12), lineWidth: 0.5))
                 .padding(.top, 24)
@@ -820,7 +859,7 @@ struct SettingsCapture {
 
     /// Recordings in the Library, then a recording's page in every state, at the width it gets in the window, whole where
     /// it runs longer than one; and wide, with the transcript beside it.
-    @MainActor private static func captureRecordings(_ model: AppModel, empty: AppModel, files: URL, compactSize: NSSize?,
+    @MainActor private static func captureRecordings(_ model: AppModel, empty: AppModel, defaults: UserDefaults, files: URL, compactSize: NSSize?,
                                                      shoot: (String, AnyView, NSSize, Bool) async throws -> Void) async throws {
         let recordings = model.recordings
         let samples = try await SampleRecordings.write(in: recordings.store, files: files)
@@ -853,12 +892,29 @@ struct SettingsCapture {
             }
             try await page("tutorial", samples.tutorial, height: 4_200) { $0.player.seek(246) }
             try await page("tutorial-window", samples.tutorial)
+            try await page("voices", samples.voices, height: 700)
+            // Who's This? for a voice People knows from another recording, for one that has a name, and while it still asks
+            // whether to remember voices in recordings.
+            for (name, recording, voice, height) in [("who", samples.voices, "Speaker 1", 440.0), ("who-rename", samples.tutorial, "Maya", 380),
+                                                     ("who-ask", samples.voices, "Speaker 1", 470)] {
+                if name == "who-ask" { defaults.removeObject(forKey: RecordingsController.rememberVoicesKey) }
+                defer { defaults.set(true, forKey: RecordingsController.rememberVoicesKey) }
+                let page = RecordingPage(recording, controller: recordings)
+                await page.load(recording)
+                page.listen()
+                let who = RecordingWhoIsThis(voice: voice, page: page) {}.background(Color(nsColor: .windowBackgroundColor))
+                try await shoot("recordings-" + name + suffix, AnyView(who), NSSize(width: 400, height: height), dark)
+                page.player.close()
+            }
             try await page("tutorial-wide", samples.tutorial, width: 1_000) { $0.player.seek(246) }
             try await page("find", samples.tutorial, width: 1_000) {
                 $0.query = "unavailable"
                 $0.step(1)
                 precondition($0.matches.count == 3 && $0.player.picture == 5, "Find must land on what was only on screen")
             }
+            let editor = RecordingCategoriesEditor(recording: samples.tutorial, controller: recordings)
+            try await shoot("recordings-categories" + suffix, AnyView(editor.background(Color(nsColor: .windowBackgroundColor)).frame(maxHeight: .infinity, alignment: .top)),
+                            NSSize(width: 320, height: 480), dark)
             try await page("out-of-date", samples.stale, height: 1_900)
             var paused = samples.stale
             paused.summary = RecordingWork(.failed, message: MeetingNotesError.codexAddsInstructions.localizedDescription)
@@ -883,6 +939,182 @@ struct SettingsCapture {
             recordings.notes.usePreview(tools: [.codex: .notInstalled, .claudeCode: .notInstalled], models: [:])
             try await page("no-notes-model", samples.memo, height: 560)
             recordings.notes.usePreview(tools: SampleMeetings.notesTools, models: SampleMeetings.notesModels)
+        }
+    }
+
+    /// Search: nothing asked yet, words found in both kinds, what a picture looks like, found by meaning, and nothing found
+    /// with and without a notes model. The model's answers are written here and nothing is sent.
+    @MainActor private static func captureSearch(_ model: AppModel, files: URL, size: NSSize,
+                                                 shoot: (String, AnyView, NSSize, Bool) async throws -> Void) async throws {
+        let recordings = model.recordings, search = model.librarySearch
+        let notes: MeetingNotesModel = model.meetings.notes
+        if recordings.recordings.isEmpty { _ = try await SampleRecordings.write(in: recordings.store, files: files) }
+        try await SampleRecordings.writeCar(in: recordings.store)
+        await recordings.reload()
+        model.meetings.refreshList()
+        try await Task.sleep(for: .milliseconds(600))
+        model.settingsSelection = .search
+        for dark in [false, true] {
+            func page(_ name: String) async throws {
+                try await shoot("search" + name + (dark ? "-dark" : ""), AnyView(SettingsView(model: model, speechModels: model.speechModels)), size, dark)
+            }
+            await search.usePreview("", meetings: true)
+            try await page("-empty")
+            await search.usePreview("thursday", meetings: true)
+            precondition(Set(search.results.map { if case .meeting = $0.id { "meeting" } else { "recording" } }).count == 2, "Search must find both kinds")
+            // As it is on coming back from a moment.
+            search.selection = search.results.first.map { .init(item: $0.id, place: 0) }
+            try await page("")
+            await search.usePreview("technology", meetings: true)
+            precondition(search.results.contains { $0.matched == ["Technology"] }, "Search must find a recording by its category")
+            try await page("-category")
+            await search.usePreview("red car", meetings: true)
+            precondition(search.results.map { $0.places.map(\.unchecked) } == [[["red"]]], "Nobody checked what colour the car is")
+            try await page("-picture")
+            await search.usePreview("disabled visitors", meetings: true) { library in
+                let found = try? await LibraryMeaning.find("disabled visitors", in: library, settings: NotesSettings(tool: .codex, model: "gpt-6.2-sol")) { request in
+                    Data((request.input.contains("<excerpts>") ? #"{"matches":[1,2,3,4]}"# : #"{"wordings":["someone in a wheelchair","handrail stops short"]}"#).utf8)
+                }
+                return .found(found ?? [], by: "GPT-6.2-Sol")
+            }
+            if case .found(let found, _) = search.meaning { precondition(!found.isEmpty && search.results.isEmpty, "Only the meaning is in there, not the words") }
+            try await page("-meaning")
+            await search.usePreview("zeppelin", meetings: true)
+            try await page("-nothing")
+            notes.usePreview(tools: [.codex: .notInstalled, .claudeCode: .notInstalled], models: [:])
+            try await page("-no-notes-model")
+            notes.usePreview(tools: SampleMeetings.notesTools, models: SampleMeetings.notesModels)
+        }
+        await search.usePreview("", meetings: true)
+    }
+
+    /// Ask on a meeting and on a recording, in the window as it's used: before the first question, answered, what an answer
+    /// would change, changed, written again since, and back from a citation with a draft still in the field; then what stops it.
+    @MainActor private static func captureAsk(_ model: AppModel, weekly: String, files: URL, size: NSSize, defaults: UserDefaults,
+                                              shoot: (String, AnyView, NSSize, Bool) async throws -> Void) async throws {
+        guard let notes = model.meetings.notes else { return }
+        let meetings = model.meetings.library.store, recordings = model.recordings
+        let settings = NotesSettings(tool: .codex, model: "gpt-6.2-sol", effort: "medium")
+        model.meetings.refreshList()
+        // Written already when the Recordings shots came first.
+        var tutorial = await recordings.store.list().first { $0.title == "Sharing a folder with Northwind Sync" && $0.source.link == nil }
+        if tutorial == nil {
+            try FileManager.default.createDirectory(at: files, withIntermediateDirectories: true)
+            tutorial = try await SampleRecordings.write(in: recordings.store, files: files).tutorial
+            await recordings.reload()
+        }
+        let recording = tutorial!.id
+
+        /// Asks through the real code with a made-up model, so every time shown is one it looked up.
+        func answers(_ evidence: AskEvidence, _ questions: [(String, [SampleAsk.Point])]) async throws -> [SourceAnswer] {
+            var answers: [SourceAnswer] = []
+            for (question, points) in questions {
+                answers.append(try await SourceAsk.answer(question, from: evidence, after: answers, settings: settings, runner: SampleAsk.answering(points)))
+            }
+            return answers
+        }
+        // As the page has it: listing the meetings follows links in the path, and a conversation is found by its path.
+        let folder = await meetings.list().first { $0.id == weekly }!.directory, evidence = try await meetings.askEvidence(weekly)
+        let asked = try await answers(evidence, SampleAsk.meeting)
+        let source = AskSource(kind: .meeting, directory: folder, notes: notes, summary: try await meetings.notes(weekly), names: evidence.names,
+                               evidence: { evidence }, edit: { try await meetings.editNotes(weekly, $0, of: $1) })
+        let rewrite = try await SourceAsk.rewrite(source.summary!, with: asked[0], from: evidence, settings: settings, runner: SampleAsk.rewriting)
+        precondition(rewrite.changes.count == 2, "The sample rewrite must reword a line and add one")
+        let video = recordings.store.directory(recording), videoEvidence = try await recordings.store.askEvidence(recording)
+        let videoAsked = try await answers(videoEvidence, SampleAsk.recording)
+
+        /// The page with these questions already asked. `before` is how it was left, and `then` is what the person does once
+        /// it's showing. `then` has no default, or a closure after the call would be taken for `before`.
+        func window(_ name: String, _ page: SettingsSection, _ folder: URL, _ answers: [SourceAnswer], transcript: Bool = false, dark: Bool,
+                    before: @MainActor (AskThread) -> Void = { _ in }, then: @escaping @MainActor (AskThread) -> Void) async throws {
+            notes.ask.forget(folder)
+            try SourceChat.write(answers, to: folder)
+            defaults.set(transcript, forKey: MeetingsView.showsTranscriptKey)
+            model.settingsSelection = page
+            if page == .meetings { model.meetings.focusedMeetingID = weekly } else { recordings.focusedID = recording }
+            let thread = notes.ask.thread(folder)
+            before(thread)
+            let doing = Task { try await Task.sleep(for: .milliseconds(900)); then(thread) }
+            try await shoot(name + (dark ? "-dark" : ""), AnyView(SettingsView(model: model, speechModels: model.speechModels)), size, dark)
+            try await doing.value
+        }
+        for dark in [false, true] {
+            try await window("ask-meeting-first", .meetings, folder, [], dark: dark) { $0.open() }
+            try await window("ask-meeting", .meetings, folder, asked, dark: dark) { $0.open() }
+            try await window("ask-meeting-closed", .meetings, folder, asked, dark: dark) { $0.open(); $0.close() }
+            try await window("ask-meeting-back", .meetings, folder, asked, transcript: true, dark: dark) { thread in
+                thread.draft = "Could support get the wording before"
+                thread.open()
+            }
+            // Away from the answers, at the top of the page: the draft stays, next to the way back.
+            try await window("ask-meeting-citation", .meetings, folder, Array(asked.prefix(1)), dark: dark, before: { thread in
+                thread.draft = "Could support get the wording before"
+                thread.open()
+            }) { _ in }
+            // The transcript over the page: the field waits under it, and the way back is at its foot.
+            try await window("ask-meeting-transcript", .meetings, folder, asked, transcript: true, dark: dark, before: { thread in
+                thread.draft = "Could support get the wording before"
+                thread.open()
+            }) { _ in }
+            try await window("ask-meeting-rewrite", .meetings, folder, Array(asked.prefix(1)), dark: dark) { thread in
+                thread.open()
+                thread.preview = .init(answer: asked[0].id, version: source.summary!.writtenAt, edit: rewrite)
+            }
+            try await window("ask-meeting-changed", .meetings, folder, Array(asked.prefix(1)), dark: dark) { thread in
+                thread.open()
+                thread.preview = .init(answer: asked[0].id, version: source.summary!.writtenAt, edit: rewrite)
+                thread.apply(source)
+                Task { try? await Task.sleep(for: .milliseconds(300)); NotificationCenter.default.post(name: .meetingsEdited, object: nil) }
+            }
+            let changed = SourceChat.read(folder).first?.applied.last
+            precondition(changed?.changes.count == 2, "Applying must change the notes")
+            // A meeting's page says this after a real write only, so the line is shown by itself, at the page's width.
+            let line = MeetingChangeLine(message: "Rewrote the notes: “Only the action items”.", warning: notes.ask.thread(folder).left(in: try await meetings.notes(weekly)!),
+                                         action: "Save as Template…", onAction: {}, onUndo: {})
+            try await shoot("ask-meeting-rewritten" + (dark ? "-dark" : ""), AnyView(line.padding(24).frame(maxHeight: .infinity).background(GoblinBrand.plate)),
+                            NSSize(width: 649, height: 130), dark)
+            // Out again, or the next shots would start with it.
+            _ = try await meetings.editNotes(weekly, changed!.reversed)
+
+            try await window("ask-recording", .recordings, video, videoAsked, dark: dark) { $0.open() }
+            let summary = await recordings.store.summary(recording)!
+            try await window("ask-recording-add", .recordings, video, Array(videoAsked.prefix(1)), dark: dark) { thread in
+                thread.open()
+                thread.preview = .init(answer: videoAsked[0].id, version: summary.writtenAt, edit: .adding(videoAsked[0], to: summary, names: videoEvidence.names, sameVoices: true))
+            }
+            // Written again over what an answer put in: the page sees the new version arrive, and offers the one it replaced.
+            var added = videoAsked[0], again = summary
+            let made = try await recordings.store.editSummary(recording, .adding(added, to: summary, names: videoEvidence.names, sameVoices: true))
+            added.applied = [made]
+            (again.written.ask, again.written.createdAt) = ("Make it shorter", Date())
+            try await window("ask-recording-rewritten", .recordings, video, [added], dark: dark) { [again] _ in
+                Task {
+                    try? await recordings.store.save(again, for: recording)
+                    // Changes nothing, and has the page read the store again.
+                    _ = try? await recordings.editSummary(recording, SummaryEdit(changes: []))
+                }
+            }
+            let replaced = await recordings.store.earlierSummaries(recording).first { made.isIn($0.summary) }
+            precondition(replaced != nil, "The version a rewrite replaced must keep what an answer put in")
+            try await recordings.store.restoreSummary(replaced!.id, for: recording)
+            _ = try await recordings.store.editSummary(recording, made.reversed)
+
+            let next = "What happens to a folder while it's grey?"
+            try await window("ask-recording-working", .recordings, video, Array(videoAsked.prefix(1)), dark: dark) { thread in
+                thread.work = .asking(next)
+                thread.open()
+            }
+            try await window("ask-recording-failed", .recordings, video, Array(videoAsked.prefix(1)), dark: dark) { thread in
+                thread.failure = .init(work: .asking(next), message: AskThread.message(MeetingNotesError.failed(.codex, "You've hit your usage limit.")))
+                thread.open()
+            }
+            notes.usePreview(tools: [.codex: .notInstalled, .claudeCode: .notInstalled], models: [:])
+            try await window("ask-recording-no-model", .recordings, video, [], dark: dark) { $0.open() }
+            notes.usePreview(tools: SampleMeetings.notesTools, models: SampleMeetings.notesModels)
+        }
+        for folder in [folder, video] {
+            notes.ask.forget(folder)
+            try SourceChat.write([], to: folder)
         }
     }
 
@@ -1455,7 +1687,7 @@ private enum SampleMeetings {
 /// phone recording, a voice memo, a link whose video is gone, and ones still being worked on. Every picture is drawn here.
 private enum SampleRecordings {
     struct Samples {
-        var tutorial, stale, silent, short, memo, gone, working, waiting, missing, failed, writing: Recording
+        var tutorial, stale, silent, short, memo, gone, working, waiting, missing, failed, writing, voices: Recording
     }
 
     static func write(in store: RecordingStore, files: URL) async throws -> Samples {
@@ -1475,7 +1707,8 @@ private enum SampleRecordings {
             return recording
         }
         let file = RecordingSource(name: tutorialMedia.lastPathComponent, file: try RecordingStore.reference(tutorialMedia))
-        let full = try await tutorial("Sharing a folder with Northwind Sync", file, ago: 0)
+        var full = try await tutorial("Sharing a folder with Northwind Sync", file, ago: 0)
+        full = try await store.update(full.id) { $0.categories = .init(format: .tutorial, topics: ["Technology", "Home office"], topicsEdited: true) }
         // Written once at length, then again shorter.
         try await store.save(summary(evidence: store.evidenceRevision(full.id), style: .detailed, ago: 3_600), for: full.id)
         try await store.save(summary(evidence: store.evidenceRevision(full.id), style: .concise, ask: "Make it shorter"), for: full.id)
@@ -1487,6 +1720,18 @@ private enum SampleRecordings {
         let gone = try await tutorial("Sharing a folder with Northwind Sync",
                                       RecordingSource(name: "YouTube", link: .init(identity: "youtube:northwind01", page: page, channel: "Northwind")), ago: 9 * day)
         try await store.save(summary(evidence: store.evidenceRevision(gone.id), style: .concise), for: gone.id)
+
+        // The same two people, without names here: one is known from the tutorial.
+        let voices = try await tutorial("Northwind Sync, your questions", file, ago: 4 * day)
+        for (recording, levels) in [(full, [1, 2]), (voices, [1, 3])] {
+            let made = levels.enumerated().map { index, level in
+                var embedding = [Float](repeating: 0, count: VoiceprintModel.dimensions)
+                embedding[level] = 1
+                return MeetingVoice(label: "Speaker \(index + 1)", track: .system, seconds: 40, clipStart: 2, clipEnd: 14, embedding: embedding)
+            }
+            try JSONEncoder().encode(made).write(to: store.directory(recording.id).appendingPathComponent("voices.json"))
+            try await store.nameSpeaker(recording.id, label: "Speaker 1", recording.id == full.id ? "Maya" : "")
+        }
 
         var writing = try await tutorial("Northwind Sync release walkthrough", file, ago: 2 * day)
         writing = try await store.update(writing.id) { $0.summary = RecordingWork(.running) }
@@ -1507,6 +1752,7 @@ private enum SampleRecordings {
         var short = silent
         short.id = UUID()
         short.title = "Checkout bug, for the team"
+        short.categories = .init(format: .screenRecording, topics: ["Technology"])
         short.summary = RecordingWork(.done)
         try await store.add(short)
         try await add(phone, to: short.id, in: store)
@@ -1553,7 +1799,26 @@ private enum SampleRecordings {
         try await store.add(failed)
 
         return Samples(tutorial: full, stale: stale, silent: silent, short: short, memo: memo, gone: gone, working: working, waiting: waiting,
-                       missing: lost, failed: failed, writing: writing)
+                       missing: lost, failed: failed, writing: writing, voices: voices)
+    }
+
+    /// A video nobody speaks in, with a car on its one picture and that word for it, as a look at the picture would leave.
+    static func writeCar(in store: RecordingStore) async throws {
+        var recording = Recording(title: "Weekend drive", addedAt: Date().addingTimeInterval(-5 * 86_400), source: RecordingSource(name: "Weekend drive.mov"))
+        recording.media = RecordingMediaFacts(duration: 95, hasAudio: false, hasVideo: true, width: 1600, height: 1000)
+        recording.transcript = RecordingWork(.skipped, message: "This video has no sound.")
+        recording.pictures = RecordingWork(.done)
+        try await store.add(recording)
+        let road = canvas(1600, 1000, 0xBFD9EA) { context in
+            SampleMeetings.box(0, 640, 1600, 360, 0x5B6166, radius: 0, in: context)
+            SampleMeetings.box(420, 480, 760, 190, 0x2F6FB3, radius: 60, in: context)
+            SampleMeetings.box(580, 370, 430, 170, 0x2F6FB3, radius: 70, in: context)
+            SampleMeetings.box(620, 400, 350, 100, 0xDCEBF5, radius: 40, in: context)
+            for x in [520.0, 940] { SampleMeetings.box(x, 600, 140, 140, 0x1C1E20, radius: 70, in: context) }
+        }
+        try await add([Screen(image: road, spans: [12..<40], text: "")], to: recording.id, in: store)
+        let words = Dictionary(uniqueKeysWithValues: await store.moments(recording.id).map { ($0.file, ["car", "road"]) })
+        try JSONEncoder().encode(words).write(to: store.directory(recording.id).appendingPathComponent("sights.json"))
     }
 
     // MARK: Words
@@ -1802,5 +2067,58 @@ private enum SampleRecordings {
         let second = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16_000)!
         second.frameLength = 16_000
         for _ in 0..<seconds { try file.write(from: second) }
+    }
+}
+
+/// Questions about the sample meeting and video, and a made-up notes model that answers them. It finds the lines and the
+/// voices it cites in what it was sent, as a real one does.
+private enum SampleAsk {
+    /// `said` is words of each line it rests on; {Name} in the text is a voice.
+    typealias Point = (text: String, said: [String])
+
+    static let meeting: [(String, [Point])] = [
+        ("Why isn't PDF export in this sprint?", [
+            ("PDF still drops page breaks, while the CSV path already works.", ["the PDF one still drops page breaks"]),
+            ("{Sam Okafor} suggested shipping CSV on its own, and the release notes will say PDF follows in two weeks.",
+             ["ship CSV on its own", "the release notes say CSV now"])]),
+        ("Who's fixing it?", [("{Speaker 3} picked up the page-break fix.", ["pick up the page-break fix"])]),
+        ("What will the fix cost?", [])]
+
+    static let recording: [(String, [Point])] = [
+        ("Why did the folder go grey?", [
+            ("For a moment that's normal, while Sync compares the two sides.", ["normal while it compares"]),
+            ("When it stays grey, Sync can't read and write the folder. {Maya}'s said “Read only”.", ["Sync needs to read and write", "Mine said Read only"])]),
+        ("Does it need a paid plan?", [])]
+
+    static func answering(_ points: [Point]) -> NotesModelRunner {
+        { request in
+            try JSONSerialization.data(withJSONObject: ["answered": !points.isEmpty, "points": points.map { point in
+                ["text": voices(point.text, in: request.input), "lines": point.said.map { line(saying: $0, in: request.input) }, "pictures": [Int]()] as [String: Any]
+            }])
+        }
+    }
+
+    /// One line of the notes sharpened, and one added.
+    static let rewriting: NotesModelRunner = { request in
+        let rows = request.input.components(separatedBy: "<summary>\n").last!.split(separator: "\n")
+        let row = rows.firstIndex { $0.contains("Release notes will say CSV now") }! + 1
+        return try JSONSerialization.data(withJSONObject: [
+            "changes": [["line": row, "text": "Release notes will say CSV now and PDF in two weeks, because PDF still drops page breaks.",
+                         "lines": [line(saying: "the release notes say CSV now", in: request.input)], "pictures": [Int]()] as [String: Any]],
+            "additions": [["text": voices("Shipping CSV on its own was {Sam Okafor}'s suggestion.", in: request.input),
+                           "lines": [line(saying: "ship CSV on its own", in: request.input)], "pictures": [Int]()] as [String: Any]]])
+    }
+
+    private static func line(saying words: String, in input: String) -> Int {
+        guard let line = input.split(separator: "\n").first(where: { $0.hasPrefix("#") && $0.contains(words) }),
+              let number = Int(line.dropFirst().prefix(while: \.isNumber)) else { fatalError("Nobody in the sample says “\(words)”") }
+        return number
+    }
+
+    private static func voices(_ text: String, in input: String) -> String {
+        text.replacing(/{(.+?)}/) { match in
+            guard let row = input.split(separator: "\n").first(where: { $0.contains(#/^S\d+: /#) && $0.contains(": \(match.1)") }) else { fatalError("No voice called \(match.1)") }
+            return "[\(row.prefix { $0 != ":" })]"
+        }
     }
 }

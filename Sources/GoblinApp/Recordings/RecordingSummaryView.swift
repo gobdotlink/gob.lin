@@ -24,6 +24,11 @@ struct RecordingSummarySection: View {
         }
     }
 
+    /// With the notes model set to None, why there's no summary goes on the line that has Notes Settings, not above it.
+    private var stoppedWithoutModel: String? {
+        page.summary == nil && notes.choice == .none && recording.summary.status == .cancelled ? recording.summary.message : nil
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if writing {
@@ -35,7 +40,7 @@ struct RecordingSummarySection: View {
                     Button("Cancel") { controller.cancelSummary(recording.id) }.font(.status)
                 }
                 .padding(.bottom, 14)
-            } else if let trouble {
+            } else if let trouble, stoppedWithoutModel == nil {
                 RecordingNotice {
                     StatusRow(page.summary == nil && recording.summary.status == .failed ? .problem : .waiting, Text(trouble)) {
                         // The controller remembers what was asked for. Before the first one, Write Summary below says who gets it.
@@ -70,14 +75,16 @@ struct RecordingSummarySection: View {
     // MARK: Before the first one
 
     @ViewBuilder private var offer: some View {
-        if notes.scanning {
+        if notes.choice == .none {
+            placeholder(stoppedWithoutModel ?? "Choose a notes model and I can write summaries.", button: "Notes Settings…", action: openNotesSettings)
+        } else if notes.scanning {
             placeholder("Looking for Codex and Claude Code on this Mac…")
         } else if let settings = notes.settings {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 14) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("No summary yet").font(.row.weight(.semibold))
-                        Text("I write it with \(notes.describe(settings)), which sends \(evidence) to \(settings.tool.company).")
+                        Text("I write just this one with \(notes.describe(settings)), which sends its \(evidence) to \(settings.tool.company).")
                             .font(.status).foregroundStyle(GoblinBrand.plateDetail).fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 8)
@@ -86,14 +93,12 @@ struct RecordingSummarySection: View {
                 Hairline()
                 Toggle(isOn: $controller.summarizesNew) {
                     Text("Summarize new recordings").font(.status)
-                    Text(Self.automatic(settings)).rowDetail()
+                    Text(RecordingAutomaticSummaries.detail(settings)).rowDetail()
                 }
                 .toggleStyle(PlateToggleStyle()).controlSize(.small)
             }
             .padding(14)
             .overlay(RoundedRectangle(cornerRadius: Radius.plate, style: .continuous).strokeBorder(.primary.opacity(0.12), lineWidth: 1))
-        } else if notes.choice == .none {
-            placeholder("Choose a notes model and I can write summaries.", button: "Notes Settings…", action: openNotesSettings)
         } else if let tool = notes.unlistedTool {
             placeholder("\(tool.title) is signed in, but I couldn't get its models.", button: "Check Again") { notes.refresh() }
         } else {
@@ -101,14 +106,9 @@ struct RecordingSummarySection: View {
         }
     }
 
-    /// Who gets new recordings without being asked each time.
-    static func automatic(_ settings: NotesSettings) -> String {
-        "Sends each one's transcript and pictures to \(settings.tool.company). If the notes model changes, I stop."
-    }
-
     /// What leaves this Mac.
     private var evidence: String {
-        page.turns.isEmpty ? "the pictures" : page.moments.isEmpty ? "the transcript" : "the transcript and pictures"
+        page.turns.isEmpty ? "pictures" : page.moments.isEmpty ? "transcript" : "transcript and pictures"
     }
 
     private func placeholder(_ text: String, button: String? = nil, action: @escaping () -> Void = {}) -> some View {
@@ -217,6 +217,35 @@ struct RecordingSummarySection: View {
     }
 }
 
+/// While a recording is being worked on: whether it gets a summary once it's ready, like the ones after it, and who
+/// would get what. Nothing to show without a notes model; its page offers a summary, or says what's missing, when it's done.
+struct RecordingAutomaticSummaries: View {
+    @ObservedObject var controller: RecordingsController
+    @ObservedObject var notes: MeetingNotesModel
+
+    var body: some View {
+        // A stack, since a group with nothing in it never runs its task.
+        VStack(spacing: 0) {
+            if let settings = notes.settings {
+                Toggle(isOn: $controller.summarizesNew) {
+                    Text("Summarize new recordings").font(.status)
+                    Text(Self.detail(settings)).rowDetail()
+                }
+                .toggleStyle(PlateToggleStyle()).controlSize(.small)
+                .padding(14)
+                .overlay(RoundedRectangle(cornerRadius: Radius.plate, style: .continuous).strokeBorder(.primary.opacity(0.12), lineWidth: 1))
+                .padding(.top, 16)
+            }
+        }
+        .task { await notes.ready() }
+    }
+
+    /// Which recordings go without being asked each time, what's sent, and to whom.
+    static func detail(_ settings: NotesSettings) -> String {
+        "Only new imports, and any in progress when you turn this on. Sends each one's transcript and pictures to \(settings.tool.company). If the notes model changes, I stop."
+    }
+}
+
 /// The pictures that illustrate a chapter: one is two-thirds wide, two sit side by side, three or more go in thirds.
 struct RecordingFigures: View {
     let chapter: Int
@@ -306,7 +335,7 @@ struct RecordingAskBar: View {
             Divider()
             Toggle(isOn: $controller.summarizesNew) {
                 Text("Summarize New Recordings")
-                if let settings = notes.settings { Text(RecordingSummarySection.automatic(settings)) }
+                if let settings = notes.settings { Text(RecordingAutomaticSummaries.detail(settings)) }
             }
             .disabled(notes.settings == nil && !controller.summarizesNew)
             Button("Notes Settings…", action: openNotesSettings)

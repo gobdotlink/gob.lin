@@ -7,6 +7,8 @@ struct RecordingSummaryDraft: Sendable, Equatable {
     var overview: String
     var keyPoints: [RecordingSummary.Point]
     var chapters: [RecordingSummary.Chapter]
+    var format: RecordingFormat? = nil
+    var topics: [String] = []
 }
 
 /// Turns the model's answers into drafts. A reference becomes a time only when it names a line or a picture the model
@@ -32,6 +34,8 @@ struct RecordingSummaryReader: Sendable {
         var overview: String
         var keyPoints: [Point]
         var chapters: [Chapter]
+        var format: String?
+        var topics: [String]?
     }
 
     func draft(from data: Data, section: RecordingMaterial.Section, attached: Set<Int>) throws -> RecordingSummaryDraft {
@@ -82,7 +86,8 @@ struct RecordingSummaryReader: Sendable {
         for index in chapters.indices { chapters[index].moments.sort { (shown[$0] ?? 0, $0) < (shown[$1] ?? 0, $1) } }
 
         let draft = RecordingSummaryDraft(title: answer.title.flatMap { MeetingTitles.sanitize(clean($0)) }, overview: clean(answer.overview),
-                                          keyPoints: answer.keyPoints.compactMap(point), chapters: chapters)
+                                          keyPoints: answer.keyPoints.compactMap(point), chapters: chapters,
+                                          format: answer.format.flatMap(RecordingFormat.init(rawValue:)), topics: Self.topics(answer.topics))
         guard !draft.overview.isEmpty || !draft.keyPoints.isEmpty || !draft.chapters.isEmpty else { throw MeetingNotesError.unreadableAnswer }
         return draft
     }
@@ -95,6 +100,8 @@ struct RecordingSummaryReader: Sendable {
         var overview: String
         var keyPoints: [Point]
         var continues: [Int]
+        var format: String?
+        var topics: [String]?
     }
 
     /// The sections' chapters under one beginning. Each key point keeps the reference of the point it rests on, so
@@ -110,13 +117,21 @@ struct RecordingSummaryReader: Sendable {
         let overview = clean(answer.overview)
         guard !overview.isEmpty else { throw MeetingNotesError.unreadableAnswer }
         return RecordingSummaryDraft(title: answer.title.flatMap { MeetingTitles.sanitize(clean($0)) }, overview: overview, keyPoints: points,
-                                     chapters: Self.joined(drafts, continues: Set(answer.continues)))
+                                     chapters: Self.joined(drafts, continues: Set(answer.continues)),
+                                     format: answer.format.flatMap(RecordingFormat.init(rawValue:)), topics: Self.topics(answer.topics))
     }
 
     /// The sections as they are, for when putting them together didn't work: everything they found is still there.
     static func sideBySide(_ drafts: [RecordingSummaryDraft]) -> RecordingSummaryDraft {
         RecordingSummaryDraft(title: nil, overview: drafts.map(\.overview).filter { !$0.isEmpty }.joined(separator: " "),
-                              keyPoints: drafts.flatMap { $0.keyPoints.prefix(3) }, chapters: joined(drafts, continues: []))
+                              keyPoints: drafts.flatMap { $0.keyPoints.prefix(3) }, chapters: joined(drafts, continues: []),
+                              format: drafts.lazy.compactMap(\.format).first, topics: topics(drafts.flatMap(\.topics)))
+    }
+
+    /// The ones on the list, each once.
+    private static func topics(_ named: [String]?) -> [String] {
+        var seen = Set<String>()
+        return Array((named ?? []).filter { RecordingCategories.standardTopics.contains($0) && seen.insert($0).inserted }.prefix(RecordingCategories.suggested))
     }
 
     /// Every section's chapters in order. One that goes on with the chapter right before it (1-based) becomes part of it,

@@ -1,14 +1,15 @@
 import GoblinMeetings
 import SwiftUI
 
-/// Naming a voice, in a popover over the meeting's page so the transcript stays in reach: three clips to listen to,
-/// names it could be and why, and a name field that completes from People and the call's list. With more than one
-/// voice to name it walks through them ("1 of 3"), longest talker first. Renaming a named voice uses the same view
-/// with the field ready. On a call that listed fewer people than I heard, the shared-laptop case waits behind a
-/// disclosure. In person there's no participant list, so it offers That's Me first, as it does for someone heard
-/// beside you on a call's mic.
+/// Naming a voice, in a popover over the meeting's or recording's page so the transcript stays in reach: three clips to
+/// listen to, names it could be and why, and a name field that completes from People and the call's list, with a menu of
+/// everyone it could be. With more than one voice to name it walks through them ("1 of 3"), longest talker first. Renaming
+/// a named voice uses the same view with the field ready. On a call that listed fewer people than I heard, the
+/// shared-laptop case waits behind a disclosure. In person there's no participant list, so it offers That's Me first, as it
+/// does for someone heard beside you on a call's mic.
 struct WhoIsThisView: View {
-    let meeting: StoredMeeting
+    /// Nil for a voice in a recording, which came through no call and has no list of who was there.
+    let meeting: StoredMeeting?
     let lane: MeetingLane
     let lanes: [MeetingLane]
     let turns: [TranscriptTurn]
@@ -19,6 +20,10 @@ struct WhoIsThisView: View {
     var people: [String] = []
     /// Remember voices is on, so the name given here is learned.
     var remembersVoices = false
+    /// What becomes of the voice once it's named, where that's not as in a meeting.
+    var footnote: String? = nil
+    /// Takes the answer to whether voices in recordings are remembered too; nil when there's nothing to ask.
+    var onRememberVoices: ((Bool) -> Void)? = nil
     /// Renaming a voice that already has a name: no suggestions, the field filled in.
     var renaming = false
     /// "1 of 3" while walking through several voices; nil for one.
@@ -26,6 +31,8 @@ struct WhoIsThisView: View {
     let player: MeetingPlayer
     let onName: (String) -> Void
     var onSkip: (() -> Void)? = nil
+    /// Takes the name away again; nil where that can't be done here.
+    var onRemoveName: (() -> Void)? = nil
     /// The clip's own line, shown in the transcript.
     var onShowInTranscript: (TranscriptTurn) -> Void = { _ in }
     let onClose: () -> Void
@@ -35,7 +42,9 @@ struct WhoIsThisView: View {
     @State private var laptopOwner = ""
     @FocusState private var fieldFocused: Bool
 
-    private var inPerson: Bool { meeting.kind == .inPerson }
+    private var inPerson: Bool { meeting?.kind == .inPerson }
+    /// The call's app, or what stands in for it.
+    private var source: String? { meeting.flatMap { $0.source.isEmpty ? nil : $0.source } }
     /// On a call, a voice from this Mac's mic that isn't you: someone in the room, who the call never listed.
     private var besideYou: Bool { !inPerson && lane.isOnMicrophoneOnly }
     private var clips: [TranscriptTurn] { MeetingTimeline.clips(of: lane.name, in: turns) }
@@ -80,6 +89,13 @@ struct WhoIsThisView: View {
             .prefix(6).map { $0 }
     }
 
+    /// This page's other voices, for one person heard as two.
+    private var otherVoices: [String] { lanes.map(\.name).filter { $0 != lane.name } }
+    /// Everyone else to pick from.
+    private var everyone: [String] {
+        people.filter { name in !lanes.contains { $0.name.caseInsensitiveCompare(name) == .orderedSame } }
+    }
+
     /// Whether the typed name is someone already known, or someone new.
     private var typedIsNew: Bool {
         let known = people + participants.all + lanes.map(\.name)
@@ -107,6 +123,7 @@ struct WhoIsThisView: View {
             }
             if extraVoices > 0 { sharedLaptopLine.padding(.top, 12) }
             nameField.padding(.top, 14)
+            if let onRememberVoices { rememberOffer(onRememberVoices).padding(.top, 14) }
             footer.padding(.top, 14)
         }
         .padding(18)
@@ -141,9 +158,9 @@ struct WhoIsThisView: View {
         let talked = MeetingTimeline.length(lane.talkSeconds)
         // A lane someone merged from both tracks came through neither alone.
         let mixed = Set(lane.stretches.map(\.track)).count > 1
-        return inPerson || mixed ? "\(lane.name) talked for \(talked)."
+        return meeting == nil || inPerson || mixed ? "\(lane.name) talked for \(talked)."
             : besideYou ? "\(lane.name) talked for \(talked), through your mic."
-            : "\(lane.name) talked for \(talked), through the \(meeting.source.isEmpty ? "call" : meeting.source) audio."
+            : "\(lane.name) talked for \(talked), through the \(source ?? "call") audio."
     }
 
     private var typedName: String { typed.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -212,9 +229,24 @@ struct WhoIsThisView: View {
                         ForEach(completions, id: \.self) { name in Text(name).textInputCompletion(name) }
                     }
                     .accessibilityLabel("Name for \(lane.name)")
+                if !otherVoices.isEmpty || !everyone.isEmpty {
+                    Menu {
+                        if !otherVoices.isEmpty {
+                            Section("Same Voice As") { ForEach(otherVoices, id: \.self) { name in Button(name) { onName(name) } } }
+                        }
+                        if !everyone.isEmpty {
+                            Section("People") { ForEach(everyone, id: \.self) { name in Button(name) { onName(name) } } }
+                        }
+                    } label: { IconButtonLabel(symbol: "chevron.down") }
+                    .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+                    .help("Choose someone I know, or another voice here")
+                    .accessibilityLabel("Choose a name for \(lane.name)")
+                }
                 Button(renaming ? "Rename" : "Use Name", action: useTyped)
                     .disabled(typedName.isEmpty || typedName == lane.name)
                     .keyboardShortcut(typedName.isEmpty ? nil : .defaultAction)
+                    // Only while Return presses it, when the system fills it. Before that it stays the grey of a button that's off.
+                    .tint(typedName.isEmpty ? nil : GoblinBrand.moss)
             }
             if typedIsNew, typedName != lane.name {
                 Text("New person: I haven't heard of \(typedName) before.").font(.meta).foregroundStyle(.secondary)
@@ -236,17 +268,37 @@ struct WhoIsThisView: View {
             }
             .padding(.top, 6)
         } label: {
-            Text("Two people on one laptop? \(meeting.source.isEmpty ? "The call" : meeting.source) listed \(participants.all.count == 1 ? "1 person" : "\(participants.all.count) people"), but I heard \(participants.all.count + extraVoices).")
+            Text("Two people on one laptop? \(source ?? "The call") listed \(participants.all.count == 1 ? "1 person" : "\(participants.all.count) people"), but I heard \(participants.all.count + extraVoices).")
                 .font(.status).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
         .onChange(of: sharedLaptop) { _, open in if open, laptopOwner.isEmpty { laptopOwner = owners.first ?? "" } }
     }
 
+    /// Asked where it matters, once: Remember voices was turned on for meetings, which says nothing about recordings.
+    private func rememberOffer(_ answer: @escaping (Bool) -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Hairline()
+            Text("Remember voices in recordings too?").font(.row.weight(.semibold)).padding(.top, 6)
+            Text("I'd make voiceprints from this recording, and from others as you add or open them, to suggest names. They stay on this Mac, even with Sync Meetings on.")
+                .font(.meta).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                Button("Remember") { answer(true) }
+                Button("Only Meetings") { answer(false) }
+            }
+            Hairline().padding(.top, 6)
+        }
+        .accessibilityElement(children: .contain)
+    }
+
     private var footer: some View {
         HStack(spacing: 10) {
-            Text(remembersVoices ? "I'll remember this voice for next time." : "Remember voices is off, so I'll ask again next time.")
-                .font(.meta).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            // While it's still being asked, there's nothing to say yet.
+            if onRememberVoices == nil {
+                Text(footnote ?? (remembersVoices ? "I'll remember this voice for next time." : "Remember voices is off, so I'll ask again next time."))
+                    .font(.meta).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             Spacer(minLength: 8)
+            if renaming, let onRemoveName { Button("Remove Name", action: onRemoveName) }
             if let onSkip, let position, position.count > 1 {
                 Button("Skip", action: onSkip)
             }

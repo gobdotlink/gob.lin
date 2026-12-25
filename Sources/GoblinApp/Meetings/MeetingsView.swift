@@ -72,6 +72,11 @@ struct MeetingsView: View {
                 }
                 if let meeting = selected, list.contains(where: { $0.id == meeting.id }) {
                     ToolbarSpacer(.fixed)
+                    ToolbarItem {
+                        AskButton(kind: .meeting) { meetings.notes.ask.thread(meeting.directory).open() }
+                            .disabled(meeting.state != .ready || meeting.speakers.isEmpty)
+                    }
+                    ToolbarSpacer(.fixed)
                     ToolbarItemGroup {
                         Button(showsTranscript ? "Hide Transcript" : "Show Transcript", systemImage: "sidebar.right") { showsTranscript.toggle() }
                             .keyboardShortcut("t", modifiers: [.command, .option])
@@ -122,7 +127,9 @@ struct MeetingsView: View {
             .alert(deletionTitle, isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), presenting: deleting) { deletion in
                 switch deletion {
                 case .audio(let meeting): Button("Delete Audio", role: .destructive) { edit { try await store.deleteAudio(meeting.id) } }
-                case .meeting(let meeting): Button("Delete Meeting", role: .destructive) { edit { try await store.delete(meeting.id); meetings.recheckVoices() } }
+                case .meeting(let meeting): Button("Delete Meeting", role: .destructive) {
+                    edit { try await store.delete(meeting.id); meetings.notes.ask.forget(meeting.directory); meetings.recheckVoices() }
+                }
                 case .notes(let meeting): Button("Delete Notes", role: .destructive) {
                     guard !meetings.notes.writing.contains(meeting.id) else { deleting = nil; return }
                     edit { try await meetings.notes.deleteNotes(meeting.id) }
@@ -166,7 +173,7 @@ struct MeetingsView: View {
                     filters
                     Group {
                         if shown.isEmpty, loaded {
-                            if !search.isEmpty { ContentUnavailableView.search(text: search) }
+                            if !search.isEmpty { NothingInList(text: search) { model.searchLibrary(search) } }
                             else { Text(filter == .needsNames ? "Every voice has a name." : "I haven't recorded any of those yet.").font(.status).foregroundStyle(.secondary) }
                         } else { meetingList }
                     }
@@ -181,6 +188,7 @@ struct MeetingsView: View {
                                           processingLine: meetings.processingLine, remembersVoices: meetings.rememberVoices,
                                           people: meetings.people.map(\.name),
                                           askWho: meetings.askWhoMeetingID == meeting.id, onAskedWho: { meetings.askWhoMeetingID = nil },
+                                          moment: model.libraryMoment.flatMap { $0.id == .meeting(meeting.id) ? $0 : nil }, onShownMoment: { model.libraryMoment = nil },
                                           showsTranscript: $showsTranscript, addToDictionary: addToDictionary) {
                             revision += 1
                             // The popover and the status menu read the controller's list: their voices-to-name counts too.
@@ -363,7 +371,7 @@ struct MeetingsView: View {
 
     /// What the meeting was recorded from, as the list and the header say it.
     static func sourceName(_ meeting: StoredMeeting) -> String {
-        meeting.kind == .inPerson ? "In person" : meeting.source.isEmpty ? "Call" : meeting.source
+        meeting.sourceName
     }
 }
 

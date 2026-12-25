@@ -67,9 +67,15 @@ extension AppModel {
         openSettings(.meetings)
     }
 
+    /// The Recordings page, on `id` when given.
+    func openRecording(_ id: UUID? = nil) {
+        if let id { recordings.focusedID = id }
+        openSettings(.recordings)
+    }
+
     /// The Recordings page with the file picker or the paste sheet up, from the menu bar.
     func importRecording(link: Bool) {
-        openSettings(.recordings)
+        openRecording()
         // Once the window is there to hold it.
         Task { if link { recordings.linkRequest = .new } else { recordings.chooseFiles() } }
     }

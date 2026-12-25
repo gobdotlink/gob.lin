@@ -10,6 +10,7 @@ struct RecordingsView: View {
     @State private var selectedID: UUID?
     @State private var search = ""
     @State private var filter = Filter.all
+    @State private var categories = RecordingCategoryFilter()
     @State private var deleting: Deletion?
 
     enum Filter: String, CaseIterable {
@@ -49,7 +50,7 @@ struct RecordingsView: View {
     private var shown: [Recording] {
         let query = search.trimmingCharacters(in: .whitespaces)
         return list.filter { recording in
-            matches(recording, filter) && (query.isEmpty || [recording.title, recording.source.name, recording.source.link?.channel ?? ""]
+            matches(recording, filter) && categories.matches(recording) && (query.isEmpty || ([recording.title, recording.source.name, recording.source.link?.channel ?? ""] + (recording.categories?.words ?? []))
                 .contains { $0.localizedCaseInsensitiveContains(query) })
         }
     }
@@ -96,14 +97,17 @@ struct RecordingsView: View {
             // Filtered when it's asked: one that just finished has left In Progress before the list is drawn again.
             .onAppear { recordings.isShowing = { id in selectedID == id && shown.contains { $0.id == id } } }
             .onDisappear { recordings.isShowing = { _ in false } }
-            .onChange(of: recordings.focusedID, initial: true) { _, focus in
+            // Once it's in the list, which takes a moment for what was just added.
+            .onChange(of: recordings.focusedID.flatMap { recordings[$0]?.id }, initial: true) { _, focus in
                 guard let focus else { return }
                 // What was just added shows, whatever the list was narrowed to.
                 (selectedID, search, filter) = (focus, "", .all)
+                categories.show(recordings[focus])
                 recordings.focusedID = nil
             }
-            .onChange(of: shown.map(\.id), initial: true) { _, ids in
-                if selectedID.map({ ids.contains($0) }) != true { selectedID = ids.first }
+            // The list as it is by now: what's above can have widened it in this same update.
+            .onChange(of: shown.map(\.id), initial: true) {
+                if !shown.contains(where: { $0.id == selectedID }) { selectedID = shown.first?.id }
             }
             .sheet(item: $recordings.linkRequest) { RecordingLinkSheet(recordings: recordings, request: $0) }
             .alert("I couldn't do that", isPresented: Binding(get: { recordings.problem != nil }, set: { if !$0 { recordings.problem = nil } })) {
@@ -127,15 +131,15 @@ struct RecordingsView: View {
 
     @ViewBuilder private var content: some View {
         if recordings.loaded, list.isEmpty {
-            EmptyRecordingsView(chooseFiles: { recordings.chooseFiles() }, pasteLink: { recordings.linkRequest = .new })
+            EmptyRecordingsView(summariesGoTo: recordings.newSummariesGoTo, chooseFiles: { recordings.chooseFiles() }, pasteLink: { recordings.linkRequest = .new })
         } else {
             HStack(spacing: 0) {
                 VStack(spacing: 0) {
                     filters
                     Group {
                         if shown.isEmpty, recordings.loaded {
-                            if !search.isEmpty { ContentUnavailableView.search(text: search) }
-                            else { Text(filter == .unfinished ? "Everything finished." : filter == .working ? "I'm not working on anything." : "Nothing like that here yet.")
+                            if !search.isEmpty { NothingInList(text: search) { model.searchLibrary(search) } }
+                            else { Text(!categories.isEmpty ? "Nothing in those categories here." : filter == .unfinished ? "Everything finished." : filter == .working ? "I'm not working on anything." : "Nothing like that here yet.")
                                 .font(.status).foregroundStyle(.secondary) }
                         } else { recordingList }
                     }
@@ -146,7 +150,8 @@ struct RecordingsView: View {
                 Rectangle().fill(.primary.opacity(0.1)).frame(width: 1)
                 Group {
                     if let recording = selected {
-                        RecordingDetailView(recording: recording, controller: recordings, deleting: $deleting) { model.openSettings(.meetingRecording) }
+                        RecordingDetailView(recording: recording, controller: recordings, deleting: $deleting, openNotesSettings: { model.openSettings(.meetingRecording) },
+                                            moment: model.libraryMoment.flatMap { $0.id == .recording(recording.id) ? $0 : nil }, onShownMoment: { model.libraryMoment = nil })
                             .id(recording.id)
                     } else {
                         ContentUnavailableView("Pick a recording", systemImage: SettingsSection.recordings.symbol)
@@ -172,18 +177,25 @@ struct RecordingsView: View {
                     Label("\(value.rawValue) · \(list.filter { matches($0, value) }.count.formatted())", systemImage: filter == value ? "checkmark" : value.symbol)
                 }
             }
+            RecordingCategoryMenus(recordings: list, filter: $categories)
         } label: {
             HStack {
-                Text(filter.rawValue).font(.row.weight(.semibold)).lineLimit(1)
+                Text(filtered).font(.row.weight(.semibold)).lineLimit(1)
                 Spacer(minLength: 8)
                 Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
             }
             .contentShape(Rectangle())
         }
         .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
-        .accessibilityLabel("Filter recordings: \(filter.rawValue)")
+        .help(filtered)
+        .accessibilityLabel("Filter recordings: \(filtered)")
         .padding(.horizontal, 16).frame(height: 44)
         .overlay(alignment: .bottom) { Divider() }
+    }
+
+    /// "All Recordings · Podcast · no Gaming".
+    private var filtered: String {
+        ([filter.rawValue] + categories.only.map(\.title).sorted() + categories.hidden.map { "no \($0.title)" }.sorted()).joined(separator: " · ")
     }
 
     /// What gob.lin itself keeps. A person's own files stay where they are and don't count.
@@ -236,7 +248,7 @@ struct RecordingsView: View {
         if recordings.canCancel(recording) { Button("Cancel") { recordings.stopWork(recording) } }
         if recordings.canRetry(recording) { Button("Try Again") { recordings.retry(recording.id) } }
         if let link = recording.source.link {
-            Button("Open Link") { NSWorkspace.shared.open(link.page) }
+            Button("Open on \(recording.source.name)") { NSWorkspace.shared.open(link.page) }
         } else {
             Button("Show in Finder") { reveal(recording) }
         }
@@ -275,6 +287,8 @@ struct RecordingDeleteItems: View {
 
 /// Nothing brought in yet: a rare surface, so the full goblin, quill out and ready to write.
 struct EmptyRecordingsView: View {
+    /// The company new recordings go to for a summary by themselves; nil when none do.
+    var summariesGoTo: String?
     var chooseFiles: () -> Void = {}
     var pasteLink: () -> Void = {}
 
@@ -290,7 +304,8 @@ struct EmptyRecordingsView: View {
                 Button(action: pasteLink) { Label("Paste Link…", systemImage: "link") }
             }
             .controlSize(.large).buttonBorderShape(.capsule).padding(.top, 18)
-            Text("Everything stays on this Mac unless you ask for a summary.")
+            Text(summariesGoTo.map { "I transcribe on this Mac, then send each one's transcript and pictures to \($0) for a summary." }
+                ?? "Everything stays on this Mac unless you ask for a summary.")
                 .font(.meta).foregroundStyle(GoblinBrand.plateDetail).frame(maxWidth: 380).padding(.top, 8)
         }
         .multilineTextAlignment(.center)

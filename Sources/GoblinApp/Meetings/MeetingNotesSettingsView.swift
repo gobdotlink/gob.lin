@@ -37,9 +37,9 @@ struct MeetingNotesSettingsSection: View {
             if model.asksAboutCodexInstructions {
                 Toggle(isOn: Binding(get: { model.includesCodexInstructions }, set: { model.includesCodexInstructions = $0 })) {
                     Text("Include my personal Codex instructions")
-                    Text("Codex sends these, such as AGENTS.md, with notes, summaries and more, to OpenAI or your gateway.").rowDetail()
+                    Text("Codex sends these, such as AGENTS.md, with notes, summaries, questions and Search by Meaning, to OpenAI or your gateway.").rowDetail()
                     Text("They're what you wrote for Codex itself, such as the AGENTS.md in your .codex folder, and anything your organisation added. Codex puts them in every request, and I can't leave them out.")
-                    Text("I use Codex for meeting notes and recording summaries, whether you ask or they're automatic, and for the goblin command. Anything else I ask Codex carries them too.")
+                    Text("I use Codex for meeting notes and recording summaries, whether you ask or they're automatic, for questions and rewrites in Ask, for Search by Meaning, and for the goblin command. Anything else I ask Codex carries them too.")
                     Text("They go where the meeting or recording goes: to OpenAI, or to the gateway your Codex settings use for it.")
                     Text("While this is off, I send nothing that Codex would add them to, and don't switch to another model by myself. I leave out your list of skills and the instructions in your Codex settings, unless your organisation manages either.")
                 }

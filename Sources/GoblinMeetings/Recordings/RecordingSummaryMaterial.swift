@@ -54,7 +54,12 @@ struct RecordingMaterial: Sendable {
     /// `showsPictures` is false for a model that takes no images. A picture nobody can see and without text says
     /// nothing, so it's left out.
     init(_ evidence: RecordingSummaryWriter.Evidence, showsPictures: Bool) {
-        let turns = evidence.transcript?.turns ?? []
+        self.init(turns: evidence.transcript?.turns ?? [], moments: evidence.moments, visible: showsPictures ? Set(evidence.moments.filter { moment in
+            CGImageSourceCreateWithURL(evidence.frames.appendingPathComponent(moment.file) as CFURL, nil).map { CGImageSourceGetCount($0) > 0 } ?? false
+        }.map(\.id)) : [], duration: evidence.recording.media?.duration ?? 0)
+    }
+
+    init(turns: [TranscriptTurn], moments: [RecordingMoment], visible: Set<Int> = [], duration: Double = 0) {
         var tokens: [String: String] = [:]
         speakers = [:]
         for label in turns.map({ $0.label ?? $0.speaker }) where tokens[label] == nil {
@@ -63,12 +68,10 @@ struct RecordingMaterial: Sendable {
         }
         lines = []
         for turn in turns { lines += Self.lines(turn, speaker: tokens[turn.label ?? turn.speaker] ?? "S1", after: lines.count) }
-        visible = showsPictures ? Set(evidence.moments.filter { moment in
-            CGImageSourceCreateWithURL(evidence.frames.appendingPathComponent(moment.file) as CFURL, nil).map { CGImageSourceGetCount($0) > 0 } ?? false
-        }.map(\.id)) : []
+        self.visible = visible
         pictures = []
-        duration = max(evidence.recording.media?.duration ?? 0, lines.map(\.end).max() ?? 0)
-        for moment in evidence.moments where visible.contains(moment.id) || !Self.text(moment).isEmpty { insert(moment) }
+        self.duration = max(duration, lines.map(\.end).max() ?? 0)
+        for moment in moments where visible.contains(moment.id) || !Self.text(moment).isEmpty { insert(moment) }
     }
 
     var isEmpty: Bool { lines.isEmpty && pictures.isEmpty }

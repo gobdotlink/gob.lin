@@ -143,8 +143,9 @@ public enum MeetingNotesWriter {
         public var names: [String: String]
     }
 
-    /// The request without sending it, for `goblin meetings notes --print-prompt` and tests.
-    public static func prepare(directory: URL, settings: NotesSettings, vocabulary: [String]) throws -> Prepared {
+    /// A meeting's transcript as the model reads it: every turn with its voice's label and current name, the spelling
+    /// fixes applied. `hash` is `MeetingNotesFile.sourceHash` of what it was built from; `names` is label → name.
+    static func transcript(_ directory: URL) throws -> (turns: [TranscriptTurn], hash: String, names: [String: String]) {
         // attributed.json keeps each voice's label on every turn; transcript.json loses it where two voices given the
         // same name were joined, and the notes' speaker tokens need it to follow later renames. The hash is of the
         // same bytes, so notes are stale exactly when processing changed what they were written from.
@@ -173,6 +174,12 @@ public enum MeetingNotesWriter {
         // Joined first, then fixed, as the transcript is rendered: a corrected phrase can span two lines.
         let turns = MeetingNotesFixer.apply(MeetingNotesFile.allFixes(directory),
                                             to: MeetingPostProcessor.merge(named, by: { $0.label ?? $0.speaker }))
+        return (turns, sourceHash, Dictionary(named.map { ($0.label ?? $0.speaker, $0.speaker) }, uniquingKeysWith: { first, _ in first }))
+    }
+
+    /// The request without sending it, for `goblin meetings notes --print-prompt` and tests.
+    public static func prepare(directory: URL, settings: NotesSettings, vocabulary: [String]) throws -> Prepared {
+        let (turns, sourceHash, names) = try transcript(directory)
         let session = try? JSONDecoder.meeting.decode(MeetingSessionInfo.self,
                                                       from: Data(contentsOf: directory.appendingPathComponent(MeetingStorage.sessionFile)))
         let participants = MeetingParticipants.read(directory)
@@ -192,8 +199,7 @@ public enum MeetingNotesWriter {
         var model = NotesModelRequest(instructions: instructions, input: input.text, schema: MeetingNotesPrompt.schemaData(screens: !screens.isEmpty),
                                       model: settings.model, effort: settings.effort)
         model.images = input.images.map { NotesModelRequest.Image(label: "[F\($0.id)]", url: MeetingScreens.imageURL($0, in: directory)) }
-        return Prepared(model: model, input: input, known: known, sourceHash: sourceHash,
-                        names: Dictionary(named.map { ($0.label ?? $0.speaker, $0.speaker) }, uniquingKeysWith: { first, _ in first }))
+        return Prepared(model: model, input: input, known: known, sourceHash: sourceHash, names: names)
     }
 
     /// The new answer's fixes plus the ones from before it: an applied fix has already changed the transcript the

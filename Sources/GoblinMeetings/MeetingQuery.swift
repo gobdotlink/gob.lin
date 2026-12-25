@@ -1,5 +1,20 @@
 import Foundation
 
+/// Where a passage comes from.
+public enum PassageSource: String, Sendable {
+    case transcript, notes, typedNotes = "your notes", screen = "shared screen"
+    /// A recording's summary.
+    case summary
+    /// What a key picture looks like it shows, guessed on this Mac.
+    case sight = "looks like"
+}
+
+/// A stretch of an excerpt; `isMatch` when it's one of the words looked for.
+public struct ExcerptPart: Sendable, Equatable {
+    public var text: String
+    public var isMatch: Bool
+}
+
 /// Read-only questions about the meetings on disk, answered as plain text for an AI app: listing, searching, reading a
 /// transcript in pages, and reading notes. It never writes, repairs or processes anything, so it's safe beside the
 /// running app. A meeting still recording or processing is read from its live lines and labelled provisional.
@@ -16,8 +31,7 @@ public actor MeetingQuery {
     /// One readable line of a meeting: a transcript turn, a line of its notes, a paragraph the person typed, or the text
     /// on a screen someone shared.
     struct Passage: Sendable {
-        enum Source: String, Sendable { case transcript, notes, typedNotes = "your notes", screen = "shared screen" }
-        var source: Source
+        var source: PassageSource
         var speaker: String?
         /// The person who recorded the meeting ("You"), whatever name they were later given; what You and Them filter on.
         var isRecorder = false
@@ -25,18 +39,21 @@ public actor MeetingQuery {
         var unattributed = false
         var start: Double?
         var end: Double?
+        /// The shared screen or key picture it was read from, by its ID.
+        var picture: Int?
         var text: String {
             didSet { words = SearchScorer.words(text) }
         }
         /// The text's words, worked out once: searching re-reads every meeting each time.
         private(set) var words: [SearchScorer.Word]
 
-        init(source: Source, speaker: String?, start: Double?, end: Double?, text: String, isRecorder: Bool = false) {
+        init(source: PassageSource, speaker: String?, start: Double?, end: Double?, text: String, isRecorder: Bool = false, picture: Int? = nil) {
             self.source = source
             self.speaker = speaker
             self.isRecorder = isRecorder
             self.start = start
             self.end = end
+            self.picture = picture
             self.text = text
             words = SearchScorer.words(text)
         }
@@ -52,6 +69,14 @@ public actor MeetingQuery {
     struct Stamp: Equatable, Sendable {
         var modified: Date?
         var size: Int?
+
+        /// Changes when one of these files does.
+        static func of(_ files: [String], in directory: URL) -> [Stamp] {
+            files.map { name in
+                let values = try? directory.appendingPathComponent(name).resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+                return Stamp(modified: values?.contentModificationDate, size: values?.fileSize)
+            }
+        }
     }
 
     public enum Failure: Error, LocalizedError, Equatable {
@@ -335,18 +360,20 @@ public actor MeetingQuery {
     // MARK: Content
 
     func content(_ meeting: MeetingSummary) -> MeetingContent {
-        let directory = meeting.directory
-        let files = [MeetingStorage.transcriptFile, MeetingStorage.segmentsFile, MeetingNotesFile.markdownFile, MeetingStorage.typedNotesFile,
-                     MeetingStorage.marksFile, MeetingStorage.muteFile, MeetingStorage.dictationsFile, MeetingStorage.liveDictationsFile,
-                     MeetingStorage.sessionFile, MeetingScreens.indexFile]
-        let stamp = files.map { name -> Stamp in
-            let values = try? directory.appendingPathComponent(name).resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-            return Stamp(modified: values?.contentModificationDate, size: values?.fileSize)
-        } + [Stamp(modified: nil, size: meeting.state == .recording ? 1 : 0)] // what `load` picks the transcript by
+        let stamp = Self.stamp(meeting)
         if let cached = cache[meeting.id], cached.stamp == stamp { return cached.content }
         let content = Self.load(meeting)
         cache[meeting.id] = (stamp, content)
         return content
+    }
+
+    /// Changes when anything `load` reads does.
+    static func stamp(_ meeting: MeetingSummary) -> [Stamp] {
+        let files = [MeetingStorage.transcriptFile, MeetingStorage.segmentsFile, MeetingNotesFile.markdownFile, MeetingStorage.typedNotesFile,
+                     MeetingStorage.marksFile, MeetingStorage.muteFile, MeetingStorage.dictationsFile, MeetingStorage.liveDictationsFile,
+                     MeetingStorage.sessionFile, MeetingScreens.indexFile]
+        return Stamp.of(files, in: meeting.directory)
+            + [Stamp(modified: nil, size: meeting.state == .recording ? 1 : 0)] // what `load` picks the transcript by
     }
 
     static func load(_ meeting: MeetingSummary) -> MeetingContent {
@@ -405,7 +432,7 @@ public actor MeetingQuery {
         for screen in MeetingScreens.load(from: directory) {
             guard let text = screen.text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { continue }
             notes.append(Passage(source: .screen, speaker: screen.sharer, start: screen.at, end: nil,
-                                 text: text.split(whereSeparator: \.isNewline).joined(separator: " ")))
+                                 text: text.split(whereSeparator: \.isNewline).joined(separator: " "), picture: screen.id))
         }
         return MeetingContent(turns: turns, provisional: provisional, notes: notes)
     }
@@ -528,6 +555,11 @@ public actor MeetingQuery {
 
     /// The text around the first match, with matched words in **bold**.
     static func snippet(_ text: String, hit: SearchScorer.Hit, limit: Int) -> String {
+        excerpt(text, hit: hit, limit: limit).map { $0.isMatch ? "**\($0.text)**" : $0.text }.joined()
+    }
+
+    /// The text around the first match, in parts: the words that matched, and what's between them.
+    static func excerpt(_ text: String, hit: SearchScorer.Hit, limit: Int) -> [ExcerptPart] {
         let flat = text.replacingOccurrences(of: "\n", with: " ")
         let ranges = hit.ranges(in: flat)
         var lower = flat.startIndex, upper = flat.endIndex
@@ -536,14 +568,18 @@ public actor MeetingQuery {
             lower = flat.index(anchor, offsetBy: -before)
             upper = flat.index(lower, offsetBy: limit, limitedBy: flat.endIndex) ?? flat.endIndex
         }
-        var result = lower > flat.startIndex ? "…" : ""
+        var parts: [ExcerptPart] = []
+        var plain = lower > flat.startIndex ? "…" : ""
         var cursor = lower
         for range in ranges where range.lowerBound >= lower && range.upperBound <= upper {
-            result += flat[cursor..<range.lowerBound] + "**" + flat[range] + "**"
+            plain += flat[cursor..<range.lowerBound]
+            if !plain.isEmpty { parts.append(ExcerptPart(text: plain, isMatch: false)) }
+            parts.append(ExcerptPart(text: String(flat[range]), isMatch: true))
+            plain = ""
             cursor = range.upperBound
         }
-        result += flat[cursor..<upper]
-        return result + (upper < flat.endIndex ? "…" : "")
+        plain += flat[cursor..<upper] + (upper < flat.endIndex ? "…" : "")
+        return plain.isEmpty ? parts : parts + [ExcerptPart(text: plain, isMatch: false)]
     }
 
     static func quoted(_ text: String) -> String { "“\(text)”" }
@@ -786,7 +822,7 @@ struct SearchScorer: Sendable {
         return hits.sorted { ($0.score, -$0.document) > ($1.score, -$1.document) }
     }
 
-    static func contains(_ words: [String], _ phrase: [String]) -> Bool {
+    static func contains<Word: Equatable>(_ words: [Word], _ phrase: [Word]) -> Bool {
         guard !phrase.isEmpty, words.count >= phrase.count else { return false }
         for start in 0...(words.count - phrase.count) where Array(words[start..<start + phrase.count]) == phrase { return true }
         return false

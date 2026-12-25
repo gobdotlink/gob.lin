@@ -189,8 +189,8 @@ calendar/time zone; a current streak can end today or yesterday.
 
 ## Recordings
 
-Drop an audio or video file on the Library window, or choose **Import Recording…** or
-**Import Link…** in the menu bar. gob.lin transcribes it on your Mac, tells the voices
+Click the goblin in the menu bar, then **Import Files…** or **Paste Link…**, or drop audio,
+video or a link on the Library window. gob.lin transcribes it on your Mac, tells the voices
 apart, and keeps the pictures from a video that show something new, with their text
 searchable. **Write Summary** turns it into illustrated notes with your own Codex or
 Claude Code; points play from their place in the original. It works with Meetings off.
