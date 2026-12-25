@@ -20,7 +20,9 @@ enum DictionaryEvaluation {
         /// Recognition alone, for models without a native dictionary: their terms reach only aliases and Cleanup.
         case recognitionOnly(any PCMSpeechEngine)
         case nativeVocabulary(any PCMSpeechEngine)
+        #if Moonshine
         case keyterms(MoonshineDiagnostic)
+        #endif
     }
 
     static let usage = """
@@ -60,6 +62,7 @@ enum DictionaryEvaluation {
             "glossarySHA256": sha256(glossaryData), "manifestSHA256": sha256(manifestData), "termCount": terms.count,
             "clipCount": clips.count, "goblinVersion": GoblinMetadata.version, "language": options.language ?? "auto"]
         if let size = values["--moonshine"] {
+            #if Moonshine
             guard values["--keyterm-boost"].map({ Double($0) != nil }) ?? true,
                   values["--pad-ms"].map({ Int($0).map { (0...2_000).contains($0) } ?? false }) ?? true else {
                 throw CommandError.usage("--keyterm-boost must be a number and --pad-ms 0...2000")
@@ -73,6 +76,9 @@ enum DictionaryEvaluation {
             arm = .keyterms(moonshine)
             configuration.merge(["engine": moonshine.identifier, "method": "decoder-keyterms", "keytermBoost": moonshine.keytermBoost,
                                  "trailingSilenceMilliseconds": moonshine.trailingSilenceMilliseconds]) { $1 }
+            #else
+            throw CommandError.usage("--moonshine \(size) needs a CLI built with: swift build --traits Moonshine --product goblin")
+            #endif
         } else {
             try await runtime.engine.prepare()
             if model.capabilities.customVocabulary {
@@ -117,8 +123,10 @@ enum DictionaryEvaluation {
     private static func transcribe(_ arm: Arm, file: URL, samples: [Float], terms: [String], options: RecognitionOptions)
         async throws -> (text: String, usage: SpeechDictionaryUsage?) {
         switch arm {
+        #if Moonshine
         case .keyterms(let moonshine):
             return (try moonshine.transcribe(samples, keyterms: terms), nil)
+        #endif
         case .nativeVocabulary(let engine), .recognitionOnly(let engine):
             let result = try await engine.transcribe(.init(audioFileURL: file, options: RecognitionOptions(language: options.language, vocabulary: terms)))
             return (result.text, result.dictionaryUsage)
