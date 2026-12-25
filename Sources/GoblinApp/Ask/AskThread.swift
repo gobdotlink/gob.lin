@@ -113,6 +113,8 @@ import os
     private(set) var returns = 0
     /// Put the keyboard in the field, once it's there.
     var startsTyping = false
+    /// What the page does before the field gets the keyboard: ends anything else there that has it or is about to.
+    @ObservationIgnored var beforeOpening: (() -> Void)?
     /// The conversation is on screen.
     var isInView = false
     var work: Work?
@@ -154,6 +156,7 @@ import os
     /// Shows the field, or comes back to it and to the latest answer from wherever a citation led. From an answer's lines
     /// in the summary, it's back to that answer.
     func open() {
+        beforeOpening?()
         isOpen = true
         startsTyping = true
         back()

@@ -90,6 +90,7 @@ private struct RecordingPageView: View {
             }
         }
         .onChange(of: undoManager, initial: true) { page.undoManager = $1 }
+        .onAppear { ask.beforeOpening = { [weak page] in page?.makeWayForAsk() } }
         .onDisappear {
             page.player.close()
             page.undoManager = nil
@@ -166,7 +167,8 @@ private struct RecordingPageView: View {
     }
 
     private func key(_ action: () -> Void) -> KeyPress.Result {
-        guard hasKeyboard, page.original == .here else { return .ignored }
+        // A field that has only just got the keyboard isn't in `hasKeyboard` yet.
+        guard hasKeyboard, !(NSApp.keyWindow?.firstResponder is NSText), page.original == .here else { return .ignored }
         action()
         return .handled
     }
@@ -322,34 +324,33 @@ private struct RecordingCopyMenu: View {
 /// The title, renamed in place once asked to, then when it was added, how long it is, where it came from, and the way
 /// back there.
 private struct RecordingHeader: View {
-    let page: RecordingPage
+    @Bindable var page: RecordingPage
     let recording: Recording
-    @State private var title = ""
     @FocusState private var focused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Group {
                 if page.renaming != nil {
-                    TextField("Title", text: $title, axis: .vertical)
+                    TextField("Title", text: $page.title, axis: .vertical)
                         .textFieldStyle(.plain).focused($focused)
                         .onAppear {
-                            focused = true
+                            takeKeyboard()
                             // With VoiceOver on, SwiftUI drops that and the list gets the keyboard. Asked again once the
                             // field is there, unless another one, such as Ask's, has taken it since.
-                            DispatchQueue.main.async { if !(NSApp.keyWindow?.firstResponder is NSText) { focused = true } }
+                            DispatchQueue.main.async { if !(NSApp.keyWindow?.firstResponder is NSText) { takeKeyboard() } }
                         }
-                        .onSubmit(save)
+                        .onSubmit(page.saveTitle)
                         .onExitCommand(perform: cancel)
-                        .onChange(of: focused) { _, focused in if !focused { save() } }
+                        .onChange(of: focused) { _, focused in if !focused { page.saveTitle() } }
                         .accessibilityLabel("Recording title")
                         .background {
                             RoundedRectangle(cornerRadius: Radius.control, style: .continuous).strokeBorder(GoblinBrand.moss).padding(-4)
                         }
                 } else {
-                    Button { page.renaming = title } label: {
+                    Button { page.renaming = page.title } label: {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Text(title).multilineTextAlignment(.leading)
+                            Text(page.title).multilineTextAlignment(.leading)
                             // No taller than the title, or everything under it would move when the field takes its place.
                             IconButtonLabel(symbol: "pencil").padding(.vertical, -2)
                         }
@@ -357,8 +358,8 @@ private struct RecordingHeader: View {
                     }
                     .buttonStyle(.plain)
                     .help("Rename the recording")
-                    .accessibilityLabel(title).accessibilityHint("Renames the recording")
-                    .accessibilityInputLabels(["Rename", title]).accessibilityAddTraits(.isHeader)
+                    .accessibilityLabel(page.title).accessibilityHint("Renames the recording")
+                    .accessibilityInputLabels(["Rename", page.title]).accessibilityAddTraits(.isHeader)
                 }
             }
             // Room for the outline while renaming, there all along so nothing moves.
@@ -376,10 +377,10 @@ private struct RecordingHeader: View {
             .padding(.top, 6)
             RecordingCategoriesButton(recording: recording, controller: page.controller)
         }
-        .onAppear { title = recording.title }
+        .onAppear { page.title = recording.title }
         // Picking another recording while typing keeps what was typed.
-        .onDisappear { save() }
-        .onChange(of: recording.title) { _, now in if page.renaming == nil { title = now } }
+        .onDisappear { page.saveTitle() }
+        .onChange(of: recording.title) { _, now in if page.renaming == nil { page.title = now } }
     }
 
     private var details: String {
@@ -388,16 +389,15 @@ private struct RecordingHeader: View {
             .compactMap { $0 }.joined(separator: " · ")
     }
 
-    private func cancel() {
-        page.renaming = nil
-        title = recording.title
+    /// At once: left for SwiftUI's next pass, it could take the keyboard back from Ask, pressed in between.
+    private func takeKeyboard() {
+        focused = true
+        NSApp.keyWindow?.layoutIfNeeded()
     }
 
-    private func save() {
-        guard let before = page.renaming else { return }
+    private func cancel() {
         page.renaming = nil
-        let typed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        if typed.isEmpty || typed == before { title = recording.title } else if typed != recording.title { page.controller.rename(recording.id, to: typed) }
+        page.title = recording.title
     }
 }
 

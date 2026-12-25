@@ -233,6 +233,33 @@ struct RecordingKeyChecks {
         if holder() != "Ask about this recording…" { failures.append("VoiceOver: the title took the keyboard back from Ask; it's with \(holder() ?? "no field")") }
         page(in: window)?.renaming = nil
         try await settle(0.3)
+
+        // Ask's shortcut right after, with keys already waiting behind it, before, while and after the title becomes a
+        // field: they all go to Ask, on from its draft, and the title stays.
+        guard let page = page(in: window), let title = recordings[recording]?.title else { return failures.append("No page") }
+        for opened in [false, true] {
+            for wait in [nil, 0, 1, 2, 4, 8, 50] as [Int?] {
+                if opened { ask.open() } else { ask.close() }
+                ask.draft = "so "
+                try await rest(page)
+                rename("Ask at once")
+                if let wait { try await Task.sleep(for: .milliseconds(wait)) }
+                for key in [.ask, Key("a"), .space, Key("b"), .left, Key("c")] as [Key] { send(key, in: window) }
+                try await settle(0.4)
+                let now = recordings[recording]?.title ?? "", when = "Ask \(wait.map { "\($0) ms" } ?? "at once") after Rename, \(opened ? "open" : "closed")"
+                if ask.draft != "so a cb" || holder() != "Ask about this recording…" { failures.append("\(when): Ask has “\(ask.draft)”, and the keyboard is with \(holder() ?? "no field")") }
+                if now != title || field("Title", in: window) != nil { failures.append("\(when): the title is “\(now)”\(field("Title", in: window) == nil ? "" : ", still a field")") }
+                if page.player.playing || page.player.time != 100 { failures.append("\(when): typing moved the player") }
+            }
+        }
+        // What an input method has half typed is kept too.
+        rename("Ask, half typed")
+        try await settle(0.5)
+        (window.firstResponder as? NSTextView)?.setMarkedText("にほ", selectedRange: NSRange(location: 2, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        send(.ask, in: window)
+        try await settle(0.4)
+        if recordings[recording]?.title != "にほ" { failures.append("Ask: a title half typed was saved as “\(recordings[recording]?.title ?? "")”") }
+        ask.draft = ""
     }
 
     private final class Before {
@@ -303,13 +330,19 @@ struct RecordingKeyChecks {
             (self.characters, self.code, self.modifiers) = (characters, code, modifiers)
         }
         func with(_ more: NSEvent.ModifierFlags) -> Key { Key(characters, code, modifiers.union(more)) }
-        static let space = Key(" ", 49), tab = Key("\t", 48), enter = Key("\r", 36), escape = Key("\u{1B}", 53), undo = Key("z", 6, .command)
+        static let space = Key(" ", 49), tab = Key("\t", 48), enter = Key("\r", 36), escape = Key("\u{1B}", 53), undo = Key("z", 6, .command), ask = Key("a", 0, [.command, .option])
         static let left = Key("\u{F702}", 123, [.function, .numericPad]), right = Key("\u{F703}", 124, [.function, .numericPad])
     }
 
     /// As the app hands on a key: to the monitors, then as a shortcut to the window and the menus, then to what has the
     /// keyboard. Its own way there leaves out the shortcuts while the window isn't really key, so only its monitors count.
     @MainActor static func press(_ key: Key, in window: NSWindow) async throws {
+        send(key, in: window)
+        try await settle()
+    }
+
+    /// Without waiting, as keys come that were typed while the app was busy.
+    @MainActor static func send(_ key: Key, in window: NSWindow) {
         let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: key.modifiers, timestamp: ProcessInfo.processInfo.systemUptime,
                                      windowNumber: window.windowNumber, context: nil, characters: key.characters, charactersIgnoringModifiers: key.characters,
                                      isARepeat: false, keyCode: key.code)!
@@ -317,7 +350,6 @@ struct RecordingKeyChecks {
         NSApp.sendEvent(event)
         PageWindow.holdsKeys = false
         if passedOn, !window.performKeyEquivalent(with: event), NSApp.mainMenu?.performKeyEquivalent(with: event) != true { window.sendEvent(event) }
-        try await settle()
     }
 
     /// Through the app's queue, as the mouse's own clicks come.

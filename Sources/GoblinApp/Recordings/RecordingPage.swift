@@ -105,6 +105,8 @@ import UniformTypeIdentifiers
     /// The title as it was when renaming it began, so one that arrives meanwhile isn't put back by leaving it. Nil while
     /// it's only there to read.
     var renaming: String?
+    /// The title as it's shown, and as it's typed while renaming.
+    var title: String
     /// The window's, while the page is showing. What the page put on it leaves with the page: an undo manager doesn't keep
     /// its targets, so ⌘Z on the next page would call one that's gone.
     @ObservationIgnored weak var undoManager: UndoManager? {
@@ -120,8 +122,25 @@ import UniformTypeIdentifiers
 
     init(_ recording: Recording, controller: RecordingsController) {
         id = recording.id
+        title = recording.title
         self.recording = recording
         self.controller = controller
+    }
+
+    /// Done with the title. What was typed is its new one, unless that's nothing or what it was.
+    func saveTitle() {
+        guard let before = renaming else { return }
+        renaming = nil
+        let typed = title.trimmingCharacters(in: .whitespacesAndNewlines), now = (controller[id] ?? recording).title
+        if typed.isEmpty || typed == before { title = now } else if typed != now { controller.rename(id, to: typed) }
+    }
+
+    /// Ask is about to take the keyboard, and what's typed next can be waiting already. A title still on its way to being
+    /// a field would take it back, so it's done with now, once what's half typed with an input method is in it.
+    func makeWayForAsk() {
+        guard renaming != nil else { return }
+        NSApp.keyWindow?.makeFirstResponder(nil)
+        saveTitle()
     }
 
     private var store: RecordingStore { controller.store }
