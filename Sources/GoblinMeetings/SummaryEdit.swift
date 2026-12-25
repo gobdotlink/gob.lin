@@ -193,8 +193,8 @@ extension SourceAsk {
                                proceed: @escaping @Sendable () async -> Bool = { true }) async throws -> SummaryEdit {
         let selection = evidence.around(answer.points.flatMap(\.times))
         var request = rewriteRequest(summary, with: answer, from: evidence, selection: selection)
-        (request.model, request.effort, request.proceed) = (settings.model, settings.effort, evidence.checking(proceed))
-        return try edit(from: try await runner(request), to: summary, evidence: evidence, selection: selection)
+        (request.model, request.effort) = (settings.model, settings.effort)
+        return try edit(from: try await evidence.send(request, runner, proceed: proceed), to: summary, evidence: evidence, selection: selection)
     }
 
     static func rewriteRequest(_ summary: any EditableSummary, with answer: SourceAnswer, from evidence: AskEvidence, selection: [Int]) -> NotesModelRequest {

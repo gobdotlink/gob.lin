@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// A question about one meeting or recording, and what its transcript and pictures say about it. Every time in it was
 /// looked up from a line gob.lin has; the model never writes one.
@@ -21,7 +22,7 @@ public struct SourceAnswer: Codable, Sendable, Equatable, Identifiable {
     public var model: String?
     /// `AskEvidence.revision` when it was answered. With another one now, voices may be numbered differently.
     public var evidence: String
-    /// Token ("S2") → the voice's label, and label → its name then.
+    /// Token ("S2") → the voice's label, and label → the name it had been given then.
     public var speakers: [String: String]
     public var names: [String: String]
     /// What was changed in the summary from this answer, oldest first, to undo it by. Each counts only while the summary has
@@ -88,14 +89,24 @@ public struct AskEvidence: Sendable {
     let title: String
     let material: RecordingMaterial
     let entries: [Entry]
-    /// Asked right before it's sent: whether names nobody gave still hold.
+    /// Which of `names` nobody gave. They're sent only while they all hold, also one these lines leave out, and never saved.
+    var guesses: [String: String] = [:]
+    /// Asked right before it's sent: whether `guesses` still hold.
     var stillHolds: @Sendable () async -> Bool = { true }
 
-    /// `proceed`, once what this says still holds.
-    func checking(_ proceed: @escaping @Sendable () async -> Bool) -> @Sendable () async -> Bool {
-        { [stillHolds] in
-            guard await stillHolds() else { return false }
+    /// Sends a request made from this, unless a name in it no longer holds.
+    func send(_ request: NotesModelRequest, _ runner: NotesModelRunner, proceed: @escaping @Sendable () async -> Bool) async throws -> Data {
+        let nameChanged = Mutex(false)
+        var request = request
+        request.proceed = { [stillHolds] in
+            guard await stillHolds() else {
+                nameChanged.withLock { $0 = true }
+                return false
+            }
             return await proceed()
+        }
+        do { return try await runner(request) } catch is CancellationError where nameChanged.withLock({ $0 }) && !Task.isCancelled {
+            throw RecordingError.nameChanged
         }
     }
 
@@ -215,6 +226,7 @@ extension RecordingStore {
         let (names, guesses) = namesAndGuesses(id)
         var evidence = try AskEvidence(kind: .recording, title: try recording(id).title, turns: transcript(id)?.turns ?? [], pictures: moments(id),
                                        names: names, revision: MeetingNotesFile.sourceHash(directory(id)))
+        evidence.guesses = guesses
         evidence.stillHolds = { await self.stillNames(id, guesses) }
         return evidence
     }
@@ -233,10 +245,11 @@ public enum SourceAsk {
                               runner: NotesModelRunner, proceed: @escaping @Sendable () async -> Bool = { true }) async throws -> SourceAnswer {
         let earlier = Array(earlier.suffix(maximumEarlier)), selection = evidence.selection(question, after: earlier)
         var request = request(question, from: evidence, after: earlier, selection: selection)
-        (request.model, request.effort, request.proceed) = (settings.model, settings.effort, evidence.checking(proceed))
-        let points = try points(from: try await runner(request), evidence: evidence, selection: selection)
+        (request.model, request.effort) = (settings.model, settings.effort)
+        let points = try points(from: try await evidence.send(request, runner, proceed: proceed), evidence: evidence, selection: selection)
         return SourceAnswer(question: question, points: points, partial: selection.count < evidence.entries.count, tool: settings.tool.rawValue,
-                            model: settings.model, evidence: evidence.revision, speakers: evidence.material.speakers, names: evidence.names)
+                            model: settings.model, evidence: evidence.revision, speakers: evidence.material.speakers,
+                            names: evidence.names.filter { evidence.guesses[$0.key] == nil })
     }
 
     static func request(_ question: String, from evidence: AskEvidence, after earlier: [SourceAnswer], selection: [Int]) -> NotesModelRequest {

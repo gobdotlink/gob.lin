@@ -335,7 +335,32 @@ private final class Bench: Sendable {
         bench.recordingsToo.withLock { $0 = true }
     }
 
-    // A summary stopped for this says so, and one stopped for anything else doesn't.
+    // An answer keeps only names a person gave: a later question can send it again, once the transcript was made anew.
+    try await bench.store.nameSpeakers(id, ["Speaker 2": "Sam"])
+    let evidence = try await bench.store.askEvidence(id)
+    let answer = try await SourceAsk.answer("What plans?", from: evidence, settings: settings) { _ in Data(#"{"answered":true,"points":[{"text":"[S1] said so.","lines":[1],"pictures":[]}]}"#.utf8) }
+    #expect(evidence.names == ["Speaker 1": "Mira", "Speaker 2": "Sam"] && answer.names == ["Speaker 2": "Sam"])
+    #expect(answer.resolve(answer.points[0].text, names: evidence.names, revision: evidence.revision) == "Mira said so.")
+
+    // A question or rewrite stopped for this says so.
+    let summary = try #require(await bench.store.summary(id))
+    let asks: [(@escaping NotesModelRunner) async throws -> Void] = [
+        { _ = try await SourceAsk.answer("What plans?", from: evidence, settings: settings, runner: $0) },
+        { _ = try await SourceAsk.rewrite(summary, with: answer, from: evidence, settings: settings, runner: $0) },
+    ]
+    for ask in asks {
+        await #expect(throws: CancellationError.self) { try await ask { _ in throw CancellationError() } }
+        try await bench.store.nameSpeakers(id, ["Speaker 1": "Speaker 1"])
+        await #expect(throws: RecordingError.nameChanged) {
+            try await ask { request in
+                guard await request.proceed() else { throw CancellationError() }
+                return Data()
+            }
+        }
+        try await bench.store.nameSpeakers(id, ["Speaker 1": ""])
+    }
+
+    // So does a summary, and one stopped for anything else doesn't.
     await #expect(throws: RecordingError.nameChanged) {
         try await RecordingSummaryWriter.write(id, in: bench.store, settings: settings, vocabulary: [], runner: { request in
             try await bench.store.nameSpeakers(id, ["Speaker 1": "Sam"])
@@ -347,6 +372,15 @@ private final class Bench: Sendable {
     await #expect(throws: CancellationError.self) {
         try await RecordingSummaryWriter.write(id, in: bench.store, settings: settings, vocabulary: [], runner: { _ in throw CancellationError() })
     }
+
+    // The transcript is made again, and the earlier answer goes with the next question: without the name I gave.
+    try await bench.store.save(Bench.transcript([6, 6]), for: id)
+    let now = try await bench.store.askEvidence(id)
+    _ = try await SourceAsk.answer("Why?", from: now, after: [answer], settings: settings) { request in
+        #expect(request.input.contains("Speaker 1 said so.") && !request.input.contains("Mira"))
+        return Data(#"{"answered":false,"points":[]}"#.utf8)
+    }
+    #expect(now.revision != answer.evidence)
 }
 
 @Test func searchFollowsWhoAVoiceIsRecognizedAs() async throws {
@@ -367,11 +401,15 @@ private final class Bench: Sendable {
     let shown = await search.search("words said").filter { $0.id == .recording(id) }
     #expect(shown.first?.places.isEmpty == false)
 
+    // A name is found by its start, also when that was somebody's whole name before.
+    try bench.people.rename(try #require(bench.people.people().first).id, to: "Jonasson")
+    #expect(await found("Jonas") == [.recording(id)])
+
     // Results kept on the page follow it too.
     try await bench.store.nameSpeakers(id, ["Speaker 1": "Sam"])
     await search.refresh(meetings: false)
     let kept = try #require(await search.remaining(shown).first)
-    #expect(kept.item.people == ["Sam"] && kept.places.contains { $0.speaker == "Sam" } && !kept.places.contains { $0.speaker == "Jonas" })
+    #expect(kept.item.people == ["Sam"] && kept.places.contains { $0.speaker == "Sam" } && !kept.places.contains { $0.speaker?.hasPrefix("Jonas") == true })
 }
 
 @Test func whatIsntAVoiceStopsAskingInItsRecordingOnlyUntilTakenBack() async throws {
