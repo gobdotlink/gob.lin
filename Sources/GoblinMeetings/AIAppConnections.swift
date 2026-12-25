@@ -20,7 +20,7 @@ public enum AIApp: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    /// Where what the app reads goes.
+    /// Where what the app reads usually goes; the person can have pointed the app at another provider or a gateway.
     public var company: String {
         switch self {
         case .claudeCode, .claudeDesktop: "Anthropic"

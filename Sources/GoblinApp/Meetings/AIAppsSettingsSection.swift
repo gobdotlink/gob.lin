@@ -117,7 +117,7 @@ struct AIAppsSettingsSection: View {
             }
             Toggle(isOn: Binding(get: { model.readsRecordings }, set: { model.readsRecordings = $0 })) {
                 Text("Let AI apps read recordings")
-                Text("Transcripts, summaries and pictures. What an app reads goes to its maker.").rowDetail()
+                Text("Transcripts, summaries and pictures. Connected apps can send what they read to their providers.").rowDetail()
                 Text("Every recording, with its title, link and the names you gave its voices, but never the audio or video. It goes for every app with gob.lin added, including ones you add yourself. Turning it off works at once, even in a session that's already open; what an app has read stays with it.")
             }
             Toggle(isOn: Binding(get: { model.addsRecordings }, set: { on in
@@ -126,7 +126,7 @@ struct AIAppsSettingsSection: View {
                 Text("Let AI apps add recordings")
                 Text(model.readsRecordings ? "YouTube videos start right away. For files and other links, I ask you first in Recordings."
                                            : "Turn on reading recordings first.").rowDetail()
-                Text("This works while gob.lin is open. What they add shows up in Recordings, where you can stop or delete it; they can't change or delete anything themselves. With Summarize new recordings on, these are sent for a summary like any other new recording.")
+                Text("This works while gob.lin is open. What they add shows up in Recordings, where you can stop or delete it; they can't change or delete anything themselves. With Summarize new recordings on, each one's transcript and selected pictures go to your chosen notes provider, as for any new recording.")
             }
             .disabled(!model.readsRecordings)
             .confirmationDialog("Let AI apps add recordings?", isPresented: $confirmingAdds) {
@@ -137,7 +137,7 @@ struct AIAppsSettingsSection: View {
             }
             statusRow
         } header: { CapsHeader("AI apps") } footer: {
-            Text("Connecting adds gob.lin to the app's MCP servers; Copy Command lets you add it to another app yourself. The app then reads whenever it chooses, usually when you ask about something, and what it reads goes to its maker under your own plan.")
+            Text("Connecting adds gob.lin to the app's MCP servers; Copy Command lets you add it to another app yourself. The app then reads whenever it chooses, usually when you ask about something, and can send what it reads to its provider: usually Anthropic or OpenAI, or the gateway you've set in that app.")
             Text("While Record meetings is on, it can list and search your meetings, and read transcripts, notes and the text on shared screens. Recordings stay out until you turn them on here. It never gets the audio, and can't change or delete anything.")
             Text("Disconnect takes gob.lin out of the app's settings; quit the app to end a session it already started.")
         }
@@ -171,7 +171,7 @@ struct AIAppsSettingsSection: View {
         case .notInstalled?: return "Not installed on this Mac."
         case .notConnected?:
             if app == .claudeDesktop && model.claudeNeedsReopen { return "Disconnected. Quit Claude to end any session it may still have." }
-            return "Not connected. Once it is, what it reads goes to \(app.company)."
+            return "Not connected. Once it is, it can send what it reads to its provider, usually \(app.company)."
         case .disabled?: return "Added, but turned off in Codex. Connect turns it back on."
         case .connectedElsewhere(let path)?:
             if FileManager.default.fileExists(atPath: path) { return "Connected to another copy of gob.lin. Connect points it at this one." }
@@ -225,7 +225,7 @@ struct AIAppsSettingsSection: View {
     }
 
     /// What saying yes to adding allows, in the question that asks. The Recordings page asks about everything else.
-    static let addingMeans = "Any app with gob.lin added can then have me fetch and transcribe YouTube videos without asking you. I'll still ask in Recordings before adding a file or fetching any other link. With Summarize new recordings on, these are sent for a summary too."
+    static let addingMeans = "Any app with gob.lin added can then have me fetch and transcribe YouTube videos without asking you. I'll still ask in Recordings before adding a file or fetching any other link. With Summarize new recordings on, each one's transcript and selected pictures go to your chosen notes provider, never the video itself."
 
     /// Claude changed while it was open: what reopening it does.
     private var claudeReopen: String {
