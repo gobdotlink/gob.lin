@@ -205,7 +205,20 @@ public struct MeetingPostProcessOptions: Sendable {
             let diarizer = Nemotron3Diarizer(config: config, models: models)
             let start = Date()
             log("telling voices apart in \(Int(Double(samples.count) / MeetingAudio.sampleRate)) s of audio")
-            let (probabilities, frames) = try diarizer.processComplete(samples)
+            // A minute at a time: `processComplete` gives the same spans, but holds the whole track's features, a third
+            // of a gigabyte per recorded hour.
+            var probabilities: [Float] = [], frames = 0
+            func take(_ results: [Nemotron3ChunkResult]) {
+                for result in results {
+                    probabilities += result.probabilities
+                    frames += result.frameCount
+                }
+            }
+            for start in stride(from: 0, to: samples.count, by: 960_000) {
+                diarizer.appendAudio(Array(samples[start..<min(start + 960_000, samples.count)]))
+                take(try diarizer.processBufferedAudio())
+            }
+            take(try diarizer.finishStream())
             let spans = Nemotron3Diarizer.segments(probabilities: probabilities, frameCount: frames)
                 .map { DiarizedSpan(speaker: $0.speakerIndex, start: Double($0.startSeconds), end: Double($0.endSeconds)) }
             return DiarizationResult(spans: spans, modelLoadSeconds: loadSeconds, diarizeSeconds: Date().timeIntervalSince(start))
