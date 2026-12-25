@@ -461,6 +461,76 @@ struct RewriteSafetyTests {
         #expect(sessions.count == 1)
     }
 
+    private let commandSuccess = #"{"choices":[{"message":{"content":"{\"replacement\":\"YES\"}"}}]}"#
+
+    @Test func aCommandGoesOnceDownTheConnectionItsKeyDownOpened() async throws {
+        let sessions = Sessions(), ok = commandSuccess
+        RewriteStubState.shared.prepare { StubReply(status: $0.httpMethod == "HEAD" ? 405 : 200, body: ok) }
+        for number in 1...2 {
+            let connection = VoiceCommand.prewarm(settings, session: sessions.open())
+            try await waitForRequests(number * 2 - 1)
+            #expect(try await VoiceCommand.apply("uppercase", to: "yes", settings: settings, apiKey: "fixture-key", connection: connection) == "YES")
+        }
+        // The second command didn't reuse the first one's connection, which could have died in between.
+        #expect(sent == ["HEAD 1", "POST 1", "HEAD 2", "POST 2"])
+        #expect(await sessions.closes(1, within: 30))
+        #expect(await sessions.closes(2, within: 30))
+        let head = try #require(RewriteStubState.shared.received().first)
+        #expect(head.url == (try settings.endpoint()) && head.httpBody?.isEmpty ?? true)
+        #expect(head.value(forHTTPHeaderField: "Authorization") == nil && head.value(forHTTPHeaderField: "x-api-key") == nil)
+    }
+
+    @Test func aCommandsConnectionStaysOpenForItsRetry() async throws {
+        let sessions = Sessions()
+        RewriteStubState.shared.prepare([StubReply(status: 405, body: ""), StubReply(status: 400, body: #"{"error":{"param":"reasoning_effort"}}"#),
+                                         StubReply(status: 200, body: commandSuccess)])
+        var connection = VoiceCommand.prewarm(settings, session: sessions.open())
+        try await waitForRequests(1)
+        let command = Task { [connection] in
+            try await VoiceCommand.apply("uppercase", to: "yes", settings: settings, apiKey: "fixture-key", connection: connection)
+        }
+        connection = nil
+        #expect(try await command.value == "YES")
+        #expect(sent == ["HEAD 1", "POST 1", "POST 1"])
+    }
+
+    @Test func aCommandThatIsNeverSentClosesItsConnection() async throws {
+        let sessions = Sessions()
+        RewriteStubState.shared.prepare { _ in StubReply(status: 405, body: "") }
+        var connection = VoiceCommand.prewarm(settings, session: sessions.open())
+        try await waitForRequests(1)
+        #expect(connection != nil)
+        connection = nil
+        #expect(await sessions.closes(1, within: 30))
+        #expect(sent == ["HEAD 1"])
+    }
+
+    @Test func aLongCommandDoesNotTrustTheConnectionItsKeyDownOpened() async throws {
+        let sessions = Sessions()
+        RewriteStubState.shared.prepare([StubReply(status: 200, body: commandSuccess)])
+        let old = RewriteConnection(sessions.open(), closes: true, opened: .now.advanced(by: .seconds(-11)))
+        #expect(try await VoiceCommand.apply("uppercase", to: "yes", settings: settings, apiKey: "fixture-key",
+                                             connection: old, session: sessions.open()) == "YES")
+        #expect(sent == ["POST 2"])
+    }
+
+    @Test func noConnectionOpensForACommandThatCannotReachAProvider() {
+        let sessions = Sessions()
+        var off = settings, local = settings, broken = settings
+        off.enabled = false
+        local.provider = .appleIntelligence
+        broken.baseURL = "not an address"
+        for options in [off, local, broken] { #expect(VoiceCommand.prewarm(options, session: sessions.open()) == nil) }
+        #expect(sessions.count == 0)
+    }
+
+    @Test func aCommandsConnectionAllowsItsWholeDeadline() throws {
+        var unreachable = settings
+        unreachable.baseURL = "http://127.0.0.1:9/v1"
+        let limits = try #require(VoiceCommand.prewarm(unreachable)).session.configuration
+        #expect(limits.timeoutIntervalForRequest == VoiceCommand.timeout && limits.timeoutIntervalForResource == VoiceCommand.timeout)
+    }
+
     @Test func reasoningRetryRequiresFreshScreenConsent() async {
         let reject = #"{"error":{"message":"Unsupported reasoning_effort","param":"reasoning_effort"}}"#
         RewriteStubState.shared.prepare([StubReply(status: 400, body: reject), StubReply(status: 200, body: success)])

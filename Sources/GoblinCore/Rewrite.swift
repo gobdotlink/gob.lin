@@ -537,11 +537,16 @@ struct RewriteEffort {
 
 /// A session and its pooled connections. Everyone sending on it holds it, so one that is replaced finishes what it has
 /// in flight, then closes: a session left open is never freed.
-private final class RewriteConnection: Sendable {
-    private let session: URLSession
+public final class RewriteConnection: Sendable {
+    let session: URLSession
+    let opened: ContinuousClock.Instant
     private let closes: Bool
 
-    init(_ session: URLSession, closes: Bool) { self.session = session; self.closes = closes }
+    init(_ session: URLSession, closes: Bool, opened: ContinuousClock.Instant = .now) {
+        self.session = session
+        self.closes = closes
+        self.opened = opened
+    }
     deinit { if closes { session.finishTasksAndInvalidate() } }
 
     func data(for request: URLRequest) async throws -> (Data, URLResponse) {
@@ -615,6 +620,15 @@ public actor RewriteClient {
         return request
     }
 
+    /// The request that opens a provider's connection: only its address, with no key and no text.
+    static func head(_ endpoint: URL) -> URLRequest {
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "HEAD"
+        request.timeoutInterval = hardTimeout
+        request.setValue(GoblinMetadata.userAgent, forHTTPHeaderField: "User-Agent")
+        return request
+    }
+
     /// Opens the provider's connection while the user is still speaking, so the cleanup sent at key-up skips the
     /// TLS handshake. Sends no key and no text: an address-only HEAD. When a provider that has answered one before
     /// stays quiet, a second HEAD goes out on a new connection, which carries the cleanup if it answers first.
@@ -624,10 +638,7 @@ public actor RewriteClient {
         let now = ContinuousClock.now
         if let last = lastConnectionUse, last.endpoint == endpoint, last.at.duration(to: now) < recentUse { return }
         lastConnectionUse = (endpoint, now)
-        var request = URLRequest(url: endpoint)
-        request.httpMethod = "HEAD"
-        request.timeoutInterval = Self.hardTimeout
-        request.setValue(GoblinMetadata.userAgent, forHTTPHeaderField: "User-Agent")
+        let request = Self.head(endpoint)
         let head = UUID(), connection = connection
         unansweredHead = (endpoint, head)
         Task(priority: .userInitiated) { await send(request, head, on: connection) }

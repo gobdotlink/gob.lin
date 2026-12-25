@@ -83,6 +83,8 @@ final class DictationSession {
         let credentialRevision: UUID
     }
     let commandSettings: CommandSettings?
+    /// Opened at key-down for this command alone. It closes when the session goes, whether or not the command was sent.
+    var commandConnection: RewriteConnection?
     /// At key-down the source can be read-only. At finish the user may have picked a different editor.
     let commandSource: String?
     var commandDestination: FocusedText?

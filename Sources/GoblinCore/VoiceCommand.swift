@@ -16,9 +16,26 @@ public enum VoiceCommand {
     """
     private static let schema = Data(#"{"type":"object","properties":{"replacement":{"type":"string"}},"required":["replacement"],"additionalProperties":false}"#.utf8)
     private struct Answer: Decodable { var replacement: String }
+    public static let timeout: TimeInterval = 30
 
-    public static func apply(_ command: String, to selection: String, settings: RewriteSettings,
-                             apiKey: String, session: URLSession? = nil, timeout: TimeInterval = 30) async throws -> String {
+    /// Opens the provider's connection at key-down, so the command sent at key-up skips the TLS handshake. Sends no
+    /// key and no text. Each command opens its own: one left from an earlier command could have died since, and
+    /// this one would wait out its whole deadline on it. It closes once the caller and `apply` are done with it.
+    public static func prewarm(_ settings: RewriteSettings) -> RewriteConnection? {
+        prewarm(settings, session: RewriteClient.session(timeout: timeout))
+    }
+
+    static func prewarm(_ settings: RewriteSettings, session: @autoclosure () -> URLSession) -> RewriteConnection? {
+        guard settings.enabled, !settings.provider.runsOnDevice, let endpoint = try? settings.endpoint() else { return nil }
+        let connection = RewriteConnection(session(), closes: true)
+        Task(priority: .userInitiated) { _ = try? await connection.data(for: RewriteClient.head(endpoint)) }
+        return connection
+    }
+
+    /// `connection` is what `prewarm` opened for the same settings.
+    public static func apply(_ command: String, to selection: String, settings: RewriteSettings, apiKey: String,
+                             connection: RewriteConnection? = nil, session: URLSession? = nil,
+                             timeout: TimeInterval = VoiceCommand.timeout) async throws -> String {
         try Task.checkCancellation()
         guard settings.enabled, !selection.isEmpty, !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw RewriteFailure.invalidResponse
@@ -29,8 +46,13 @@ public enum VoiceCommand {
             if settings.provider.runsOnDevice {
                 return try await OnDeviceCleanup.command(instructions: instructions, payload: payload)
             }
+            // Opened longer ago, as in a long hands-free command, it may have died since: open one now.
+            let warm = connection.flatMap { $0.opened.duration(to: .now) < .seconds(10) ? $0.session : nil }
+            // It must stay open until every attempt has been sent.
+            defer { withExtendedLifetime(connection) {} }
             let reply = try await RewriteCompletion.send(system: instructions, user: payload, schema: schema,
-                schemaName: "voice_command", settings: settings, apiKey: apiKey, useCleanupEffort: true, timeout: timeout, session: session)
+                schemaName: "voice_command", settings: settings, apiKey: apiKey, useCleanupEffort: true, timeout: timeout,
+                session: warm ?? session)
             guard reply.ending == .finished || reply.ending == .unstated,
                   let answer = try? JSONDecoder().decode(Answer.self, from: Data(reply.text.utf8)) else {
                 throw RewriteFailure.invalidResponse
