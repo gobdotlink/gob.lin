@@ -39,6 +39,7 @@ final class RecordingsController: ObservableObject {
     @Published private var saidYes: Bool { didSet { defaults.set(saidYes, forKey: Self.summarizesNewKey) } }
     static let summarizesNewKey = "recordings.summarizesNew"
     private static let summarizesSinceKey = "recordings.summarizesNew.since"
+    private static let summarizesUntilKey = "recordings.summarizesNew.until"
     private static let summarizesWithKey = "recordings.summarizesNew.model"
     /// The notes model the yes is for; nil once notes would have gone to another one, so choosing it again isn't a new yes.
     private var agreedModel: String? { defaults.string(forKey: Self.summarizesWithKey) }
@@ -121,8 +122,9 @@ final class RecordingsController: ObservableObject {
         // It tells before it changes, so this looks right after.
         watching = notes.objectWillChange.sink { [weak self] in
             Task { @MainActor in
-                guard let self, let model = self.summaryModel, model != self.agreedModel else { return }
+                guard let self, let agreed = self.agreedModel, let model = self.summaryModel, model != agreed else { return }
                 self.defaults.removeObject(forKey: Self.summarizesWithKey)
+                self.defaults.set(Date(), forKey: Self.summarizesUntilKey)
             }
         }
     }
@@ -562,13 +564,14 @@ final class RecordingsController: ObservableObject {
     /// too, since its page is where most people are asked; what's done isn't.
     private func remember(_ model: String) {
         defaults.set(Date(), forKey: Self.summarizesSinceKey)
+        defaults.removeObject(forKey: Self.summarizesUntilKey)
         defaults.set(model, forKey: Self.summarizesWithKey)
         defaults.set(recordings.filter(\.isUnfinished).map(\.id.uuidString), forKey: Self.summarizesWorkingKey)
     }
 
     private var optIn: RecordingSummaryConsent? {
         guard saidYes, let since = defaults.object(forKey: Self.summarizesSinceKey) as? Date else { return nil }
-        return RecordingSummaryConsent(since: since, model: agreedModel,
+        return RecordingSummaryConsent(since: since, until: defaults.object(forKey: Self.summarizesUntilKey) as? Date, model: agreedModel,
                                        working: Set((defaults.stringArray(forKey: Self.summarizesWorkingKey) ?? []).compactMap(UUID.init(uuidString:))))
     }
 

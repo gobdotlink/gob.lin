@@ -66,6 +66,9 @@ private func recording(_ format: RecordingFormat? = nil, _ topics: [String] = []
     let before = ready(yes.addingTimeInterval(-60)), onItsWay = ready(yes.addingTimeInterval(-30)), after = ready(yes.addingTimeInterval(30))
     let consent = RecordingSummaryConsent(since: yes, model: "claudeCode/opus", working: [onItsWay.id])
     #expect([before, onItsWay, after].map(consent.wants) == [false, true, true])
+    var ended = consent
+    ended.until = yes.addingTimeInterval(60)
+    #expect([before, onItsWay, after, ready(yes.addingTimeInterval(90))].map(ended.wants) == [false, true, true, false])
 
     // One try: what was written, failed, stopped or is being written now is left alone.
     for status in [RecordingWork.Status.waiting, .running, .done, .failed, .cancelled] {

@@ -120,15 +120,20 @@ public struct RecordingSummaryConsent: Equatable, Sendable {
     /// The tool and model they were shown.
     public var model: String?
     public var working: Set<UUID>
+    /// When notes would have gone to another model, which ended it: what came in later was never part of it.
+    public var until: Date?
 
-    public init(since: Date, model: String?, working: Set<UUID> = []) {
+    public init(since: Date, until: Date? = nil, model: String?, working: Set<UUID> = []) {
         self.since = since
+        self.until = until
         self.model = model
         self.working = working
     }
 
     /// Never what was already done when they said yes.
-    public func covers(_ recording: Recording) -> Bool { recording.addedAt > since || working.contains(recording.id) }
+    public func covers(_ recording: Recording) -> Bool {
+        (recording.addedAt > since && until.map { recording.addedAt <= $0 } ?? true) || working.contains(recording.id)
+    }
 
     /// It's ready and nobody has tried to summarize it, so it gets its one try.
     public func wants(_ recording: Recording) -> Bool {
