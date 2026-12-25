@@ -97,7 +97,7 @@ struct RewriteSafetyTests {
         var options = settings
         options.cleanup = .none
         options.usesScreenContext = true
-        let result = try await VoiceCommand.apply(command, to: selection, settings: options, apiKey: "fixture", session: stubSession())
+        let result = try await VoiceCommand.apply(command, to: selection, settings: options, apiKey: "fixture", session: stubSession(), timeout: 60)
         #expect(result == answer)
         let requests = RewriteStubState.shared.received()
         #expect(requests.count == 1)
@@ -116,7 +116,7 @@ struct RewriteSafetyTests {
         let rejected = StubReply(status: 400, body: #"{"error":{"param":"reasoning_effort"}}"#)
         let ok = StubReply(status: 200, body: #"{"choices":[{"message":{"content":"{\"replacement\":\"YES\"}"}}]}"#)
         state.prepare([rejected, ok])
-        let result = try await VoiceCommand.apply("uppercase", to: "yes", settings: settings, apiKey: "fixture", session: stubSession())
+        let result = try await VoiceCommand.apply("uppercase", to: "yes", settings: settings, apiKey: "fixture", session: stubSession(), timeout: 60)
         #expect(result == "YES")
         let efforts = try state.received().map { request in
             let body = try JSONSerialization.jsonObject(with: request.httpBody!) as? [String: Any]
@@ -128,7 +128,7 @@ struct RewriteSafetyTests {
         explicit.reasoning = .off
         state.prepare([rejected, ok])
         await #expect(throws: RewriteFailure.httpStatus(400)) {
-            try await VoiceCommand.apply("uppercase", to: "yes", settings: explicit, apiKey: "fixture", session: stubSession())
+            try await VoiceCommand.apply("uppercase", to: "yes", settings: explicit, apiKey: "fixture", session: stubSession(), timeout: 60)
         }
         #expect(state.received().count == 1)
 
@@ -143,7 +143,7 @@ struct RewriteSafetyTests {
         fresh.model = "schema-and-effort-model"
         let unsupportedSchema = StubReply(status: 400, body: #"{"error":{"param":"response_format","message":"Model does not support response_format"}}"#)
         state.prepare([unsupportedSchema, rejected, rejected, ok])
-        let combined = try await VoiceCommand.apply("uppercase", to: "yes", settings: fresh, apiKey: "fixture", session: stubSession())
+        let combined = try await VoiceCommand.apply("uppercase", to: "yes", settings: fresh, apiKey: "fixture", session: stubSession(), timeout: 60)
         #expect(combined == "YES")
         let combinedBodies = try state.received().map { try JSONSerialization.jsonObject(with: $0.httpBody!) as! [String: Any] }
         #expect(combinedBodies.count == 4)
@@ -169,7 +169,7 @@ struct RewriteSafetyTests {
             let body = try JSONSerialization.data(withJSONObject: ["choices": [["message": ["content": content], "finish_reason": reason]]])
             state.prepare([StubReply(status: 200, body: String(decoding: body, as: UTF8.self))])
             await #expect(throws: RewriteFailure.invalidResponse) {
-                try await VoiceCommand.apply("Make it shorter", to: "Keep me", settings: settings, apiKey: "fixture", session: session)
+                try await VoiceCommand.apply("Make it shorter", to: "Keep me", settings: settings, apiKey: "fixture", session: session, timeout: 60)
             }
         }
     }
