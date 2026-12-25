@@ -170,14 +170,20 @@ final class MeetingNotesModel: ObservableObject {
 
     /// A yes would let Codex be used, or was given before, and can always be taken back.
     var asksAboutCodexInstructions: Bool {
+        if includesCodexInstructions { return true }
         guard case .ready(let codex) = tools[.codex] else { return false }
-        return includesCodexInstructions || codex.route?.problem(instructionsAllowed: false) == .codexAddsInstructions
+        return codex.route?.problem(instructionsAllowed: false) == .codexAddsInstructions
     }
 
     /// Why nothing is sent with the model in use, as a run would find too. It never moves on to another tool by itself.
     var paused: MeetingNotesError? {
         guard settings?.tool == .codex else { return nil }
         return tools[.codex]?.install?.route?.problem(instructionsAllowed: includesCodexInstructions)
+    }
+
+    /// Codex is in use, but wouldn't say what it does with a request. Not a pause: each run asks again itself.
+    var codexUnchecked: Bool {
+        settings?.tool == .codex && tools[.codex]?.install?.route == nil
     }
 
     /// Best Available can choose another tool the next time discovery runs.

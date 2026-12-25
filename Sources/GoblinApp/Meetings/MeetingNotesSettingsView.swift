@@ -41,7 +41,7 @@ struct MeetingNotesSettingsSection: View {
                     Text("They're what you wrote for Codex itself, such as the AGENTS.md in your .codex folder, and anything your organisation added. Codex puts them in every request, and I can't leave them out.")
                     Text("I use Codex for meeting notes and recording summaries, whether you ask or they're automatic, and for the goblin command. Anything else I ask Codex carries them too.")
                     Text("They go where the meeting or recording goes: to OpenAI, or to the gateway your Codex settings use for it.")
-                    Text("While this is off, I send Codex nothing and don't switch to another model by myself. I leave out your list of skills and the instructions in your Codex settings, unless your organisation set them.")
+                    Text("While this is off, I send nothing that Codex would add them to, and don't switch to another model by myself. I leave out your list of skills and the instructions in your Codex settings, unless your organisation manages either.")
                 }
             }
             if let settings = model.settings, let modelID = settings.model, let option = model.option(settings.tool, modelID), !option.efforts.isEmpty {
@@ -114,6 +114,10 @@ struct MeetingNotesSettingsSection: View {
             StatusRow(.off, Text("Looking for Codex and Claude Code on this Mac…"))
         } else if let paused = model.paused {
             StatusRow(.waiting, Text(pausedLine(paused))) { Button("Check Again") { model.refresh() }.disabled(model.scanning) }
+        } else if model.codexUnchecked {
+            StatusRow(.waiting, Text("I couldn't check what Codex adds or where it sends things. I check again before each request, and send nothing if I can't.")) {
+                Button("Check Again") { model.refresh() }.disabled(model.scanning)
+            }
         } else if let (tool, state) = states.first(where: { if case .signedOut = $0.1 { true } else { false } }), let install = state.install {
             StatusRow(.waiting, Text("\(found(states)). \(tool.title) \(install.version ?? "") needs you to sign in: `\(tool.loginCommand)` in Terminal.")) {
                 Button("Copy Command") {

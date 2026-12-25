@@ -14,10 +14,13 @@ public enum RecordingSummaryWriter {
         /// Pictures looked up in the original that the summary uses, their images in the folder given. Saved with
         /// `RecordingStore.publish`, which can give them other IDs.
         public var added: [RecordingMoment]
+        /// Why the rest wasn't asked for, when the person has to do something first.
+        public var stopped: (any Error)?
 
-        public init(summary: RecordingSummary, added: [RecordingMoment]) {
+        public init(summary: RecordingSummary, added: [RecordingMoment], stopped: (any Error)? = nil) {
             self.summary = summary
             self.added = added
+            self.stopped = stopped
         }
     }
 
@@ -55,7 +58,7 @@ public enum RecordingSummaryWriter {
         return try await job.run()
     }
 
-    /// Writes and saves: what the app and the CLI call.
+    /// Writes and saves: what the app and the CLI call. A run that had to stop partway saves what it has, then throws why.
     @discardableResult
     public static func write(_ id: UUID, in store: RecordingStore, settings: NotesSettings, vocabulary: [String], runner: @escaping NotesModelRunner,
                              progress: @escaping @Sendable (RecordingProgress) -> Void = { _ in },
@@ -70,6 +73,7 @@ public enum RecordingSummaryWriter {
         // Evidence that changed meanwhile, such as a new transcript, leaves the summary marked out of date, not lost.
         let summary = try await store.publish(written, imagesIn: scratch, for: id)
         if let title = summary.title { try await store.update(id) { if !$0.titled, $0.source.link == nil { $0.title = title } } }
+        if let stopped = written.stopped { throw stopped }
         return summary
     }
 }
@@ -105,6 +109,8 @@ struct RecordingSummaryJob: Sendable {
 
     private var material: RecordingMaterial
     private var added: [RecordingMoment] = []
+    /// Set once asking again can't help (`isFinal`). Nothing more is asked for, and what was written stands.
+    private var stopped: (any Error)?
     private(set) var requests = 0
     private(set) var images = 0
 
@@ -129,7 +135,7 @@ struct RecordingSummaryJob: Sendable {
         // shortcut: one part at a time; two at once would halve the wait on a long recording, if the plan's limits allow it.
         for section in sections {
             do {
-                if let failure, Self.isFinal(failure) { throw failure }
+                if let stopped { throw stopped }
                 drafts.append(try await write(section))
             } catch is CancellationError {
                 throw CancellationError()
@@ -149,7 +155,7 @@ struct RecordingSummaryJob: Sendable {
             evidence: evidence.revision, speakers: material.speakers, gaps: gaps, promptVersion: RecordingSummaryPrompt.version))
         let cited = Set(RecordingStore.cited(summary))
         log("summary in \(Int(summary.written.seconds)) s: \(requests) requests, \(images) images, \(gaps.count) gaps")
-        return .init(summary: summary, added: added.filter { cited.contains($0.id) })
+        return .init(summary: summary, added: added.filter { cited.contains($0.id) }, stopped: stopped)
     }
 
     // MARK: Steps
@@ -307,6 +313,7 @@ struct RecordingSummaryJob: Sendable {
     /// One request. Nothing goes out once the person cancelled, and an answer that arrives after that is dropped.
     private mutating func ask(_ request: NotesModelRequest) async throws -> Data {
         try Task.checkCancellation()
+        if let stopped { throw stopped }
         var request = request
         request.proceed = { !Task.isCancelled }
         requests += 1
@@ -318,6 +325,7 @@ struct RecordingSummaryJob: Sendable {
         } catch {
             // A tool stopped by the cancel reports that it failed.
             if Task.isCancelled { throw CancellationError() }
+            if Self.isFinal(error) { stopped = error }
             throw error
         }
     }

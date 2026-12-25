@@ -435,6 +435,9 @@ private struct FakeCodex {
         #expect(codex.told.contains("thread/start") && !codex.told.contains("THE ASK") && !codex.told.contains("THE MEETING"))
         #expect(try await codex.write(allowed: true) == Data(#"{"title":"A"}"#.utf8))
         #expect(codex.told.contains("THE ASK") && codex.told.contains("THE MEETING"))
+        // The conversation that's used leaves the person's other instructions out, not only the empty one.
+        let used = try #require(codex.told.split(separator: "\n").first { $0.contains("THE ASK") })
+        #expect(used.contains(#""developer_instructions":"""#) && used.contains(#""skills.include_instructions":false"#))
     }
     // Nothing of theirs to add: no question to ask.
     #expect(try await FakeCodex(in: root).write(allowed: false) == Data(#"{"title":"A"}"#.utf8))

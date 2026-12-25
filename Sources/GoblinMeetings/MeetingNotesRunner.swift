@@ -70,7 +70,7 @@ public struct NotesToolInstall: Sendable, Equatable {
     public var signedIn: Bool
     /// How it's signed in, in words for Settings ("ChatGPT", "your Claude plan", "an API key"). Never an account name.
     public var signIn: String?
-    /// What Codex would do with a request, once asked (`NotesTools.look`).
+    /// What Codex would do with a request, once asked (`NotesTools.look`). Still nil after that: it couldn't be checked.
     public var route: CodexRoute?
 
     public init(tool: NotesTool, executable: URL, version: String?, signedIn: Bool, signIn: String?) {
