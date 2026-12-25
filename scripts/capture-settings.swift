@@ -358,19 +358,6 @@ struct SettingsCapture {
                             try await shoot("meetings-correct" + (dark ? "-dark" : ""), correct, size: NSSize(width: 340, height: 300), dark: dark)
                         }
                     }
-                    // Settings › Meeting Recording › AI apps, below the fold of the page shot: connected, not connected, not
-                    // installed, then a failure.
-                    for failed in [false, true] {
-                        if failed { model.meetings.aiApps.usePreview([.claudeCode: .connected, .codex: .disabled, .claudeDesktop: .connectedElsewhere("/old/GoblinApp")],
-                                                                     failure: .init(app: .claudeDesktop, connecting: true, message: "claude_desktop_config.json isn't valid JSON, so I left it alone.")) }
-                        let section = Form { AIAppsSettingsSection(model: model.meetings.aiApps) }.formStyle(PlateFormStyle())
-                            .frame(width: 760).background(GoblinBrand.caseBackground)
-                        for dark in [false, true] {
-                            try await shoot("settings-ai-apps" + (failed ? "-failed" : "") + (dark ? "-dark" : ""), section, size: NSSize(width: 760, height: 250), dark: dark)
-                        }
-                    }
-                    // Back to the ordinary fixture, without the failure, for the captures after this.
-                    model.meetings.aiApps.usePreview([.claudeCode: .connected, .codex: .notConnected, .claudeDesktop: .notInstalled])
                     // Settings › Meeting Recording › Notes when Codex adds the person's own instructions: before they've
                     // said it may, and after. Then with Codex set to another provider, and when it couldn't be checked.
                     let notes: MeetingNotesModel = model.meetings.notes
@@ -451,6 +438,51 @@ struct SettingsCapture {
                                         size: NSSize(width: 1040, height: 560), dark: dark)
                         SystemAudioAccess.shared.override = .granted
                     }
+                }
+                // Settings › Meeting Recording › AI apps, below the fold of the page shot: what a connected app may read and
+                // add, with Meetings on and off, then a failure.
+                if wanted("meetings") || only == "ai-apps" {
+                    let aiApps = model.meetings.aiApps
+                    let usual: [AIApp: AIAppConnectionState] = [.claudeCode: .connected, .codex: .notConnected, .claudeDesktop: .notInstalled]
+                    // Nobody gets recordings without saying so, and a yes to adding never outlives the yes to reading.
+                    precondition(!aiApps.readsRecordings && !aiApps.addsRecordings, "An app connected earlier must not get recordings")
+                    aiApps.addsRecordings = true
+                    precondition(!defaults.bool(forKey: MCPLibraryAccess.importsKey), "Adding needs reading")
+                    aiApps.readsRecordings = true
+                    aiApps.addsRecordings = true
+                    precondition(defaults.bool(forKey: MCPLibraryAccess.recordingsKey) && defaults.bool(forKey: MCPLibraryAccess.importsKey))
+                    aiApps.readsRecordings = false
+                    aiApps.readsRecordings = true
+                    precondition(!aiApps.addsRecordings, "Turning reading back on must not bring adding back")
+                    aiApps.readsRecordings = false
+                    for (name, meetingsOn, reads, adds) in [("", true, false, false), ("-recordings", true, true, false), ("-adding", true, true, true),
+                                                            ("-meetings-off", false, false, false), ("-meetings-off-recordings", false, true, false),
+                                                            ("-none", false, false, false), ("-failed", true, true, false)] {
+                        aiApps.readsRecordings = reads
+                        aiApps.addsRecordings = adds
+                        switch name {
+                        case "-none": aiApps.usePreview([.claudeCode: .notConnected, .codex: .notConnected, .claudeDesktop: .notConnected])
+                        case "-failed": aiApps.usePreview([.claudeCode: .connected, .codex: .disabled, .claudeDesktop: .connectedElsewhere("/old/GoblinApp")],
+                                                          failure: .init(app: .claudeDesktop, connecting: true, message: "claude_desktop_config.json isn't valid JSON, so I left it alone."))
+                        default: aiApps.usePreview(usual)
+                        }
+                        let section = Form { AIAppsSettingsSection(model: aiApps, meetingsOn: meetingsOn) }.formStyle(PlateFormStyle())
+                            .frame(width: 760).background(GoblinBrand.caseBackground)
+                        for dark in [false, true] {
+                            try await shoot("settings-ai-apps" + name + (dark ? "-dark" : ""), section, size: NSSize(width: 760, height: 372), dark: dark)
+                        }
+                    }
+                    // Back to the ordinary fixture for the captures after this.
+                    aiApps.readsRecordings = false
+                    aiApps.usePreview(usual)
+                    // The page with Meetings off, where the section still shows.
+                    defaults.set(false, forKey: MeetingsController.enabledKey)
+                    model.settingsSelection = .meetingRecording
+                    for dark in [false, true] {
+                        try await shoot("meeting-recording-off-ai-apps" + (dark ? "-dark" : ""), SettingsView(model: model, speechModels: model.speechModels),
+                                        size: compactSize ?? NSSize(width: 1040, height: 900), dark: dark)
+                    }
+                    defaults.set(true, forKey: MeetingsController.enabledKey)
                 }
                 if wanted("meetings") || only == "meetings-empty" {
                     for dark in [false, true] {
@@ -876,6 +908,18 @@ struct SettingsCapture {
                 recordings.focusedID = shown.id
                 try await shoot("recordings" + name + suffix, AnyView(SettingsView(model: model, speechModels: model.speechModels)), window, dark)
             }
+            // What an AI app wants added, over the list; and gone once adding is turned off.
+            for key in [MCPLibraryAccess.recordingsKey, MCPLibraryAccess.importsKey] { defaults.set(true, forKey: key) }
+            recordings.importDesk.answer(.link("https://media.example.com/northwind/launch-talk.mp4?signature=sample"))
+            recordings.importDesk.answer(.file("/Users/sam/Movies/Northwind/Launch talk.mp4"))
+            for _ in 0..<200 where recordings.importDesk.asked.count < 2 { try await Task.sleep(for: .milliseconds(10)) }
+            precondition(recordings.importDesk.asked.count == 2, "What an AI app asks for isn't on the page.")
+            precondition(NSHostingView(rootView: SettingsView(model: model, speechModels: model.speechModels)).fittingSize.height <= window.height,
+                         "What an AI app asks for makes the page taller than its window, so nothing on it shows.")
+            try await shoot("recordings-ai-app-asks" + suffix, AnyView(SettingsView(model: model, speechModels: model.speechModels)), window, dark)
+            for key in [MCPLibraryAccess.recordingsKey, MCPLibraryAccess.importsKey] { defaults.removeObject(forKey: key) }
+            recordings.importDesk.recheck()
+            precondition(recordings.importDesk.asked.isEmpty, "An AI app's import still waits after adding was turned off.")
             empty.settingsSelection = .recordings
             try await shoot("recordings-empty" + suffix, AnyView(SettingsView(model: empty)), window, dark)
             let sheet = RecordingLinkSheet(recordings: recordings, request: .new, text: "https://www.youtube.com/watch?v=northwind09", canFetchPages: false)

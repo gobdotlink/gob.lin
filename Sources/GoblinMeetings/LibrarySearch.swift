@@ -92,6 +92,8 @@ public actor LibrarySearch {
     private let meetings: MeetingStore
     private let recordings: RecordingStore
     private var entries: [LibraryItemID: Entry] = [:]
+    /// How `entries` were read.
+    private var isForAIApps = false
     /// Every distinct word, once: a line is a list of numbers, so looking through all of them is a table lookup a word.
     private var words: [SearchScorer.Word] = []
     private var numbers: [String: Int32] = [:]
@@ -119,8 +121,12 @@ public actor LibrarySearch {
 
     // MARK: Reading
 
-    /// Reads what's new or changed since the last time and lets go of what was deleted. One call at a time.
-    public func refresh(meetings includesMeetings: Bool) async {
+    /// Reads what's new or changed since the last time and lets go of what was deleted. One call at a time. What isn't
+    /// included is let go of too, and none of its files are opened. `forAIApps`, a private link's file name is never read
+    /// in, from a title or a summary (`MCPBrowse`), so it can't be found by a guess either.
+    public func refresh(meetings includesMeetings: Bool, recordings includesRecordings: Bool = true,
+                        forAIApps: Bool = false) async {
+        if isForAIApps != forAIApps { (entries, isForAIApps) = ([:], forAIApps) }
         var current: [LibraryItemID: Entry] = [:]
         var changed: [@Sendable () async -> Read] = []
         for meeting in includesMeetings ? await meetings.list() : [] {
@@ -132,17 +138,18 @@ public actor LibrarySearch {
                 }
             }
         }
-        for recording in await recordings.list() {
+        for recording in includesRecordings ? await recordings.list() : [] {
             let stamp = MeetingQuery.Stamp.of([RecordingStore.transcriptFile, RecordingStore.speakersFile, RecordingStore.notVoicesFile,
                                                RecordingStore.momentsFile, RecordingStore.summaryFile, RecordingSights.file], in: recordings.directory(recording.id))
             let names = await recordings.speakerNames(recording.id), notVoices = await recordings.notVoices(recording.id)
             // What isn't a voice can still have another voice's label, from when the two were joined.
-            let item = Self.item(recording, names: names.filter { !notVoices.contains($0.key) })
+            let item = Self.item(recording, title: forAIApps ? MCPBrowse.title(recording) : recording.title,
+                                 names: names.filter { !notVoices.contains($0.key) })
             if let known = known(item, stamp) { current[item.id] = known } else {
                 changed.append { [recordings] in
                     let moments = await recordings.moments(recording.id)
                     let things = RecordingSights.load(moments, in: recordings.directory(recording.id))
-                    return Read(item: item, stamp: stamp, passages: await Self.passages(recording, moments, names: names, in: recordings),
+                    return Read(item: item, stamp: stamp, passages: await Self.passages(recording, moments, names: names, forAIApps: forAIApps, in: recordings),
                                 sights: moments.compactMap { moment in things[moment.id].map { (moment, $0) } })
                 }
             }
@@ -165,7 +172,8 @@ public actor LibrarySearch {
     }
 
     private func known(_ item: LibraryResult.Item, _ stamp: [MeetingQuery.Stamp]) -> Entry? {
-        guard var entry = entries[item.id], entry.stamp == stamp else { return nil }
+        // Another title can change what is taken out of a summary.
+        guard var entry = entries[item.id], entry.stamp == stamp, entry.item.title == item.title else { return nil }
         if entry.item != item { (entry.item, entry.facts) = (item, facts(item)) }
         return entry
     }
@@ -204,20 +212,21 @@ public actor LibrarySearch {
                      source: meeting.sourceName, people: people)
     }
 
-    private static func item(_ recording: Recording, names: [String: String]) -> LibraryResult.Item {
-        .init(id: .recording(recording.id), title: recording.title, date: recording.addedAt, duration: recording.media?.duration ?? 0,
+    private static func item(_ recording: Recording, title: String, names: [String: String]) -> LibraryResult.Item {
+        .init(id: .recording(recording.id), title: title, date: recording.addedAt, duration: recording.media?.duration ?? 0,
               source: [recording.source.name, recording.source.link?.channel].compactMap { $0 }.joined(separator: " · "),
               people: Set(names.values).sorted(), labels: recording.categories?.words ?? [])
     }
 
-    private static func passages(_ recording: Recording, _ moments: [RecordingMoment], names: [String: String], in store: RecordingStore) async -> [MeetingQuery.Passage] {
+    private static func passages(_ recording: Recording, _ moments: [RecordingMoment], names: [String: String], forAIApps: Bool, in store: RecordingStore) async -> [MeetingQuery.Passage] {
         let transcript = await store.transcript(recording.id), notVoices = await store.notVoices(recording.id)
         // One voice nobody named has nothing to say about who spoke.
         let named = !names.isEmpty || (transcript?.labels.count ?? 0) > 1
         var found = (transcript?.turns ?? []).map {
             MeetingQuery.Passage(source: .transcript, speaker: named && !notVoices.contains($0.label ?? "") ? $0.speaker : nil, start: $0.start, end: $0.end, text: $0.text)
         }
-        if let summary = await store.summary(recording.id) {
+        if var summary = await store.summary(recording.id) {
+            if forAIApps { summary = MCPBrowse.shared(summary, of: recording, transcript, names: names) }
             func add(_ text: String, at: Double?, picture: Int? = nil) {
                 guard !text.isEmpty else { return }
                 found.append(.init(source: .summary, speaker: nil, start: at, end: nil, text: summary.resolve(text, names: names), picture: picture))
@@ -242,30 +251,43 @@ public actor LibrarySearch {
     /// The best matches, best first. Any word can match and more of them rank higher; "quoted phrases" must appear as
     /// written; the last word also matches as the start of one while it isn't a word of its own here ("pric" finds pricing,
     /// "car" never finds card), since it may still be being typed. What pictures look like
-    /// comes last, whatever it matches.
-    public func search(_ text: String) -> [LibraryResult] {
+    /// comes last, whatever it matches. `characters` is how long an excerpt gets. For a `question`, what counts is how telling
+    /// the words found are, not how many: "might" and "our" are everywhere. In one of more than three words, a word also
+    /// tells less the more meetings and recordings have it, and "keyword" hardly counts for "keyboard" where someone says keyboard.
+    /// In one of a single word, places with only a near-miss come after every place with the word itself.
+    public func search(_ text: String, characters: Int = 180, question: Bool = false) -> [LibraryResult] {
+        page(text, characters: characters, question: question).results
+    }
+
+    /// Part of what `search` finds, and how many there are in all. `sights` is how many pictures by what they look like
+    /// there's always room for, however many lines match.
+    func page(_ text: String, characters: Int = 180, question: Bool = false, from offset: Int = 0, limit: Int = itemLimit,
+              sights room: Int = 0) -> (results: [LibraryResult], total: Int) {
         let query = SearchQuery(text)
         let typing = text.last.map { $0.isLetter || $0.isNumber } ?? false
-        let weights = weights(query, fuzzy: true, completing: typing)
+        let long = question && query.terms.count > 3
+        let weights = weights(query, fuzzy: true, completing: typing, long: long)
         var found: [LibraryItemID: (facts: Double, lines: [Hit])] = [:]
-        for hit in rank(query, weights) {
+        for hit in rank(query, weights, question: question, long: long) {
             if hit.line == nil { found[hit.id, default: (0, [])].facts = hit.score } else { found[hit.id, default: (0, [])].lines.append(hit) }
         }
         let sights = sights(query, weights)
         for id in sights.keys where found[id] == nil { found[id] = (0, []) }
         let order = found.map { id, hits in
             // Its best place, a little more for having several, and its title or a person first of all.
-            (id: id, score: hits.facts * 1.5 + (hits.lines.first?.score ?? 0) + 0.15 * hits.lines.dropFirst().prefix(4).reduce(0) { $0 + $1.score })
-        }.sorted { ($0.score, entries[$0.id]!.item.date) > ($1.score, entries[$1.id]!.item.date) } // nothing but pictures scores 0
-        return order.prefix(Self.itemLimit).map { id, _ in
+            (id: id, score: hits.facts * 1.5 + (hits.lines.first?.score ?? 0) + 0.15 * hits.lines.dropFirst().prefix(4).reduce(0) { $0 + $1.score },
+             date: entries[id]!.item.date, name: "\(id)")
+        }.sorted { ($0.score, $0.date, $0.name) > ($1.score, $1.date, $1.name) } // nothing but pictures scores 0; the name keeps pages apart
+        let results = order.dropFirst(offset).prefix(limit).map { id, _, _, _ in
             let entry = entries[id]!, lines = found[id]!.lines, looks = sights[id] ?? []
             let names = entry.item.people + entry.item.labels
             return LibraryResult(item: entry.item,
                                  matched: found[id]!.facts > 0 ? entry.facts.filter { fact in names.contains(fact.text) && fact.words.contains { !weights[Int($0)].isEmpty } }.map(\.text) : [],
-                                 places: lines.prefix(Self.placeLimit).map { place(entry.lines[$0.line!], query, weights, limit: 180) }
-                                     + looks.prefix(max(0, Self.placeLimit - lines.count)),
+                                 places: lines.prefix(Self.placeLimit).map { place(entry.lines[$0.line!], query, weights, limit: characters) }
+                                     + looks.prefix(max(room, Self.placeLimit - lines.count)),
                                  placeCount: lines.count + looks.count)
         }
+        return (results, order.count)
     }
 
     /// Pictures that look like what's asked for, the ones covering most of it first. Stricter than words that were said:
@@ -332,12 +354,12 @@ public actor LibrarySearch {
     }
 
     /// For each word in the library, how well it matches each term; empty for the many that match none.
-    private func weights(_ query: SearchQuery, fuzzy: Bool, completing: Bool) -> [[Double]] {
+    private func weights(_ query: SearchQuery, fuzzy: Bool, completing: Bool, long: Bool = false) -> [[Double]] {
         let scorer = SearchScorer(query: query, fuzzy: fuzzy)
         let last = completing ? query.terms.last.flatMap { term in
             term.count > 1 && !words.contains { scorer.weight(term, $0) == 1 } ? term : nil
         } : nil
-        return words.map { word in
+        var rows = words.map { word in
             var row: [Double] = []
             for (index, term) in query.terms.enumerated() {
                 var weight = scorer.weight(term, word)
@@ -348,11 +370,20 @@ public actor LibrarySearch {
             }
             return row
         }
+        guard long else { return rows }
+        // Someone says the word itself, so one a letter off is more likely another word than a misheard one. Still found,
+        // as it can be misheard elsewhere. "feature" for "features" is no near-miss. The table also has
+        // words of what was let go of, such as every meeting's once only recordings are searched.
+        func isSaid(_ word: Int32) -> Bool { entries.values.contains { $0.lines.contains { $0.words.contains(word) } || $0.facts.contains { $0.words.contains(word) } } }
+        for (index, term) in query.terms.enumerated() where rows.indices.contains(where: { !rows[$0].isEmpty && rows[$0][index] == 1 && isSaid(Int32($0)) }) {
+            for word in rows.indices where !rows[word].isEmpty && rows[word][index] < 0.8 && !term.hasPrefix(words[word].normalized) { rows[word][index] *= 0.25 }
+        }
+        return rows
     }
 
     /// Lines and titles that match, best first, scored as `SearchScorer.rank` does. A line has to match by itself; its
     /// speaker and its meeting's title and people then count for the words it lacks.
-    private func rank(_ query: SearchQuery, _ weights: [[Double]]) -> [Hit] {
+    private func rank(_ query: SearchQuery, _ weights: [[Double]], question: Bool = false, long: Bool = false) -> [Hit] {
         let terms = query.terms.count, parts = Double(terms + query.phrases.count)
         let phrases = query.phrases.map { $0.compactMap { numbers[$0] } }
         // A quoted word that was never said anywhere.
@@ -365,9 +396,12 @@ public actor LibrarySearch {
         }
 
         var candidates: [(id: LibraryItemID, line: Int, counts: [Double])] = []
-        var frequency = [Double](repeating: 0, count: terms), total = 0.0, length = 0.0
+        var known: [LibraryItemID: [Double]] = [:]
+        var frequency = [Double](repeating: 0, count: terms), spread = frequency, total = 0.0, length = 0.0
         for (id, entry) in entries {
             total += Double(entry.lines.count)
+            let before = frequency, facts = best(entry.facts.flatMap(\.words))
+            known[id] = facts
             for (index, line) in entry.lines.enumerated() {
                 length += Double(line.words.count)
                 var counts: [Double] = []
@@ -380,37 +414,47 @@ public actor LibrarySearch {
                 guard !counts.isEmpty || !phrases.isEmpty, phrases.allSatisfy({ SearchScorer.contains(line.words, $0) }) else { continue }
                 candidates.append((id, index, counts.isEmpty ? [Double](repeating: 0, count: terms) : counts))
             }
+            for term in 0..<terms where frequency[term] > before[term] || facts[term] > 0 { spread[term] += 1 }
         }
         let average = max(1, length / max(1, total))
-        let rarity = frequency.map { log(1 + (total - $0 + 0.5) / ($0 + 0.5)) }
+        func rarity(of count: Double, in total: Double) -> Double { log(1 + (total - count + 0.5) / (count + 0.5)) }
+        // Small talk is in few lines but nearly every meeting; what a long question is about is in few of both.
+        let rarity = zip(frequency, spread).map { rarity(of: $0, in: total) * (long ? rarity(of: $1, in: Double(entries.count)) : 1) }
         let phraseScore = query.phrases.reduce(0) { $0 + 3 * Double($1.count) }
+        // How much of what was asked for each word is.
+        let shares = question ? rarity.map { $0 / rarity.reduce(0, +) * Double(terms) } : [Double](repeating: 1, count: terms)
 
-        var known: [LibraryItemID: [Double]] = [:]
+        // Small enough that no number of near-misses adds up to the word itself. Among themselves they rank as they did.
+        let single = question && terms == 1 && phrases.isEmpty
+        func standing(_ best: [Double]) -> Double { single && best[0] < 1 ? 1e-6 : 1 }
+
         var hits: [Hit] = []
         for (id, entry) in entries {
-            let facts = best(entry.facts.flatMap(\.words))
-            known[id] = facts
-            let found = Double(facts.count { $0 > 0 } + phrases.count)
+            let facts = known[id]!
+            let found = zip(facts, shares).reduce(Double(phrases.count)) { $1.0 > 0 ? $0 + $1.1 * (long ? $1.0 : 1) : $0 }
             guard found > 0, phrases.allSatisfy({ phrase in entry.facts.contains { SearchScorer.contains($0.words, phrase) } }) else { continue }
             let score = zip(facts, rarity).reduce(phraseScore) { $0 + $1.0 * $1.1 * 2.2 }
-            hits.append(Hit(id: id, line: nil, score: score * pow(found / parts, 2)))
+            hits.append(Hit(id: id, line: nil, score: score * pow(found / parts, 2) * standing(facts)))
         }
         for (id, index, counts) in candidates {
             let line = entries[id]!.lines[index]
             let speaker = line.speaker.flatMap { speakers[$0] }.map(best), facts = known[id]!
             var score = phraseScore, found = Double(phrases.count)
             for term in 0..<terms {
-                let count = counts[term]
+                let count = counts[term], sure: Double
                 if count > 0 {
+                    sure = min(1, count)
                     score += rarity[term] * count * 2.2 / (count + 1.2 * (0.25 + 0.75 * Double(line.words.count) / average))
                 } else if let speaker, speaker[term] > 0 {
+                    sure = speaker[term]
                     score += rarity[term] * speaker[term]
                 } else if facts[term] > 0 {
+                    sure = facts[term]
                     score += rarity[term] * facts[term] * 0.5
                 } else { continue }
-                found += 1
+                found += shares[term] * (long ? sure : 1)
             }
-            hits.append(Hit(id: id, line: index, score: score * pow(found / parts, 2)))
+            hits.append(Hit(id: id, line: index, score: score * pow(found / parts, 2) * (single ? standing(best(line.words)) : 1)))
         }
         return hits.sorted { ($0.score, -($0.line ?? 0)) > ($1.score, -($1.line ?? 0)) }
     }

@@ -1,8 +1,8 @@
 import Foundation
 
 /// Something brought in to read, search and play back: a file someone dropped, or media fetched from a link. Kept in
-/// a folder of its own under `RecordingStore.root`, away from meetings, so meeting sync, connected AI apps, People and
-/// automatic meeting notes never see it.
+/// a folder of its own under `RecordingStore.root`, away from meetings, so meeting sync, People and automatic meeting
+/// notes never see it. Connected AI apps do only once the person lets them (`MCPLibraryAccess`).
 public struct Recording: Codable, Sendable, Identifiable, Equatable {
     public var id: UUID
     public var title: String
@@ -54,6 +54,10 @@ public struct Recording: Codable, Sendable, Identifiable, Equatable {
 
     /// Work the background worker still has to do. The summary is asked for separately.
     public var isUnfinished: Bool { [download, transcript, pictures].contains { $0.status == .waiting || $0.status == .running } }
+
+    /// Adding its link again fetches it again when that failed. When someone stopped it, only a person's asking does. The
+    /// later stages don't say who stopped them: a failed fetch cancels them too.
+    public func fetchesAgain(askedByPerson: Bool) -> Bool { download.status == .failed || (askedByPerson && download.status == .cancelled) }
 }
 
 /// The work done on a recording, in the order it runs.

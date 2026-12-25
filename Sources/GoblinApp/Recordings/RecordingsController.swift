@@ -85,6 +85,7 @@ final class RecordingsController: ObservableObject {
     private let gate: SpeechPriorityGate
     private let logger = Logger(subsystem: "app.goblin.dictation", category: "recordings")
     private lazy var queue = makeQueue()
+    private(set) lazy var importDesk = makeImportDesk()
     /// Launch recovery, then each add after the one before, so the same file dropped twice is found the second time.
     private var adding: Task<Void, Never>?
     /// Finding out what's on pictures, each look after the one before.
@@ -107,6 +108,7 @@ final class RecordingsController: ObservableObject {
     private var reads = 0
     private var quitting = false
     private var watching: AnyCancellable?
+    private var watchingAccess: AnyCancellable?
 
     private struct SummaryRequest {
         var override: NotesSettings?
@@ -156,15 +158,8 @@ final class RecordingsController: ObservableObject {
             var added: UUID?, known: UUID?
             for file in files {
                 do {
-                    // Off the main thread: a file on a network disk can take a while to answer.
-                    let reference = try await Task.detached { try RecordingStore.reference(file) }.value
-                    let source = RecordingSource(name: file.lastPathComponent, file: reference)
-                    if let here = await store.existing(source), removals[here.id] == nil { known = known ?? here.id; continue }
-                    var recording = Recording(title: file.deletingPathExtension().lastPathComponent, source: source)
-                    recording.media = try await RecordingMedia.inspect(file)
-                    try await store.add(recording)
-                    queue.add(recording.id)
-                    added = added ?? recording.id
+                    let (id, isNew) = try await bring(file)
+                    if isNew { added = added ?? id } else { known = known ?? id }
                 } catch { refused.append(error.localizedDescription) }
             }
             if let show = added ?? known { focusedID = show }
@@ -177,20 +172,53 @@ final class RecordingsController: ObservableObject {
     func add(link text: String) throws {
         let link = try RecordingLink(text)
         bringIn { [self] in
-            let source = RecordingSource(name: link.site, link: link.saved)
-            if let here = await store.existing(source), removals[here.id] == nil {
-                // Pasted again because the saved address wasn't enough, or in the hope it works this time.
-                if let stage = wantsLink.removeValue(forKey: here.id) ?? (here.download.canRetry ? .download : nil) { run(here.id, stage, link: link) }
-                focusedID = here.id
-                return
-            }
-            let recording = Recording(title: Self.title(of: link), source: source)
-            do {
-                try await store.add(recording)
-                queue.add(recording.id, link: link)
-                focusedID = recording.id
-            } catch { problem = error.localizedDescription }
+            do { focusedID = try await bring(link).id } catch { problem = error.localizedDescription }
         }
+    }
+
+    /// Adds one file and starts on it, or finds it already here.
+    private func bring(_ file: URL, as id: UUID = UUID()) async throws -> (id: UUID, isNew: Bool) {
+        // Off the main thread: a file on a network disk can take a while to answer.
+        let reference = try await Task.detached { try RecordingStore.reference(file) }.value
+        let source = RecordingSource(name: file.lastPathComponent, file: reference)
+        if let here = await store.existing(source), removals[here.id] == nil { return (here.id, false) }
+        var recording = Recording(id: id, title: file.deletingPathExtension().lastPathComponent, source: source)
+        recording.media = try await RecordingMedia.inspect(file)
+        try await store.add(recording)
+        queue.add(id)
+        return (id, true)
+    }
+
+    /// `askedByPerson` is false for what an AI app adds without a yes to that one: what someone stopped then stays stopped.
+    private func bring(_ link: RecordingLink, as id: UUID = UUID(), askedByPerson: Bool = true) async throws -> (id: UUID, isNew: Bool) {
+        let source = RecordingSource(name: link.site, link: link.saved)
+        if let here = await store.existing(source), removals[here.id] == nil {
+            // Pasted again because the saved address wasn't enough, or in the hope it works this time.
+            if let stage = wantsLink.removeValue(forKey: here.id) ?? (here.fetchesAgain(askedByPerson: askedByPerson) ? .download : nil) { run(here.id, stage, link: link) }
+            return (here.id, false)
+        }
+        try await store.add(Recording(id: id, title: Self.title(of: link), source: source))
+        queue.add(id, link: link)
+        return (id, true)
+    }
+
+    /// What connected AI apps ask to add, while the person lets them. It goes the same way in as everything else.
+    private func makeImportDesk() -> MCPImportDesk {
+        let desk = MCPImportDesk(allowed: { [defaults] in defaults.bool(forKey: MCPLibraryAccess.recordingsKey) && defaults.bool(forKey: MCPLibraryAccess.importsKey) },
+                                 enqueue: { [weak self] in self?.bringIn($0) }) { [weak self] source, id, approved in
+            guard let self else { throw CancellationError() }
+            switch source {
+            case .file(let file): return try await bring(file, as: id)
+            case .link(let link): return try await bring(link, as: id, askedByPerson: approved)
+            }
+        }
+        desk.onApproved = { [weak self] in
+            switch $0 {
+            case .success(let id): self?.focusedID = id
+            case .failure(let error): self?.problem = error.localizedDescription
+            }
+        }
+        return desk
     }
 
     /// Screenshots don't look for tools on this Mac.
@@ -727,6 +755,13 @@ final class RecordingsController: ObservableObject {
     /// Once at launch: picks up what a quit cut short.
     func start() {
         let runs = servicesEnabled
+        if runs {
+            importDesk.open(root: store.root)
+            // Turned off in Settings: what an AI app still wanted added goes at once.
+            watchingAccess = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification).sink { [weak self] _ in
+                Task { @MainActor in self?.importDesk.recheck() }
+            }
+        }
         adding = Task {
             if runs {
                 if let failure = await store.recover() { voicesFailure = failure.localizedDescription }
@@ -752,6 +787,7 @@ final class RecordingsController: ObservableObject {
     func shutdown() async {
         guard servicesEnabled, !quitting else { return }
         quitting = true
+        importDesk.close()
         for summary in summaries.values { summary.cancel() }
         notes.ask.cancelAll()
         let closing = Task {
