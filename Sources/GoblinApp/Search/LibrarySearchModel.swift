@@ -150,7 +150,7 @@ struct LibraryMoment: Equatable {
         asking = Task { [settings] in
             do {
                 let found = try await LibraryMeaning.find(question, in: library, settings: settings, runner: NotesTools.runner(install),
-                                                          reread: { [weak self] in await self?.read().value }) {
+                                                          reread: { await self.read().value }) {
                     await MainActor.run { !Task.isCancelled && sameModel() }
                 }
                 await read().value
