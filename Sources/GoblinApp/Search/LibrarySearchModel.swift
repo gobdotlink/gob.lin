@@ -43,6 +43,10 @@ struct LibraryMoment: Equatable {
     let notes: MeetingNotesModel
     private let library: LibrarySearch
     private let servicesEnabled: Bool
+    /// Whether meetings are looked through. Asked at each read, since it can change while one runs.
+    private let showsMeetings: () -> Bool
+    /// What was there at the last read.
+    private var present: Set<LibraryItemID> = []
     /// Nothing is in memory, so finding nothing would say nothing.
     private var unread = true
     private var reading: Task<Void, Never>?
@@ -52,28 +56,44 @@ struct LibraryMoment: Equatable {
     private var resting: Task<Void, Never>?
     private let logger = Logger(subsystem: "app.goblin.dictation", category: "search")
 
-    init(library: LibrarySearch, notes: MeetingNotesModel, servicesEnabled: Bool) {
+    init(library: LibrarySearch, notes: MeetingNotesModel, servicesEnabled: Bool, showsMeetings: @escaping () -> Bool) {
         self.library = library
         self.notes = notes
         self.servicesEnabled = servicesEnabled
+        self.showsMeetings = showsMeetings
     }
 
     var words: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     // MARK: On this Mac
 
-    /// Reads what changed, then looks again. While it's reading, another call waits and is done once.
-    func refresh(meetings: Bool) {
+    /// The page is there: reads what changed, then looks again.
+    func refresh() {
         resting?.cancel()
-        guard reading == nil else { readAgain = true; return }
-        reading = Task {
+        read()
+    }
+
+    /// While it's reading, another call waits and is done once.
+    @discardableResult private func read() -> Task<Void, Never> {
+        if let reading { readAgain = true; return reading }
+        let task = Task {
             repeat {
                 readAgain = false
-                await library.refresh(meetings: meetings)
+                await library.refresh(meetings: showsMeetings())
+                present = await library.ids
             } while readAgain
             (reading, unread) = (nil, false)
+            if case .found(let picked, let name) = meaning, !picked.allSatisfy({ present.contains($0.id) }) { meaning = left(of: picked, by: name) }
             look()
         }
+        reading = task
+        return task
+    }
+
+    /// What the model picked and is still there. When none of it is, the offer comes back.
+    private func left(of picked: [LibraryResult], by name: String) -> Meaning {
+        let left = picked.filter { present.contains($0.id) }
+        return left.isEmpty && !picked.isEmpty ? .idle : .found(left, by: name)
     }
 
     /// The page went away. What was read goes a little later, unless someone comes back; the results stay.
@@ -125,17 +145,21 @@ struct LibraryMoment: Equatable {
         if let model = settings.model, notes.option(settings.tool, model)?.efforts.contains("low") == true { settings.effort = "low" }
         let question = words, name = notes.modelName(settings), tool = settings.tool, model = settings.model, notes = notes
         meaning = .looking
+        // Still the model the page named; None can be chosen meanwhile too.
+        let sameModel: @MainActor @Sendable () -> Bool = { notes.settings?.tool == tool && notes.settings?.model == model }
         asking = Task { [settings] in
             do {
-                let found = try await LibraryMeaning.find(question, in: library, settings: settings, runner: NotesTools.runner(install)) {
-                    // Still the model the page named, or None was chosen meanwhile.
-                    await MainActor.run { !Task.isCancelled && notes.settings?.tool == tool && notes.settings?.model == model }
+                let found = try await LibraryMeaning.find(question, in: library, settings: settings, runner: NotesTools.runner(install),
+                                                          reread: { [weak self] in await self?.read().value }) {
+                    await MainActor.run { !Task.isCancelled && sameModel() }
                 }
+                await read().value
                 guard !Task.isCancelled else { return }
-                meaning = .found(found, by: name)
+                meaning = left(of: found, by: name)
             } catch {
                 guard !Task.isCancelled else { return }
-                meaning = error is CancellationError ? .failed("The notes model changed, so I stopped.") : .failed(Self.why(error))
+                meaning = .failed(!(error is CancellationError) ? Self.why(error) : sameModel() ? "Something I was about to send is gone, so I stopped."
+                                                                                               : "The notes model changed, so I stopped.")
                 // The tool's own message can hold anything it chose to say back, so it stays private in the log.
                 logger.error("search by meaning failed: \(error.localizedDescription, privacy: .private)")
             }

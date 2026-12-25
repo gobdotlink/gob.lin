@@ -104,6 +104,8 @@ public actor LibrarySearch {
     }
 
     public var isEmpty: Bool { entries.isEmpty }
+    /// Everything there is to find, as of the last read.
+    public var ids: Set<LibraryItemID> { Set(entries.keys) }
 
     // MARK: Reading
 
@@ -363,7 +365,8 @@ public actor LibrarySearch {
                     for (term, weight) in weights[Int(word)].enumerated() { counts[term] += weight }
                 }
                 for (term, count) in counts.enumerated() where count > 0 { frequency[term] += 1 }
-                guard !counts.isEmpty || terms == 0, phrases.allSatisfy({ SearchScorer.contains(line.words, $0) }) else { continue }
+                // Every quoted phrase is a match by itself: the other words can be the speaker's name.
+                guard !counts.isEmpty || !phrases.isEmpty, phrases.allSatisfy({ SearchScorer.contains(line.words, $0) }) else { continue }
                 candidates.append((id, index, counts.isEmpty ? [Double](repeating: 0, count: terms) : counts))
             }
         }

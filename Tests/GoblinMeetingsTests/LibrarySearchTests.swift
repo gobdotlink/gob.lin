@@ -72,7 +72,7 @@ import Testing
         #expect(await library.search("garage").map(\.id) == [garage])
     }
 
-    @Test func aPersonOrTitleNarrowsWhatWasSaidWithoutListingEveryLine() async throws {
+    @Test func aPersonNarrowsWhatWasSaidWithoutListingEveryLine() async throws {
         defer { try? FileManager.default.removeItem(at: root) }
         try meeting("Budget", day: 1, [turn("Sam Okafor", "The pricing is fine.", 5)])
         let mira = try meeting("Weekly sync", day: 2, [turn("Mira Sol", "Hello there.", 1), turn("You", "Pricing first.", 8), turn("Mira Sol", "The pricing is fine.", 15)])
@@ -80,6 +80,8 @@ import Testing
         let found = await library.search("mira pricing")
         #expect(found.first?.id == mira)
         #expect(found.first?.places.map(\.at) == [15, 8])
+        // What's in quotes needn't share a word with the name.
+        #expect(await library.search("\"pricing is\" mira").first?.places.map(\.at) == [15])
         // Her name alone finds the meeting, not each thing she said.
         #expect(await library.search("mira").first?.places.isEmpty == true)
     }
@@ -205,6 +207,37 @@ import Testing
         #expect(sent.count == 2)
         #expect(sent[0].contains("who is quitting") && !sent[0].contains("Tuesday") && !sent[0].contains("Mira") && !sent[0].contains("last day"))
         #expect(sent[1].contains("accepted an offer") && !sent.joined().contains("merger") && !sent.joined().contains("Lawyers"))
+    }
+
+    @Test func meaningNeverSendsWhatWasDeletedMeanwhile() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let meetings = root.appendingPathComponent("Meetings"), library = library, settings = settings
+        for (day, title) in ["Alpha", "Beta"].enumerated() { try meeting(title, day: day, [turn("You", "The \(title) offer is ready.", 3)]) }
+        await library.refresh(meetings: true)
+        @Sendable func delete(_ title: String) throws {
+            for folder in try FileManager.default.contentsOfDirectory(at: meetings, includingPropertiesForKeys: nil) where folder.lastPathComponent.hasSuffix(title) {
+                try FileManager.default.removeItem(at: folder)
+            }
+        }
+        // One goes while the question is out, so only the other is picked from.
+        let model = Model([#"{"wordings":["offer"]}"#, #"{"matches":[1]}"#])
+        let found = try await LibraryMeaning.find("bid", in: library, settings: settings, runner: { request in
+            let answer = try await model.answer(request)
+            try delete("Alpha")
+            return answer
+        }, reread: { await library.refresh(meetings: true) })
+        let sent = await model.sent
+        #expect(found.map(\.item.title) == ["Beta"] && sent.count == 2 && !sent[1].contains("Alpha"))
+
+        // One goes while the tool starts with it in hand.
+        let late = Model([#"{"wordings":["offer"]}"#])
+        await #expect(throws: CancellationError.self) {
+            try await LibraryMeaning.find("bid", in: library, settings: settings, runner: { request in
+                if request.input.contains("Beta") { try delete("Beta") }
+                return try await late.answer(request)
+            }, reread: { await library.refresh(meetings: true) })
+        }
+        #expect(await late.sent.count == 1)
     }
 
     @Test func meaningStopsWhenNothingIsCloseOrItIsNoLongerWanted() async throws {

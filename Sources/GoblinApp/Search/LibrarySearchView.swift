@@ -51,16 +51,16 @@ struct LibrarySearchView: View {
         }
         .background { Button("Find") { typing = true }.keyboardShortcut("f").opacity(0).accessibilityHidden(true) }
         .onAppear {
-            search.refresh(meetings: model.showsMeetings)
+            search.refresh()
             // Back from a moment: the arrow keys go on from there.
             DispatchQueue.main.async { if search.selection == nil { typing = true } else { inResults = true } }
         }
         .onDisappear { search.rest() }
-        .onChange(of: meetings.meetings) { search.refresh(meetings: model.showsMeetings) }
-        .onChange(of: recordings.revisions) { search.refresh(meetings: model.showsMeetings) }
-        .onChange(of: recordings.sights) { search.refresh(meetings: model.showsMeetings) }
-        .onChange(of: recordings.recordings) { search.refresh(meetings: model.showsMeetings) }
-        .onReceive(NotificationCenter.default.publisher(for: .meetingsEdited)) { _ in search.refresh(meetings: model.showsMeetings) }
+        .onChange(of: meetings.meetings) { search.refresh() }
+        .onChange(of: recordings.revisions) { search.refresh() }
+        .onChange(of: recordings.sights) { search.refresh() }
+        .onChange(of: recordings.recordings) { search.refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: .meetingsEdited)) { _ in search.refresh() }
     }
 
     private var nothingAsked: some View {
@@ -266,11 +266,9 @@ private struct LibraryMeaningStrip: View {
                 Button("Cancel") { search.stopLooking() }
             }
         } else if case .failed(let why) = search.meaning {
-            StatusRow(.problem, Text(why)) { Button("Try Again") { search.lookForMeaning() }.disabled(notes.settings == nil) }
+            again(.problem, why, button: "Try Again")
         } else if case .found(let results, let name) = search.meaning {
-            StatusRow(results.isEmpty ? .off : .ready, Text(results.isEmpty ? "\(name) found nothing that fits." : "Searched by meaning with \(name).")) {
-                Button("Search Again") { search.lookForMeaning() }.disabled(notes.settings == nil)
-            }
+            again(results.isEmpty ? .off : .ready, results.isEmpty ? "\(name) found nothing that fits." : "Searched by meaning with \(name).", button: "Search Again")
         } else if notes.scanning {
             other("Looking for Codex and Claude Code on this Mac…")
         } else if let settings = notes.settings {
@@ -283,8 +281,7 @@ private struct LibraryMeaningStrip: View {
                             Text("It runs only when you click. It points at places and writes no answer, and it can miss some or pick wrong ones.")
                         }
                     }
-                    Text("Sends your question to \(settings.tool.company), then up to \(LibraryMeaning.excerptLimit) matching excerpts with their titles, dates and speakers.")
-                        .font(.status).foregroundStyle(GoblinBrand.plateDetail).fixedSize(horizontal: false, vertical: true)
+                    sharing(settings.tool, settings.tool == .codex ? "Would send" : "Sends")
                 }
                 Spacer(minLength: 8)
                 let button = Button("Search by Meaning") { search.lookForMeaning() }.keyboardShortcut(.return)
@@ -297,6 +294,20 @@ private struct LibraryMeaningStrip: View {
             other("\(tool.title) is signed in, but I couldn't get its models.", button: "Check Again") { notes.refresh() }
         } else {
             other("Install Codex or Claude Code and sign in, and I can search by meaning too.", button: "Check Again") { notes.refresh() }
+        }
+    }
+
+    /// Who would get what. It stands by every button that sends, since the notes model can change between two searches.
+    private func sharing(_ tool: NotesTool, _ sends: String) -> some View {
+        Text("\(sends) your question to \(tool.recipient), then up to \(LibraryMeaning.excerptLimit) matching excerpts with their titles, dates and speakers.")
+            .font(.status).foregroundStyle(GoblinBrand.plateDetail).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func again(_ state: LightState, _ text: String, button: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            StatusRow(state, Text(text)) { Button(button) { search.lookForMeaning() }.disabled(notes.settings == nil) }
+            // Under the words, not under the light.
+            if let settings = notes.settings { sharing(settings.tool, "Another search would send").padding(.leading, 17) }
         }
     }
 

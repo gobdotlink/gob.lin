@@ -14,12 +14,15 @@ public enum LibraryMeaning {
     static let questionCharacters = 500, wordingLimit = 12, wordingCharacters = 80, matchLimit = 12
 
     /// `settings` says which model and how hard it thinks; the template, style and ask aren't used. `proceed` is asked
-    /// right before each request goes.
+    /// right before each request goes. `reread` brings `library` up to date, so nothing deleted or hidden meanwhile is
+    /// sent: before excerpts are picked, and right before they go, since starting the tool takes a moment.
     public static func find(_ question: String, in library: LibrarySearch, settings: NotesSettings, runner: NotesModelRunner,
+                            reread: @escaping @Sendable () async -> Void = {},
                             proceed: @escaping @Sendable () async -> Bool = { true }) async throws -> [LibraryResult] {
         let question = String(question.trimmingCharacters(in: .whitespacesAndNewlines).prefix(questionCharacters))
         guard !question.isEmpty else { return [] }
-        func ask<Answer: Decodable>(_ instructions: String, _ input: String, _ schema: Data) async throws -> Answer {
+        func ask<Answer: Decodable>(_ instructions: String, _ input: String, _ schema: Data,
+                                    proceed: @escaping @Sendable () async -> Bool) async throws -> Answer {
             var request = NotesModelRequest(instructions: instructions, input: input, schema: schema, model: settings.model, effort: settings.effort, timeout: 120)
             request.proceed = proceed
             let data = try await runner(request)
@@ -28,12 +31,18 @@ public enum LibraryMeaning {
             return answer
         }
 
-        let other: Wordings = try await ask(wordingInstructions, tagged("question", question), wordingSchema)
+        let other: Wordings = try await ask(wordingInstructions, tagged("question", question), wordingSchema, proceed: proceed)
         let wordings = other.wordings.map { String($0.trimmingCharacters(in: .whitespacesAndNewlines).prefix(wordingCharacters)) }.filter { !$0.isEmpty }
+        await reread()
         let excerpts = await library.shortlist([question] + wordings.prefix(wordingLimit), limit: excerptLimit, characters: excerptCharacters)
         guard !excerpts.isEmpty else { return [] }
 
-        let picked: Matches = try await ask(matchInstructions, tagged("question", question) + "\n\n" + tagged("excerpts", list(excerpts)), matchSchema)
+        let sources = Set(excerpts.map(\.item.id))
+        let picked: Matches = try await ask(matchInstructions, tagged("question", question) + "\n\n" + tagged("excerpts", list(excerpts)), matchSchema) {
+            await reread()
+            guard await sources.isSubset(of: library.ids) else { return false }
+            return await proceed()
+        }
         var seen = Set<Int>()
         let matches = picked.matches.filter { excerpts.indices.contains($0 - 1) && seen.insert($0).inserted }.prefix(matchLimit)
         return grouped(matches.map { excerpts[$0 - 1] })

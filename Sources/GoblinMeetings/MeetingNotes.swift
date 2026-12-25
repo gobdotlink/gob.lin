@@ -244,6 +244,9 @@ public enum NotesTool: String, Codable, Sendable, CaseIterable, Identifiable {
         }
     }
 
+    /// `company`, or what may stand in for it: the person's own Codex setup can point at a gateway.
+    public var recipient: String { self == .codex ? "OpenAI or your configured gateway" : company }
+
     /// The command on PATH.
     public var command: String {
         switch self {
