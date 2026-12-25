@@ -75,6 +75,8 @@ struct MeetingsView: View {
                     ToolbarItem {
                         AskButton(kind: .meeting) { meetings.notes.ask.thread(meeting.directory).open() }
                             .disabled(meeting.state != .ready || meeting.speakers.isEmpty)
+                            // Or its shortcut goes on asking about the meeting that was here when the toolbar came.
+                            .id(meeting.id)
                     }
                     ToolbarSpacer(.fixed)
                     ToolbarItemGroup {
