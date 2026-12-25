@@ -594,6 +594,59 @@ private extension Device {
     #expect(mac.people.people().map(\.name) == ["Ana Ruiz", "Mira Patel"])
 }
 
+@Test func whatRecordingsTaughtNeverLeavesTheMacItWasHeardOn() async throws {
+    let base = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: base) }
+    let mac = Device(base, "mac", remembersVoices: true), phone = Device(base, "phone", remembersVoices: true), cloud = Cloud()
+    let first = VoiceSample.meetingID(ofRecording: UUID()), second = VoiceSample.meetingID(ofRecording: UUID())
+    func record(_ recording: String, _ names: [String: String], level: Int = 1) throws {
+        try mac.people.learn(meetingID: recording, title: "Recording", startedAt: Date(timeIntervalSince1970: 1_800_000_000), inPerson: false,
+                             voices: names.keys.map { voice($0, level) }, names: names, me: nil)
+    }
+    /// Everything iCloud was ever sent of People, as text.
+    func sent() async -> String {
+        await (cloud.records(of: PeopleSync.personType) + cloud.records(of: PeopleSync.declinedType)).map { String(decoding: $0.body, as: UTF8.self) }.joined()
+    }
+    // Mira is known from a meeting on each device, and from two recordings on the Mac, one of which was taken out of
+    // People. Jonas and the person at the Mac are only in recordings.
+    try record(first, ["Speaker 1": "Mira Patel", "Speaker 2": "Jonas", "Speaker 3": "You"])
+    try mac.hear("Mira Patel", in: "m1")
+    try record(second, ["Speaker 4": "Mira Patel"])
+    let taken = try #require(mac.person("Mira Patel")?.samples.first { $0.meetingID == second })
+    try mac.people.removeSample(taken.id, from: try #require(mac.person("Mira Patel")).id)
+    try phone.hear("Mira Patel", in: "m2")
+
+    try await cloud.sync(mac, phone)
+    let text = await sent()
+    #expect(text.contains("Mira Patel") && !text.contains("recording:") && !text.contains("Jonas"))
+    #expect(phone.people.people().map(\.name) == ["You", "Mira Patel"])
+    #expect(Set(phone.person("Mira Patel")?.samples.map(\.meetingID) ?? []) == ["m1", "m2"])
+    #expect(phone.declined.isEmpty)
+    // On the Mac they're all still there, under whoever Mira is now that the two were made one.
+    #expect(Set(mac.person("Mira Patel")?.samples.map(\.meetingID) ?? []) == ["m1", "m2", first])
+    #expect(mac.person("Mira Patel")?.id == phone.person("Mira Patel")?.id)
+    #expect(mac.person("Jonas")?.samples.map(\.meetingID) == [first])
+    #expect(mac.people.people().first(where: \.isMe)?.samples.contains { $0.meetingID == first } == true)
+    #expect(mac.declined == [PeopleStore.key(second, "Speaker 4")])
+
+    // Naming another recording is nothing to send. Once a meeting has Jonas too, he goes, without the recordings.
+    try record(second, ["Speaker 5": "Jonas"])
+    #expect(try await mac.sync.pendingChanges() == SyncedLibraryPending())
+    try mac.hear("Jonas", in: "m3", level: 3)
+    try await cloud.sync(mac, phone)
+    #expect(phone.person("Jonas")?.samples.map(\.meetingID) == ["m3"])
+    #expect(await !sent().contains("recording:"))
+
+    // Forgotten on the phone, Mira stays on the Mac only as its recordings know her, and isn't sent again.
+    try phone.people.remove(try #require(phone.person("Mira Patel")).id)
+    try await cloud.push(phone)
+    try await cloud.pull(mac)
+    try await cloud.sync(mac, phone)
+    #expect(mac.person("Mira Patel")?.samples.map(\.meetingID) == [first])
+    #expect(phone.person("Mira Patel") == nil)
+    #expect(await !sent().contains("Mira Patel"))
+}
+
 @Test func mergingPeopleGivesTheSameAnswerInAnyOrder() {
     func person(_ name: String, id: String, me: Bool = false, nameAt: Double = 0, samples: [String] = [], removed: [String] = []) -> SyncedPerson {
         let samples = samples.map { VoiceSample(id: UUID(uuidString: "00000000-0000-0000-0000-0000000000\($0)")!, meetingID: "m\($0)", meetingTitle: "", label: "Speaker 1",

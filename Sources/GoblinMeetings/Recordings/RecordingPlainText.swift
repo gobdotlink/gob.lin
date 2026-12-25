@@ -2,9 +2,9 @@ import Foundation
 
 /// A recording as plain text, for pasting into a message or saving where Markdown isn't wanted.
 public enum RecordingPlainText {
-    /// The words alone, a paragraph per turn. Names only when there's more than one voice.
+    /// The words alone, a paragraph per turn. Names only when there's more than one voice, or one with a name.
     public static func words(_ transcript: RecordingTranscript) -> String {
-        let named = transcript.labels.count > 1
+        let named = transcript.showsSpeakers
         return transcript.turns.map { (named ? "\($0.speaker): " : "") + $0.text }.joined(separator: "\n\n")
     }
 
@@ -35,7 +35,7 @@ public enum RecordingPlainText {
             }
         }
         if let transcript, !transcript.turns.isEmpty {
-            let named = transcript.labels.count > 1
+            let named = transcript.showsSpeakers
             parts.append("TRANSCRIPT")
             parts += transcript.turns.map { "[\(MeetingTimeline.clock($0.start))] " + (named ? "\($0.speaker): " : "") + $0.text }
         } else {

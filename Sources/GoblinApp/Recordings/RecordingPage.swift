@@ -50,10 +50,19 @@ import UniformTypeIdentifiers
     private(set) var rows: [Row] = []
     /// One lane per voice, named ones first by how long they talked.
     private(set) var voices: [MeetingLane] = []
-    /// More than one voice was told apart, even if they share a name now, so the name can still be changed.
+    /// Voices were told apart, one or more, even if they share a name now, so the name can still be changed.
     private(set) var hasVoices = false
     private(set) var colors = VoiceColors([])
     private(set) var names: [String: String] = [:]
+    /// Who the voices without a name sound like, and names to pick from.
+    private(set) var hints = RecordingVoiceHints()
+    /// Remember voices is on, and nobody has said whether it's for recordings too.
+    private(set) var asksToRemember = false
+    /// Plays Who's This?'s clips, so listening to a voice leaves the page's playhead where it is.
+    let clips = MeetingPlayer()
+    @ObservationIgnored private var media: URL?
+    /// Voiceprints were asked for once since this page opened.
+    @ObservationIgnored private var askedForVoiceprints = false
     private(set) var moments: [RecordingMoment] = []
     private(set) var summary: RecordingSummary?
     /// The transcript or the pictures changed after the summary was written.
@@ -116,6 +125,7 @@ import UniformTypeIdentifiers
     func load(_ recording: Recording) async {
         self.recording = recording
         let transcript = await store.transcript(id), names = await store.speakerNames(id), moments = await store.moments(id)
+        let hints = await store.voiceHints(id)
         let summary = await store.summary(id), earlier = await store.earlierSummaries(id), evidence = await store.evidenceRevision(id)
         var original = Original.opening, media: URL?
         do {
@@ -132,6 +142,8 @@ import UniformTypeIdentifiers
         let marked = { (moments: [RecordingMoment]) in moments.filter { $0.reason == .marked }.count }
         if loaded, marked(moments) > marked(self.moments) { flashKept() }
         self.names = names
+        self.hints = hints
+        asksToRemember = hints.canRemember && controller.remembersVoices == nil
         self.summary = summary
         self.earlier = earlier
         isStale = summary.map { $0.written.evidence != evidence } ?? false
@@ -139,7 +151,7 @@ import UniformTypeIdentifiers
             self.transcript = transcript
             self.moments = moments
             voices = MeetingTimeline.lanes(turns)
-            hasVoices = (transcript?.labels.count ?? 0) > 1
+            hasVoices = transcript?.voices.isEmpty == false
             colors = VoiceColors(turns.map(\.speaker))
             rows = Self.rows(turns, moments, named: hasVoices)
             player.follow(turns, moments)
@@ -147,9 +159,15 @@ import UniformTypeIdentifiers
             find()
         }
         file = recording.source.file == nil ? nil : media
+        self.media = media
         player.load(media, at: recording.source.link?.startAt ?? 0)
         self.original = original
         loaded = true
+        // One still being worked on can have passed the point where it makes its own.
+        if hasVoices, media != nil, !askedForVoiceprints, !recording.isUnfinished {
+            askedForVoiceprints = true
+            controller.makeVoiceprints(id)
+        }
     }
 
     static func rows(_ turns: [TranscriptTurn], _ moments: [RecordingMoment], named: Bool) -> [Row] {
@@ -251,15 +269,42 @@ import UniformTypeIdentifiers
         }
     }
 
+    /// Gets ready to play a voice's clips: one thing is heard at a time.
+    func listen() {
+        player.pause()
+        clips.load(microphone: nil, system: original == .here ? media : nil)
+    }
+
+    /// The answer to whether voices in recordings are remembered too. A yes starts with this one.
+    func rememberVoices(_ on: Bool) {
+        asksToRemember = false
+        controller.setRemembersVoices(on)
+        askedForVoiceprints = false
+        reloads += 1
+    }
+
+    /// Shows a line in the transcript.
+    func show(_ line: TranscriptTurn) {
+        query = ""
+        following = false
+        reveal = .line(line.id)
+    }
+
     func rename(_ voice: String, to name: String) {
-        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let labels = labels(voice), before = labels.map { ($0, names[$0] ?? "") }
-        // Nothing typed takes the name away.
+        let typed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Names are matched exactly, so "sam" typed for another voice joins the one already here as "Sam".
+        let name = voices.first { $0.name != voice && $0.name.caseInsensitiveCompare(typed) == .orderedSame }?.name ?? typed
+        let labels = labels(voice)
+        let before = Dictionary(uniqueKeysWithValues: labels.map { ($0, names[$0] ?? "") })
+        // An empty name takes the name away.
         guard let first = labels.first, case let now = name.isEmpty ? first : name, now != voice else { return }
-        for label in labels { controller.nameSpeaker(id, label: label, name) }
-        changed(MeetingTimeline.isUnnamed(voice) ? "Named \(voice) \(now)." : "Renamed \(voice) to \(now).") { [weak self] in
+        controller.nameSpeakers(id, before.mapValues { _ in name })
+        let message = name.isEmpty ? "Took the name \(voice) away."
+            : voices.contains { $0.name == now } ? "Merged \(voice) into \(now)."
+            : MeetingTimeline.isUnnamed(voice) ? "Named \(voice) \(now)." : "Renamed \(voice) to \(now)."
+        changed(message) { [weak self] in
             guard let self else { return }
-            for (label, old) in before { controller.nameSpeaker(id, label: label, old) }
+            controller.nameSpeakers(id, before)
         }
     }
 

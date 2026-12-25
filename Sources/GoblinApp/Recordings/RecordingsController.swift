@@ -45,6 +45,8 @@ final class RecordingsController: ObservableObject {
     @Published private(set) var loaded = false
     /// What gob.lin itself keeps for every recording, in bytes.
     @Published private(set) var bytes = 0
+    /// Why voiceprints of recordings couldn't be deleted. A launch tries again.
+    @Published private(set) var voicesFailure: String?
     /// The paste sheet while it's up.
     @Published var linkRequest: LinkRequest?
 
@@ -64,6 +66,8 @@ final class RecordingsController: ObservableObject {
     var vocabulary: @MainActor () -> [String] = { [] }
     /// A recording's transcript or pictures are ready.
     var onReady: @MainActor (Recording) -> Void = { _ in }
+    /// People learned or forgot a voice from a recording, so meetings look again.
+    var peopleChanged: @MainActor () -> Void = {}
     /// The page has this recording selected and its filter still lists it. Set by the page.
     var isShowing: @MainActor (UUID) -> Bool = { _ in false }
 
@@ -84,6 +88,8 @@ final class RecordingsController: ObservableObject {
     private var summaryRequests: [UUID: SummaryRequest] = [:]
     /// Being deleted: out of the list at once, while their work lets go.
     private var removals: [UUID: Task<Void, Never>] = [:]
+    /// In the queue only for voiceprints, which isn't news when it's done.
+    private var onlyVoiceprints: Set<UUID> = []
     /// What each worker last said, before a model's download is said instead.
     private var reported: [UUID: [RecordingStage: RecordingProgress]] = [:]
     /// A model's first download, while the worker waits for it.
@@ -389,6 +395,7 @@ final class RecordingsController: ObservableObject {
     }
 
     private func moved(_ id: UUID, finished: Bool) {
+        let quiet = !queue.contains(id) && onlyVoiceprints.remove(id) != nil
         if queue.isStopping(id) { stopping.insert(id) }
         if !queue.contains(id) { reported[id] = nil }
         Task {
@@ -396,20 +403,60 @@ final class RecordingsController: ObservableObject {
             // Only once the list has the outcome, so a row never says it's waiting its turn on the way there.
             if !queue.isStopping(id) { stopping.remove(id) }
             if !queue.contains(id), progress[id]?.stage != .summary { (progress[id], alongside[id]) = (nil, nil) }
-            if finished { await ready(id) }
+            if finished, !quiet { await ready(id) }
+            if finished { peopleChanged() }
         }
     }
 
     // MARK: Editing
 
     func rename(_ id: UUID, to title: String) { edit(id) { [store] in try await store.rename(id, to: title) } }
-    func nameSpeaker(_ id: UUID, label: String, _ name: String) { edit(id) { [store] in try await store.nameSpeaker(id, label: label, name) } }
     func setFormat(_ id: UUID, _ format: RecordingFormat?) { edit(id) { [store] in try await store.setFormat(format, of: id) } }
     func setTopic(_ id: UUID, _ topic: String, _ on: Bool) { edit(id) { [store] in try await store.setTopic(topic, on, of: id) } }
 
     /// Every topic to choose from: the ones I know, and the person's own.
     var topics: [String] {
         Set(RecordingCategories.standardTopics + recordings.flatMap { $0.categories?.topics ?? [] }).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    /// Names voices, label → name, all at once.
+    func nameSpeakers(_ id: UUID, _ names: [String: String]) {
+        edit(id) { [self] in
+            defer { peopleChanged() }
+            try await store.nameSpeakers(id, names)
+        }
+    }
+
+    static let rememberVoicesKey = "recordings.rememberVoices"
+
+    /// Voices in recordings are remembered too, while Remember voices is on. Nil until the person has said: what they
+    /// agreed to for meetings covers no recording.
+    var remembersVoices: Bool? { defaults.object(forKey: Self.rememberVoicesKey) as? Bool }
+
+    /// Yes makes voiceprints of recordings as they're added or opened; no deletes the ones made.
+    func setRemembersVoices(_ on: Bool) {
+        objectWillChange.send()
+        defaults.set(on, forKey: Self.rememberVoicesKey)
+        guard !on else { return }
+        Task {
+            do {
+                try await store.forgetVoices()
+                voicesFailure = nil
+            } catch { voicesFailure = error.localizedDescription }
+            peopleChanged()
+        }
+    }
+
+    /// Voiceprints for a recording transcribed before its voices were remembered. Asked for as it's opened, not at launch,
+    /// so nobody's files are read without them there.
+    func makeVoiceprints(_ id: UUID) {
+        guard servicesEnabled else { return }
+        Task {
+            // One being worked on makes its own.
+            guard await store.needsVoiceprints(id), !quitting, removals[id] == nil, !queue.contains(id) else { return }
+            onlyVoiceprints.insert(id)
+            queue.add(id)
+        }
     }
 
     /// Keeps the picture at a time in playback.
@@ -445,6 +492,7 @@ final class RecordingsController: ObservableObject {
                 (progress[id], alongside[id], revisions[id], summaryRequests[id], wantsLink[id]) = (nil, nil, nil, nil, nil)
             } catch { problem = "I couldn't delete that recording. \(error.localizedDescription)" }
             removals[id] = nil
+            peopleChanged()
             await reload()
         }
     }

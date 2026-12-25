@@ -20,8 +20,9 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         }
     }
 
-    static func sidebar(showMeetings: Bool) -> [Self] {
-        allCases.filter { $0.sidebarItem == $0 && (showMeetings || ($0 != .meetings && $0 != .people)) }
+    /// `showPeople`: recordings have voices to know people by too.
+    static func sidebar(showMeetings: Bool, showPeople: Bool = false) -> [Self] {
+        allCases.filter { $0.sidebarItem == $0 && (showMeetings || ($0 != .meetings && ($0 != .people || showPeople))) }
     }
 
     var tabs: [Self] {
@@ -152,9 +153,12 @@ struct SettingsView: View {
         case .meetingRecording: MeetingRecordingSettingsView(meetings: model.meetings,
                                                              openPeople: { model.settingsSelection = .people })
         case .people:
-            PeopleSettingsView(meetings: model.meetings, syncs: model.meetingsSync.isOn, openMeeting: { id in
+            PeopleSettingsView(meetings: model.meetings, recordings: model.recordings, syncs: model.meetingsSync.isOn, openMeeting: { id in
                 model.meetings.focusedMeetingID = id
                 model.settingsSelection = .meetings
+            }, openRecording: { id in
+                model.recordings.focusedID = id
+                model.settingsSelection = .recordings
             })
         case .diagnostics: DiagnosticsView(model: model.diagnostics)
         case .about: AboutSettingsView(updates: model.updates, history: model.history, speechModels: model.speechModels, insertion: model.insertion, eyes: eyes)
@@ -170,6 +174,7 @@ private struct SettingsSidebar: View {
     @ObservedObject private var hoard: HoardModel
     let section: SettingsSection
     @State private var needsNames = 0
+    @State private var hasRecordings = false
 
     init(model: AppModel, section: SettingsSection) {
         self.model = model
@@ -180,7 +185,7 @@ private struct SettingsSidebar: View {
     }
 
     private var pages: [SettingsSection] {
-        SettingsSection.sidebar(showMeetings: meetings.enabled || meetingsSync.isOn)
+        SettingsSection.sidebar(showMeetings: meetings.enabled || meetingsSync.isOn, showPeople: hasRecordings)
     }
 
     var body: some View {
@@ -215,6 +220,7 @@ private struct SettingsSidebar: View {
             if let page, page != section.sidebarItem { model.settingsSelection = page }
         }))
         .task(id: meetings.meetings) { await countNeedsNames() }
+        .onReceive(model.recordings.$recordings) { if hasRecordings == $0.isEmpty { hasRecordings.toggle() } }
         .onReceive(NotificationCenter.default.publisher(for: .meetingsEdited)) { _ in Task { await countNeedsNames() } }
         .onChange(of: pages) { _, pages in
             if !pages.contains(section.sidebarItem) { model.settingsSelection = .meetingRecording }

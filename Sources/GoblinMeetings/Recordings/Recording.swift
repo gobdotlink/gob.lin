@@ -206,6 +206,13 @@ public struct RecordingTranscript: Codable, Sendable, Equatable {
             if !labels.contains(label) { labels.append(label) }
         }
     }
+
+    /// The voices someone can name: the ones told apart, even when that came to one. None when they couldn't be, since
+    /// "Speaker 1" then stands for everyone.
+    public var voices: [String] { speakersNote == nil ? labels : [] }
+
+    /// Whether text of it says who's talking: more than one voice, or one with a name.
+    var showsSpeakers: Bool { labels.count > 1 || turns.contains { $0.speaker != $0.label ?? $0.speaker } }
 }
 
 /// A picture kept from a video, with every stretch it was showing.
