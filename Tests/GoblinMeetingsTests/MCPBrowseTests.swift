@@ -17,7 +17,7 @@ private struct Library {
         context = MCPLibraryContext(recordings: store, search: LibrarySearch(meetings: MeetingStore(root: root.appendingPathComponent("Meetings")), recordings: store),
                                     meetingsEnabled: { false }, recordingsEnabled: { true }, importsEnabled: { false })
         var recording = Recording(id: id, title: "Kiln basics", addedAt: Date(timeIntervalSince1970: 1_800_000_000), source: .init(
-            name: "example.com", link: .init(identity: "x#digest", page: URL(string: "https://example.com/kiln.mp4?token=SECRET#SECRET")!, channel: "Clay Café")))
+            name: "example.com", link: .init(identity: "x#digest", page: URL(string: "https://example.com/share/SECRET/SECRET.mp4?token=SECRET#SECRET")!, channel: "Clay Café")))
         recording.media = .init(duration: 600, hasAudio: true, hasVideo: true, width: 1600, height: 900)
         recording.categories = .init(format: .tutorial, topics: ["Art & Design"])
         recording.chapters = [.init(title: "Loading", start: 60)]
@@ -83,7 +83,7 @@ private struct Library {
         let library = try await Library()
         defer { try? FileManager.default.removeItem(at: library.root) }
         let text = library.text(try await library.read("get_recording"))
-        for part in ["Kiln basics", library.id.uuidString, "Link: https://example.com/kiln.mp4\n", "Joanne Field fires a kiln.", "Load it cold. [00:01:00]",
+        for part in ["Kiln basics", library.id.uuidString, "Link: example.com (only the site", "Joanne Field fires a kiln.", "Load it cold. [00:01:00]",
                      "## Firing [00:01:40–00:05:00]", "[00:01:00] Loading", "2 [00:01:45]", "pictures failed"] {
             #expect(text.contains(part), "\(part)")
         }
@@ -92,6 +92,30 @@ private struct Library {
         for wrong: JSONValue in ["", "../Meetings", .string(UUID().uuidString), .null] {
             await #expect(throws: MeetingQuery.Failure.self) { try await library.call("get_recording", ["recording_id": wrong]) }
         }
+    }
+
+    @Test func onlyLinksToKnownPublicPagesAreGivenInFull() throws {
+        func recording(_ address: String, title: String = "A talk") throws -> Recording {
+            Recording(title: title, source: .init(name: "the site", link: .init(identity: "", page: try #require(URL(string: address)))))
+        }
+        for (address, given) in [
+            ("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=SECRET", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            ("https://youtu.be/dQw4w9WgXcQ?si=SECRET", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            ("https://x.com/some_one/status/1234567890/video/1?t=SECRET", "https://x.com/some_one/status/1234567890"),
+            ("https://www.twitter.com/some_one/status/1234567890", "https://x.com/some_one/status/1234567890"),
+            ("https://mobile.twitter.com/i/web/status/12/SECRET", "https://x.com/i/web/status/12"),
+        ] { #expect(MCPBrowse.page(try recording(address)) == given, "\(address)") }
+        for address in ["https://example.com/share/SECRET/talk.mp4", "https://example.com/SECRET", "https://x.com/i/spaces/SECRET", "https://x.com/a/status/12SECRET",
+                        "https://x.com/SECRET/a/status/12", "https://x.com.example.com/a/status/12", "https://notx.com/a/status/12", "https://a:SECRET@x.com/a/status/12"] {
+            #expect(MCPBrowse.page(try recording(address)) == nil, "\(address)")
+        }
+
+        // Named after its file, the title would give the address away too, until someone names it.
+        var named = try recording("https://example.com/SECRET.mp4", title: "SECRET")
+        #expect(MCPBrowse.title(named) == "the site recording")
+        named.titled = true
+        #expect(MCPBrowse.title(named) == "SECRET")
+        #expect(MCPBrowse.title(try recording("https://example.com/SECRET.mp4")) == "A talk")
     }
 
     @Test func readsATranscriptInPagesAndFromATime() async throws {

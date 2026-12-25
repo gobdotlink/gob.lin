@@ -49,7 +49,7 @@ enum MCPBrowse {
     private static func details(_ recording: Recording, _ store: RecordingStore) async -> String {
         let id = recording.id, transcript = await store.transcript(id), moments = await store.moments(id)
         var blocks = [describe(recording, people: await people(id, store))]
-        if let page = page(recording) { blocks[0] += "\nLink: \(page)" }
+        if recording.source.link != nil { blocks[0] += "\nLink: \(page(recording) ?? "\(recording.source.name) (only the site: the full address can be private)")" }
         if let transcript, !transcript.turns.isEmpty { blocks[0] += "\nTranscript: \(transcript.turns.count) paragraphs, from get_recording_transcript" }
         if let summary = await store.summary(id) {
             blocks.append("## Summary")
@@ -84,7 +84,7 @@ enum MCPBrowse {
             return stages.isEmpty ? nil : "\(stages.map(\.rawValue).joined(separator: ", ")) \(word)"
         }
         let categories = recording.categories?.words ?? []
-        return ["# \(recording.title)", "recording_id: \(recording.id.uuidString)", facts.joined(separator: " · "),
+        return ["# \(title(recording))", "recording_id: \(recording.id.uuidString)", facts.joined(separator: " · "),
                 categories.isEmpty ? nil : "Categories: \(categories.joined(separator: ", "))",
                 people.isEmpty ? nil : "People named in it: \(people.joined(separator: ", "))",
                 work.isEmpty ? nil : "Work: \(work.joined(separator: "; "))"].compactMap { $0 }.joined(separator: "\n")
@@ -93,9 +93,21 @@ enum MCPBrowse {
     /// Only names a person gave a voice, never who one sounds like.
     private static func people(_ id: UUID, _ store: RecordingStore) async -> [String] { Set(await store.speakerNames(id).values).sorted() }
 
-    /// The link, cleaned as a pasted one is before it's kept: no name, password, query or fragment, whatever the record holds.
-    private static func page(_ recording: Recording) -> String? {
-        recording.source.link.flatMap { try? RecordingLink($0.page.absoluteString).saved.page.absoluteString }
+    /// The link to a YouTube video or a post on X, built again from its ID; nil for any other, since anywhere else the path
+    /// itself can be what lets someone in ("/share/…").
+    static func page(_ recording: Recording) -> String? {
+        guard let link = recording.source.link.flatMap({ try? RecordingLink($0.page.absoluteString) }) else { return nil }
+        if link.saved.identity.hasPrefix("youtube:") { return link.saved.page.absoluteString }
+        guard ["x.com", "mobile.x.com", "twitter.com", "mobile.twitter.com"].contains(link.site),
+              let post = link.saved.page.path().prefixMatch(of: #//([A-Za-z0-9_]{1,15}|i/web)/status/([0-9]{1,20})(?:/|$)/#) else { return nil }
+        return "https://x.com/\(post.1)/status/\(post.2)"
+    }
+
+    /// A media link is called by its file name until someone renames it, and that name is part of the address too.
+    static func title(_ recording: Recording) -> String {
+        guard !recording.titled, let link = recording.source.link, page(recording) == nil,
+              [link.page.lastPathComponent, link.page.deletingPathExtension().lastPathComponent].contains(recording.title) else { return recording.title }
+        return "\(recording.source.name) recording"
     }
 
     // MARK: Transcript
@@ -120,7 +132,7 @@ enum MCPBrowse {
         }
         guard !lines.isEmpty else { return "This recording has only \(turns.count) paragraphs." }
         let next = start + lines.count
-        return (["\(recording.title): paragraphs \(start + 1)–\(next) of \(turns.count)" + (transcript.speakersNote.map { "\n\($0)" } ?? ""),
+        return (["\(title(recording)): paragraphs \(start + 1)–\(next) of \(turns.count)" + (transcript.speakersNote.map { "\n\($0)" } ?? ""),
                  lines.joined(separator: "\n")] + more(next, of: turns.count, "get_recording_transcript")).joined(separator: "\n\n")
     }
 
@@ -151,7 +163,7 @@ enum MCPBrowse {
         guard !shown.isEmpty else { throw MeetingQuery.Failure.badArgument(unknown.first ?? "There are only \(order.count) pictures.") }
 
         let rest = more(offset + shown.count, of: order.count, "get_key_pictures", " and the same arguments")
-        var blocks = [text((["\(recording.title): \(shown.count) of \(moments.count) key pictures"] + unknown + rest).joined(separator: "\n\n"))]
+        var blocks = [text((["\(title(recording)): \(shown.count) of \(moments.count) key pictures"] + unknown + rest).joined(separator: "\n\n"))]
         for moment in shown {
             let image = isOwn(moment.file) ? jpeg(store.imageURL(moment, of: recording.id), most: mostImageCharacters / shown.count) : nil
             blocks.append(text(caption(moment) + (image == nil ? "\nThe picture itself can't be opened." : "")))
@@ -253,7 +265,7 @@ enum MCPBrowse {
          "annotations": MeetingsMCPServer.readOnly],
         ["name": "get_recording",
          "title": "Read about a recording",
-         "description": "Reads what a recording is and its summary: source and link, categories, people, the overview, key points and chapters with their times, the source's own chapters, and the ids and times of its key pictures. Never writes a summary; says so when there is none.",
+         "description": "Reads what a recording is and its summary: its source (with the link for YouTube and X, only the site for others), categories, people, the overview, key points and chapters with their times, the source's own chapters, and the ids and times of its key pictures. Never writes a summary; says so when there is none.",
          "inputSchema": ["type": "object", "additionalProperties": false, "required": ["recording_id"], "properties": ["recording_id": recordingID]],
          "annotations": MeetingsMCPServer.readOnly],
         ["name": "get_recording_transcript",
