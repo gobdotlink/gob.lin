@@ -328,14 +328,31 @@ public actor RecordingStore {
 
     // MARK: Voices
 
-    /// Voices in recordings are remembered, this one has some, and their voiceprints aren't made yet.
+    /// Voices in recordings are remembered, this one has some, and their voiceprints aren't made yet, or are `outdated`.
     public func needsVoiceprints(_ id: UUID) -> Bool { transcriptForVoices(id) != nil }
 
     /// The transcript to make them from.
     func transcriptForVoices(_ id: UUID) -> RecordingTranscript? {
-        guard remembering != nil, !FileManager.default.fileExists(atPath: directory(id).appendingPathComponent(Self.voicesFile).path),
+        guard remembering != nil, !hasVoiceprints(id) || isOutdated(id),
               let transcript = read(RecordingTranscript.self, Self.transcriptFile, id), !transcript.voices.isEmpty else { return nil }
         return transcript
+    }
+
+    private func hasVoiceprints(_ id: UUID) -> Bool {
+        FileManager.default.fileExists(atPath: directory(id).appendingPathComponent(Self.voicesFile).path)
+    }
+
+    /// People learned a voice here from its longest stretches, before it learned from all through a recording.
+    private func isOutdated(_ id: UUID) -> Bool {
+        guard let people = remembering?.people, let made = read([MeetingVoice].self, Self.voicesFile, id) else { return false }
+        let old = Set(made.filter { $0.spread == nil }.map(\.label))
+        return !old.isEmpty && people.people().contains { $0.samples.contains { $0.recordingID == id && old.contains($0.label) } }
+    }
+
+    /// Recordings whose voices People should learn again, once, with their media here. What it learned before holds until
+    /// then, and stays when the media is gone.
+    public func outdated() -> [UUID] {
+        list().filter { !$0.isUnfinished && isOutdated($0.id) && hasMediaHere($0) }.map(\.id)
     }
 
     /// Recordings with names someone gave that People hasn't learned from, though their media is here: transcribed before
@@ -346,7 +363,7 @@ public actor RecordingStore {
             let place = VoiceSample.meetingID(ofRecording: recording.id)
             return !recording.isUnfinished
                 && speakerNames(recording.id).contains { PeopleStore.isLearned($0.value) && !declined.contains(PeopleStore.key(place, $0.key)) }
-                && needsVoiceprints(recording.id) && hasMediaHere(recording)
+                && !hasVoiceprints(recording.id) && needsVoiceprints(recording.id) && hasMediaHere(recording)
         }.map(\.id)
     }
 
@@ -355,7 +372,7 @@ public actor RecordingStore {
         guard let voices else { return }
         let names = [person.name] + person.samples.compactMap(\.learnedAs)
         try voices.people.decline(list().flatMap { recording -> [String] in
-            guard !FileManager.default.fileExists(atPath: directory(recording.id).appendingPathComponent(Self.voicesFile).path) else { return [] }
+            guard !hasVoiceprints(recording.id) else { return [] }
             return speakerNames(recording.id).filter { given in names.contains { PeopleStore.sameName($0, given.value) } }
                 .map { PeopleStore.key(VoiceSample.meetingID(ofRecording: recording.id), $0.key) }
         })
@@ -402,9 +419,8 @@ public actor RecordingStore {
     /// Every file is tried even when one fails.
     public func forgetVoices() throws {
         let stuck = list().filter { recording in
-            let url = directory(recording.id).appendingPathComponent(Self.voicesFile)
-            guard FileManager.default.fileExists(atPath: url.path) else { return false }
-            return (try? FileManager.default.removeItem(at: url)) == nil
+            hasVoiceprints(recording.id)
+                && (try? FileManager.default.removeItem(at: directory(recording.id).appendingPathComponent(Self.voicesFile))) == nil
         }
         // With Remember voices off altogether, all of People goes, from there.
         let people = Result { if let voices, voices.enabled() { try voices.people.forgetRecordings() } }

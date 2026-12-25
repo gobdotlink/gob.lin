@@ -35,7 +35,8 @@ enum RecordingVoiceprints {
     /// Remembering was turned off while they were being made.
     private struct TurnedOff: Error {}
 
-    /// Makes a recording's voiceprints from its transcript and media, once, while voices in recordings are remembered.
+    /// Makes a recording's voiceprints from its transcript and media, once, while voices in recordings are remembered. The
+    /// ones there stay until these are saved.
     static func make(_ id: UUID, in store: RecordingStore, pause: @escaping RecordingPause) async throws {
         guard store.remembering != nil, let transcript = await store.transcriptForVoices(id) else { return }
         // shortcut: holds the whole track, as telling the voices apart does and with the same limit. Reading only the
@@ -49,7 +50,7 @@ enum RecordingVoiceprints {
             try await pause()
         }
         do {
-            let voices = try await VoiceStretches.voices(in: transcript.turns, audio: [.system: samples], inPerson: false) { stretch in
+            let voices = try await VoiceStretches.voices(in: transcript.turns, audio: [.system: samples], inPerson: false, spreading: true) { stretch in
                 try await pause()
                 // Asked again for every voice: after a no, no more voiceprints are made, not even to be dropped.
                 guard let options = store.remembering else { throw TurnedOff() }

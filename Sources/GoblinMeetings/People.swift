@@ -223,7 +223,7 @@ public final class PeopleStore: Sendable {
                 guard isMe || Self.isPersonName(shown) else { continue }
                 var sample = VoiceSample(meetingID: meetingID, meetingTitle: title, label: voice.label, track: voice.track,
                                          heardAt: startedAt, seconds: voice.seconds, clipStart: voice.clipStart, clipEnd: voice.clipEnd,
-                                         inPerson: inPerson, embedding: voice.embedding)
+                                         inPerson: inPerson, embedding: voice.spread ?? voice.embedding)
                 sample.learnedAs = shown
                 let index: Int
                 if let previous = held[voice.label], previous.learnedAs == shown,

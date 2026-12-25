@@ -450,6 +450,8 @@ final class RecordingsController: ObservableObject {
         edit(id) { [self] in
             defer { voicesChanged() }
             try await store.nameSpeakers(id, names)
+            // Voiceprints from before People learned from all through a recording are made again, now they teach it.
+            makeVoiceprints(id)
         }
     }
 
@@ -481,15 +483,15 @@ final class RecordingsController: ObservableObject {
         learnNamed()
     }
 
-    /// Learns the voices already named in recordings nobody has opened since, when the yes is for those too. One at a
-    /// time, since each holds its whole sound in memory.
+    /// Learns the voices already named in recordings nobody has opened since, when the yes is for those too, and learns
+    /// the outdated ones again. One at a time, since each holds its whole sound in memory.
     private func learnNamed() {
         guard servicesEnabled, coversNamed == true else { return }
         let before = learning, forgetting = forgetting
         learning = Task(priority: .utility) {
             await forgetting?.value
             await before?.value
-            for id in await store.unlearned() {
+            for id in await store.unlearned() + store.outdated() {
                 guard !quitting, coversNamed == true else { return }
                 await listen(to: id)
                 await queue.finished(id)
@@ -514,8 +516,8 @@ final class RecordingsController: ObservableObject {
         }
     }
 
-    /// Voiceprints for a recording transcribed before its voices were remembered. Asked for as it's opened; without
-    /// someone there, only for the named ones they said yes to.
+    /// Voiceprints for a recording transcribed before its voices were remembered, or outdated ones again. Asked for as it's
+    /// opened or named; without someone there, only for the named ones they said yes to.
     func makeVoiceprints(_ id: UUID) {
         guard servicesEnabled else { return }
         Task { await listen(to: id) }
