@@ -46,6 +46,7 @@ struct MeetingsView: View {
 
     private var store: MeetingStore { meetings.library.store }
     private var selected: StoredMeeting? { list.first { $0.id == selectedID } }
+    private func canAsk(_ meeting: StoredMeeting) -> Bool { meeting.state == .ready && !meeting.speakers.isEmpty }
 
     private var shown: [StoredMeeting] {
         let query = search.trimmingCharacters(in: .whitespaces)
@@ -73,10 +74,9 @@ struct MeetingsView: View {
                 if let meeting = selected, list.contains(where: { $0.id == meeting.id }) {
                     ToolbarSpacer(.fixed)
                     ToolbarItem {
-                        AskButton(kind: .meeting) { meetings.notes.ask.thread(meeting.directory).open() }
-                            .disabled(meeting.state != .ready || meeting.speakers.isEmpty)
-                            // Or its shortcut goes on asking about the meeting that was here when the toolbar came.
-                            .id(meeting.id)
+                        // About the meeting picked by the time it's pressed: the toolbar is drawn later than that.
+                        AskButton(kind: .meeting) { if let selected, canAsk(selected) { meetings.notes.ask.thread(selected.directory).open() } }
+                            .disabled(!canAsk(meeting))
                     }
                     ToolbarSpacer(.fixed)
                     ToolbarItemGroup {
