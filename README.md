@@ -215,9 +215,11 @@ after a week unless the meeting is starred. It needs System Audio Recording and
 Notifications; see [permissions](docs/permissions.md#meetings) and
 [privacy](PRIVACY.md#meetings).
 
-Claude, Claude Code, Codex and ChatGPT for Mac can search and read your meetings
-through gob.lin's read-only MCP server. With Record meetings on, connect them in
-Settings → Meeting Recording → AI apps; if Claude is open when you connect it, quit and
+## AI apps
+
+Claude, Claude Code, Codex and ChatGPT for Mac can search and read your meetings and
+recordings through gob.lin's MCP server. Connect them in Settings → Meeting Recording →
+AI apps, with Record meetings on or off; if Claude is open when you connect it, quit and
 reopen it so it loads the server. Codex, the Codex app and ChatGPT for Mac share
 Codex's settings, so connecting one needs a `codex` executable, on your PATH or inside
 ChatGPT or the Codex app. Any other app that takes local stdio MCP servers can start it
@@ -228,10 +230,24 @@ that asks for the command and its arguments separately takes them like this:
 { "command": "/Applications/gob.lin.app/Contents/MacOS/GoblinApp", "args": ["mcp"] }
 ```
 
-The server gives out no meeting data while Record meetings is off. Its tools are
-`list_meetings`, `search_meetings`, `get_transcript` and `get_notes`. For development,
-`goblin mcp [--root <dir>]` serves the same tools from the CLI for whatever meetings
-folder it's given, like `goblin meetings show`.
+What a connected app can use depends on three switches, checked on every request:
+
+| On | Tools |
+|---|---|
+| Record meetings | `list_meetings`, `search_meetings`, `get_transcript`, `get_notes` |
+| Let AI apps read recordings (off at first) | `list_recordings`, `get_recording`, `get_recording_transcript`, `get_key_pictures` |
+| Let AI apps add recordings as well (off at first) | `import_recording`, `get_import_status` |
+
+`search_library` looks through whichever of meetings and recordings are on. Adding a
+recording needs gob.lin open: a YouTube link starts right away, and a file or any other
+link waits for your yes in Recordings. Ask in your own words, such as “What did people
+say about onboarding, in my meetings and in the talks I saved?”; the app breaks that into
+searches and can cite the title and time behind each point.
+
+For development, `goblin mcp [--root <dir>] [--recordings-root <dir>]` serves a meetings
+folder and a recordings folder from the CLI, whatever the switches say. With neither, it
+serves your own meetings; recordings always need their folder named, and naming only that
+leaves meetings out. It never adds recordings.
 
 ## CLI evaluation
 

@@ -9,18 +9,21 @@ enum GoblinEntryPoint {
         if CommandLine.arguments.dropFirst() == ["--mute-output-while-dictating"] {
             runOutputMuteHelper()
         } else if CommandLine.arguments.dropFirst().first == "mcp" {
-            // Only the app's own meetings: an option meant for `goblin mcp` (--root) mustn't quietly serve them instead.
+            // Only the app's own library: an option meant for `goblin mcp` (--root) mustn't quietly serve it instead.
             guard CommandLine.arguments.count == 2 else {
                 FileHandle.standardError.write(Data("Usage: GoblinApp mcp\n".utf8))
                 exit(2)
             }
-            // Claude, Codex and ChatGPT start this to read meetings: no window, no menu bar, stdio only.
-            // It reads only while Meetings is on, as the app records only then; asked again on every call.
-            let enabledKey = MeetingsController.enabledKey
-            MeetingsMCPServer.serveStandardIO(unavailable: {
-                UserDefaults.standard.bool(forKey: enabledKey) ? nil
-                    : "Meetings is off in gob.lin, so I can't read meetings. Turn on Record meetings in gob.lin's Settings → Meeting Recording."
-            })
+            // Claude, Codex and ChatGPT start this to read the library: no window, no menu bar, stdio only. It reads
+            // meetings only while Meetings is on, as the app records only then, and recordings only once they're shared;
+            // asked again on every call.
+            let meetingsKey = MeetingsController.enabledKey
+            MeetingsMCPServer.serveStandardIO(recordingsRoot: RecordingStore.defaultRoot) { source in
+                let defaults = UserDefaults.standard
+                return MCPLibraryAccess.refusal(source, meetings: defaults.bool(forKey: meetingsKey),
+                                                recordings: defaults.bool(forKey: MCPLibraryAccess.recordingsKey),
+                                                imports: defaults.bool(forKey: MCPLibraryAccess.importsKey))
+            }
         } else {
             GoblinApp.main()
         }
