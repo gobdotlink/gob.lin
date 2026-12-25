@@ -532,8 +532,8 @@ final class RecordingsController: ObservableObject {
     }
 
     /// Puts an answer's lines into the summary, or takes them out again. Returns what was changed.
-    func editSummary(_ id: UUID, _ edit: SummaryEdit) async throws -> SummaryEdit {
-        let made = try await store.editSummary(id, edit)
+    func editSummary(_ id: UUID, _ edit: SummaryEdit, of version: Date? = nil) async throws -> SummaryEdit {
+        let made = try await store.editSummary(id, edit, of: version)
         await changed(id)
         return made
     }
@@ -688,6 +688,7 @@ final class RecordingsController: ObservableObject {
         for summary in summaries.values { summary.cancel() }
         notes.ask.cancelAll()
         let closing = Task {
+            await notes.ask.saved()
             await queue.quit()
             for summary in summaries.values { await summary.value }
             for removal in removals.values { await removal.value }

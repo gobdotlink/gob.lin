@@ -164,6 +164,24 @@ private func saved(_ points: [(String, Double)], speakers: [String: String] = [:
     #expect(changed == summary)
 }
 
+@Test func aSpellingFixedSinceStillFindsWhatAnAnswerPutIn() async throws {
+    let root = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let (store, id, directory) = try await planningMeeting(in: root)
+    let first = try await store.writeNotes(id, settings: settings, vocabulary: []) { _ in planningAnswer() }
+    let before = MeetingNotesFile.stored(directory), answer = saved([("Osprai stays free.", 8)])
+    let made = try await store.editNotes(id, .adding(answer, to: first, names: [:], sameVoices: true))
+    try await store.correctSpelling(id, heard: "Osprai", meant: "Osprey")
+
+    let shown = try #require(try await store.notes(id)), reading = try await store.notesReading(id)
+    #expect(shown.sections.last?.items.last?.text == "Osprey stays free.")
+    #expect(made.isIn(shown, reading: reading) && !made.isIn(shown))
+    #expect(SummaryEdit.adding(answer, to: shown, names: [:], sameVoices: true, reading: reading).changes.isEmpty)
+    // Undone, the notes are what they were.
+    #expect(try await store.editNotes(id, made.reversed).changes.count == 1)
+    #expect(MeetingNotesFile.stored(directory) == before)
+}
+
 // MARK: Written again
 
 @Test func whatAnAnswerPutInTheNotesComesBackWithTheVersionThatHasIt() async throws {
@@ -173,7 +191,7 @@ private func saved(_ points: [(String, Double)], speakers: [String: String] = [:
     let first = try await store.writeNotes(id, settings: settings, vocabulary: []) { _ in planningAnswer() }
     var answer = saved([("Export stays free.", 8)])
     let made = try await store.editNotes(id, .adding(answer, to: first, names: [:], sameVoices: true))
-    answer.applied = made
+    answer.applied = [made]
     let edited = try #require(MeetingNotesFile.stored(directory))
 
     let second = try await store.writeNotes(id, settings: settings, vocabulary: []) { _ in planningAnswer(title: "Second") }
@@ -216,6 +234,9 @@ private func saved(_ points: [(String, Double)], speakers: [String: String] = [:
     let version = try #require(RecordingStore.replaced(edited, by: rewritten, known: none, earlier: one))
     #expect(version.summary == edited && made.isIn(version.summary) && !made.isIn(rewritten))
     #expect(try await store.editSummary(id, made.reversed).changes.isEmpty)
+    // Nor does a change worked out for the version before land on this one, a line it only adds included.
+    let line = SummaryEdit(changes: [.init(before: nil, after: .init(text: "[S1] said so.", at: 10))])
+    #expect(try await store.editSummary(id, line, of: edited.writtenAt).changes.isEmpty)
     #expect(await store.summary(id) == rewritten)
 
     try await store.restoreSummary(version.id, for: id)
@@ -223,7 +244,8 @@ private func saved(_ points: [(String, Double)], speakers: [String: String] = [:
     #expect(back == edited && made.isIn(back))
     // Going back isn't a rewrite, nor is a change to the same summary.
     #expect(RecordingStore.replaced(rewritten, by: back, known: one, earlier: other) == nil)
-    #expect(try await store.editSummary(id, made.reversed).changes.count == 2)
+    // A changed line keeps the version, so it can be named by when it was written.
+    #expect(try await store.editSummary(id, made.reversed, of: edited.writtenAt).changes.count == 2)
     let without = try #require(await store.summary(id))
     #expect(RecordingStore.replaced(back, by: without, known: other, earlier: other) == nil)
     #expect(!made.isIn(without) && without.keyPoints.map(\.text) == ["It stops halfway."])

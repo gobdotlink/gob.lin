@@ -998,7 +998,7 @@ struct SettingsCapture {
         let folder = await meetings.list().first { $0.id == weekly }!.directory, evidence = try await meetings.askEvidence(weekly)
         let asked = try await answers(evidence, SampleAsk.meeting)
         let source = AskSource(kind: .meeting, directory: folder, notes: notes, summary: try await meetings.notes(weekly), names: evidence.names,
-                               evidence: { evidence }, edit: { try await meetings.editNotes(weekly, $0) })
+                               evidence: { evidence }, edit: { try await meetings.editNotes(weekly, $0, of: $1) })
         let rewrite = try await SourceAsk.rewrite(source.summary!, with: asked[0], from: evidence, settings: settings, runner: SampleAsk.rewriting)
         precondition(rewrite.changes.count == 2, "The sample rewrite must reword a line and add one")
         let video = recordings.store.directory(recording), videoEvidence = try await recordings.store.askEvidence(recording)
@@ -1039,15 +1039,15 @@ struct SettingsCapture {
             }) { _ in }
             try await window("ask-meeting-rewrite", .meetings, folder, Array(asked.prefix(1)), dark: dark) { thread in
                 thread.open()
-                thread.preview = .init(answer: asked[0].id, edit: rewrite)
+                thread.preview = .init(answer: asked[0].id, version: source.summary!.writtenAt, edit: rewrite)
             }
             try await window("ask-meeting-changed", .meetings, folder, Array(asked.prefix(1)), dark: dark) { thread in
                 thread.open()
-                thread.preview = .init(answer: asked[0].id, edit: rewrite)
+                thread.preview = .init(answer: asked[0].id, version: source.summary!.writtenAt, edit: rewrite)
                 thread.apply(source)
                 Task { try? await Task.sleep(for: .milliseconds(300)); NotificationCenter.default.post(name: .meetingsEdited, object: nil) }
             }
-            let changed = SourceChat.read(folder).first?.applied
+            let changed = SourceChat.read(folder).first?.applied.last
             precondition(changed?.changes.count == 2, "Applying must change the notes")
             // A meeting's page says this after a real write only, so the line is shown by itself, at the page's width.
             let line = MeetingChangeLine(message: "Rewrote the notes: “Only the action items”.", warning: notes.ask.thread(folder).left(in: try await meetings.notes(weekly)!),
@@ -1061,11 +1061,12 @@ struct SettingsCapture {
             let summary = await recordings.store.summary(recording)!
             try await window("ask-recording-add", .recordings, video, Array(videoAsked.prefix(1)), dark: dark) { thread in
                 thread.open()
-                thread.preview = .init(answer: videoAsked[0].id, edit: .adding(videoAsked[0], to: summary, names: videoEvidence.names, sameVoices: true))
+                thread.preview = .init(answer: videoAsked[0].id, version: summary.writtenAt, edit: .adding(videoAsked[0], to: summary, names: videoEvidence.names, sameVoices: true))
             }
             // Written again over what an answer put in: the page sees the new version arrive, and offers the one it replaced.
             var added = videoAsked[0], again = summary
-            added.applied = try await recordings.store.editSummary(recording, .adding(added, to: summary, names: videoEvidence.names, sameVoices: true))
+            let made = try await recordings.store.editSummary(recording, .adding(added, to: summary, names: videoEvidence.names, sameVoices: true))
+            added.applied = [made]
             (again.written.ask, again.written.createdAt) = ("Make it shorter", Date())
             try await window("ask-recording-rewritten", .recordings, video, [added], dark: dark) { [again] _ in
                 Task {
@@ -1074,10 +1075,10 @@ struct SettingsCapture {
                     _ = try? await recordings.editSummary(recording, SummaryEdit(changes: []))
                 }
             }
-            let replaced = await recordings.store.earlierSummaries(recording).first { added.applied!.isIn($0.summary) }
+            let replaced = await recordings.store.earlierSummaries(recording).first { made.isIn($0.summary) }
             precondition(replaced != nil, "The version a rewrite replaced must keep what an answer put in")
             try await recordings.store.restoreSummary(replaced!.id, for: recording)
-            _ = try await recordings.store.editSummary(recording, added.applied!.reversed)
+            _ = try await recordings.store.editSummary(recording, made.reversed)
 
             let next = "What happens to a folder while it's grey?"
             try await window("ask-recording-working", .recordings, video, Array(videoAsked.prefix(1)), dark: dark) { thread in

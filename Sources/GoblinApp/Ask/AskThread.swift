@@ -16,9 +16,12 @@ import os
     var summaryIsBusy = false
     /// Label → the voice's current name.
     var names: [String: String] = [:]
+    /// How a line as stored reads in `summary`, such as with a meeting's spelling fixes.
+    var reading: (String) -> String = { $0 }
     let evidence: @Sendable () async throws -> AskEvidence
-    /// Changes lines of the summary, shows them on the page, and returns what was changed.
-    let edit: @MainActor (SummaryEdit) async throws -> SummaryEdit
+    /// Changes lines of the summary, shows them on the page, and returns what was changed. With a date, only the version
+    /// written then is changed.
+    let edit: @MainActor (SummaryEdit, Date?) async throws -> SummaryEdit
 
     /// "notes" or "summary".
     var summaryName: String { kind == .meeting ? "notes" : "summary" }
@@ -44,6 +47,9 @@ import os
     }
 
     func cancelAll() { for thread in threads.values { thread.cancel() } }
+
+    /// What was answered or cleared so far is on disk.
+    func saved() async { for thread in threads.values { await thread.saving?.value } }
 }
 
 /// The questions asked about one meeting or recording, and the one being answered.
@@ -63,6 +69,8 @@ import os
     /// What Add or Rewrite would change, before it does.
     struct Preview: Equatable {
         var answer: UUID
+        /// The version of the summary it was worked out for, the only one it's applied to.
+        var version: Date
         var edit: SummaryEdit
         /// Changes the person unticked.
         var skipped: Set<UUID> = []
@@ -72,9 +80,8 @@ import os
 
     /// Something an answer put in, as ⌘Z has it: each on its own, so undoing one leaves the others to undo.
     private final class Applied {
-        let answer: UUID
         let edit: SummaryEdit
-        init(answer: UUID, edit: SummaryEdit) { (self.answer, self.edit) = (answer, edit) }
+        init(_ edit: SummaryEdit) { self.edit = edit }
     }
 
     let directory: URL
@@ -101,7 +108,7 @@ import os
     /// What ⌘Z can still take out, oldest first. Kept here, as an undo manager doesn't keep its targets.
     @ObservationIgnored private var undoable: [Applied] = []
     @ObservationIgnored private var task: Task<Void, Never>?
-    @ObservationIgnored private var saving: Task<Void, Never>?
+    @ObservationIgnored fileprivate var saving: Task<Void, Never>?
     @ObservationIgnored private let logger = Logger(subsystem: "app.goblin.dictation", category: "ask")
 
     init(directory: URL) { self.directory = directory }
@@ -171,10 +178,10 @@ import os
     }
 
     /// One request at a time. The model the person was shown has to be the one it goes to: a change in Settings while
-    /// it gets ready stops it.
+    /// it gets ready stops it, and so does the source being deleted, which sync can do too.
     private func run(_ work: Work, _ source: AskSource, _ settings: NotesSettings,
                      _ body: @escaping @MainActor (@escaping NotesModelRunner, @escaping @Sendable () async -> Bool) async throws -> Void) {
-        let notes = source.notes, choice = notes.choice, kind = source.kind
+        let notes = source.notes, choice = notes.choice, kind = source.kind, directory = directory
         failure = nil
         preview = nil
         guard case .ready(let install) = notes.tools[settings.tool] else {
@@ -185,6 +192,7 @@ import os
         let wanted: @MainActor @Sendable () -> Bool = {
             let now = notes.settings
             return notes.choice == choice && now?.tool == settings.tool && now?.model == settings.model && (kind == .recording || notes.meetingsEnabled())
+                && FileManager.default.fileExists(atPath: directory.path)
         }
         self.work = work
         task = Task {
@@ -240,22 +248,26 @@ import os
 
     /// What this answer changed is still in the summary, which may have been written again since.
     func applied(_ answer: SourceAnswer, _ source: AskSource) -> SummaryEdit? {
-        guard let edit = answer.applied, let summary = source.summary, edit.isIn(summary) else { return nil }
-        return edit
+        guard let summary = source.summary else { return nil }
+        return answer.applied.last { $0.isIn(summary, reading: source.reading) }
     }
 
     func add(_ answer: SourceAnswer, _ source: AskSource) {
         guard work == nil, let summary = source.summary else { return }
         failure = nil
-        preview = Preview(answer: answer.id, edit: .adding(answer, to: summary, names: source.names, sameVoices: !source.summaryIsStale))
+        preview = Preview(answer: answer.id, version: summary.writtenAt,
+                          edit: .adding(answer, to: summary, names: source.names, sameVoices: !source.summaryIsStale, reading: source.reading))
     }
 
     func rewrite(_ answer: SourceAnswer, _ source: AskSource) {
         guard work == nil, let summary = source.summary, let settings = source.notes.settings else { return }
         run(.rewriting(answer.id), source, settings) { [weak self] runner, proceed in
-            let edit = try await SourceAsk.rewrite(summary, with: answer, from: try await source.evidence(), settings: settings, runner: runner, proceed: proceed)
+            let evidence = try await source.evidence()
+            // The transcript was made again since, as it can be before Try Again. The answer says so, and offers Ask Again.
+            guard evidence.revision == answer.evidence else { self?.revision = evidence.revision; return }
+            let edit = try await SourceAsk.rewrite(summary, with: answer, from: evidence, settings: settings, runner: runner, proceed: proceed)
             try Task.checkCancellation()
-            self?.preview = Preview(answer: answer.id, edit: edit)
+            self?.preview = Preview(answer: answer.id, version: summary.writtenAt, edit: edit)
         }
     }
 
@@ -264,18 +276,18 @@ import os
         self.preview = nil
         Task {
             do {
-                let made = try await source.edit(preview.chosen)
+                let made = try await source.edit(preview.chosen, preview.version)
                 guard !made.changes.isEmpty, let index = answers.firstIndex(where: { $0.id == preview.answer }) else {
                     failure = Failure(work: nil, message: "The \(source.summaryName) changed meanwhile, so I left \(source.kind == .meeting ? "them" : "it") alone. Try once more.")
                     return
                 }
-                answers[index].applied = made
+                answers[index].applied.append(made)
                 confirming = preview.answer
                 save()
                 let left = preview.chosen.changes.count - made.changes.count
                 if left > 0 { failure = Failure(work: nil, message: "\(left == 1 ? "One line" : "\(left) lines") changed meanwhile, so I left \(left == 1 ? "it" : "them") alone.") }
                 guard let undoManager else { return }
-                let change = Applied(answer: preview.answer, edit: made)
+                let change = Applied(made)
                 undoable.append(change)
                 undoManager.registerUndo(withTarget: change) { change in MainActor.assumeIsolated { self.undo(change, source) } }
                 undoManager.setActionName("Change \(source.summaryName.capitalized)")
@@ -283,10 +295,10 @@ import os
         }
     }
 
-    /// Takes out what an answer put in last.
+    /// Takes out what an answer put in this version of the summary.
     func undo(_ id: UUID, _ source: AskSource) {
-        guard let applied = answers.first(where: { $0.id == id })?.applied else { return }
-        undo(undoable.last { $0.answer == id } ?? Applied(answer: id, edit: applied), source)
+        guard let answer = answers.first(where: { $0.id == id }), let edit = applied(answer, source) ?? answer.applied.last else { return }
+        undo(undoable.last { $0.edit == edit } ?? Applied(edit), source)
     }
 
     /// What was applied is remembered all the same: whether it's in the summary is seen from the summary (`applied`),
@@ -295,7 +307,7 @@ import os
         failure = nil
         Task {
             do {
-                guard try await source.edit(change.edit.reversed).changes.isEmpty else {
+                guard try await source.edit(change.edit.reversed, nil).changes.isEmpty else {
                     // Done, so ⌘Z moves on to the change before it.
                     undoable.removeAll { $0 === change }
                     undoManager?.removeAllActions(withTarget: change)
@@ -308,6 +320,6 @@ import os
 
     /// Said beside a rewrite's Undo when the version it replaced has something from an answer, which no rewrite carries over.
     func left(in version: any EditableSummary) -> String? {
-        answers.contains { $0.applied?.isIn(version) ?? false } ? "Edits from Ask are in the previous version." : nil
+        answers.contains { $0.applied.contains { $0.isIn(version) } } ? "Edits from Ask are in the previous version." : nil
     }
 }

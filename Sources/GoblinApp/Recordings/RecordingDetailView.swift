@@ -153,7 +153,7 @@ private struct RecordingPageView: View {
         AskSource(kind: .recording, directory: controller.store.directory(recording.id), notes: controller.notes, summary: page.summary,
                   summaryIsStale: page.isStale, summaryIsBusy: writing, names: page.names,
                   evidence: { [store = controller.store, id = recording.id] in try await store.askEvidence(id) },
-                  edit: { [controller, id = recording.id] in try await controller.editSummary(id, $0) })
+                  edit: { [controller, id = recording.id] in try await controller.editSummary(id, $0, of: $1) })
     }
 
     private func key(_ action: () -> Void) -> KeyPress.Result {

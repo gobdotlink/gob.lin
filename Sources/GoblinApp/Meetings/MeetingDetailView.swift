@@ -40,6 +40,8 @@ struct MeetingDetailView: View {
     @State private var failure: String?
     @State private var reloads = 0
     @State private var savedNotes: MeetingNotes?
+    /// How a stored line reads in `savedNotes`, with the spelling fixes.
+    @State private var notesReading: @Sendable (String) -> String = { $0 }
     @State private var earlierNotes: [MeetingNotesHistory.Version] = []
     /// The title when the field got the keyboard: leaving it unchanged saves nothing.
     @State private var titleAtFocus: String?
@@ -88,10 +90,10 @@ struct MeetingDetailView: View {
     private var ask: AskThread { notesModel.ask.thread(meeting.directory) }
     private var askSource: AskSource {
         AskSource(kind: .meeting, directory: meeting.directory, notes: notesModel, summary: savedNotes, summaryIsStale: notesStale,
-                  summaryIsBusy: notesModel.writing.contains(meeting.id), names: detail?.speakerNames ?? [:],
+                  summaryIsBusy: notesModel.writing.contains(meeting.id), names: detail?.speakerNames ?? [:], reading: notesReading,
                   evidence: { [store, id = meeting.id] in try await store.askEvidence(id) },
-                  edit: { change in
-                      let made = try await store.editNotes(meeting.id, change)
+                  edit: { change, version in
+                      let made = try await store.editNotes(meeting.id, change, of: version)
                       reloads += 1
                       onEdited()
                       return made
@@ -384,6 +386,7 @@ struct MeetingDetailView: View {
     private func load() async {
         guard let next = try? await store.detail(meeting.id) else { return }
         let notes = try? await store.notes(meeting.id)
+        let reading = try? await store.notesReading(meeting.id)
         let stale = (try? await store.notesAreStale(meeting.id)) ?? false
         let earlier = (try? await store.earlierNotes(meeting.id)) ?? []
         let fixes = (try? await store.corrections(meeting.id)) ?? []
@@ -397,6 +400,7 @@ struct MeetingDetailView: View {
         detail = next
         lanes = MeetingTimeline.lanes(next.turns, kind: meeting.kind)
         savedNotes = notes
+        if let reading { notesReading = reading }
         notesStale = stale
         earlierNotes = earlier
         corrections = fixes
