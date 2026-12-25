@@ -201,6 +201,8 @@ struct MeetingDetailView: View {
                     if lane != nil { withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { proxy.scrollTo("cast", anchor: .top) } }
                 }
                 .background { AskScroller(source: askSource, thread: ask, proxy: proxy) }
+                .overlay(alignment: .bottom) { AskWayBack(thread: ask).padding(12) }
+                .environment(ask)
             }
             if meeting.state != .recording, detail != nil {
                 MeetingAskBar(meeting: meeting, notes: savedNotes, model: notesModel,
@@ -254,7 +256,9 @@ struct MeetingDetailView: View {
                                         }
                                     }, screens: shared)
                     .padding(.top, 26)
-                AskSection(source: askSource, thread: ask, notes: notesModel) { at in MeetingTimeButton(at: at) { showMoment(at) } }
+                AskSection(source: askSource, thread: ask, notes: notesModel) { at in
+                    AskTime(at: at, title: "Play from \(MeetingTimeline.clock(at)) and show it in the transcript") { showMoment(at) }
+                }
             }
         }
     }
@@ -999,14 +1003,14 @@ struct MeetingChangeLine: View {
         HStack(spacing: 8) {
             Image(systemName: "checkmark").font(.status.weight(.semibold)).foregroundStyle(GoblinBrand.mossText).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                Text(message).font(.status)
+                Text(message).font(.status).fixedSize(horizontal: false, vertical: true)
                 if let warning {
                     Text(warning).font(.status).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
-            Spacer(minLength: 8)
-            if let action, let onAction { Button(action, action: onAction).font(.status) }
-            if let onUndo { Button("Undo", action: onUndo).font(.status).disabled(undoDisabled) }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if let action, let onAction { Button(action, action: onAction).font(.status).fixedSize() }
+            if let onUndo { Button("Undo", action: onUndo).font(.status).fixedSize().disabled(undoDisabled) }
         }
         .padding(.horizontal, 12).padding(.vertical, 7)
         .background(GoblinBrand.selection, in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))

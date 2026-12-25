@@ -28,9 +28,15 @@ public struct SummaryEdit: Codable, Sendable, Equatable {
 
     /// Whether any of it is still there, as it is until the summary is written again. `reading` is how a stored line is
     /// shown in `summary`, such as with its spelling fixes.
-    public func isIn(_ summary: any EditableSummary, reading: (String) -> String = { $0 }) -> Bool {
+    public func isIn(_ summary: any EditableSummary, reading: (String) -> String = { $0 }) -> Bool { !changes(in: summary, reading: reading).isEmpty }
+
+    /// The changes that are still there, in reading order, each with its line as `summary` shows it.
+    public func changes(in summary: any EditableSummary, reading: (String) -> String = { $0 }) -> [Change] {
         let lines = summary.lines
-        return changes.contains { change in change.after.map { lines.contains(Line(text: reading($0.text), at: $0.at)) } ?? false }
+        return changes.compactMap { change -> (place: Int, change: Change)? in
+            guard let after = change.after, let place = lines.firstIndex(of: Line(text: reading(after.text), at: after.at)) else { return nil }
+            return (place, Change(id: change.id, before: change.before, after: lines[place]))
+        }.sorted { $0.place < $1.place }.map(\.change)
     }
 
     /// The answer's points as new lines, in the summary's own tokens when both number the same voices. A line it already
@@ -105,7 +111,7 @@ extension MeetingNotes: EditableSummary {
     public var writtenAt: Date { written.createdAt }
 
     /// Where added lines go: a section of their own at the end, so they can't pass for something under another heading.
-    static let addedHeading = "More from the meeting"
+    public static let addedHeading = "More from the meeting"
 
     public var places: [Place] {
         (summary.isEmpty ? [] : [(\.summary, nil)])

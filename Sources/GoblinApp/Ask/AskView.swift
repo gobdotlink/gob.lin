@@ -1,9 +1,10 @@
 import GoblinMeetings
 import SwiftUI
 
-/// The questions asked about a meeting or recording, under its notes or summary: each with its answer, and by every
-/// point the moments it rests on. An answer can go into the notes, once the person has seen what would change. The
-/// field to ask in is in the bar under the page (`AskComposer`), so it stays put while a time leads somewhere else.
+/// The questions asked about a meeting or recording, under its notes or summary: each with its answer, and under every
+/// point the moments it rests on. An answer can go into the notes, once the person has seen what would change, and then
+/// leads to where it went. The field to ask in is in the bar under the page (`AskComposer`), so it stays put while a time
+/// leads somewhere else.
 struct AskSection<Times: View>: View {
     let source: AskSource
     let thread: AskThread
@@ -12,11 +13,15 @@ struct AskSection<Times: View>: View {
     @ViewBuilder let time: (Double) -> Times
     @Environment(\.undoManager) private var undoManager
     @State private var clearing = false
+    /// The question VoiceOver goes back to.
+    @AccessibilityFocusState private var heard: UUID?
 
     /// The question to come back to.
     static var latest: String { "ask-latest" }
-    /// The line under an answer that says it's in the summary.
-    static func change(_ answer: UUID) -> String { "ask-change-\(answer.uuidString)" }
+    /// The end of an answer: what can be done with it, or that it's in the summary.
+    static func end(_ answer: UUID) -> String { "ask-end-\(answer.uuidString)" }
+    /// Apply, under what an answer would change.
+    static func apply(_ answer: UUID) -> String { "ask-apply-\(answer.uuidString)" }
 
     var body: some View {
         if !thread.isEmpty {
@@ -35,15 +40,18 @@ struct AskSection<Times: View>: View {
                 if isAsking { pending.id(Self.latest) }
                 if thread.failure != nil, thread.failure?.work == nil { failure }
                 if !thread.isOpen {
+                    // Under a line of its own: it goes on from all of them, not only the last answer.
                     VStack(alignment: .leading, spacing: 6) {
-                        Button("Ask a Follow-Up") { thread.open() }.font(.status)
+                        Hairline().padding(.bottom, 8)
+                        Button("Ask a Follow-Up", systemImage: "text.bubble") { thread.open() }.font(.status)
                         // Rewriting from here sends something too.
                         if let settings = notes.settings { Text(Self.sharing(source, notes.describe(settings), settings.tool)).font(.meta).foregroundStyle(.secondary) }
                     }
-                    .padding(.top, 16)
+                    .padding(.top, 20)
                 }
             }
             .padding(.top, 26)
+            .onChange(of: thread.returns) { if let origin = thread.origin { heard = origin } }
             .onScrollVisibilityChange(threshold: 0.01) { thread.isInView = $0 }
             .onChange(of: undoManager, initial: true) { thread.undoManager = $1 }
             .onDisappear { thread.leave() }
@@ -65,9 +73,13 @@ struct AskSection<Times: View>: View {
 
     // MARK: One question
 
+    /// The person's own words, on a quiet plate that hangs out so they line up with the answer under them.
     private func question(_ text: String) -> some View {
         Text(verbatim: text).font(.row.weight(.semibold)).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-            .padding(.top, 16).padding(.bottom, 4)
+            .accessibilityLabel("You asked: \(text)").accessibilityAddTraits(.isHeader)
+            .padding(.horizontal, 12).padding(.vertical, 7)
+            .background(.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: Radius.transcriptBubble, style: .continuous))
+            .padding(.horizontal, -12).padding(.top, 20).padding(.bottom, 10)
     }
 
     /// Being answered, or what went wrong.
@@ -107,29 +119,43 @@ struct AskSection<Times: View>: View {
 
     private func row(_ answer: SourceAnswer) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            question(answer.question)
+            question(answer.question).accessibilityFocused($heard, equals: answer.id)
             if answer.points.isEmpty {
                 Text(answer.partial ? "I couldn't find that in the parts I read. This one is too long to read at once, so naming the topic or who said it helps."
                      : "I couldn't find that in this \(source.kind.rawValue).")
                     .font(.transcript).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } else {
-                ForEach(Array(answer.points.enumerated()), id: \.offset) { _, point in
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        if answer.points.count > 1 { Text("•").foregroundStyle(.secondary).frame(width: 16).accessibilityHidden(true) }
-                        // Plain text, so nothing said or shown can turn into a link.
-                        Text(verbatim: text(point, answer)).lineSpacing(2).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        VStack(alignment: .trailing, spacing: 0) { ForEach(point.times, id: \.self) { time($0) } }
+                let texts = answer.points.map { text($0, answer) }, ends = SourceAnswer.questionEnds(texts)
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(answer.points.enumerated()), id: \.offset) { index, point in
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            if answer.points.count > 1 { Text("•").foregroundStyle(.secondary).frame(width: 16).accessibilityHidden(true) }
+                            VStack(alignment: .leading, spacing: 0) {
+                                words(texts[index], question: ends?[index]).lineSpacing(2).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                                HStack(spacing: 0) { ForEach(point.times, id: \.self) { time($0) } }.padding(.leading, -AskTime.inset)
+                            }
+                        }
+                        .font(.transcript)
                     }
-                    .font(.transcript).padding(.vertical, 3)
                 }
                 if answer.partial {
-                    Text("From the parts about this. It's too long to read at once.").font(.meta).foregroundStyle(.secondary).padding(.top, 2)
+                    Text("From the parts about this. It's too long to read at once.").font(.meta).foregroundStyle(.secondary).padding(.top, 6)
                 }
-                after(answer).padding(.top, 6)
+                VStack(alignment: .leading, spacing: 0) { after(answer) }
+                    // What's scrolled to: all of it and some room under it, clear of the bar.
+                    .background { Color.clear.id(Self.end(answer.id)).padding(.bottom, -16) }
+                    .onScrollVisibilityChange(threshold: 0.5) { thread.sees(answer.id, $0) }
+                    .padding(.top, 8)
             }
         }
         .accessibilityElement(children: .contain)
+    }
+
+    /// The words as they are, a question in them up to `end` in semibold. Plain text, so nothing said or shown can turn
+    /// into a link.
+    private func words(_ text: String, question end: String.Index?) -> Text {
+        guard let end else { return Text(verbatim: text) }
+        return Text("\(Text(verbatim: String(text[..<end])).fontWeight(.semibold))\(Text(verbatim: String(text[end...])))")
     }
 
     private func text(_ point: SourceAnswer.Point, _ answer: SourceAnswer) -> String {
@@ -144,24 +170,23 @@ struct AskSection<Times: View>: View {
         } else if let preview = thread.preview, preview.answer == answer.id {
             AskPreview(source: source, thread: thread, preview: preview, time: time)
         } else if let edit = thread.applied(answer, source) {
-            MeetingChangeLine(message: (edit.changes.contains { $0.before != nil } ? "Reworded the " : "Added to the ") + source.summaryName + ".", onUndo: { thread.undo(answer.id, source) },
-                              undoDisabled: source.summaryIsBusy)
-                // What's scrolled to: the line and some room under it, clear of the bar.
-                .background { Color.clear.id(Self.change(answer.id)).padding(.bottom, -16) }
+            MeetingChangeLine(message: source.said(source.summary.map { edit.changes(in: $0, reading: source.reading) } ?? edit.changes),
+                              action: "Show in \(source.summaryName.capitalized)", onAction: { thread.show(answer, source) },
+                              onUndo: { thread.undo(answer.id, source) }, undoDisabled: source.summaryIsBusy)
         } else {
-            HStack(spacing: 14) {
+            HStack(spacing: 12) {
                 Group {
                     if thread.canChangeSummary(answer, source) {
                         let name = source.summaryName.capitalized
-                        Button { thread.add(answer, source) } label: { AskLabel("Add to \(name)…") }
+                        Button("Add to \(name)…") { thread.add(answer, source) }.font(.status)
                             .help("See this answer as lines in the \(source.summaryName) before adding them")
                         if thread.canRewrite(answer, source) {
-                            Button { thread.rewrite(answer, source) } label: { AskLabel("Rewrite \(name)…") }.disabled(notes.settings == nil)
+                            Button { thread.rewrite(answer, source) } label: { AskLabel("Rewrite \(name)…") }.buttonStyle(.plain).disabled(notes.settings == nil)
                                 .help("See which lines of the \(source.summaryName) this answer changes before changing them")
                         }
                     } else if thread.revision != nil, answer.evidence != thread.revision {
                         Text("The transcript changed after I answered this.").font(.meta).foregroundStyle(.secondary)
-                        Button { thread.ask(answer.question, source) } label: { AskLabel("Ask Again") }.disabled(notes.settings == nil)
+                        Button("Ask Again") { thread.ask(answer.question, source) }.font(.status).disabled(notes.settings == nil)
                     }
                 }
                 .disabled(thread.work != nil || source.summaryIsBusy)
@@ -170,9 +195,30 @@ struct AskSection<Times: View>: View {
                 }
                 Spacer(minLength: 0)
             }
-            .buttonStyle(.plain)
         }
         if thread.failure?.work == .rewriting(answer.id) { failure }
+    }
+}
+
+/// A moment an answer rests on. They sit side by side, so each has room to press and shows it's the one under the pointer.
+struct AskTime: View {
+    let at: Double
+    let title: String
+    let action: () -> Void
+    @State private var hovering = false
+
+    /// Beside the digits, for lining them up with the words.
+    static let inset: CGFloat = 6
+
+    var body: some View {
+        Button(action: action) {
+            Text(MeetingTimeline.clock(at)).font(.meta).monospacedDigit().foregroundStyle(GoblinBrand.mossText)
+                .padding(.horizontal, Self.inset).frame(minHeight: 24)
+                .background(.primary.opacity(hovering ? 0.07 : 0), in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).onHover { hovering = $0 }
+        .help(title).accessibilityLabel(title)
     }
 }
 
@@ -185,7 +231,8 @@ private struct AskLabel: View {
 }
 
 /// What an answer would change in the notes or summary: new lines as they'd read, and reworded ones with what goes and
-/// what comes marked. Each can be left out. Nothing changes before Apply.
+/// what comes marked. Each can be left out. Nothing changes before Apply, and it says so: these look like the lines
+/// they'd become.
 private struct AskPreview<Times: View>: View {
     let source: AskSource
     let thread: AskThread
@@ -202,8 +249,13 @@ private struct AskPreview<Times: View>: View {
             } else if preview.edit.changes.isEmpty {
                 Text("The \(source.summaryName) already \(source.kind == .meeting ? "say" : "says") this.").font(.status)
             } else {
-                part("New lines", preview.edit.changes.filter { $0.before == nil })
-                part("Reworded", preview.edit.changes.filter { $0.before != nil })
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Not in the \(source.summaryName) yet").font(.row.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                    Text(source.place(preview.edit.changes)).font(.status).foregroundStyle(GoblinBrand.plateDetail).fixedSize(horizontal: false, vertical: true)
+                }
+                let new = preview.edit.changes.filter { $0.before == nil }, reworded = preview.edit.changes.filter { $0.before != nil }
+                part(reworded.isEmpty ? nil : "New lines", new)
+                part(new.isEmpty ? nil : "Reworded", reworded)
             }
             HStack(spacing: 8) {
                 Spacer(minLength: 0)
@@ -216,6 +268,7 @@ private struct AskPreview<Times: View>: View {
                 }
             }
             .font(.status)
+            .background { Color.clear.id(AskSection<Times>.apply(preview.answer)).padding(.bottom, -28) }
         }
         .padding(14)
         .overlay(RoundedRectangle(cornerRadius: Radius.plate, style: .continuous).strokeBorder(.primary.opacity(0.12), lineWidth: 1))
@@ -223,9 +276,10 @@ private struct AskPreview<Times: View>: View {
         .accessibilityLabel("What changes in the \(source.summaryName)")
     }
 
-    @ViewBuilder private func part(_ title: String, _ changes: [SummaryEdit.Change]) -> some View {
+    /// Titled only next to the other kind.
+    @ViewBuilder private func part(_ title: String?, _ changes: [SummaryEdit.Change]) -> some View {
         if !changes.isEmpty {
-            CapsHeader(title)
+            if let title { CapsHeader(title) }
             ForEach(changes) { change in
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Toggle(isOn: Binding(get: { !preview.skipped.contains(change.id) }, set: { keep(change.id, $0) })) {
@@ -237,7 +291,7 @@ private struct AskPreview<Times: View>: View {
                     }
                     .toggleStyle(.checkbox).tint(GoblinBrand.moss)
                     .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
-                    if let at = change.after?.at { time(at) }
+                    if let at = change.after?.at { time(at).padding(.vertical, -5) }
                 }
                 .font(.transcript)
             }
@@ -277,8 +331,8 @@ struct AskComposer: View {
                 ViewThatFits(in: .horizontal) { ForEach([3, 2, 1], id: \.self) { suggested($0) } }
             }
             HStack(alignment: .bottom, spacing: 8) {
-                if !thread.isEmpty, !thread.isInView {
-                    Button("Back to Answers", systemImage: "arrow.up") { thread.open() }
+                if !thread.isEmpty, !thread.isInView || thread.isAway {
+                    Button("Back to Answers", systemImage: thread.isAway ? "arrow.down" : "arrow.up") { thread.open() }
                         .buttonStyle(.bordered).buttonBorderShape(.capsule).fixedSize().frame(height: 30)
                         .help("Go back to your questions on the page")
                 }
@@ -417,32 +471,92 @@ struct AskButton: View {
     }
 }
 
+/// The way back from the lines an answer put in the summary. It lies over the page while the field, which has its own beside
+/// it, isn't there.
+struct AskWayBack: View {
+    let thread: AskThread
+
+    var body: some View {
+        if thread.isAway, !thread.isOpen {
+            Button("Back to Answers", systemImage: "arrow.down") { thread.back() }
+                .buttonStyle(.bordered).buttonBorderShape(.capsule).font(.status)
+                .background(GoblinBrand.plate, in: Capsule())
+                .shadow(color: .black.opacity(0.14), radius: 6, y: 2)
+                .help("Go back to the answer these lines came from")
+        }
+    }
+}
+
+extension View {
+    /// A line of the notes or summary as stored: lit for a moment when Show in Summary leads to it.
+    func askLine(_ text: String, _ at: Double? = nil) -> some View { modifier(AskLine(text: text, at: at)) }
+    /// Its words, for VoiceOver to go to.
+    func askWords(_ text: String, _ at: Double? = nil) -> some View { modifier(AskWords(text: text, at: at)) }
+}
+
+private struct AskLine: ViewModifier {
+    let text: String
+    let at: Double?
+    @Environment(AskThread.self) private var thread: AskThread?
+
+    func body(content: Content) -> some View {
+        let place = thread?.shown.firstIndex { $0.text == text && $0.at == at }
+        content.background {
+            RoundedRectangle(cornerRadius: Radius.control, style: .continuous).fill(GoblinBrand.selection)
+                // Two in a row stay two.
+                .padding(.horizontal, -8).padding(.vertical, 1).opacity(place == nil ? 0 : 1).animation(.easeOut(duration: 0.5), value: place == nil)
+            if place == 0 { Color.clear.id(AskScroller.shown) }
+        }
+    }
+}
+
+private struct AskWords: ViewModifier {
+    let text: String
+    let at: Double?
+    @Environment(AskThread.self) private var thread: AskThread?
+    @AccessibilityFocusState private var heard: Bool
+
+    func body(content: Content) -> some View {
+        content.accessibilityFocused($heard)
+            .onChange(of: thread?.shows) { if let first = thread?.shown.first, first.text == text, first.at == at { heard = true } }
+    }
+}
+
 /// Brings the latest question into view when it's asked, and when Ask is pressed. An answer that arrives doesn't move the
 /// page: someone can be reading elsewhere by then. One that goes into the summary makes it longer above, so its line with
-/// Undo is kept in view.
+/// Undo is kept in view, as Apply is when Add shows what it would do. Show in Summary goes to the lines themselves, and
+/// back to the answer they came from.
 struct AskScroller: View {
     let source: AskSource
     let thread: AskThread
     let proxy: ScrollViewProxy
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    static let shown = "ask-shown"
+
     var body: some View {
         Color.clear.onChange(of: thread.returns) {
             guard !thread.isEmpty else { return }
-            // A question just sent is on the page after this pass.
-            DispatchQueue.main.async {
-                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.25)) { proxy.scrollTo(AskSection<EmptyView>.latest, anchor: .top) }
-            }
+            if let origin = thread.origin { go(to: AskSection<EmptyView>.end(origin)) } else { go(to: AskSection<EmptyView>.latest, .top) }
         }
-        .onChange(of: confirmed) { _, answer in
-            guard let answer else { return }
+        // Not at the very top, so what they were added after shows too.
+        .onChange(of: thread.shows) { go(to: Self.shown, UnitPoint(x: 0.5, y: 0.25)) }
+        .onChange(of: confirmed) { _, place in
+            guard let place else { return }
             thread.confirming = nil
-            DispatchQueue.main.async { proxy.scrollTo(AskSection<EmptyView>.change(answer)) }
+            DispatchQueue.main.async { proxy.scrollTo(place) }
         }
     }
 
-    /// Set once the page's summary has the change, which is when its line is there.
-    private var confirmed: UUID? {
-        thread.answers.first { $0.id == thread.confirming && thread.applied($0, source) != nil }?.id
+    /// A question just sent, or a line just lit, is on the page after this pass.
+    private func go(to place: String, _ anchor: UnitPoint? = nil) {
+        DispatchQueue.main.async { withAnimation(reduceMotion ? nil : .easeOut(duration: 0.25)) { proxy.scrollTo(place, anchor: anchor) } }
+    }
+
+    /// Set once there's something to confirm: the preview, or, when the page's summary has the change, its line.
+    private var confirmed: String? {
+        guard let answer = thread.answers.first(where: { $0.id == thread.confirming }) else { return nil }
+        if thread.preview?.answer == answer.id { return AskSection<EmptyView>.apply(answer.id) }
+        return thread.applied(answer, source) == nil ? nil : AskSection<EmptyView>.end(answer.id)
     }
 }
