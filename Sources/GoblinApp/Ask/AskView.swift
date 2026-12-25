@@ -38,7 +38,7 @@ struct AskSection<Times: View>: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Button("Ask a Follow-Up") { thread.open() }.font(.status)
                         // Rewriting from here sends something too.
-                        if let settings = notes.settings { Text(Self.sharing(source, notes.describe(settings), settings.tool.recipient)).font(.meta).foregroundStyle(.secondary) }
+                        if let settings = notes.settings { Text(Self.sharing(source, notes.describe(settings), settings.tool)).font(.meta).foregroundStyle(.secondary) }
                     }
                     .padding(.top, 16)
                 }
@@ -57,9 +57,10 @@ struct AskSection<Times: View>: View {
     }
 
     /// Who gets what, before anything goes.
-    static func sharing(_ source: AskSource, _ model: String, _ company: String) -> String {
-        "I answer with \(model). Each question sends the title and length, the transcript with names, the text on \(source.kind == .meeting ? "shared screens" : "its pictures"), and your earlier questions and answers to \(company)."
-            + (source.summary == nil ? "" : " Rewriting the \(source.summaryName) sends \(source.kind == .meeting ? "them" : "it") too.")
+    static func sharing(_ source: AskSource, _ model: String, _ tool: NotesTool) -> String {
+        let sends = tool == .codex ? "would send" : "sends"
+        return "I answer with \(model). Each question \(sends) the title and length, the transcript with names, the text on \(source.kind == .meeting ? "shared screens" : "its pictures"), and your earlier questions and answers to \(tool.recipient)."
+            + (source.summary == nil ? "" : " Rewriting the \(source.summaryName) \(sends) \(source.kind == .meeting ? "them" : "it") too.")
     }
 
     // MARK: One question
@@ -342,7 +343,7 @@ struct AskComposer: View {
                 } else if source.kind == .meeting, !notes.meetingsEnabled() {
                     Text("Turn on Record meetings in Settings › Meeting Recording to ask about this meeting.")
                 } else if let settings = notes.settings {
-                    Text(AskSection<EmptyView>.sharing(source, notes.describe(settings), settings.tool.recipient))
+                    Text(AskSection<EmptyView>.sharing(source, notes.describe(settings), settings.tool))
                 } else if notes.choice == .none {
                     Text("Notes are off. Choose a notes model in Settings › Meeting Recording to ask about this \(source.kind.rawValue).")
                 } else if let tool = notes.unlistedTool {
