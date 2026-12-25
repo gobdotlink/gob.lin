@@ -859,6 +859,15 @@ struct SettingsCapture {
                 recordings.focusedID = shown.id
                 try await shoot("recordings" + name + suffix, AnyView(SettingsView(model: model, speechModels: model.speechModels)), window, dark)
             }
+            // What an AI app wants added, over the list; and gone once adding is turned off.
+            for key in [MCPLibraryAccess.recordingsKey, MCPLibraryAccess.importsKey] { defaults.set(true, forKey: key) }
+            recordings.importDesk.answer(.link("https://media.example.com/northwind/launch-talk.mp4?signature=sample"))
+            recordings.importDesk.answer(.file("/Users/sam/Movies/Northwind/Launch talk.mp4"))
+            for _ in 0..<200 where recordings.importDesk.asked.count < 2 { try await Task.sleep(for: .milliseconds(10)) }
+            try await shoot("recordings-ai-app-asks" + suffix, AnyView(SettingsView(model: model, speechModels: model.speechModels)), window, dark)
+            for key in [MCPLibraryAccess.recordingsKey, MCPLibraryAccess.importsKey] { defaults.removeObject(forKey: key) }
+            recordings.importDesk.recheck()
+            precondition(recordings.importDesk.asked.isEmpty, "An AI app's import still waits after adding was turned off.")
             empty.settingsSelection = .recordings
             try await shoot("recordings-empty" + suffix, AnyView(SettingsView(model: empty)), window, dark)
             let sheet = RecordingLinkSheet(recordings: recordings, request: .new, text: "https://www.youtube.com/watch?v=northwind09", canFetchPages: false)

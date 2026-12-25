@@ -1,0 +1,215 @@
+import CryptoKit
+import Foundation
+import Observation
+
+/// What the MCP server, a process of its own, asks the app.
+public enum MCPImportRequest: Codable, Sendable, Equatable {
+    case file(String)
+    case link(String)
+    case status(UUID)
+}
+
+public struct MCPImportReply: Codable, Sendable, Equatable {
+    /// The import's, and the recording's own unless that was here already.
+    public var id: UUID
+    public var state: State
+
+    public enum State: Codable, Sendable, Equatable {
+        /// Waiting for the person's yes.
+        case asking
+        case adding
+        case added(UUID)
+        /// It was here already, as this recording.
+        case existing(UUID)
+        case declined
+        case refused(String)
+        case unknown
+
+        var isOpen: Bool { self == .asking || self == .adding }
+    }
+}
+
+/// Takes what AI apps want added. A YouTube link goes in on the standing yes in Settings. A file, and any other address,
+/// waits on the Recordings page until the person says yes to that one. Nothing comes up by itself.
+@MainActor @Observable
+public final class MCPImportDesk {
+    public enum Source: Sendable, Equatable {
+        case file(URL)
+        case link(RecordingLink)
+    }
+
+    /// One waiting for a yes.
+    public struct Ask: Sendable, Equatable, Identifiable {
+        public let id: UUID
+        public let source: Source
+
+        /// The file's whole path, or the address without its query, which can hold a secret.
+        public var place: String {
+            switch source {
+            case .file(let file): file.path
+            case .link(let link): link.saved.page.absoluteString
+            }
+        }
+        /// The address goes on after what `place` shows.
+        public var hidesQuery: Bool { if case .link(let link) = source { link.saved.needsFreshLink } else { false } }
+    }
+
+    private struct Import {
+        let request: MCPImportRequest
+        var state: MCPImportReply.State
+    }
+
+    nonisolated static let off = MCPLibraryAccess.refusal(.imports, meetings: false, recordings: false, imports: false) ?? "AI apps can't add recordings."
+    static let unusable = "gob.lin couldn't add that. Check that it's there, and that it's audio or video macOS can play."
+    /// Asked for and not in the library yet, at most.
+    static let limit = 20
+
+    public private(set) var asked: [Ask] = []
+    /// Since launch, by the ID the AI app was given. Only in memory, as a link can hold a secret.
+    @ObservationIgnored private var imports: [UUID: Import] = [:]
+    @ObservationIgnored private var port: MCPImportPort?
+    private let allowed: @MainActor () -> Bool
+    private let enqueue: @MainActor (@escaping @MainActor () async -> Void) -> Void
+    private let bring: @MainActor (Source, UUID) async throws -> (id: UUID, isNew: Bool)
+    /// What came of one the person said yes to.
+    @ObservationIgnored public var onApproved: @MainActor (Result<UUID, any Error>) -> Void = { _ in }
+
+    /// `allowed` is asked for every request and again right before anything is read or fetched. `enqueue` runs work after
+    /// what's being added now, and `bring` adds one under an ID or finds it already here: both the app's own.
+    public init(allowed: @escaping @MainActor () -> Bool, enqueue: @escaping @MainActor (@escaping @MainActor () async -> Void) -> Void,
+                bring: @escaping @MainActor (Source, UUID) async throws -> (id: UUID, isNew: Bool)) {
+        self.allowed = allowed
+        self.enqueue = enqueue
+        self.bring = bring
+    }
+
+    /// Hears the MCP server from now on.
+    public func open(root: URL) { port = MCPImportPort(root: root) { [weak self] in self?.answer($0) ?? .init(id: UUID(), state: .unknown) } }
+
+    /// Answers at once. Until the person said yes, it tells nothing about a file, not even whether there is one.
+    @discardableResult
+    public func answer(_ request: MCPImportRequest) -> MCPImportReply {
+        if case .status(let id) = request { return .init(id: id, state: imports[id]?.state ?? .unknown) }
+        let id = UUID()
+        func refuse(_ why: String) -> MCPImportReply { .init(id: id, state: .refused(why)) }
+        guard allowed() else {
+            recheck()
+            return refuse(Self.off)
+        }
+        if let same = imports.first(where: { $0.value.request == request && $0.value.state.isOpen }) { return .init(id: same.key, state: same.value.state) }
+        guard imports.values.count(where: \.state.isOpen) < Self.limit else { return refuse("\(Self.limit) are already waiting to be added. Let the person look at those first.") }
+        switch request {
+        case .status: break
+        case .file(let path):
+            guard path.hasPrefix("/"), path.utf8.count < Int(PATH_MAX), !path.unicodeScalars.contains(where: Self.misleads) else {
+                return refuse("That isn't a file's full path.")
+            }
+            imports[id] = Import(request: request, state: .asking)
+            Task {
+                // Where it really leads. Off the main thread: a disk on the network can take a while to say.
+                let file = await Self.real(URL(fileURLWithPath: path))
+                if imports[id]?.state == .asking { asked.append(Ask(id: id, source: .file(file))) }
+            }
+        case .link(let text):
+            let link: RecordingLink
+            do { link = try RecordingLink(text) } catch { return refuse(error.localizedDescription) }
+            imports[id] = Import(request: request, state: .asking)
+            // Its address was made again from the video's ID, so nothing else goes along. Any other could carry off what
+            // the AI app has read here.
+            if link.saved.identity.hasPrefix("youtube:") { add(.link(link), id, approved: false) } else { asked.append(Ask(id: id, source: .link(link))) }
+        }
+        return .init(id: id, state: imports[id]?.state ?? .unknown)
+    }
+
+    public func approve(_ id: UUID) {
+        recheck()
+        guard let ask = asked.first(where: { $0.id == id }) else { return }
+        asked.removeAll { $0.id == id }
+        add(ask.source, id, approved: true)
+    }
+
+    public func decline(_ id: UUID) {
+        guard asked.contains(where: { $0.id == id }) else { return }
+        asked.removeAll { $0.id == id }
+        imports[id]?.state = .declined
+    }
+
+    /// Lets go of everything still waiting once adding was turned off.
+    public func recheck() {
+        guard !allowed() else { return }
+        if !asked.isEmpty { asked = [] }
+        for (id, one) in imports where one.state == .asking { imports[id]?.state = .refused(Self.off) }
+    }
+
+    private func add(_ source: Source, _ id: UUID, approved: Bool) {
+        imports[id]?.state = .adding
+        enqueue { [self] in
+            do {
+                // Turned off while others were being added.
+                guard allowed() else { throw MCPIngest.Failure(Self.off) }
+                if case .file(let file) = source, await Self.real(file).path != file.path {
+                    throw MCPIngest.Failure("\(file.lastPathComponent) isn't the file it was when I asked about it.")
+                }
+                let added = try await bring(source, id)
+                imports[id]?.state = added.isNew ? .added(added.id) : .existing(added.id)
+                if approved { onApproved(.success(added.id)) }
+            } catch {
+                // The person sees what went wrong. An AI app doesn't: an error can name the file a link led to, or its folder.
+                imports[id]?.state = .refused(allowed() ? Self.unusable : Self.off)
+                if approved { onApproved(.failure(error)) }
+            }
+        }
+    }
+
+    @concurrent private static func real(_ file: URL) async -> URL { file.resolvingSymlinksInPath() }
+
+    /// Would make a path read as something else on the page: a line break, or a mark that turns the text around.
+    private static func misleads(_ scalar: Unicode.Scalar) -> Bool {
+        [.control, .lineSeparator, .paragraphSeparator].contains(scalar.properties.generalCategory) || scalar.properties.isBidiControl
+    }
+}
+
+/// A named port on this Mac, for this login only, between the MCP server and the app. Nothing is written down on the way.
+/// Its name comes from the library's folder, so a server on another library, or a test's, never reaches this one.
+@MainActor
+final class MCPImportPort {
+    private let answer: @MainActor (MCPImportRequest) -> MCPImportReply
+    private var port: CFMessagePort?
+
+    /// Listens until it's let go. Nil when another copy of the app already does for this library.
+    init?(root: URL, answer: @escaping @MainActor (MCPImportRequest) -> MCPImportReply) {
+        self.answer = answer
+        var context = CFMessagePortContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(), retain: nil, release: nil, copyDescription: nil)
+        port = CFMessagePortCreateLocal(nil, Self.name(root) as CFString, { _, _, data, info in
+            guard let data = data as Data?, let address = info.map({ UInt(bitPattern: $0) }) else { return nil }
+            // The port is only on the main run loop.
+            let reply = MainActor.assumeIsolated { () -> Data? in
+                guard let info = UnsafeRawPointer(bitPattern: address), let request = try? JSONDecoder().decode(MCPImportRequest.self, from: data) else { return nil }
+                return try? JSONEncoder().encode(Unmanaged<MCPImportPort>.fromOpaque(info).takeUnretainedValue().answer(request))
+            }
+            return reply.map { Unmanaged.passRetained($0 as CFData) }
+        }, &context, nil)
+        guard let port else { return nil }
+        CFRunLoopAddSource(CFRunLoopGetMain(), CFMessagePortCreateRunLoopSource(nil, port, 0), .commonModes)
+    }
+
+    isolated deinit { if let port { CFMessagePortInvalidate(port) } }
+
+    nonisolated static func name(_ root: URL) -> String {
+        let digest = SHA256.hash(data: Data(root.standardizedFileURL.path.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
+        return "app.goblin.dictation.imports.\(digest)"
+    }
+
+    /// Waits a few seconds at most.
+    nonisolated static func send(_ request: MCPImportRequest, to root: URL) throws -> MCPImportReply {
+        guard let port = CFMessagePortCreateRemote(nil, name(root) as CFString) else {
+            throw MCPIngest.Failure("gob.lin isn't open, so nothing can be added. Ask the person to open it, then try again.")
+        }
+        var reply: Unmanaged<CFData>?
+        let sent = CFMessagePortSendRequest(port, 0, try JSONEncoder().encode(request) as CFData, 3, 3, CFRunLoopMode.defaultMode.rawValue, &reply)
+        guard sent == kCFMessagePortSuccess, let data = reply?.takeRetainedValue() as Data? else {
+            throw MCPIngest.Failure("gob.lin didn't answer in time. Try again in a moment.")
+        }
+        return try JSONDecoder().decode(MCPImportReply.self, from: data)
+    }
+}
