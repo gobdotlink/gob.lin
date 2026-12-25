@@ -862,7 +862,7 @@ struct SettingsCapture {
             try await page("out-of-date", samples.stale, height: 1_900)
             var paused = samples.stale
             paused.summary = RecordingWork(.failed, message: MeetingNotesError.codexAddsInstructions.localizedDescription)
-            try await page("paused", paused, height: 1_900)
+            try await page("paused", paused, height: 2_150)
             try await page("silent", samples.silent, height: 1_900)
             try await page("short", samples.short, height: 1_500)
             try await page("memo", samples.memo, height: 1_100)

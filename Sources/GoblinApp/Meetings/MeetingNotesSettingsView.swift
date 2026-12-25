@@ -105,7 +105,7 @@ struct MeetingNotesSettingsSection: View {
             return "Needs Codex or Claude Code, installed and signed in."
         }
         if model.paused != nil { return "Waiting to use \(model.describe(settings))." }
-        return "Currently using \(model.describe(settings)) through \(settings.tool.company)."
+        return "Currently using \(model.describe(settings))" + (model.codexUnchecked ? "." : " through \(settings.tool.company).")
     }
 
     @ViewBuilder private var statusRow: some View {

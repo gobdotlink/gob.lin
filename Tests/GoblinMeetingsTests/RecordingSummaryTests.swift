@@ -349,6 +349,7 @@ private func longTalk() throws -> Scene {
                 return written("Part.", chapters: [chapter("Part", line: lines(request)[0])])
             })
         }
+        #expect(try await store.recording(id).summary == RecordingWork(.failed, message: MeetingNotesError.codexAddsInstructions.localizedDescription))
         return (try #require(await store.summary(id)), log.all.last.map(step), log.all.count)
     }
     // Nothing is asked for after the stop, putting the parts together included.

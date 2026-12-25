@@ -73,7 +73,10 @@ public enum RecordingSummaryWriter {
         // Evidence that changed meanwhile, such as a new transcript, leaves the summary marked out of date, not lost.
         let summary = try await store.publish(written, imagesIn: scratch, for: id)
         if let title = summary.title { try await store.update(id) { if !$0.titled, $0.source.link == nil { $0.title = title } } }
-        if let stopped = written.stopped { throw stopped }
+        if let stopped = written.stopped {
+            try await store.update(id) { $0.summary = RecordingWork(.failed, message: stopped.localizedDescription) }
+            throw stopped
+        }
         return summary
     }
 }
