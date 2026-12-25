@@ -37,10 +37,10 @@ public enum LibraryMeaning {
         let excerpts = await library.shortlist([question] + wordings.prefix(wordingLimit), limit: excerptLimit, characters: excerptCharacters)
         guard !excerpts.isEmpty else { return [] }
 
-        let sources = Set(excerpts.map(\.item.id))
+        let places = grouped(excerpts)
         let picked: Matches = try await ask(matchInstructions, tagged("question", question) + "\n\n" + tagged("excerpts", list(excerpts)), matchSchema) {
             await reread()
-            guard await sources.isSubset(of: library.ids) else { return false }
+            guard await library.remaining(places) == places else { return false }
             return await proceed()
         }
         var seen = Set<Int>()

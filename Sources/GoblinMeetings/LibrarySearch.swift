@@ -104,8 +104,18 @@ public actor LibrarySearch {
     }
 
     public var isEmpty: Bool { entries.isEmpty }
-    /// Everything there is to find, as of the last read.
-    public var ids: Set<LibraryItemID> { Set(entries.keys) }
+
+    /// What of these is still there, as of the last read: a deleted screen takes its text with it. Told by where a place is,
+    /// not by its words, which a name or a spelling fix can change.
+    public func remaining(_ results: [LibraryResult]) -> [LibraryResult] {
+        results.compactMap { result in
+            var result = result
+            let lines = entries[result.id]?.lines ?? []
+            result.places.removeAll { place in !lines.contains { $0.source == place.source && $0.at == place.at && $0.picture == place.picture } }
+            result.placeCount = result.places.count
+            return result.places.isEmpty ? nil : result
+        }
+    }
 
     // MARK: Reading
 

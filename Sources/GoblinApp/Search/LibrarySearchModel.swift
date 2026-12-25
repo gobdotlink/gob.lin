@@ -45,8 +45,6 @@ struct LibraryMoment: Equatable {
     private let servicesEnabled: Bool
     /// Whether meetings are looked through. Asked at each read, since it can change while one runs.
     private let showsMeetings: () -> Bool
-    /// What was there at the last read.
-    private var present: Set<LibraryItemID> = []
     /// Nothing is in memory, so finding nothing would say nothing.
     private var unread = true
     private var reading: Task<Void, Never>?
@@ -77,22 +75,27 @@ struct LibraryMoment: Equatable {
     @discardableResult private func read() -> Task<Void, Never> {
         if let reading { readAgain = true; return reading }
         let task = Task {
+            var meetings = false
             repeat {
                 readAgain = false
-                await library.refresh(meetings: showsMeetings())
-                present = await library.ids
-            } while readAgain
+                meetings = showsMeetings()
+                await library.refresh(meetings: meetings)
+            } while readAgain || meetings != showsMeetings()
             (reading, unread) = (nil, false)
-            if case .found(let picked, let name) = meaning, !picked.allSatisfy({ present.contains($0.id) }) { meaning = left(of: picked, by: name) }
             look()
+            if case .found(let picked, let name) = meaning {
+                let left = await left(of: picked, by: name)
+                // Not when someone typed or looked again meanwhile.
+                if meaning == .found(picked, by: name), meaning != left { meaning = left }
+            }
         }
         reading = task
         return task
     }
 
     /// What the model picked and is still there. When none of it is, the offer comes back.
-    private func left(of picked: [LibraryResult], by name: String) -> Meaning {
-        let left = picked.filter { present.contains($0.id) }
+    private func left(of picked: [LibraryResult], by name: String) async -> Meaning {
+        let left = await library.remaining(picked)
         return left.isEmpty && !picked.isEmpty ? .idle : .found(left, by: name)
     }
 
@@ -154,8 +157,9 @@ struct LibraryMoment: Equatable {
                     await MainActor.run { !Task.isCancelled && sameModel() }
                 }
                 await read().value
+                let left = await left(of: found, by: name)
                 guard !Task.isCancelled else { return }
-                meaning = left(of: found, by: name)
+                meaning = left
             } catch {
                 guard !Task.isCancelled else { return }
                 meaning = .failed(!(error is CancellationError) ? Self.why(error) : sameModel() ? "Something I was about to send is gone, so I stopped."

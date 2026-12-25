@@ -230,7 +230,7 @@ import Testing
         #expect(found.map(\.item.title) == ["Beta"] && sent.count == 2 && !sent[1].contains("Alpha"))
 
         // One goes while the tool starts with it in hand.
-        let late = Model([#"{"wordings":["offer"]}"#])
+        let late = Model([#"{"wordings":["offer"]}"#, #"{"matches":[]}"#])
         await #expect(throws: CancellationError.self) {
             try await LibraryMeaning.find("bid", in: library, settings: settings, runner: { request in
                 if request.input.contains("Beta") { try delete("Beta") }
@@ -238,6 +238,39 @@ import Testing
             }, reread: { await library.refresh(meetings: true) })
         }
         #expect(await late.sent.count == 1)
+    }
+
+    @Test func meaningNeverSendsAScreenDeletedMeanwhile() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = library, settings = settings
+        guard case .meeting(let name) = try meeting("Alpha", day: 1, [turn("You", "The offer is ready.", 3)]) else { return }
+        let directory = root.appendingPathComponent("Meetings").appendingPathComponent(name)
+        try MeetingScreens.save([MeetingScreen(id: 1, file: "001.heic", spans: [.init(start: 3, end: 9)], sharer: nil, source: "Zoom", width: 10, height: 10,
+                                               text: "Offer: ninety")], to: directory)
+        await library.refresh(meetings: true)
+        #expect(await library.search("offer").first?.places.count == 2)
+
+        // The meeting stays, so only the screen's own place tells. It goes while the tool starts with its text in hand.
+        let model = Model([#"{"wordings":["offer"]}"#, #"{"matches":[]}"#])
+        await #expect(throws: CancellationError.self) {
+            try await LibraryMeaning.find("bid", in: library, settings: settings, runner: { request in
+                if request.input.contains("ninety") { try MeetingScreens.save([], to: directory) }
+                return try await model.answer(request)
+            }, reread: { await library.refresh(meetings: true) })
+        }
+        #expect(await model.sent.count == 1)
+    }
+
+    @Test func whatWasFoundLosesOnlyThePlacesThatAreGone() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        try meeting("Alpha", day: 1, [turn("You", "The torque is fine.", 3)])
+        guard case .recording(let id) = try await video() else { return }
+        await library.refresh(meetings: true)
+        let found = await library.search("torque")
+        #expect(await library.remaining(found) == found && found.count == 2)
+        try JSONEncoder().encode([RecordingMoment]()).write(to: recordings.directory(id).appendingPathComponent(RecordingStore.momentsFile))
+        await library.refresh(meetings: true)
+        #expect(await library.remaining(found).map(\.item.title) == ["Alpha"])
     }
 
     @Test func meaningStopsWhenNothingIsCloseOrItIsNoLongerWanted() async throws {
