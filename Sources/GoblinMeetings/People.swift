@@ -1,7 +1,7 @@
 import Foundation
 import os
 
-/// Someone gob.lin knows by voice: a name and voice samples from the meetings they were named in.
+/// Someone gob.lin knows by voice: a name and voice samples from the meetings and recordings they were named in.
 public struct Person: Codable, Sendable, Identifiable, Hashable {
     public var id: UUID
     public var name: String
@@ -21,18 +21,23 @@ public struct Person: Codable, Sendable, Identifiable, Hashable {
     /// Meetings this person was heard in, newest first.
     public var meetingIDs: [String] {
         var seen: [String] = []
-        for sample in samples.sorted(by: { $0.heardAt > $1.heardAt }) where !seen.contains(sample.meetingID) { seen.append(sample.meetingID) }
+        for sample in samples.sorted(by: { $0.heardAt > $1.heardAt })
+        where sample.recordingID == nil && !seen.contains(sample.meetingID) { seen.append(sample.meetingID) }
         return seen
     }
+
+    /// Recordings this person was heard in.
+    public var recordingIDs: Set<UUID> { Set(samples.compactMap(\.recordingID)) }
 
     public var lastHeard: Date? { samples.map(\.heardAt).max() }
     public var secondsHeard: Double { samples.reduce(0) { $0 + $1.seconds } }
 }
 
-/// One voice of one meeting, kept as its voiceprint. The audio isn't copied: the clip plays from the meeting while the
-/// meeting keeps its audio.
+/// One voice of one meeting or recording, kept as its voiceprint. The audio isn't copied: the clip plays from the meeting
+/// while the meeting keeps its audio, or from the recording's own media.
 public struct VoiceSample: Codable, Sendable, Identifiable, Hashable {
     public var id: UUID
+    /// The meeting's folder, or `VoiceSample.meetingID(ofRecording:)`.
     public var meetingID: String
     public var meetingTitle: String
     /// What the meeting's post-processor called the voice ("Speaker 2", "You").
@@ -63,6 +68,16 @@ public struct VoiceSample: Codable, Sendable, Identifiable, Hashable {
         self.clipEnd = clipEnd
         self.inPerson = inPerson
         self.embedding = embedding
+    }
+
+    /// A recording's samples go under its ID with this in front, which no meeting folder starts with. It isn't a field
+    /// of its own, so a version that doesn't know recordings still keeps and syncs them.
+    private static let recordingPrefix = "recording:"
+    static func meetingID(ofRecording id: UUID) -> String { recordingPrefix + id.uuidString }
+
+    /// The recording it was heard in; nil for a meeting's.
+    public var recordingID: UUID? {
+        meetingID.hasPrefix(Self.recordingPrefix) ? UUID(uuidString: String(meetingID.dropFirst(Self.recordingPrefix.count))) : nil
     }
 }
 
@@ -153,7 +168,7 @@ public final class PeopleStore: Sendable {
         try updateDocument { document in try change(&document.people) }
     }
 
-    // MARK: Learning from meetings
+    // MARK: Learning from meetings and recordings
 
     /// What a meeting says about voices: each named voice's voiceprint under its name. Replaces whatever this meeting
     /// taught before. `me` is the name of this Mac's person on the call, if the call said.
@@ -364,8 +379,11 @@ public enum VoiceMatching {
     /// except you on a call, whose voice is the microphone's. A call's participant list only helps: it lowers the bar
     /// for the people on it and decides between two who sound alike. It never rules anyone out, since a meeting room
     /// joins as one name with several people in it, and a call app doesn't always show every name.
+    ///
+    /// Media is mastered and mixed, so someone known only from recordings is offered in a meeting and never named there.
+    /// `inRecording` is for a recording's own voices, where nobody is named without being asked about anyway.
     public static func match(_ voices: [MeetingVoice], people: [Person], participants: MeetingParticipants,
-                             inPerson: Bool) -> [String: MeetingVoices.Match] {
+                             inPerson: Bool, inRecording: Bool = false) -> [String: MeetingVoices.Match] {
         let others = Set(participants.others.map { $0.lowercased() })
         var result: [String: MeetingVoices.Match] = [:]
         for voice in voices {
@@ -387,7 +405,11 @@ public enum VoiceMatching {
             let rivals = scored.filter { $0.person.id != best.person.id }
             // Someone on the call only has to beat the others on it.
             let rival = rivals.first { !onCall || listed($0.person) }?.similarity ?? -1
-            let named = best.similarity >= (onCall ? listedNameThreshold : nameThreshold) && best.similarity - rival >= margin
+            var met = best.person
+            met.samples.removeAll { $0.recordingID != nil }
+            let bar = onCall ? listedNameThreshold : nameThreshold
+            let named = best.similarity >= bar && best.similarity - rival >= margin
+                && (inRecording || met.samples.count == best.person.samples.count || similarity(voice, met) >= bar)
             // With nobody else to compare with, there's no telling whether a weak match stands out.
             let standsOut = best.similarity >= weakThreshold && rivals.first.map { best.similarity - $0.similarity >= weakLead } ?? false
             guard named || best.similarity >= suggestThreshold || standsOut else { continue }
@@ -400,17 +422,19 @@ public enum VoiceMatching {
 
     /// How alike a voice and a person are: the closest of their samples, unless the others say that one is a stray.
     /// One sample can be someone else (two people on one microphone, a voice named by mistake), and a name it gave
-    /// would be learned and stick. So among samples of one kind, call or room and which track, a second has to come
-    /// near the voice too, or the closest is set aside. One voice sounds too different between a call and the room to
-    /// ask that across kinds, and with too few of a kind to compare the closest stands.
+    /// would be learned and stick. So among samples of one kind, call, room or recording and which track, a second has to come
+    /// near the voice too, or the closest is set aside. One voice sounds too different between a call, the room and a
+    /// recording to ask that across kinds, and with too few of a kind to compare the closest stands.
     static func similarity(_ voice: MeetingVoice, _ person: Person) -> Float {
         struct Kind: Hashable {
             var inPerson: Bool
+            var recording: Bool
             var track: MeetingTrack
         }
         var kinds: [Kind: [Float]] = [:]
         for sample in person.samples {
-            kinds[Kind(inPerson: sample.inPerson, track: sample.track), default: []].append(Voiceprint.similarity(sample.embedding, voice.embedding))
+            kinds[Kind(inPerson: sample.inPerson, recording: sample.recordingID != nil, track: sample.track), default: []]
+                .append(Voiceprint.similarity(sample.embedding, voice.embedding))
         }
         return kinds.values.map { kind in
             let closest = kind.sorted(by: >)
@@ -450,7 +474,7 @@ public enum VoiceMatching {
     }
 }
 
-/// What voiceprints say on a meeting's page.
+/// What voiceprints say on a meeting's or a recording's page.
 public enum VoiceSuggestions {
     /// Shown names that matching gave, and still stand. `given` is speakers.json's.
     static func namedFromVoice(_ voices: MeetingVoices, given: [String: String]) -> Set<String> {
@@ -459,8 +483,9 @@ public enum VoiceSuggestions {
     }
 
     /// For each voice still waiting for a name, who it sounds like: people in People first, then another voice of the
-    /// same meeting it may be the other half of.
-    public static func suggestions(_ voices: MeetingVoices, names: [String: String], people: [Person]) -> [String: [SpeakerSuggestion]] {
+    /// same meeting it may be the other half of. `place` is what the page shows: a meeting or a recording.
+    public static func suggestions(_ voices: MeetingVoices, names: [String: String], people: [Person],
+                                   in place: String = "meeting") -> [String: [SpeakerSuggestion]] {
         func shown(_ label: String) -> String { names[label] ?? label }
         var result: [String: [SpeakerSuggestion]] = [:]
         func add(_ suggestion: SpeakerSuggestion, to label: String) {
@@ -472,16 +497,22 @@ public enum VoiceSuggestions {
             // By who it is, not the name saved with the match: People may have renamed, merged or forgotten them since.
             guard let person = people.first(where: { $0.id == match.personID }) else { continue }
             let name = person.isMe ? MeetingPostProcessor.microphoneLabel : person.name
-            let meetings = person.meetingIDs.count
-            let heard = meetings > 1 ? "from \(meetings) meetings" : meetings == 1 ? "from another meeting" : "in People"
             let who = person.isMe ? "you" : SpeakerSuggestions.firstName(name)
             let how = match.similarity >= VoiceMatching.suggestThreshold ? "Sounds like" : "Might be"
-            add(SpeakerSuggestion(name: name, reason: "\(how) \(who), \(heard)."), to: label)
+            add(SpeakerSuggestion(name: name, reason: "\(how) \(who), \(heard(person, on: place))."), to: label)
         }
         for (a, b, _) in VoiceMatching.sameVoice(voices.voices) {
-            add(SpeakerSuggestion(name: shown(b), reason: "Sounds like the same voice as \(shown(b)) in this meeting."), to: a)
-            add(SpeakerSuggestion(name: shown(a), reason: "Sounds like the same voice as \(shown(a)) in this meeting."), to: b)
+            add(SpeakerSuggestion(name: shown(b), reason: "Sounds like the same voice as \(shown(b)) in this \(place)."), to: a)
+            add(SpeakerSuggestion(name: shown(a), reason: "Sounds like the same voice as \(shown(a)) in this \(place)."), to: b)
         }
         return result
+    }
+
+    /// Where People knows someone from: "from another meeting", "from 2 meetings and 1 recording".
+    private static func heard(_ person: Person, on place: String) -> String {
+        let places = [("meeting", person.meetingIDs.count), ("recording", person.recordingIDs.count)].filter { $0.1 > 0 }
+        guard let first = places.first else { return "in People" }
+        if places.count == 1, first.1 == 1 { return "from \(first.0 == place ? "another" : "a") \(first.0)" }
+        return "from " + places.map { "\($0.1) \($0.0)\($0.1 == 1 ? "" : "s")" }.joined(separator: " and ")
     }
 }

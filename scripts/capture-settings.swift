@@ -837,6 +837,16 @@ struct SettingsCapture {
             }
             try await page("tutorial", samples.tutorial, height: 4_200) { $0.player.seek(246) }
             try await page("tutorial-window", samples.tutorial)
+            try await page("voices", samples.voices, height: 700)
+            // Who's This? for a voice People knows from another recording, then for one that has a name.
+            for (name, recording, voice, height) in [("who", samples.voices, "Speaker 1", 440.0), ("who-rename", samples.tutorial, "Maya", 380)] {
+                let page = RecordingPage(recording, controller: recordings)
+                await page.load(recording)
+                page.listen()
+                let who = RecordingWhoIsThis(voice: voice, page: page) {}.background(Color(nsColor: .windowBackgroundColor))
+                try await shoot("recordings-" + name + suffix, AnyView(who), NSSize(width: 400, height: height), dark)
+                page.player.close()
+            }
             try await page("tutorial-wide", samples.tutorial, width: 1_000) { $0.player.seek(246) }
             try await page("find", samples.tutorial, width: 1_000) {
                 $0.query = "unavailable"
@@ -1431,7 +1441,7 @@ private enum SampleMeetings {
 /// phone recording, a voice memo, a link whose video is gone, and ones still being worked on. Every picture is drawn here.
 private enum SampleRecordings {
     struct Samples {
-        var tutorial, stale, silent, short, memo, gone, working, waiting, missing, failed, writing: Recording
+        var tutorial, stale, silent, short, memo, gone, working, waiting, missing, failed, writing, voices: Recording
     }
 
     static func write(in store: RecordingStore, files: URL) async throws -> Samples {
@@ -1463,6 +1473,18 @@ private enum SampleRecordings {
         let gone = try await tutorial("Sharing a folder with Northwind Sync",
                                       RecordingSource(name: "YouTube", link: .init(identity: "youtube:northwind01", page: page, channel: "Northwind")), ago: 9 * day)
         try await store.save(summary(evidence: store.evidenceRevision(gone.id), style: .concise), for: gone.id)
+
+        // The same two people, without names here: one is known from the tutorial.
+        let voices = try await tutorial("Northwind Sync, your questions", file, ago: 4 * day)
+        for (recording, levels) in [(full, [1, 2]), (voices, [1, 3])] {
+            let made = levels.enumerated().map { index, level in
+                var embedding = [Float](repeating: 0, count: VoiceprintModel.dimensions)
+                embedding[level] = 1
+                return MeetingVoice(label: "Speaker \(index + 1)", track: .system, seconds: 40, clipStart: 2, clipEnd: 14, embedding: embedding)
+            }
+            try JSONEncoder().encode(made).write(to: store.directory(recording.id).appendingPathComponent("voices.json"))
+            try await store.nameSpeaker(recording.id, label: "Speaker 1", recording.id == full.id ? "Maya" : "")
+        }
 
         var writing = try await tutorial("Northwind Sync release walkthrough", file, ago: 2 * day)
         writing = try await store.update(writing.id) { $0.summary = RecordingWork(.running) }
@@ -1529,7 +1551,7 @@ private enum SampleRecordings {
         try await store.add(failed)
 
         return Samples(tutorial: full, stale: stale, silent: silent, short: short, memo: memo, gone: gone, working: working, waiting: waiting,
-                       missing: lost, failed: failed, writing: writing)
+                       missing: lost, failed: failed, writing: writing, voices: voices)
     }
 
     // MARK: Words

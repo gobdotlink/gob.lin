@@ -809,15 +809,20 @@ final class MeetingsController: ObservableObject {
         }
     }
 
+    /// The voiceprints of recordings, which go with the rest. Set by the app model.
+    var forgetRecordingVoices: @MainActor () async throws -> Void = {}
+
     /// Deletes every voiceprint; a failure stays in Settings with Try Again until it works.
     func forgetVoices() async {
-        do {
-            try await library.store.forgetVoices()
-            voiceCleanupFailure = nil
-        } catch {
-            logger.error("couldn't forget voices: \(error.localizedDescription, privacy: .private)")
-            voiceCleanupFailure = error.localizedDescription
+        var failure: String?
+        // Recordings first: one that was still learning has finished by then, so People is emptied after it.
+        for forget in [forgetRecordingVoices, { [library] in try await library.store.forgetVoices() }] {
+            do { try await forget() } catch {
+                logger.error("couldn't forget voices: \(error.localizedDescription, privacy: .private)")
+                failure = failure.map { "\($0) \(error.localizedDescription)" } ?? error.localizedDescription
+            }
         }
+        voiceCleanupFailure = failure
         refreshList()
     }
 

@@ -103,6 +103,8 @@ import SwiftUI
         av.play()
     }
 
+    func pause() { av.pause() }
+
     func skip(_ seconds: Double) { seek(time + seconds) }
 
     /// Moves the playhead, playing on if it was playing. `exact` is off while scrubbing, where keeping up matters more.

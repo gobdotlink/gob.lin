@@ -337,7 +337,8 @@ struct RecordingTime: View {
 
 // MARK: - Voices
 
-/// Who talks, one name each with its colour and how long, when there's more than one. A name is a button that renames it.
+/// Who talks, one name each with its colour and how long, when there's more than one. A name is a button that names it. A
+/// voice without one says so, or asks about whoever in People it sounds very like.
 struct RecordingVoices: View {
     let page: RecordingPage
 
@@ -352,6 +353,10 @@ struct RecordingVoices: View {
                                 .frame(width: 9, height: 9)
                             Text(voice.name).font(.status.weight(.medium)).lineLimit(1)
                             Text(MeetingTimeline.length(voice.talkSeconds)).font(.meta).foregroundStyle(.secondary).monospacedDigit()
+                            if voice.needsName {
+                                Text(page.hints.likely[voice.name].map { "\($0)?" } ?? "Who's This?")
+                                    .font(.meta.weight(.medium)).foregroundStyle(GoblinBrand.mossText).lineLimit(1)
+                            }
                         }
                         .padding(.trailing, 10).frame(height: 24)
                     }
@@ -361,48 +366,43 @@ struct RecordingVoices: View {
     }
 }
 
-/// A voice's name; a click names it, for this recording only.
+/// A voice's name; a click opens Who's This? for it.
 struct VoiceNameButton<Face: View>: View {
     let voice: String
     let page: RecordingPage
     @ViewBuilder let face: Face
 
-    @State private var renaming = false
-    @State private var name = ""
+    @State private var naming = false
 
     var body: some View {
         Button {
-            name = MeetingTimeline.isUnnamed(voice) ? "" : voice
-            renaming = true
+            page.listen()
+            naming = true
         } label: { face.contentShape(Rectangle()) }
             .buttonStyle(.plain)
-            .help("Name this voice").accessibilityLabel(voice).accessibilityHint("Names this voice")
-            .popover(isPresented: $renaming, arrowEdge: .bottom) { form }
+            .help("Name this voice").accessibilityLabel(voice).accessibilityHint(hint)
+            .popover(isPresented: $naming, arrowEdge: .bottom) { RecordingWhoIsThis(voice: voice, page: page) { naming = false } }
     }
 
-    private var form: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Name This Voice").font(.cardTitle)
-                Spacer(minLength: 8)
-                // Its longest line, to hear who it is.
-                if page.original == .here, let clip = MeetingTimeline.clips(of: voice, in: page.turns, count: 1).first {
-                    Button("Play", systemImage: "play.fill") { page.play(from: clip.start, lead: 0) }.controlSize(.small).font(.status)
-                        .accessibilityLabel("Play this voice")
-                }
-            }
-            TextField(voice, text: $name).textFieldStyle(.roundedBorder).onSubmit(save).accessibilityLabel("Name")
-            HStack {
-                Spacer()
-                Button("Cancel") { renaming = false }.keyboardShortcut(.cancelAction)
-                Button("Save", action: save).prominent().keyboardShortcut(.defaultAction)
-            }
+    private var hint: String { page.hints.likely[voice].map { "Sounds like \($0). Names this voice" } ?? "Names this voice" }
+}
+
+/// Who's This? for a recording's voice.
+struct RecordingWhoIsThis: View {
+    let voice: String
+    let page: RecordingPage
+    let onClose: () -> Void
+
+    var body: some View {
+        if let lane = page.voices.first(where: { $0.name == voice }) {
+            WhoIsThisView(meeting: nil, lane: lane, lanes: page.voices, turns: page.turns, participants: MeetingParticipants(),
+                          voiceSuggestions: page.hints.suggestions[voice] ?? [], people: page.hints.people,
+                          remembersVoices: page.hints.remembered, renaming: !lane.needsName, player: page.clips,
+                          onName: { onClose(); page.rename(voice, to: $0) },
+                          onRemoveName: { onClose(); page.rename(voice, to: "") },
+                          // The line can be where this came from, which would scroll away under it.
+                          onShowInTranscript: { onClose(); page.show($0) },
+                          onClose: onClose)
         }
-        .padding(16).frame(width: 260)
-    }
-
-    private func save() {
-        renaming = false
-        page.rename(voice, to: name)
     }
 }

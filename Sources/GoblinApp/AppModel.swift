@@ -97,7 +97,8 @@ final class AppModel: ObservableObject {
                                       gate: speechPriority,
                                       root: dataDirectory?.appendingPathComponent("Meetings", isDirectory: true) ?? MeetingStorage.root)
         recordings = RecordingsController(defaults: defaults, servicesEnabled: servicesEnabled,
-                                          store: RecordingStore(root: dataDirectory?.appendingPathComponent("Recordings", isDirectory: true) ?? RecordingStore.defaultRoot),
+                                          store: RecordingStore(root: dataDirectory?.appendingPathComponent("Recordings", isDirectory: true) ?? RecordingStore.defaultRoot,
+                                                                voices: meetings.library.voices),
                                           notes: meetings.notes, speechModels: speechModels, gate: speechPriority)
         diagnostics = DiagnosticsModel(environment: diagnosticEnvironment, logDirectory: dataDirectory?.appendingPathComponent("logs", isDirectory: true))
         history = HistoryModel(directory: dataDirectory, defaults: defaults)
@@ -114,6 +115,12 @@ final class AppModel: ObservableObject {
         meetings.vocabulary = { [dictionary] in dictionary.entries.map(\.spelling) }
         recordings.vocabulary = meetings.vocabulary
         recordings.meetingIsRecording = { [meetings] in meetings.isRecording }
+        recordings.peopleChanged = { [meetings] in
+            let before = meetings.people
+            meetings.refreshPeople()
+            if meetings.people != before { meetings.recheckVoices() }
+        }
+        meetings.forgetRecordingVoices = { [recordings] in try await recordings.store.forgetVoices() }
         permissions = PermissionModel(snapshot: servicesEnabled ? nil : .init(microphone: .notDetermined, accessibility: false, inputMonitoring: false), monitorSystem: servicesEnabled, diagnostics: diagnostics)
         pasteboard = servicesEnabled ? .general : .withUniqueName()
         insertion = TextInsertionService(pasteboard: pasteboard, defaults: defaults, registerShortcuts: servicesEnabled)

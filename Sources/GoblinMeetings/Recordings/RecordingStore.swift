@@ -7,6 +7,7 @@ public actor RecordingStore {
     static let recordFile = "recording.json"
     static let transcriptFile = "transcript.json"
     static let speakersFile = "speakers.json"
+    static let voicesFile = "voices.json"
     static let momentsFile = "moments.json"
     static let summaryFile = "summary.json"
     static let framesFolder = "frames"
@@ -21,8 +22,13 @@ public actor RecordingStore {
     }
 
     public nonisolated let root: URL
+    /// Remember voices; nil leaves voiceprints and People alone.
+    nonisolated let voices: MeetingVoiceOptions?
 
-    public init(root: URL = RecordingStore.defaultRoot) { self.root = root.standardizedFileURL }
+    public init(root: URL = RecordingStore.defaultRoot, voices: MeetingVoiceOptions? = nil) {
+        self.root = root.standardizedFileURL
+        self.voices = voices
+    }
 
     // MARK: Reading
 
@@ -184,12 +190,19 @@ public actor RecordingStore {
     }
 
     /// Names a voice; an empty name, or its own label, takes the name away.
-    public func nameSpeaker(_ id: UUID, label: String, _ name: String) throws {
+    public func nameSpeaker(_ id: UUID, label: String, _ name: String) throws { try nameSpeakers(id, [label: name]) }
+
+    /// Names several voices at once, label → name, as when two of them are the same person. People learns from it while
+    /// Remember voices is on.
+    public func nameSpeakers(_ id: UUID, _ given: [String: String]) throws {
         _ = try recording(id)
         var names = speakerNames(id)
-        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        names[label] = name.isEmpty || name == label ? nil : name
+        for (label, name) in given {
+            let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            names[label] = name.isEmpty || name == label ? nil : name
+        }
         try write(names, Self.speakersFile, id)
+        try learnVoices(id)
     }
 
     /// Replaces the transcript at once. The one before stays whole until then. Names stay only when the voices were
@@ -198,7 +211,10 @@ public actor RecordingStore {
         _ = try recording(id)
         if let before = read(RecordingTranscript.self, Self.transcriptFile, id), before.labels != transcript.labels {
             try? FileManager.default.removeItem(at: directory(id).appendingPathComponent(Self.speakersFile))
+            try? voices?.people.forget(meetingID: VoiceSample.meetingID(ofRecording: id))
         }
+        // The voiceprints were the old transcript's voices.
+        try? FileManager.default.removeItem(at: directory(id).appendingPathComponent(Self.voicesFile))
         try write(transcript, Self.transcriptFile, id)
     }
 
@@ -251,6 +267,61 @@ public actor RecordingStore {
             throw error
         }
         return added
+    }
+
+    // MARK: Voices
+
+    /// Remember voices is on, there's more than one voice, and their voiceprints aren't made yet.
+    public func needsVoiceprints(_ id: UUID) -> Bool { transcriptForVoices(id) != nil }
+
+    /// The transcript to make them from.
+    func transcriptForVoices(_ id: UUID) -> RecordingTranscript? {
+        guard let voices, voices.enabled(), !FileManager.default.fileExists(atPath: directory(id).appendingPathComponent(Self.voicesFile).path),
+              let transcript = read(RecordingTranscript.self, Self.transcriptFile, id), transcript.labels.count > 1 else { return nil }
+        return transcript
+    }
+
+    /// Keeps voiceprints made from `transcript`, and People learns from the voices already named. Dropped when Remember
+    /// voices was turned off or the recording was transcribed again meanwhile.
+    func save(_ made: [MeetingVoice], from transcript: RecordingTranscript, for id: UUID) throws {
+        guard transcriptForVoices(id)?.createdAt == transcript.createdAt else { return }
+        try write(made, Self.voicesFile, id)
+        try learnVoices(id)
+    }
+
+    /// What this recording's names say about voices, in place of what they said before.
+    private func learnVoices(_ id: UUID) throws {
+        guard let voices, voices.enabled(), let made = read([MeetingVoice].self, Self.voicesFile, id) else { return }
+        // Not its title: People goes to iCloud with Sync Meetings, and recordings stay on this Mac.
+        try voices.people.learn(meetingID: VoiceSample.meetingID(ofRecording: id), title: "Recording", startedAt: try recording(id).addedAt,
+                                inPerson: false, voices: made, names: speakerNames(id), me: nil)
+    }
+
+    /// Who the voices still waiting for a name sound like, and names to pick from. Worked out from People as it is now
+    /// and never saved: only a name a person gives is.
+    public func voiceHints(_ id: UUID) -> RecordingVoiceHints {
+        var people: [Person] = [], hints = RecordingVoiceHints()
+        if let voices, voices.enabled() {
+            people = voices.people.people()
+            // This recording's own samples would only match themselves.
+            for index in people.indices { people[index].samples.removeAll { $0.recordingID == id } }
+            if let made = read([MeetingVoice].self, Self.voicesFile, id) { hints = RecordingVoiceHints(made, names: speakerNames(id), people: people) }
+            hints.remembered = true
+        }
+        let given = list().filter { $0.id != id }.flatMap { speakerNames($0.id).values }.filter(PeopleStore.isPersonName).sorted()
+        for name in people.map(\.name) + given where !hints.people.contains(where: { PeopleStore.sameName($0, name) }) { hints.people.append(name) }
+        return hints
+    }
+
+    /// Remember voices was turned off: deletes every recording's voiceprints. Names stay. Every file is tried even when
+    /// one fails.
+    public func forgetVoices() throws {
+        let stuck = list().filter { recording in
+            let url = directory(recording.id).appendingPathComponent(Self.voicesFile)
+            guard FileManager.default.fileExists(atPath: url.path) else { return false }
+            return (try? FileManager.default.removeItem(at: url)) == nil
+        }
+        if !stuck.isEmpty { throw MeetingStoreError.voicesNotForgotten(stuck.map(\.title)) }
     }
 
     // MARK: Summaries
@@ -323,6 +394,8 @@ public actor RecordingStore {
     public func delete(_ id: UUID) throws {
         let folder = directory(id)
         guard FileManager.default.fileExists(atPath: folder.path) else { return }
+        // What it taught about voices goes first, as for a meeting: once the folder is gone nothing points back to it.
+        try voices?.people.forget(meetingID: VoiceSample.meetingID(ofRecording: id))
         try FileManager.default.removeItem(at: folder)
     }
 
@@ -343,6 +416,8 @@ public actor RecordingStore {
         where UUID(uuidString: folder.lastPathComponent) != nil && !FileManager.default.fileExists(atPath: folder.appendingPathComponent(Self.recordFile).path) {
             try? FileManager.default.removeItem(at: folder)
         }
+        // Remember voices was turned off, but a quit came before every voiceprint was gone.
+        if voices?.enabled() == false { try? forgetVoices() }
         for recording in list() {
             if RecordingStage.allCases.contains(where: { recording[$0].status == .running }) {
                 _ = try? update(recording.id) { recording in
