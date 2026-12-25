@@ -26,19 +26,21 @@ public struct SummaryEdit: Codable, Sendable, Equatable {
         SummaryEdit(changes: changes.reversed().map { Change(id: $0.id, before: $0.after, after: $0.before) })
     }
 
-    /// Whether any of it is still there, as it is until the summary is written again.
-    public func isIn(_ summary: any EditableSummary) -> Bool {
+    /// Whether any of it is still there, as it is until the summary is written again. `reading` is how a stored line is
+    /// shown in `summary`, such as with its spelling fixes.
+    public func isIn(_ summary: any EditableSummary, reading: (String) -> String = { $0 }) -> Bool {
         let lines = summary.lines
-        return changes.contains { change in change.after.map(lines.contains) ?? false }
+        return changes.contains { change in change.after.map { lines.contains(Line(text: reading($0.text), at: $0.at)) } ?? false }
     }
 
     /// The answer's points as new lines, in the summary's own tokens when both number the same voices. A line it already
-    /// has isn't added again, as when an earlier version with the answer in it was gone back to.
-    public static func adding(_ answer: SourceAnswer, to summary: any EditableSummary, names: [String: String], sameVoices: Bool) -> SummaryEdit {
+    /// has isn't added again, as when an earlier version with the answer in it was gone back to. `reading` as in `isIn`.
+    public static func adding(_ answer: SourceAnswer, to summary: any EditableSummary, names: [String: String], sameVoices: Bool,
+                              reading: (String) -> String = { $0 }) -> SummaryEdit {
         let there = summary.lines
         return SummaryEdit(changes: answer.points.compactMap { point in
             let line = Line(text: translate(point.text, from: answer.speakers, to: sameVoices ? summary.speakers : nil, names: names), at: point.times.first)
-            return there.contains(line) ? nil : Change(before: nil, after: line)
+            return there.contains(Line(text: reading(line.text), at: line.at)) ? nil : Change(before: nil, after: line)
         })
     }
 
@@ -55,6 +57,8 @@ public struct SummaryEdit: Codable, Sendable, Equatable {
 /// A summary whose lines can be reworded one by one: a meeting's notes, a recording's summary.
 public protocol EditableSummary: Sendable {
     typealias Place = (text: WritableKeyPath<Self, String>, at: WritableKeyPath<Self, Double?>?)
+    /// Which version this is: changing lines keeps it, writing the summary again or going back to an earlier one doesn't.
+    var writtenAt: Date { get }
     /// Token ("S2") → the voice's label.
     var speakers: [String: String] { get }
     /// `[S2]` → the voice's current name.
@@ -98,6 +102,8 @@ extension EditableSummary {
 }
 
 extension MeetingNotes: EditableSummary {
+    public var writtenAt: Date { written.createdAt }
+
     /// Where added lines go: a section of their own at the end, so they can't pass for something under another heading.
     static let addedHeading = "More from the meeting"
 
@@ -124,6 +130,7 @@ extension MeetingNotes: EditableSummary {
 }
 
 extension RecordingSummary: EditableSummary {
+    public var writtenAt: Date { written.createdAt }
     public var speakers: [String: String] { written.speakers }
 
     public var places: [Place] {
@@ -142,21 +149,27 @@ extension RecordingSummary: EditableSummary {
 }
 
 extension MeetingStore {
+    /// How a line of the notes as stored reads in `notes(_:)`: with every spelling fix.
+    public func notesReading(_ id: String) throws -> @Sendable (String) -> String {
+        let fixes = MeetingNotesFixer.compile(MeetingNotesFile.allFixes(try directory(for: id)))
+        return { MeetingNotesFixer.settle($0, fixes) }
+    }
+
     /// Changes the notes' lines in place and returns what was changed. The fixes in them count when lines are compared.
-    public func editNotes(_ id: String, _ edit: SummaryEdit) throws -> SummaryEdit {
+    /// With `version`, only the notes written then are changed.
+    public func editNotes(_ id: String, _ edit: SummaryEdit, of version: Date? = nil) throws -> SummaryEdit {
         let directory = try directory(for: id)
-        guard var notes = MeetingNotesFile.stored(directory) else { return SummaryEdit(changes: []) }
-        let fixes = MeetingNotesFixer.compile(MeetingNotesFile.allFixes(directory))
-        let made = notes.make(edit) { MeetingNotesFixer.settle($0, fixes) }
+        guard var notes = MeetingNotesFile.stored(directory), version == nil || version == notes.writtenAt else { return SummaryEdit(changes: []) }
+        let made = notes.make(edit, reading: try notesReading(id))
         if !made.changes.isEmpty { try MeetingNotesFile.write(notes, to: directory) }
         return made
     }
 }
 
 extension RecordingStore {
-    /// Changes the summary's lines in place and returns what was changed.
-    public func editSummary(_ id: UUID, _ edit: SummaryEdit) throws -> SummaryEdit {
-        guard var summary = summary(id) else { return SummaryEdit(changes: []) }
+    /// Changes the summary's lines in place and returns what was changed. With `version`, only the one written then is changed.
+    public func editSummary(_ id: UUID, _ edit: SummaryEdit, of version: Date? = nil) throws -> SummaryEdit {
+        guard var summary = summary(id), version == nil || version == summary.writtenAt else { return SummaryEdit(changes: []) }
         let made = summary.make(edit)
         if !made.changes.isEmpty { try editSummary(id) { [summary] in $0 = summary } }
         return made

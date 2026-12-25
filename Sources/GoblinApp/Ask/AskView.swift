@@ -58,7 +58,7 @@ struct AskSection<Times: View>: View {
 
     /// Who gets what, before anything goes.
     static func sharing(_ source: AskSource, _ model: String, _ company: String) -> String {
-        "I answer with \(model). Each question sends the transcript, the text on \(source.kind == .meeting ? "shared screens" : "its pictures") and what you asked before to \(company)."
+        "I answer with \(model). Each question sends the title and length, the transcript with names, the text on \(source.kind == .meeting ? "shared screens" : "its pictures"), and your earlier questions and answers to \(company)."
             + (source.summary == nil ? "" : " Rewriting the \(source.summaryName) sends \(source.kind == .meeting ? "them" : "it") too.")
     }
 
@@ -192,9 +192,14 @@ private struct AskPreview<Times: View>: View {
     let preview: AskThread.Preview
     let time: (Double) -> Times
 
+    /// Another version of the summary is showing now, whose lines and voices these weren't worked out for.
+    private var isOutdated: Bool { preview.version != source.summary?.writtenAt }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if preview.edit.changes.isEmpty {
+            if isOutdated {
+                Text("This was for another version of the \(source.summaryName).").font(.status)
+            } else if preview.edit.changes.isEmpty {
                 Text("The \(source.summaryName) already \(source.kind == .meeting ? "say" : "says") this.").font(.status)
             } else {
                 part("New lines", preview.edit.changes.filter { $0.before == nil })
@@ -202,7 +207,7 @@ private struct AskPreview<Times: View>: View {
             }
             HStack(spacing: 8) {
                 Spacer(minLength: 0)
-                if preview.edit.changes.isEmpty {
+                if isOutdated || preview.edit.changes.isEmpty {
                     Button("Done") { thread.preview = nil }
                 } else {
                     Button("Cancel") { thread.preview = nil }
