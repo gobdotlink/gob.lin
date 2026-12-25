@@ -29,10 +29,12 @@ final class CaptureFile {
     }
 
     func append(_ samples: [Float]) throws {
-        guard let handle, sampleCount + Int64(samples.count) <= Int64((UInt32.max - 36) / 4) else {
+        guard let handle, sampleCount + Int64(samples.count) <= Int64((UInt32.max - 36) / 2) else {
             throw AudioCaptureFailure(.storageFailed, recoveryURL: partialURL)
         }
-        try samples.withUnsafeBytes { try handle.write(contentsOf: Data($0)) }
+        // 16-bit, as meetings keep theirs: half the size of the float samples they arrive as.
+        let pcm = samples.map { Int16((max(-1, min(1, $0)) * 32_767).rounded()).littleEndian }
+        try pcm.withUnsafeBytes { try handle.write(contentsOf: Data($0)) }
         sampleCount += Int64(samples.count)
         if checkpointTime.duration(to: .now) >= .seconds(1) { try checkpoint(); checkpointTime = .now }
     }
@@ -41,7 +43,7 @@ final class CaptureFile {
         guard let handle else { return }
         try handle.seek(toOffset: 0)
         try handle.write(contentsOf: Self.header(samples: sampleCount))
-        try handle.truncate(atOffset: UInt64(44 + sampleCount * 4))
+        try handle.truncate(atOffset: UInt64(44 + sampleCount * 2))
         try handle.seekToEnd()
         try handle.synchronize()
     }
@@ -68,7 +70,7 @@ final class CaptureFile {
     func preserve() {
         if let handle, let bytes = try? handle.seekToEnd(),
            bytes >= 44, bytes - 44 <= UInt64(UInt32.max - 36) {
-            sampleCount = max(sampleCount, Int64((bytes - 44) / 4))
+            sampleCount = max(sampleCount, Int64((bytes - 44) / 2))
             try? checkpoint()
         }
         try? handle?.close(); handle = nil
@@ -87,17 +89,19 @@ final class CaptureFile {
             let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
             do {
                 let header = try handle.read(upToCount: 44) ?? Data()
-                let expected = Self.header(samples: 0)
-                guard header.count == 44,
-                      header[0..<4] == expected[0..<4], header[8..<40] == expected[8..<40] else {
+                // An earlier version's recording, cut short before an update, holds float samples.
+                guard header.count == 44, let bits = [16, 32].first(where: {
+                    let expected = Self.header(samples: 0, bits: $0)
+                    return header[0..<4] == expected[0..<4] && header[8..<40] == expected[8..<40]
+                }) else {
                     try handle.close(); continue
                 }
                 let bytes = try handle.seekToEnd()
                 guard bytes >= 44, bytes - 44 <= UInt64(UInt32.max - 36) else { try handle.close(); continue }
-                let samples = Int64((bytes - 44) / 4)
+                let samples = Int64(bytes - 44) / Int64(bits / 8)
                 try handle.seek(toOffset: 0)
-                try handle.write(contentsOf: Self.header(samples: samples))
-                try handle.truncate(atOffset: UInt64(44 + samples * 4))
+                try handle.write(contentsOf: Self.header(samples: samples, bits: bits))
+                try handle.truncate(atOffset: UInt64(44 + samples * Int64(bits / 8)))
                 try handle.synchronize()
                 let final = url.deletingLastPathComponent().appendingPathComponent(url.lastPathComponent.replacingOccurrences(of: ".partial.wav", with: ".wav"))
                 try FileManager.default.moveItem(at: url, to: final)
@@ -116,14 +120,15 @@ final class CaptureFile {
         guard fsync(fd) == 0 else { throw AudioCaptureFailure(.storageFailed) }
     }
 
-    private static func header(samples: Int64) -> Data {
+    private static func header(samples: Int64, bits: Int = 16) -> Data {
         var bytes = Data()
         func ascii(_ string: String) { bytes.append(contentsOf: string.utf8) }
         func u16(_ value: UInt16) { var value = value.littleEndian; withUnsafeBytes(of: &value) { bytes.append(contentsOf: $0) } }
         func u32(_ value: UInt32) { var value = value.littleEndian; withUnsafeBytes(of: &value) { bytes.append(contentsOf: $0) } }
-        ascii("RIFF"); u32(36 + UInt32(samples * 4)); ascii("WAVEfmt "); u32(16)
-        u16(3); u16(1); u32(16_000); u32(64_000); u16(4); u16(32)
-        ascii("data"); u32(UInt32(samples * 4))
+        let bytesPerSample = bits / 8, size = UInt32(samples * Int64(bytesPerSample))
+        ascii("RIFF"); u32(36 + size); ascii("WAVEfmt "); u32(16)
+        u16(bits == 32 ? 3 : 1); u16(1); u32(16_000); u32(UInt32(16_000 * bytesPerSample)); u16(UInt16(bytesPerSample)); u16(UInt16(bits))
+        ascii("data"); u32(size)
         return bytes
     }
 }
