@@ -189,4 +189,22 @@ import Testing
         try await recording("Bread", [("Speaker 1", "Feed the sourdoh twice a day."), ("Speaker 1", "Sourdoh likes a warm kitchen.")])
         #expect(try await titles(find(["query": "What might really help our sourdough get better"])).first == "Bread")
     }
+
+    @Test func oneWordFindsItselfBeforeWordsThatOnlyLookLikeIt() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let lookalike = "Keyword, keyword, keyword.", long = String(repeating: "and then we went on about the weather for a while ", count: 12)
+        for day in 1...3 { try meeting("Keyword research \(day)", day: day, Array(repeating: ("You", lookalike), count: 10)) }
+        // Said once, late in a long paragraph, after plenty of the other word in the same recording.
+        try await recording("Phone typing", Array(repeating: ("Speaker 1", lookalike), count: 8) + [("Speaker 1", long + "the keyboard has a mic button")])
+        try await recording("Desk tour", [("Speaker 1", "Welcome back.")], looks: ["keyboard"])
+
+        let answer = try await find(["query": "keyboard"])
+        let order = titles(answer)
+        #expect(order.first == "Phone typing" && order.last == "Desk tour" && order.count == 5)
+        // Its first excerpt too: only a few are shown.
+        #expect(answer.split(separator: "\n").first { $0.hasPrefix("   - ") }?.contains("**keyboard**") == true)
+        #expect(try await titles(find(["query": "keyboard", "scope": "meetings"])).count == 3)
+        // Nobody says this one, so what's close to it is what there is.
+        #expect(try await titles(find(["query": "keywird"])).count == 4)
+    }
 }
