@@ -96,7 +96,14 @@ import UniformTypeIdentifiers
     /// The video on the page is in view; otherwise a small one stays in the corner while it plays.
     var videoInView = true
     var dockClosed = false
-    @ObservationIgnored weak var undoManager: UndoManager?
+    /// The title as it was when renaming it began, so one that arrives meanwhile isn't put back by leaving it. Nil while
+    /// it's only there to read.
+    var renaming: String?
+    /// The window's, while the page is showing. What the page put on it leaves with the page: an undo manager doesn't keep
+    /// its targets, so ⌘Z on the next page would call one that's gone.
+    @ObservationIgnored weak var undoManager: UndoManager? {
+        didSet { if undoManager !== oldValue { oldValue?.removeAllActions(withTarget: self) } }
+    }
 
     // MARK: Find
 

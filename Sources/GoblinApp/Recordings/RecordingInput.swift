@@ -50,6 +50,10 @@ struct RecordingInput: NSViewRepresentable {
         /// that only puts a selection away.
         private func clicked(_ point: NSPoint, _ clicks: Int, plain: Bool, in window: NSWindow) {
             click?.cancel()
+            // A click beside the title is done with renaming it. AppKit would leave the keyboard there.
+            if page.renaming != nil, let title = window.firstResponder as? NSTextView, !title.bounds.contains(title.convert(point, from: nil)) {
+                window.makeFirstResponder(nil)
+            }
             guard clicks == 1, plain, page.original == .here, !hasSelection(window),
                   // On words, not on something lying over them.
                   let hit = window.contentView?.superview?.hitTest(point), hit is NSTextField || hit is NSTextView,
