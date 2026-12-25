@@ -38,8 +38,10 @@ import Testing
     }
 
     @discardableResult
-    private func recording(_ title: String, _ said: [(String, String)], overview: String? = nil, screen: String? = nil, looks: [String] = []) async throws -> String {
-        let recording = Recording(title: title, source: RecordingSource(name: "video.mp4"))
+    private func recording(_ title: String, _ said: [(String, String)], overview: String? = nil, screen: String? = nil, looks: [String] = [],
+                           link: String? = nil) async throws -> String {
+        let recording = Recording(title: title, source: try link.map { let link = try RecordingLink($0); return RecordingSource(name: link.site, link: link.saved) }
+                                  ?? RecordingSource(name: "video.mp4"))
         try await recordings.add(recording)
         try await recordings.save(RecordingTranscript(turns: turns(said), engine: "test", hasWordTimes: false), for: recording.id)
         let images = root.appendingPathComponent("images")
@@ -106,6 +108,33 @@ import Testing
         for bad in [[:], ["query": "  "], ["query": "kestrel", "scope": "history"], ["query": .string(String(repeating: "kestrel ", count: 200))]] as [JSONValue] {
             await #expect(throws: MeetingQuery.Failure.self) { try await find(bad) }
         }
+    }
+
+    /// "https://host/TOKEN.mp4" is called TOKEN until someone renames it, and a summary written meanwhile can say so.
+    @Test func aTitleTakenFromAPrivateLinkIsNeitherShownNorFound() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = try await recording("zq7-Token_88x", [("Speaker 1", "Load the kiln cold.")], overview: "In ZQ7 token 88x (zq7-Token_88x.mp4), a potter fires a kiln.",
+                                     looks: ["pottery"], link: "https://files.example.com/share/zq7-Token_88x.mp4?key=1")
+        func leaks(_ answer: String) -> Bool { ["zq7", "88x", "share/"].contains { answer.lowercased().contains($0) } }
+
+        for query in ["kiln", "potter", "pottery", "files.example.com", "recording"] {
+            let answer = try await find(["query": .string(query)])
+            #expect(titles(answer) == ["files.example.com recording"] && answer.contains(id) && !leaks(answer), "\(answer)")
+        }
+        #expect(try await find(["query": "potter"]).contains("summary: In … (….mp4), a **potter** fires a kiln."))
+        // Finding it by a guess would confirm the guess.
+        for query in ["zq7-Token_88x", "zq7", "88x", "\"token 88x\""] {
+            #expect(try await find(["query": .string(query)]).hasPrefix("Nothing in"), "\(query)")
+        }
+
+        // The app's own search still knows it, also when one library is read both ways.
+        await library.refresh(meetings: true)
+        #expect(await library.search("zq7").first?.item.title == "zq7-Token_88x")
+        #expect(await library.search("\"token 88x\" potter").first?.places.isEmpty == false)
+        #expect(try await !leaks(find(["query": "potter"])))
+        // A name a person gave is theirs to be found by.
+        try await recordings.rename(#require(UUID(uuidString: id)), to: "Kiln night")
+        #expect(try await titles(find(["query": "night"])) == ["Kiln night"])
     }
 
     @Test func pagesThroughWhatMatches() async throws {
