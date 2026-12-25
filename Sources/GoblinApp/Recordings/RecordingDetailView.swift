@@ -333,7 +333,12 @@ private struct RecordingHeader: View {
                 if page.renaming != nil {
                     TextField("Title", text: $title, axis: .vertical)
                         .textFieldStyle(.plain).focused($focused)
-                        .onAppear { focused = true }
+                        .onAppear {
+                            focused = true
+                            // With VoiceOver on, SwiftUI drops that and the list gets the keyboard. Asked again once the
+                            // field is there, unless another one, such as Ask's, has taken it since.
+                            DispatchQueue.main.async { if !(NSApp.keyWindow?.firstResponder is NSText) { focused = true } }
+                        }
                         .onSubmit(save)
                         .onExitCommand(perform: cancel)
                         .onChange(of: focused) { _, focused in if !focused { save() } }
