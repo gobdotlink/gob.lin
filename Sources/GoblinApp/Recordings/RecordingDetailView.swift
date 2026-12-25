@@ -40,6 +40,8 @@ private struct RecordingPageView: View {
     let onShownMoment: () -> Void
 
     @State private var page: RecordingPage
+    /// The page itself has the keyboard, not a field, button or popover on it.
+    @State private var hasKeyboard = false
     /// The transcript beside the page, remembered like an inspector; put away, it closes the page.
     @AppStorage("recordings.transcriptBeside") private var wantsBeside = true
     @Environment(\.undoManager) private var undoManager
@@ -136,8 +138,10 @@ private struct RecordingPageView: View {
             }
             if page.loaded { bar(narrow: narrow) }
         }
-        // Space and the arrows play and move once the page has the keyboard, as in any player; fields and buttons keep
-        // theirs. `RecordingInput` does the same after a click.
+        // Space and the arrows play and move once the page has the keyboard, as in any player. What's focused on the page
+        // or in a popover from it keeps its keys: SwiftUI asks the page first, so it has to pass them on.
+        // `RecordingInput` does the same after a click.
+        .background { KeyboardReader(isHere: $hasKeyboard) }
         .focusable().focusEffectDisabled()
         .onKeyPress(.space) { key { page.togglePlay() } }
         .onKeyPress(.leftArrow) { key { page.player.skip(-5) } }
@@ -157,7 +161,7 @@ private struct RecordingPageView: View {
     }
 
     private func key(_ action: () -> Void) -> KeyPress.Result {
-        guard page.original == .here else { return .ignored }
+        guard hasKeyboard, page.original == .here else { return .ignored }
         action()
         return .handled
     }
@@ -266,6 +270,14 @@ private struct RecordingPageView: View {
                 .help("Delete the fetched media, or the whole recording")
         }
     }
+}
+
+/// Says whether the focusable view around it has the keyboard itself. `focused(_:)` there is also true for anything in it.
+private struct KeyboardReader: View {
+    @Environment(\.isFocused) private var isFocused
+    @Binding var isHere: Bool
+
+    var body: some View { Color.clear.onChange(of: isFocused, initial: true) { isHere = isFocused } }
 }
 
 /// A time an answer rests on. With nothing left to play it goes to the words themselves.
