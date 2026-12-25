@@ -324,7 +324,9 @@ import UniformTypeIdentifiers
 
     /// The summary was written again in place of `version`.
     private func rewrote(_ version: RecordingStore.EarlierSummary) {
-        let message = summary?.written.ask.map { "Rewrote the summary: “\($0)”." } ?? "Rewrote the summary."
+        // Stopped partway, the new one leaves out what the old one had on the rest.
+        let what = summary?.written.gaps.isEmpty == false ? "Rewrote the summary for part of this recording" : "Rewrote the summary"
+        let message = summary?.written.ask.map { "\(what): “\($0)”." } ?? "\(what)."
         let left = controller.notes.ask.thread(store.directory(id)).left(in: version.summary)
         changed(message, warning: left, isRewrite: true) { [controller, id] in controller.restoreSummary(version.id, of: id) }
         // It took a while, so the person may be anywhere by now.
@@ -408,7 +410,8 @@ import UniformTypeIdentifiers
     /// Where Search sent someone: the playhead there, paused, and the transcript at the line or the picture.
     func show(at: Double?, picture: Int?) {
         let moment = picture.flatMap(moment)
-        guard let at = moment?.at ?? at else { return }
+        // The time the result showed: a picture can be kept later than the words on it, or than the point it goes with.
+        guard let at = at ?? moment?.at else { return }
         following = false
         if original == .here { player.seek(at) }
         reveal = moment.map { .picture($0.id) } ?? (turns.last { $0.start <= at } ?? turns.first).map { .line($0.id) }

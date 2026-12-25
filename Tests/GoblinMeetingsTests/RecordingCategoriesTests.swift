@@ -35,6 +35,12 @@ private func recording(_ format: RecordingFormat? = nil, _ topics: [String] = []
     #expect(filter.isEmpty)
 }
 
+@Test func aLongTopicIsStillItselfTheSecondTime() throws {
+    // The 40th character is a space.
+    let topic = try #require(RecordingCategories.topic(String(repeating: "a", count: 39) + " and more", known: []))
+    #expect(RecordingCategories.topic(topic, known: []) == topic)
+}
+
 @Test func recordingsFromOtherVersionsStillOpen() throws {
     let saved = recording(.voiceMemo, ["Cars"])
     var fields = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(saved)) as? [String: Any])

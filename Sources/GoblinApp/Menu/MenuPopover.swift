@@ -773,13 +773,13 @@ private struct RecentRow: View {
 // MARK: Recordings
 
 extension RecordingsController {
-    /// The import to tell about in the menu bar: the one being worked on, or else the newest that's still waiting or that
-    /// didn't work. After a day only the page tells.
+    /// The import to tell about in the menu bar: the one being worked on, or else the newest that's still waiting, or else
+    /// the newest that didn't work or is being summarized. After a day only the page tells.
     var unfinishedImport: Recording? {
         let open = recordings.filter { recording in
             recording.addedAt > Date().addingTimeInterval(-86_400) && status(recording).map { $0.light != .off } ?? false
         }
-        return open.first { progress[$0.id]?.state == .running } ?? open.first
+        return open.first { $0.isUnfinished && progress[$0.id]?.state == .running } ?? open.first(where: \.isUnfinished) ?? open.first
     }
 }
 

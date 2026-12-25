@@ -26,14 +26,17 @@ final class RecordingsController: ObservableObject {
     @Published var focusedID: UUID?
     /// Something that went wrong with an import or an edit, as a sentence for an alert. `RecordingsView` shows it.
     @Published var problem: String?
-    /// Write a summary as soon as a new recording is ready. Off until the person turns it on, and it turns itself off
-    /// when the notes model changes: they said yes to the one they were shown.
-    @Published var summarizesNew: Bool {
-        didSet {
-            defaults.set(summarizesNew, forKey: Self.summarizesNewKey)
-            if summarizesNew, !oldValue { rememberSummaryModel() }
+    /// Write a summary as soon as a new recording is ready. Off until the person turns it on, and off again once the notes
+    /// model is another one: they said yes to the one they were shown. Which one it is can take a moment to find out.
+    var summarizesNew: Bool {
+        get { saidYes && (summaryModel == nil || summaryModel == defaults.string(forKey: Self.summarizesWithKey)) }
+        set {
+            if newValue, let summaryModel { remember(summaryModel) }
+            saidYes = newValue && summaryModel != nil
         }
     }
+    /// To the notes model saved with it, which may not be the one chosen now.
+    @Published private var saidYes: Bool { didSet { defaults.set(saidYes, forKey: Self.summarizesNewKey) } }
     static let summarizesNewKey = "recordings.summarizesNew"
     private static let summarizesSinceKey = "recordings.summarizesNew.since"
     private static let summarizesWithKey = "recordings.summarizesNew.model"
@@ -111,7 +114,7 @@ final class RecordingsController: ObservableObject {
         self.notes = notes
         self.speechModels = speechModels
         self.gate = gate
-        summarizesNew = defaults.bool(forKey: Self.summarizesNewKey)
+        saidYes = defaults.bool(forKey: Self.summarizesNewKey)
     }
 
     subscript(_ id: UUID) -> Recording? { recordings.first { $0.id == id } }
@@ -542,25 +545,21 @@ final class RecordingsController: ObservableObject {
 
     /// Consent applies only to the model shown when automatic summaries are enabled. What's still being worked on is new
     /// too, since its page is where most people are asked; what's done isn't.
-    private func rememberSummaryModel() {
-        guard let model = summaryModel else {
-            summarizesNew = false
-            return
-        }
+    private func remember(_ model: String) {
         defaults.set(Date(), forKey: Self.summarizesSinceKey)
         defaults.set(model, forKey: Self.summarizesWithKey)
         defaults.set(recordings.filter(\.isUnfinished).map(\.id.uuidString), forKey: Self.summarizesWorkingKey)
     }
 
     private var optIn: RecordingSummaryConsent? {
-        guard summarizesNew, let since = defaults.object(forKey: Self.summarizesSinceKey) as? Date else { return nil }
+        guard saidYes, let since = defaults.object(forKey: Self.summarizesSinceKey) as? Date else { return nil }
         return RecordingSummaryConsent(since: since, model: defaults.string(forKey: Self.summarizesWithKey),
                                        working: Set((defaults.stringArray(forKey: Self.summarizesWorkingKey) ?? []).compactMap(UUID.init(uuidString:))))
     }
 
     /// Who new recordings go to without being asked each time ("Anthropic"); nil while none do.
     var newSummariesGoTo: String? {
-        guard notes.choice != .none else { return nil }
+        guard notes.choice != .none, summarizesNew else { return nil }
         return optIn?.model.flatMap { $0.split(separator: "/").first }.flatMap { NotesTool(rawValue: String($0)) }?.company
     }
 

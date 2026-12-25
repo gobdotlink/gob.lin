@@ -49,7 +49,8 @@ public struct RecordingCategories: Codable, Sendable, Equatable {
 
     /// A topic as typed, tidied up, in the spelling `known` already has for it; nil when nothing is left.
     static func topic(_ typed: String, known: [String]) -> String? {
-        let typed = String(typed.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(40))
+        // Trimmed after the cut too, or a topic cut at a space is never found again to take off.
+        let typed = typed.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(40).trimmingCharacters(in: .whitespaces)
         return typed.isEmpty ? nil : known.first { $0.caseInsensitiveCompare(typed) == .orderedSame } ?? typed
     }
 }

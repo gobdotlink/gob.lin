@@ -97,7 +97,8 @@ struct RecordingsView: View {
             // Filtered when it's asked: one that just finished has left In Progress before the list is drawn again.
             .onAppear { recordings.isShowing = { id in selectedID == id && shown.contains { $0.id == id } } }
             .onDisappear { recordings.isShowing = { _ in false } }
-            .onChange(of: recordings.focusedID, initial: true) { _, focus in
+            // Once it's in the list, which takes a moment for what was just added.
+            .onChange(of: recordings.focusedID.flatMap { recordings[$0]?.id }, initial: true) { _, focus in
                 guard let focus else { return }
                 // What was just added shows, whatever the list was narrowed to.
                 (selectedID, search, filter) = (focus, "", .all)
