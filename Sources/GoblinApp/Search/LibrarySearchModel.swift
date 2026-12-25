@@ -33,6 +33,15 @@ struct LibraryMoment: Equatable {
         var place: Int?
         /// In what the model picked, not in what the words found.
         var byMeaning = false
+
+        /// What it opens; nil when it isn't among these.
+        func moment(in results: [LibraryResult]) -> LibraryMoment? {
+            guard let result = results.first(where: { $0.id == item }) else { return nil }
+            guard let place else { return LibraryMoment(id: item) }
+            guard result.places.indices.contains(place) else { return nil }
+            let found = result.places[place]
+            return LibraryMoment(id: item, at: found.at, picture: found.picture, source: found.source)
+        }
     }
 
     @Published var query = "" { didSet { if query != oldValue { typed() } } }
@@ -67,12 +76,10 @@ struct LibraryMoment: Equatable {
 
     var words: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
-    /// A row is told by its number, so one whose meeting or recording has other places now isn't selected anymore: Return
-    /// would open something else.
+    /// A row is told by its number, so it isn't selected anymore once Return would open something else.
     private func letGo(_ before: [LibraryResult], _ now: [LibraryResult], byMeaning: Bool) {
-        guard let row = selection, row.byMeaning == byMeaning else { return }
-        func places(_ results: [LibraryResult]) -> [LibraryResult.Place]? { results.first { $0.id == row.item }?.places }
-        if places(before) != places(now) { selection = nil }
+        guard let row = selection, row.byMeaning == byMeaning, row.moment(in: before) != row.moment(in: now) else { return }
+        selection = nil
     }
 
     // MARK: On this Mac
@@ -214,9 +221,9 @@ extension AppModel {
     var showsMeetings: Bool { meetings.enabled || meetingsSync.isOn }
 
     /// Opens a meeting's or a recording's page at a moment, paused.
-    func openLibrary(_ id: LibraryItemID, at place: LibraryResult.Place? = nil) {
-        libraryMoment = LibraryMoment(id: id, at: place?.at, picture: place?.picture, source: place?.source)
-        switch id {
+    func openLibrary(_ moment: LibraryMoment) {
+        libraryMoment = moment
+        switch moment.id {
         case .meeting(let meeting):
             meetings.show(meetingID: meeting)
             openSettings(.meetings)

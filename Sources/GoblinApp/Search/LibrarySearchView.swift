@@ -127,9 +127,7 @@ struct LibrarySearchView: View {
 
     private func open(_ row: LibrarySearchModel.Row) {
         search.selection = row
-        let result = (row.byMeaning ? picked : search.results).first { $0.id == row.item }
-        let place = row.place.flatMap { index in result.flatMap { $0.places.indices.contains(index) ? $0.places[index] : nil } }
-        model.openLibrary(row.item, at: place)
+        if let moment = row.moment(in: row.byMeaning ? picked : search.results) { model.openLibrary(moment) }
     }
 }
 
