@@ -72,6 +72,11 @@ final class HistoryIndexTests {
             #expect(forget.contains("SCAN sync USING COVERING INDEX") && forget.contains("sqlite_autoindex_entries_1 FOR IN-OPERATOR"))
             let unsent = try plan(HistoryStore.unsentQuery)
             #expect(unsent.contains("sqlite_autoindex_sync_1 FOR IN-OPERATOR"))
+            // The same for a page or batch of dictations looks up only those.
+            for query in [HistoryStore.unsentAmongQuery, HistoryStore.unsentDeletionsAmongQuery] {
+                let among = try plan(query)
+                #expect(among.contains("(id=?)") && !among.contains("SCAN entries") && !among.contains("SCAN sync"))
+            }
             // With statistics saying every row is unsettled, reading the whole table instead is as good.
             if !analyzed || mix != "edited" { #expect(unsent.contains("SCAN sync USING INDEX sync_unsettled")) }
         }
@@ -93,6 +98,13 @@ final class HistoryIndexTests {
         #expect(counts.total == 38 && counts.withWarnings == 12)
         #expect(pending.saves == ([39, 38, 37, 36, 35, 34, 31, 30, 2, 1].map { ids[$0] }))
         #expect(Set(pending.deletions) == [ids[3], ids[33]])
+
+        // Asked about some dictations, it answers the same for those, in the same order.
+        for asked in [Set(ids), Set(ids.filter { _ in Bool.random() }), [ids[0], UUID()], []] {
+            let among = try await store.pendingChanges(among: asked)
+            #expect(among.saves == pending.saves.filter(asked.contains))
+            #expect(among.deletions == pending.deletions.filter(asked.contains))
+        }
 
         // The build at opening may still be on its way and put them back, once; then ask again.
         var plain: (counts: HistoryCounts, pending: HistoryPendingChanges)
