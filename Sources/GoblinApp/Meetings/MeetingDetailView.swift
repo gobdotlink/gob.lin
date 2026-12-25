@@ -205,13 +205,15 @@ struct MeetingDetailView: View {
                 .overlay(alignment: .bottom) { AskWayBack(thread: ask).padding(12) }
                 .environment(ask)
             }
-            if meeting.state != .recording, detail != nil {
+            // Shown once loaded. With Ask open it's there before that, for what's typed right after picking the meeting.
+            if meeting.state != .recording, detail != nil || ask.isOpen {
                 MeetingAskBar(meeting: meeting, notes: savedNotes, model: notesModel,
                               strip: MeetingPlayerStrip(duration: meeting.duration, lanes: lanes, marks: detail?.marks ?? [], colors: colors,
                                                         player: player, screens: shared,
                                                         audioDeleted: detail.map { $0.microphoneAudio == nil && $0.systemAudio == nil } ?? false,
                                                         recordedElsewhere: meeting.recordedElsewhere),
                               source: askSource, thread: ask, isCovered: isCovered, onWrite: write, onEditTemplates: { editingTemplates = true })
+                    .opacity(detail == nil ? 0 : 1)
             }
         }
         .frame(maxWidth: .infinity)
