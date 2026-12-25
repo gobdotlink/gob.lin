@@ -1,19 +1,20 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-swift build --build-system native --product GoblinApp
-binary_directory=$(swift build --build-system native --show-bin-path)
+swift build --product GoblinApp
+binary_directory=$(swift build --show-bin-path)
 preview='.build/settings-capture/gob.lin Settings Capture.app'
 mkdir -p "$preview/Contents/MacOS" "$preview/Contents/Resources"
 objects="$binary_directory/settings-capture-objects.txt"
 python3 scripts/checks/app-objects.py "$binary_directory" > "$objects"
 swiftc -parse-as-library -swift-version 6 -target arm64-apple-macosx26.0 \
-    -I "$binary_directory/Modules" -I Sources/CSQLite \
+    -I Sources/CSQLite \
     -I .build/checkouts/FluidAudio/Sources/MachTaskSelfWrapper/include \
     -I .build/checkouts/FluidAudio/Sources/FastClusterWrapper/include \
     scripts/capture-settings.swift "@$objects" -lc++ -lsqlite3 \
     -o "$preview/Contents/MacOS/SettingsCapture"
 cp -R Sources/GoblinApp/Assets "$preview/Contents/Resources/"
+ln -sfn "$binary_directory"/*.bundle "$preview/Contents/Resources/"
 cat > "$preview/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
