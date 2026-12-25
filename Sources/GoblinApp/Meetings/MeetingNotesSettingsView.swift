@@ -47,6 +47,13 @@ struct MeetingNotesSettingsSection: View {
                     Text("Now \((settings.effort ?? option.defaultEffort ?? "the model's default").capitalized). Higher takes longer and uses more of your plan.").rowDetail()
                 }
             }
+            if model.asksAboutCodexInstructions {
+                Toggle(isOn: Binding(get: { model.includesCodexInstructions }, set: { model.includesCodexInstructions = $0 })) {
+                    Text("Include my Codex instructions")
+                    Text("Codex adds them to everything it sends to OpenAI. While this is off, I don't use Codex.").rowDetail()
+                    Text("They're what you or your organisation wrote for Codex, such as the AGENTS.md in your .codex folder. Codex puts them in front of every request, along with the meeting or recording, and can't leave them out. If your Codex settings name another server for OpenAI, it all goes there. I leave out your list of skills and the instructions in your Codex settings, unless your organisation set them. While this is off I send Codex nothing, and I never switch to another model by myself.")
+                }
+            }
             LabeledContent {
                 HStack(spacing: 8) {
                     Picker("Template", selection: Binding(get: { model.template.id }, set: { id in
@@ -94,6 +101,7 @@ struct MeetingNotesSettingsSection: View {
             if let tool = model.unlistedTool { return "\(tool.title) is signed in, but I couldn't get its models. Check Again below." }
             return "Needs Codex or Claude Code, installed and signed in."
         }
+        if model.paused != nil { return "Waiting to use \(model.describe(settings))." }
         return "Currently using \(model.describe(settings)) through \(settings.tool.company)."
     }
 
@@ -101,6 +109,8 @@ struct MeetingNotesSettingsSection: View {
         let states = NotesTool.allCases.map { ($0, model.tools[$0] ?? .unknown) }
         if model.scanning && model.tools.isEmpty {
             StatusRow(.off, Text("Looking for Codex and Claude Code on this Mac…"))
+        } else if let paused = model.paused {
+            StatusRow(.waiting, Text(pausedLine(paused))) { Button("Check Again") { model.refresh() }.disabled(model.scanning) }
         } else if let (tool, state) = states.first(where: { if case .signedOut = $0.1 { true } else { false } }), let install = state.install {
             StatusRow(.waiting, Text("\(found(states)). \(tool.title) \(install.version ?? "") needs you to sign in: `\(tool.loginCommand)` in Terminal.")) {
                 Button("Copy Command") {
@@ -115,6 +125,13 @@ struct MeetingNotesSettingsSection: View {
                 Button("Check Again") { model.refresh() }.disabled(model.scanning)
             }
         }
+    }
+
+    private func pausedLine(_ problem: MeetingNotesError) -> String {
+        if case .codexProvider(let name) = problem {
+            return "Paused: Codex is set to use “\(name)”, and I only use it through OpenAI. Choose another notes model, or set Codex back."
+        }
+        return "Paused until you include your Codex instructions or choose another notes model."
     }
 
     /// "Codex 0.169.0 is signed in with ChatGPT, and Claude Code 2.1.323 with your Claude plan".

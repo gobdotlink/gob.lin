@@ -369,6 +369,22 @@ struct SettingsCapture {
                     }
                     // Back to the ordinary fixture, without the failure, for the captures after this.
                     model.meetings.aiApps.usePreview([.claudeCode: .connected, .codex: .notConnected, .claudeDesktop: .notInstalled])
+                    // Settings › Meeting Recording › Notes when Codex adds the person's own instructions: before they've
+                    // said it may, and after. Then with Codex set to another provider.
+                    let notes: MeetingNotesModel = model.meetings.notes
+                    for (name, provider, included) in [("asks", "openai", false), ("included", "openai", true), ("provider", "acme", false)] {
+                        guard case .ready(var codex) = SampleMeetings.notesTools[.codex] else { break }
+                        codex.route = CodexRoute(provider: provider, addsInstructions: true)
+                        notes.usePreview(tools: SampleMeetings.notesTools.merging([.codex: .ready(codex)]) { $1 }, models: SampleMeetings.notesModels)
+                        notes.includesCodexInstructions = included
+                        let section = Form { MeetingNotesSettingsSection(model: notes) }.formStyle(PlateFormStyle())
+                            .frame(width: 760).background(GoblinBrand.caseBackground)
+                        for dark in [false, true] {
+                            try await shoot("settings-notes-codex-\(name)" + (dark ? "-dark" : ""), section, size: NSSize(width: 760, height: 560), dark: dark)
+                        }
+                    }
+                    notes.includesCodexInstructions = false
+                    notes.usePreview(tools: SampleMeetings.notesTools, models: SampleMeetings.notesModels)
                     // The notes on their own, and a meeting without them, as the Notes tab shows them.
                     for (name, id) in [("meetings-notes", sampleMeetings.weekly), ("meetings-notes-offer", sampleMeetings.design)] {
                         let detail = try await store.detail(id)

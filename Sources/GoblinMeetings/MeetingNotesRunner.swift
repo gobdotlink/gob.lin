@@ -70,6 +70,8 @@ public struct NotesToolInstall: Sendable, Equatable {
     public var signedIn: Bool
     /// How it's signed in, in words for Settings ("ChatGPT", "your Claude plan", "an API key"). Never an account name.
     public var signIn: String?
+    /// What Codex would do with a request, once asked (`NotesTools.look`).
+    public var route: CodexRoute?
 
     public init(tool: NotesTool, executable: URL, version: String?, signedIn: Bool, signIn: String?) {
         self.tool = tool
@@ -77,6 +79,29 @@ public struct NotesToolInstall: Sendable, Equatable {
         self.version = version
         self.signedIn = signedIn
         self.signIn = signIn
+    }
+}
+
+/// Where Codex sends a request and what it adds to it, as Codex itself reports.
+public struct CodexRoute: Sendable, Equatable {
+    /// "openai", or the provider the person or their organisation set Codex to.
+    public var provider: String
+    /// It adds instructions gob.lin can't leave out: the person's AGENTS.md, or what their organisation set.
+    public var addsInstructions: Bool
+
+    /// The person's yes to those instructions going along, kept in the app's settings and read by the command line too.
+    public static let instructionsKey = "meetings.notes.codexInstructions"
+    public static var instructionsAllowed: Bool { MeetingStorage.appDefaults.bool(forKey: instructionsKey) }
+
+    public init(provider: String, addsInstructions: Bool) {
+        self.provider = provider
+        self.addsInstructions = addsInstructions
+    }
+
+    /// Why nothing may be sent this way, if so.
+    public func problem(instructionsAllowed: Bool) -> MeetingNotesError? {
+        if provider != "openai" { return .codexProvider(provider) }
+        return addsInstructions && !instructionsAllowed ? .codexAddsInstructions : nil
     }
 }
 
@@ -124,15 +149,20 @@ public enum NotesTools {
     /// The models the tool offers: Codex lists its own; Claude Code takes the family names, which follow its latest
     /// models. Fable at low thinking is Claude Code's pick for notes, so choosing Claude Code starts there.
     public static func models(_ install: NotesToolInstall) async throws -> [NotesModelOption] {
+        try await look(install).models
+    }
+
+    /// The models, and the install with what Codex would do with a request noted on it.
+    public static func look(_ install: NotesToolInstall) async throws -> (install: NotesToolInstall, models: [NotesModelOption]) {
         switch install.tool {
         case .codex:
-            return try await CodexAppServer.models(install)
+            return try await CodexAppServer.look(install)
         case .claudeCode:
             let efforts = ["low", "medium", "high", "xhigh", "max"]
-            return [NotesModelOption(id: "fable", title: "Fable", efforts: efforts, defaultEffort: "low", isDefault: true),
-                    NotesModelOption(id: "opus", title: "Opus", efforts: efforts, defaultEffort: nil),
-                    NotesModelOption(id: "sonnet", title: "Sonnet", efforts: efforts, defaultEffort: nil),
-                    NotesModelOption(id: "haiku", title: "Haiku", efforts: efforts, defaultEffort: nil)]
+            return (install, [NotesModelOption(id: "fable", title: "Fable", efforts: efforts, defaultEffort: "low", isDefault: true),
+                              NotesModelOption(id: "opus", title: "Opus", efforts: efforts, defaultEffort: nil),
+                              NotesModelOption(id: "sonnet", title: "Sonnet", efforts: efforts, defaultEffort: nil),
+                              NotesModelOption(id: "haiku", title: "Haiku", efforts: efforts, defaultEffort: nil)])
         }
     }
 
@@ -343,8 +373,7 @@ enum CodexAppServer {
 
     /// `mcpServers` are the MCP servers the person's Codex config names. An empty `mcp_servers` table merges with
     /// theirs rather than replacing it, so each one is turned off by name; naming one that isn't configured would
-    /// stop Codex from loading its config at all. The provider is pinned to OpenAI, whatever the config chooses,
-    /// since that's where the person agreed to send transcripts.
+    /// stop Codex from loading its config at all.
     static func arguments(mcpServers: [String]) -> [String] {
         var arguments = ["app-server"]
         arguments += isolation(mcpServers: mcpServers)
@@ -356,8 +385,7 @@ enum CodexAppServer {
     }
 
     static func isolation(mcpServers: [String]) -> [String] {
-        var arguments = ["-c", #"model_provider="openai""#]
-        for feature in disabledFeatures { arguments += ["-c", "features.\(feature)=false"] }
+        var arguments = disabledFeatures.flatMap { ["-c", "features.\($0)=false"] }
         for server in mcpServers { arguments += ["-c", "mcp_servers.\(tomlKey(server)).enabled=false"] }
         return arguments
     }
@@ -391,42 +419,83 @@ enum CodexAppServer {
             : "\"" + name.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
     }
 
-    static func models(_ install: NotesToolInstall) async throws -> [NotesModelOption] {
+    /// The person's own instructions and skills list from their Codex config, left out by setting each to nothing for
+    /// this conversation. What their organisation sets isn't overridden: it stays, and `managed` says so.
+    static func leavingOut(_ layers: [[String: Any]]) -> (config: [String: Any], managed: Bool) {
+        // Any other kind of layer, or a new one, is taken for an organisation's.
+        let theirs = layers.filter { !["user", "project", "sessionFlags", "packagedDefaults"].contains(($0["name"] as? [String: Any])?["type"] as? String) }
+            .compactMap { $0["config"] as? [String: Any] }
+        var config: [String: Any] = [:]
+        if !theirs.contains(where: { $0["developer_instructions"] != nil }) { config["developer_instructions"] = "" }
+        if !theirs.contains(where: { ($0["skills"] as? [String: Any])?["include_instructions"] != nil }) { config["skills.include_instructions"] = false }
+        return (config, config.count < 2)
+    }
+
+    /// Starts a conversation, and says what Codex would do with it. A Codex too old to say what it adds is taken to
+    /// add something.
+    static func open(_ thread: [String: Any], managed: Bool, on server: Connection) async throws -> (id: String, route: CodexRoute) {
+        let started = try await server.request("thread/start", thread, timeout: 60)
+        guard let id = (started["thread"] as? [String: Any])?["id"] as? String else { throw MeetingNotesError.failed(.codex, "it didn't start a conversation.") }
+        let adds = managed || (started["instructionSources"] as? [Any])?.isEmpty != true
+        return (id, CodexRoute(provider: started["modelProvider"] as? String ?? "unknown", addsInstructions: adds))
+    }
+
+    /// Opens an empty conversation, with nothing of the person's in it, to learn what Codex would do with a real one.
+    /// `thread` is what the real one starts with.
+    static func ask(_ server: Connection, in scratch: URL) async throws -> (thread: [String: Any], managed: Bool, route: CodexRoute) {
+        let settings = try await server.request("config/read", ["includeLayers": true, "cwd": scratch.path], timeout: 30)
+        guard let layers = settings["layers"] as? [[String: Any]] else {
+            throw MeetingNotesError.failed(.codex, "I couldn't check its settings, so I didn't send anything.")
+        }
+        let (config, managed) = leavingOut(layers)
+        let thread: [String: Any] = ["ephemeral": true, "cwd": scratch.path, "sandbox": "read-only", "approvalPolicy": "never", "config": config]
+        return (thread, managed, try await open(thread, managed: managed, on: server).route)
+    }
+
+    static func look(_ install: NotesToolInstall) async throws -> (install: NotesToolInstall, models: [NotesModelOption]) {
         let scratch = try NotesTools.scratchDirectory()
         defer { try? FileManager.default.removeItem(at: scratch) }
         let server = try await Connection.start(install: install, directory: scratch)
         defer { server.stop() }
         let result = try await server.request("model/list", [:], timeout: 30)
         let data = (result["data"] as? [[String: Any]]) ?? []
-        return data.compactMap { model in
+        // For Settings to explain. A run always asks again itself.
+        var install = install
+        install.route = try? await ask(server, in: scratch).route
+        return (install, data.compactMap { model in
             guard let id = model["id"] as? String ?? model["model"] as? String else { return nil }
             let efforts = ((model["supportedReasoningEfforts"] as? [[String: Any]]) ?? []).compactMap { $0["reasoningEffort"] as? String }
             return NotesModelOption(id: id, title: model["displayName"] as? String ?? id, efforts: efforts,
                                     defaultEffort: model["defaultReasoningEffort"] as? String, isDefault: model["isDefault"] as? Bool ?? false)
-        }
+        })
     }
 
-    static func complete(_ request: NotesModelRequest, install: NotesToolInstall) async throws -> Data {
+    static func complete(_ request: NotesModelRequest, install: NotesToolInstall,
+                         instructionsAllowed: @Sendable () -> Bool = { CodexRoute.instructionsAllowed }) async throws -> Data {
         let scratch = try NotesTools.scratchDirectory()
         defer { try? FileManager.default.removeItem(at: scratch) }
         let server = try await Connection.start(install: install, directory: scratch, skipping: unusedNotifications)
         defer { server.stop() }
         let deadline = Date().addingTimeInterval(request.timeout)
+        // Before anything of the person's is handed over, even to Codex.
+        let asked = try await ask(server, in: scratch)
+        if let problem = asked.route.problem(instructionsAllowed: instructionsAllowed()) { throw problem }
         // Pictures go in by path, from the scratch folder: each after its label.
         let images = NotesTools.images(request.images, into: scratch).flatMap { image -> [[String: Any]] in
             [["type": "text", "text": image.label], ["type": "localImage", "path": image.url.path]]
         }
-        var thread: [String: Any] = ["baseInstructions": request.instructions, "ephemeral": true, "cwd": scratch.path,
-                                     "sandbox": "read-only", "approvalPolicy": "never"]
+        var thread = asked.thread
+        thread["baseInstructions"] = request.instructions
         if let model = request.model { thread["model"] = model }
         // The instructions carry the template and the person's ask, so nothing goes out once the write isn't wanted.
         guard await request.proceed() else { throw CancellationError() }
-        let started = try await server.request("thread/start", thread, timeout: 60)
-        guard let threadID = (started["thread"] as? [String: Any])?["id"] as? String else { throw MeetingNotesError.failed(.codex, "it didn't start a conversation.") }
+        let (threadID, route) = try await open(thread, managed: asked.managed, on: server)
         var turn: [String: Any] = ["threadId": threadID, "input": [["type": "text", "text": request.input]] + images,
                                    "outputSchema": (try? JSONSerialization.jsonObject(with: request.schema)) ?? [:]]
         if let effort = request.effort { turn["effort"] = effort }
         guard await request.proceed() else { throw CancellationError() }
+        // Codex's settings, or the person's answer, may have changed since.
+        if let problem = route.problem(instructionsAllowed: instructionsAllowed()) { throw problem }
         _ = try await server.request("turn/start", turn, timeout: 60)
         var texts: [String] = []
         while true {

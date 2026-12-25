@@ -144,6 +144,20 @@ struct PermissionChecks {
         notes.usePreview(tools: [.codex: .ready(codex)],
                          models: [.codex: [NotesModelOption(id: "gpt-5", title: "GPT-5", efforts: [], defaultEffort: nil)]])
         precondition(notes.setupNotesDetail.contains("OpenAI or Anthropic") && notes.setupNotesDetail.contains("GPT-5 through Codex"))
+        precondition(notes.paused == nil && !notes.asksAboutCodexInstructions, "Codex adding nothing needs no answer")
+        func route(_ provider: String) {
+            var routed = codex
+            routed.route = CodexRoute(provider: provider, addsInstructions: true)
+            notes.usePreview(tools: [.codex: .ready(routed)], models: notes.models)
+        }
+        route("openai")
+        precondition(notes.paused == .codexAddsInstructions && notes.asksAboutCodexInstructions && notes.settings?.tool == .codex)
+        notes.includesCodexInstructions = true
+        precondition(notes.paused == nil && defaults.bool(forKey: CodexRoute.instructionsKey))
+        notes.includesCodexInstructions = false
+        precondition(notes.paused == .codexAddsInstructions, "The answer can be taken back")
+        route("acme")
+        precondition(notes.paused == .codexProvider("acme") && !notes.asksAboutCodexInstructions, "A yes can't help with another provider")
         defaults.removeObject(forKey: MeetingNotesModel.automaticKey)
         precondition(notes.consented && notes.afterEachCall, "preserve legacy consent")
         defaults.set(true, forKey: MeetingsController.rememberVoicesKey)

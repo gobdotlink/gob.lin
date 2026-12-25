@@ -86,8 +86,9 @@ final class MeetingNotesModel: ObservableObject {
         for tool in NotesTool.allCases {
             guard let install = await NotesTools.find(tool) else { found[tool] = .notInstalled; continue }
             guard install.signedIn else { found[tool] = .signedOut(install); continue }
-            found[tool] = .ready(install)
-            lists[tool] = (try? await NotesTools.models(install)) ?? []
+            let looked = try? await NotesTools.look(install)
+            found[tool] = .ready(looked?.install ?? install)
+            lists[tool] = looked?.models ?? []
         }
         return (found, lists)
     }
@@ -161,6 +162,24 @@ final class MeetingNotesModel: ObservableObject {
         }
     }
 
+    /// The person lets Codex send the Codex instructions it adds by itself, which gob.lin can't leave out.
+    var includesCodexInstructions: Bool {
+        get { defaults.bool(forKey: CodexRoute.instructionsKey) }
+        set { objectWillChange.send(); defaults.set(newValue, forKey: CodexRoute.instructionsKey) }
+    }
+
+    /// A yes would let Codex be used, or was given before, and can always be taken back.
+    var asksAboutCodexInstructions: Bool {
+        guard case .ready(let codex) = tools[.codex] else { return false }
+        return includesCodexInstructions || codex.route?.problem(instructionsAllowed: false) == .codexAddsInstructions
+    }
+
+    /// Why nothing is sent with the model in use, as a run would find too. It never moves on to another tool by itself.
+    var paused: MeetingNotesError? {
+        guard settings?.tool == .codex else { return nil }
+        return tools[.codex]?.install?.route?.problem(instructionsAllowed: includesCodexInstructions)
+    }
+
     /// Best Available can choose another tool the next time discovery runs.
     var notesRecipient: String? {
         switch choice {
@@ -203,6 +222,7 @@ final class MeetingNotesModel: ObservableObject {
         if afterEachCall && !consented {
             return "Paused. Switch off and back on to allow automatic notes. " + Self.sharingDescription(to: notesRecipient)
         }
+        if afterEachCall && paused != nil { return "Paused with the notes model." }
         let availability = settings == nil ? " when a model is available" : ""
         return "If enabled, I send \(Self.notesInputs) to \(notesRecipient)\(availability)."
     }

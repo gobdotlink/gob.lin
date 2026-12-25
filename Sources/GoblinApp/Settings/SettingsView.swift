@@ -576,7 +576,7 @@ private struct PrivacySettingsView: View {
         var parts = ["I remove unstarred audio at the next cleanup after one week."]
         if meetings.rememberVoices { parts.append(meetingsSync.isOn ? "Voiceprints in People, including yours, sync to iCloud." : "Voiceprints stay on this Mac.") }
         if notes.afterEachCall {
-            if notes.consented, let recipient = notes.notesRecipient {
+            if notes.consented, notes.paused == nil, let recipient = notes.notesRecipient {
                 let detail = notes.settings.map { notes.choice == .automatic ? " (currently \($0.tool.company))" : "" }
                     ?? " when a model is available"
                 parts.append("Automatic notes send \(MeetingNotesModel.notesInputs) to \(recipient)\(detail).")

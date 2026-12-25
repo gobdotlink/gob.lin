@@ -325,7 +325,7 @@ struct RecordingSummaryJob: Sendable {
     /// Asking again can't help until the person does something.
     private static func isFinal(_ error: any Error) -> Bool {
         switch error as? MeetingNotesError {
-        case .notInstalled, .signedOut: true
+        case .notInstalled, .signedOut, .codexAddsInstructions, .codexProvider: true
         default: false
         }
     }
