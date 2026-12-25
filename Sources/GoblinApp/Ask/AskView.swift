@@ -312,14 +312,13 @@ struct AskComposer: View {
     @Bindable var thread: AskThread
     @ObservedObject var notes: MeetingNotesModel
     @FocusState private var focused: Bool
-    /// Times Ask called the keyboard here.
-    @State private var calls = 0
 
     private var suggestions: [String] {
         source.kind == .meeting ? ["What was decided, and why?", "What's still open?", "Who does what next?"]
             : ["What's the main point?", "What do they recommend?", "What are the steps?"]
     }
 
+    private var prompt: String { thread.answers.isEmpty ? "Ask about this \(source.kind.rawValue)…" : "Ask a follow-up…" }
     private var ready: Bool { notes.settings != nil && !notes.scanning && (source.kind == .recording || notes.meetingsEnabled()) }
     private var tooLong: Bool { thread.draft.count > SourceAsk.maximumQuestion }
     private var canSend: Bool { ready && thread.loaded && thread.work == nil && AskThread.question(thread.draft) != nil }
@@ -343,13 +342,6 @@ struct AskComposer: View {
             }
             line
         }
-        // Only when Ask was pressed: opening a page where it was left open leaves the keyboard alone.
-        .onChange(of: thread.startsTyping, initial: true) { _, starts in
-            guard starts else { return }
-            thread.startsTyping = false
-            focused = true
-            calls += 1
-        }
         .onExitCommand { thread.close() }
         .task { await notes.ready() }
     }
@@ -364,10 +356,11 @@ struct AskComposer: View {
 
     private var field: some View {
         HStack(alignment: .bottom, spacing: 6) {
-            TextField(thread.answers.isEmpty ? "Ask about this \(source.kind.rawValue)…" : "Ask a follow-up…", text: $thread.draft, axis: .vertical)
+            TextField(prompt, text: $thread.draft, axis: .vertical)
                 .textFieldStyle(.plain).font(.row).lineLimit(1...5).focused($focused)
                 .onSubmit { send() }
-                .background { DraftWrap(calls: calls) }
+                // Only when Ask was pressed: opening a page where it was left open leaves the keyboard alone.
+                .background { DraftWrap(prompt: prompt, starts: thread.startsTyping) { thread.startsTyping = false } }
                 .padding(.vertical, 7)
                 .accessibilityLabel("Question about this \(source.kind.rawValue)")
             Button(action: send) {
@@ -416,13 +409,25 @@ struct AskComposer: View {
 
 /// The system's growing field gets the right height at any width, but goes on wrapping what's being typed as it was when
 /// the keyboard came to it, and hides the words that no longer fit. Behind the field, this has them wrap again when
-/// Back to Answers comes or goes beside it, or the window is resized. It also has a draft come back with the caret at its
-/// end: the system selects all of it, and the next key would replace it.
+/// Back to Answers comes or goes beside it, or the window is resized. It also puts the keyboard in the field when Ask was
+/// pressed, as `focused` is dropped when the field comes in place of the one that had it. A draft then comes back with
+/// the caret at its end: the system selects all of it, and the next key would replace it.
 private struct DraftWrap: NSViewRepresentable {
-    let calls: Int
+    /// The field's, to find it by: the one it takes the place of can still be there too.
+    let prompt: String
+    /// Ask was pressed, and the field hasn't had the keyboard since.
+    let starts: Bool
+    let started: @MainActor () -> Void
 
     final class Room: NSView {
-        var calls = 0
+        var prompt = ""
+        var start: (@MainActor () -> Void)? {
+            didSet {
+                guard start != nil else { return }
+                needsLayout = true
+                DispatchQueue.main.async { [weak self] in self?.takeKeyboard() }
+            }
+        }
 
         override func setFrameSize(_ size: NSSize) {
             let changed = size.width != frame.width
@@ -431,30 +436,48 @@ private struct DraftWrap: NSViewRepresentable {
             if changed { DispatchQueue.main.async { [weak self] in self?.wrap() } }
         }
 
-        /// What's typing in the field, while it has the keyboard.
-        private var editor: NSTextView? {
-            guard let editor = window?.firstResponder as? NSTextView, editor.isFieldEditor,
-                  editor.convert(editor.bounds, to: nil).intersects(convert(bounds, to: nil)) else { return nil }
-            return editor
+        // It's laid out once on its own before it's put in the window.
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if start != nil { needsLayout = true }
         }
+
+        override func layout() {
+            super.layout()
+            takeKeyboard()
+        }
+
+        private func takeKeyboard() {
+            guard let start, let window, let field else { return }
+            self.start = nil
+            // Already typing there: the caret stays where it is.
+            if editor == nil, window.makeFirstResponder(field) { editor?.moveToEndOfDocument(nil) }
+            // A meeting's transcript that was over the field is gone by then.
+            DispatchQueue.main.async(execute: start)
+        }
+
+        private var field: NSTextField? {
+            func find(_ view: NSView) -> NSTextField? {
+                if let field = view as? NSTextField, field.isEditable, field.placeholderString == prompt { return field }
+                return view.subviews.lazy.compactMap(find).first
+            }
+            return sequence(first: self, next: \.superview).lazy.compactMap(find).first
+        }
+
+        /// What's typing in the field, while it has the keyboard.
+        private var editor: NSTextView? { field?.currentEditor() as? NSTextView }
 
         private func wrap() {
             guard let editor else { return }
             editor.textContainer?.size.width = editor.bounds.width
-        }
-
-        func caretToEnd() {
-            guard let editor, editor.selectedRange().length == (editor.string as NSString).length else { return }
-            editor.moveToEndOfDocument(nil)
         }
     }
 
     func makeNSView(context: Context) -> Room { Room() }
 
     func updateNSView(_ room: Room, context: Context) {
-        guard room.calls != calls else { return }
-        room.calls = calls
-        DispatchQueue.main.async { room.caretToEnd() }
+        room.prompt = prompt
+        room.start = starts ? started : nil
     }
 }
 

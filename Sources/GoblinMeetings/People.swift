@@ -139,6 +139,18 @@ public final class PeopleStore: Sendable {
     /// The same, but a file that won't read is an error, not nobody.
     func saved() throws -> [Person] { try lock.withLock { try loadDocument().people } }
 
+    /// Whether naming a voice this teaches it, You included.
+    static func isLearned(_ name: String) -> Bool { name == MeetingPostProcessor.microphoneLabel || isPersonName(name) }
+
+    /// Voices that stay out of People, by `key`.
+    func declined() throws -> Set<String> { try lock.withLock { Set(try loadDocument().declined ?? []) } }
+
+    /// Keeps voices out that nothing was learned from yet.
+    func decline(_ keys: [String]) throws {
+        guard !keys.isEmpty else { return }
+        try updateDocument { $0.declined = ($0.declined ?? []) + keys }
+    }
+
     public var isEmpty: Bool { people().isEmpty }
 
     private func read() -> [Person] { readDocument().people }
@@ -211,7 +223,7 @@ public final class PeopleStore: Sendable {
                 guard isMe || Self.isPersonName(shown) else { continue }
                 var sample = VoiceSample(meetingID: meetingID, meetingTitle: title, label: voice.label, track: voice.track,
                                          heardAt: startedAt, seconds: voice.seconds, clipStart: voice.clipStart, clipEnd: voice.clipEnd,
-                                         inPerson: inPerson, embedding: voice.embedding)
+                                         inPerson: inPerson, embedding: voice.spread ?? voice.embedding)
                 sample.learnedAs = shown
                 let index: Int
                 if let previous = held[voice.label], previous.learnedAs == shown,

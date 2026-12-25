@@ -157,6 +157,8 @@ import os
         isOpen = true
         startsTyping = true
         back()
+        // What's typed next can be waiting already, and would go to what has the keyboard now, such as the title.
+        NSApp.keyWindow?.layoutIfNeeded()
     }
 
     /// The same, leaving the field as it is.

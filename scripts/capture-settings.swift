@@ -46,6 +46,7 @@ struct SettingsCapture {
         defaults.set(["com.hnc.Discord"], forKey: MeetingsController.neverAskKey)
         defaults.set(true, forKey: MeetingsController.rememberVoicesKey)
         defaults.set(true, forKey: RecordingsController.rememberVoicesKey)
+        defaults.set(true, forKey: RecordingsController.coversNamedKey)
         defaults.set(true, forKey: MeetingsController.keepScreensKey)
         try seedHoard(defaults)
         SystemAudioAccess.shared.override = .granted
@@ -920,12 +921,13 @@ struct SettingsCapture {
             try await page("tutorial", samples.tutorial, height: 4_200) { $0.player.seek(246) }
             try await page("tutorial-window", samples.tutorial)
             try await page("voices", samples.voices, height: 700)
-            // Who's This? for a voice People knows from another recording, for one that has a name, and while it still asks
-            // whether to remember voices in recordings.
+            // Who's This? for a voice People knows from another recording, for one that has a name, while it still asks
+            // whether to remember voices in recordings, and while a yes from before leaves out the ones already named.
             for (name, recording, voice, height) in [("who", samples.voices, "Speaker 1", 440.0), ("who-rename", samples.tutorial, "Maya", 380),
-                                                     ("who-ask", samples.voices, "Speaker 1", 470)] {
-                if name == "who-ask" { defaults.removeObject(forKey: RecordingsController.rememberVoicesKey) }
-                defer { defaults.set(true, forKey: RecordingsController.rememberVoicesKey) }
+                                                     ("who-ask", samples.voices, "Speaker 1", 490), ("who-include", samples.voices, "Speaker 1", 520)] {
+                let unanswered = ["who-ask": RecordingsController.rememberVoicesKey, "who-include": RecordingsController.coversNamedKey][name]
+                if let unanswered { defaults.removeObject(forKey: unanswered) }
+                defer { if let unanswered { defaults.set(true, forKey: unanswered) } }
                 let page = RecordingPage(recording, controller: recordings)
                 await page.load(recording)
                 page.listen()

@@ -20,6 +20,8 @@ final class RecordingsController: ObservableObject {
     @Published private(set) var yielding: Set<UUID> = []
     /// Bumped whenever a recording's transcript, pictures, names or summary change on disk, so a page reads them again.
     @Published private(set) var revisions: [UUID: Int] = [:]
+    /// Bumped when People learned or forgot a voice from a recording, so the page on show looks again at who it hears.
+    @Published private(set) var voicesRevision = 0
     /// Bumped when I found out what's on some pictures. Only Search shows that, so no page reads anything again.
     @Published private(set) var sights = 0
     /// The recording the page should select when it opens.
@@ -97,6 +99,8 @@ final class RecordingsController: ObservableObject {
     private var removals: [UUID: Task<Void, Never>] = [:]
     /// In the queue only for voiceprints, which isn't news when it's done.
     private var onlyVoiceprints: Set<UUID> = []
+    /// Learning the voices already named, each time after the one before, and after a no has deleted what there was.
+    private var learning: Task<Void, Never>?, forgetting: Task<Void, Never>?
     /// What each worker last said, before a model's download is said instead.
     private var reported: [UUID: [RecordingStage: RecordingProgress]] = [:]
     /// A model's first download, while the worker waits for it.
@@ -292,6 +296,7 @@ final class RecordingsController: ObservableObject {
             if stages.contains(.download) { stages.formUnion([.transcript, .pictures].filter { recording[$0].canRetry }) }
             do {
                 try await store.update(id) { [stages] recording in for stage in stages { recording[stage] = RecordingWork(.waiting) } }
+                onlyVoiceprints.remove(id)
                 queue.add(id, link: link)
             } catch { problem = error.localizedDescription }
             await changed(id)
@@ -437,7 +442,13 @@ final class RecordingsController: ObservableObject {
     }
 
     private func moved(_ id: UUID, finished: Bool) {
-        let quiet = !queue.contains(id) && onlyVoiceprints.remove(id) != nil
+        // Only its voices were listened to: nothing in the list changed, and it isn't news.
+        if onlyVoiceprints.contains(id) {
+            guard !queue.contains(id) else { return }
+            onlyVoiceprints.remove(id)
+            if finished { voicesChanged() }
+            return
+        }
         if queue.isStopping(id) { stopping.insert(id) }
         if !queue.contains(id) { reported[id] = nil }
         Task {
@@ -445,8 +456,8 @@ final class RecordingsController: ObservableObject {
             // Only once the list has the outcome, so a row never says it's waiting its turn on the way there.
             if !queue.isStopping(id) { stopping.remove(id) }
             if !queue.contains(id), progress[id]?.stage != .summary { (progress[id], alongside[id]) = (nil, nil) }
-            if finished, !quiet { await ready(id) }
-            if finished { peopleChanged() }
+            if finished { await ready(id) }
+            if finished { voicesChanged() }
         }
     }
 
@@ -464,8 +475,10 @@ final class RecordingsController: ObservableObject {
     /// Names voices, label → name, all at once.
     func nameSpeakers(_ id: UUID, _ names: [String: String]) {
         edit(id) { [self] in
-            defer { peopleChanged() }
+            defer { voicesChanged() }
             try await store.nameSpeakers(id, names)
+            // Voiceprints from before People learned from all through a recording are made again, now they teach it.
+            makeVoiceprints(id)
         }
     }
 
@@ -478,16 +491,49 @@ final class RecordingsController: ObservableObject {
     /// agreed to for meetings covers no recording.
     var remembersVoices: Bool? { defaults.object(forKey: Self.rememberVoicesKey) as? Bool }
 
-    /// Yes makes voiceprints of recordings as they're added or opened; no deletes the ones made.
+    static let coversNamedKey = "recordings.rememberVoices.named"
+
+    /// Whether that yes is for recordings named before it too. Nil for one given before that was part of the question:
+    /// it was for recordings as they're added or opened.
+    var coversNamed: Bool? { remembersVoices == true ? defaults.object(forKey: Self.coversNamedKey) as? Bool : nil }
+
+    /// Yes makes voiceprints of recordings already named, and of others as they're added or opened; no deletes the ones made.
     func setRemembersVoices(_ on: Bool) {
         objectWillChange.send()
         defaults.set(on, forKey: Self.rememberVoicesKey)
-        if !on { Task { try? await forgetVoices() } }
+        if on { setCoversNamed(true) } else { forgetting = Task { try? await forgetVoices() } }
+    }
+
+    func setCoversNamed(_ on: Bool) {
+        objectWillChange.send()
+        defaults.set(on, forKey: Self.coversNamedKey)
+        learnNamed()
+    }
+
+    /// Learns the voices already named in recordings nobody has opened since, when the yes is for those too, and learns
+    /// the outdated ones again. One at a time, since each holds its whole sound in memory.
+    private func learnNamed() {
+        guard servicesEnabled, coversNamed == true else { return }
+        let before = learning, forgetting = forgetting
+        learning = Task(priority: .utility) {
+            await forgetting?.value
+            await before?.value
+            for id in await store.unlearned() + store.outdated() {
+                guard !quitting, coversNamed == true else { return }
+                await listen(to: id)
+                await queue.finished(id)
+            }
+        }
+    }
+
+    private func voicesChanged() {
+        voicesRevision += 1
+        peopleChanged()
     }
 
     /// Deletes every recording's voiceprints, leaving the answer as it is; a failure stays in Settings until it works.
     func forgetVoices() async throws {
-        defer { peopleChanged() }
+        defer { voicesChanged() }
         do {
             try await store.forgetVoices()
             voicesFailure = nil
@@ -497,16 +543,18 @@ final class RecordingsController: ObservableObject {
         }
     }
 
-    /// Voiceprints for a recording transcribed before its voices were remembered. Asked for as it's opened, not at launch,
-    /// so nobody's files are read without them there.
+    /// Voiceprints for a recording transcribed before its voices were remembered, or outdated ones again. Asked for as it's
+    /// opened or named; without someone there, only for the named ones they said yes to.
     func makeVoiceprints(_ id: UUID) {
         guard servicesEnabled else { return }
-        Task {
-            // One being worked on makes its own.
-            guard await store.needsVoiceprints(id), !quitting, removals[id] == nil, !queue.contains(id) else { return }
-            onlyVoiceprints.insert(id)
-            queue.add(id)
-        }
+        Task { await listen(to: id) }
+    }
+
+    private func listen(to id: UUID) async {
+        // One being worked on makes its own.
+        guard await store.needsVoiceprints(id), !quitting, removals[id] == nil, !queue.contains(id) else { return }
+        onlyVoiceprints.insert(id)
+        queue.add(id)
     }
 
     /// Keeps the picture at a time in playback.
@@ -542,7 +590,7 @@ final class RecordingsController: ObservableObject {
                 (progress[id], alongside[id], revisions[id], summaryRequests[id], wantsLink[id]) = (nil, nil, nil, nil, nil)
             } catch { problem = "I couldn't delete that recording. \(error.localizedDescription)" }
             removals[id] = nil
-            peopleChanged()
+            voicesChanged()
             await reload()
         }
     }
@@ -717,6 +765,7 @@ final class RecordingsController: ObservableObject {
                 // Pictures from before I looked at them, or from a look a quit cut short.
                 look(at: await store.list().map(\.id))
                 for recording in await store.list().reversed() where recording.isUnfinished { queue.add(recording.id) }
+                learnNamed()
             }
             await reload()
             guard runs, let consent = optIn else { return }
