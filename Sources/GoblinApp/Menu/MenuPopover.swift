@@ -11,29 +11,45 @@ struct MenuPopover: View {
     let model: AppModel
     @Environment(\.dismiss) private var dismiss
     @State private var eyes = GoblinEyes()
-    /// The height of the header and whatever is up under it: problems, an update, a meeting.
-    @State private var above: CGFloat = 70
+    /// The height of whatever is up between the header and the lists: problems, an update, a meeting.
+    @State private var above: CGFloat = 0
+    /// The most the screen it's on has room for.
+    @State private var height = MenuPopover.screenHeight
+    @State private var scroll = ScrollPosition(edge: .top)
+
+    /// Between the menu bar and the Dock, less a gap, so a full panel never runs into the Dock.
+    private static var screenHeight: CGFloat { (NSScreen.main?.visibleFrame.height ?? 1_000) - 8 }
 
     var body: some View {
-        VStack(spacing: 8) {
-            VStack(spacing: 8) {
-                PopoverHeader(model: model, eyes: eyes)
-                PopoverNotices(model: model)
-                PopoverMeeting(meetings: model.meetings)
-                PopoverReadyMeeting(model: model)
+        VStack(spacing: 0) {
+            PopoverHeader(model: model, eyes: eyes).padding(.horizontal, 8)
+            // As tall as what's in it. When that's more than the screen has, this scrolls between the header and Settings.
+            ScrollView {
+                VStack(spacing: 8) {
+                    VStack(spacing: 8) {
+                        // In the header's place, so that what's up gets its gap and nothing leaves none.
+                        Color.clear.frame(height: 0)
+                        PopoverNotices(model: model)
+                        PopoverMeeting(meetings: model.meetings)
+                        PopoverReadyMeeting(model: model)
+                    }
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { above = $0 }
+                    PopoverLists(model: model, height: height - PopoverRows.header - above)
+                    VStack(spacing: 2) {
+                        PopoverMicrophone(preview: model.audioPreview, microphones: model.microphones) { dismiss.then { model.openSettings(.audio) } }
+                        PopoverCleanup(model: model)
+                        PopoverProfile(model: model)
+                    }
+                    .padding(.horizontal, PopoverModule.inset - PopoverModule.bleed).padding(.vertical, 6)
+                    .moduleBackground(padded: false)
+                }
+                .padding(.horizontal, 8)
             }
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { above = $0 }
-            PopoverLists(model: model, above: above)
-            VStack(spacing: 2) {
-                PopoverMicrophone(preview: model.audioPreview, microphones: model.microphones) { dismiss.then { model.openSettings(.audio) } }
-                PopoverCleanup(model: model)
-                PopoverProfile(model: model)
-            }
-            .padding(.horizontal, PopoverModule.inset - PopoverModule.bleed).padding(.vertical, 6)
-            .moduleBackground(padded: false)
-            PopoverFooter(model: model)
+            .scrollPosition($scroll).scrollBounceBehavior(.basedOnSize).scrollIndicatorsFlash(onAppear: true)
+            .frame(maxHeight: height - PopoverRows.pinned).fixedSize(horizontal: false, vertical: true)
+            PopoverFooter(model: model).padding(.horizontal, 8).padding(.top, 8)
         }
-        .padding(8)
+        .padding(.vertical, 8)
         .frame(width: 360)
         .acceptsRecordings(model.recordings, corner: 22) { dismiss.then { model.openRecording() } }
         // The model's preferences, as in Settings, so a harness with its own reads its own.
@@ -41,10 +57,17 @@ struct MenuPopover: View {
         // The gaps between modules count too, so the eyes don't snap back between rows.
         .contentShape(.rect)
         .onContinuousHover(coordinateSpace: .global, perform: eyes.follow)
-        .onAppear { model.closePopover = { dismiss() } }
+        .onAppear {
+            model.closePopover = { dismiss() }
+            height = Self.screenHeight
+        }
+        // The main screen is the popover's own once it has the keyboard. The Dock can also move while it's open.
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in height = Self.screenHeight }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in height = Self.screenHeight }
         .onDisappear {
             model.closePopover = nil
             eyes.gaze = .ahead
+            scroll.scrollTo(edge: .top)
         }
     }
 }
@@ -484,43 +507,61 @@ private struct PopoverProfile: View {
 
 // MARK: Lists
 
-/// How many rows the lists get. The popover doesn't scroll, so on a short screen meetings give way first, down to
-/// All Meetings alone, then dictations, down to two.
+/// How many rows the lists get, so that everything shows at once on a short screen too. They shrink in turns: neither
+/// empties while the other is long. Past the last step the popover scrolls.
 struct PopoverRows: Equatable {
     var dictations: Int
     var meetings: Int
 
-    /// Heights in points, which the popover screenshots check: everything from Dictations down without a row in it, the gaps and the panel's padding
-    /// included; what Meetings adds with no rows (its header, All Meetings, padding and gap); and one row.
+    /// Heights in points, which the popover screenshots check. The header, then everything that stays put when the rest
+    /// scrolls: the header, Insights and Settings, the gap over them and the panel's padding.
+    static let header: CGFloat = 70
+    static let pinned: CGFloat = 152
+    /// Everything from Dictations down without a row in it, the gaps, the panel's padding and a line under Microphone
+    /// included, so that line arriving moves nothing above it.
     static let rest: CGFloat = 407
+    /// What Meetings adds before its rows (its label, All Meetings, padding and gap), and how much of that its label is.
     static let meetingsPlate: CGFloat = 78
+    static let meetingsLabel: CGFloat = 30
     static let row: CGFloat = 42
 
-    /// `height` is what the screen leaves under the header and what's up with it.
-    init(height: CGFloat, meetings: Bool, importing: Bool) {
-        let room = Int((height - Self.rest - (meetings ? Self.meetingsPlate : 0)) / Self.row) - (importing ? 1 : 0)
-        dictations = min(4, max(2, room))
-        self.meetings = min(3, max(0, room - 4))
+    /// Dictations and meetings, tallest first.
+    private static let steps = [(4, 3), (4, 2), (3, 2), (3, 1), (2, 1), (3, 0), (2, 0)]
+
+    /// `height` is what the screen leaves under the header and what's up with it. `dictations` and `meetings` are the
+    /// most there's a use for; nil while Meetings is off.
+    init(height: CGFloat, dictations most: Int, meetings recent: Int?, importing: Bool) {
+        let room = height - Self.rest - (importing ? Self.row : 0)
+        let steps = Self.steps.map { (min($0.0, most), min($0.1, recent ?? 0)) }
+        let step = steps.first { dictations, meetings in
+            let plate = recent == nil ? 0 : Self.meetingsPlate - (meetings == 0 ? Self.meetingsLabel : 0)
+            return plate + Self.row * CGFloat(dictations + meetings) <= room
+        }
+        (dictations, meetings) = step ?? steps[steps.count - 1]
     }
 }
 
 /// What you said, what you recorded and what you brought in, sharing the height that's left.
 private struct PopoverLists: View {
-    let model: AppModel
-    let above: CGFloat
+    @ObservedObject var model: AppModel
+    let height: CGFloat
+    @ObservedObject private var meetings: MeetingsController
     @ObservedObject private var recordings: RecordingsController
-    @AppStorage(MeetingsController.enabledKey) private var meetingsOn = false
 
-    init(model: AppModel, above: CGFloat) {
+    init(model: AppModel, height: CGFloat) {
         self.model = model
-        self.above = above
+        self.height = height
+        _meetings = ObservedObject(wrappedValue: model.meetings)
         _recordings = ObservedObject(wrappedValue: model.recordings)
     }
 
     var body: some View {
-        let rows = PopoverRows(height: (NSScreen.main?.visibleFrame.height ?? 1_000) - above, meetings: meetingsOn,
-                               importing: recordings.unfinishedImport != nil)
-        PopoverRecents(model: model, most: rows.dictations)
+        // Before the first meeting the label stays, over the line that says what goes there.
+        let height = meetings.enabled && meetings.meetings.isEmpty ? height - PopoverRows.meetingsLabel : height
+        // An unsaved command result has a notice above, and leaves dictations two rows.
+        let rows = PopoverRows(height: height, dictations: model.unsavedCommandID == nil ? 4 : 2,
+                               meetings: meetings.enabled ? meetings.recentMeetings.count : nil, importing: recordings.unfinishedImport != nil)
+        PopoverRecents(model: model, rows: rows.dictations)
         PopoverMeetingsList(model: model, rows: rows.meetings)
         PopoverRecordings(model: model)
     }
@@ -528,20 +569,20 @@ private struct PopoverLists: View {
 
 // MARK: Recents
 
-/// Leave room for the command recovery notice. Typing in Search never resizes the popover.
+/// Typing in Search never resizes the popover.
 private struct PopoverRecents: View {
     @ObservedObject var model: AppModel
-    let most: Int
-    private var rows: Int { model.unsavedCommandID == nil ? most : 2 }
+    /// `PopoverRows` decides.
+    let rows: Int
     @ObservedObject private var history: HistoryModel
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
     @State private var recent: [HistoryEntry] = []
     @FocusState private var searching: Bool
 
-    init(model: AppModel, most: Int) {
+    init(model: AppModel, rows: Int) {
         self.model = model
-        self.most = most
+        self.rows = rows
         _history = ObservedObject(wrappedValue: model.history)
     }
 

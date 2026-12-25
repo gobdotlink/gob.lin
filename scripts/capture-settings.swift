@@ -446,7 +446,7 @@ struct SettingsCapture {
                     model.meetings.refreshList()
                     try await Task.sleep(for: .milliseconds(600))
                     model.meetings.previewUnopened(nil)
-                    let tallest = 70 + PopoverRows.rest + PopoverRows.meetingsPlate + PopoverRows.row * 7
+                    let tallest = PopoverRows.header + PopoverRows.rest + PopoverRows.meetingsPlate + PopoverRows.row * 7
                     let height = NSHostingView(rootView: MenuPopover(model: model)).fittingSize.height
                     precondition(height <= tallest, "The popover is \(height) pt tall, over the \(tallest) that PopoverRows counts on")
                     try await shoot("popover", popover(model), size: NSSize(width: 420, height: 900))
