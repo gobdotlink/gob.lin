@@ -123,6 +123,8 @@ private struct RecordingPageView: View {
                 .onScrollPhaseChange { _, phase in if !beside, phase == .interacting || phase == .tracking { page.following = false } }
                 .background { if !beside { RecordingScroller(page: page, proxy: proxy) } }
                 .background { AskScroller(source: askSource, thread: ask, proxy: proxy) }
+                .overlay(alignment: .bottom) { AskWayBack(thread: ask).padding(12) }
+                .environment(ask)
                 .overlay(alignment: .bottom) {
                     HStack(alignment: .bottom) {
                         if !beside { ShowCurrentLineButton(page: page) }
@@ -209,7 +211,12 @@ private struct RecordingPageView: View {
                                             progress: progress?.stage == .summary ? progress : nil, openNotesSettings: openNotesSettings)
                         .padding(.top, 22)
                 }
-                AskSection(source: askSource, thread: ask, notes: controller.notes) { AskedTime(at: $0, page: page) }
+                AskSection(source: askSource, thread: ask, notes: controller.notes) { at in
+                    // With nothing left to play it goes to the words themselves.
+                    AskTime(at: at, title: page.canPlay ? page.playTitle(at) : "Show \(MeetingTimeline.clock(at)) in the transcript") {
+                        if page.canPlay { page.play(from: at) } else { page.show(at) }
+                    }
+                }
                 if let soon { Text(soon).font(.status).foregroundStyle(GoblinBrand.plateDetail).padding(.top, 16) }
                 if recording.isUnfinished, page.summary == nil {
                     RecordingAutomaticSummaries(controller: controller, notes: controller.notes)
@@ -278,25 +285,6 @@ private struct KeyboardReader: View {
     @Binding var isHere: Bool
 
     var body: some View { Color.clear.onChange(of: isFocused, initial: true) { isHere = isFocused } }
-}
-
-/// A time an answer rests on. With nothing left to play it goes to the words themselves.
-private struct AskedTime: View {
-    let at: Double
-    let page: RecordingPage
-
-    var body: some View {
-        if page.canPlay {
-            RecordingTime(at: at, page: page).padding(.horizontal, 5)
-        } else {
-            Button { page.show(at) } label: {
-                Text(MeetingTimeline.clock(at)).font(.meta).monospacedDigit().foregroundStyle(GoblinBrand.mossText)
-                    .padding(.horizontal, 5).padding(.vertical, 2).contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("Show it in the transcript").accessibilityLabel("Show \(MeetingTimeline.clock(at)) in the transcript")
-        }
-    }
 }
 
 private struct RecordingCopyMenu: View {

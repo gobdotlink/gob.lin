@@ -32,6 +32,20 @@ public struct SourceAnswer: Codable, Sendable, Equatable, Identifiable {
     public func resolve(_ text: String, names current: [String: String], revision: String?) -> String {
         MeetingNotes.resolve(text, speakers: speakers, names: revision == evidence ? current : names)
     }
+
+    /// Where the question ends in each of these points, for showing it apart from its answer, when they're a list of them:
+    /// two or more, and every one a single question and then its answer ("Is it safe? Yes."). Nil for anything less plain
+    /// than that, which is shown as it is.
+    public static func questionEnds(_ points: [String]) -> [String.Index]? {
+        let ends = points.compactMap { point -> String.Index? in
+            let parts = point.split(separator: "?", omittingEmptySubsequences: false)
+            guard parts.count == 2, parts[1].first?.isWhitespace == true, parts[1].contains(where: { !$0.isWhitespace }),
+                  // One sentence, and not cut off inside a quotation.
+                  parts[0].firstMatch(of: /[.!…:]\s|\n/) == nil, parts[0].filter({ "\"“”„«»".contains($0) }).count.isMultiple(of: 2) else { return nil }
+            return parts[1].startIndex
+        }
+        return points.count > 1 && ends.count == points.count ? ends : nil
+    }
 }
 
 /// ask.json: the questions asked about a source, oldest first, in the source's own folder, so they go when it does.

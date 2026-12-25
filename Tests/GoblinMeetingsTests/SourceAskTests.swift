@@ -250,3 +250,31 @@ private func saved(_ points: [(String, Double)], speakers: [String: String] = [:
     #expect(RecordingStore.replaced(back, by: without, known: other, earlier: other) == nil)
     #expect(!made.isIn(without) && without.keyPoints.map(\.text) == ["It stops halfway."])
 }
+
+@Test func onlyAPlainListOfQuestionsAndAnswersIsShownAsOne() {
+    let points = ["Is it safe? Yes.", "What does “Read only” mean? You can't write to it.", "Which version? 3.2 or later."]
+    let ends = SourceAnswer.questionEnds(points)
+    #expect(ends.map { zip(points, $0).map { String($0[..<$1]) } } == ["Is it safe?", "What does “Read only” mean?", "Which version?"])
+    #expect(SourceAnswer.questionEnds([points[0]]) == nil, "one answer stays light")
+    for other in ["It stays grey.", "Is it safe?", "Is it safe? ", "Why? Who knows? Nobody.", "It went grey. Why? Permissions.", "See example.com/?q=1 for it.",
+                  "She said “why now? We just shipped” and left.", "Maya asked: is it safe? It is."] {
+        #expect(SourceAnswer.questionEnds(points + [other]) == nil, "\(other)")
+    }
+}
+
+@Test func whatAnAnswerPutInIsFoundInReadingOrderAsThePageShowsIt() async throws {
+    let answer = saved([("The kiln is new.", 40), ("Glazes cost extra.", 12)])
+    var summary = RecordingSummary(title: "t", overview: "o", keyPoints: [.init(text: "It opens at nine.", at: 3)], chapters: [],
+                                   written: .init(tool: "codex", model: nil, effort: nil, style: .concise, ask: nil, createdAt: Date(), seconds: 1, requests: 1,
+                                                  images: 0, evidence: "r1", speakers: [:], gaps: [], promptVersion: 1))
+    let made = summary.make(.adding(answer, to: summary, names: [:], sameVoices: true))
+    #expect(summary.keyPoints.map(\.text) == ["It opens at nine.", "The kiln is new.", "Glazes cost extra."])
+    // Read back as it is after opening the page again.
+    let kept = try JSONDecoder().decode(SummaryEdit.self, from: JSONEncoder().encode(made))
+    #expect(kept.changes(in: summary).map(\.after?.text) == ["The kiln is new.", "Glazes cost extra."])
+    summary.keyPoints.remove(at: 1)
+    #expect(kept.changes(in: summary).map(\.after?.text) == ["Glazes cost extra."])
+    summary.keyPoints[1].text = "Glazes cost more."
+    #expect(kept.changes(in: summary) { $0.replacing("extra", with: "more") }.map(\.after?.text) == ["Glazes cost more."])
+    #expect(kept.changes(in: summary).isEmpty && !kept.isIn(summary))
+}

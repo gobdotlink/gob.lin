@@ -1032,7 +1032,7 @@ struct SettingsCapture {
         let rewrite = try await SourceAsk.rewrite(source.summary!, with: asked[0], from: evidence, settings: settings, runner: SampleAsk.rewriting)
         precondition(rewrite.changes.count == 2, "The sample rewrite must reword a line and add one")
         let video = recordings.store.directory(recording), videoEvidence = try await recordings.store.askEvidence(recording)
-        let videoAsked = try await answers(videoEvidence, SampleAsk.recording)
+        let videoAsked = try await answers(videoEvidence, SampleAsk.recording), several = try await answers(videoEvidence, [SampleAsk.several])[0]
 
         /// The page with these questions already asked. `before` is how it was left, and `then` is what the person does once
         /// it's showing. `then` has no default, or a closure after the call would be taken for `before`.
@@ -1079,6 +1079,14 @@ struct SettingsCapture {
             }
             let changed = SourceChat.read(folder).first?.applied.last
             precondition(changed?.changes.count == 2, "Applying must change the notes")
+            var edited = source
+            edited.summary = try await meetings.notes(weekly)
+            let applied = SourceChat.read(folder)
+            try await window("ask-meeting-shown", .meetings, folder, applied, dark: dark) { [edited] thread in
+                thread.draft = "Could support get the wording before"
+                thread.open()
+                thread.show(applied[0], edited)
+            }
             // A meeting's page says this after a real write only, so the line is shown by itself, at the page's width.
             let line = MeetingChangeLine(message: "Rewrote the notes: “Only the action items”.", warning: notes.ask.thread(folder).left(in: try await meetings.notes(weekly)!),
                                          action: "Save as Template…", onAction: {}, onUndo: {})
@@ -1093,6 +1101,30 @@ struct SettingsCapture {
                 thread.open()
                 thread.preview = .init(answer: videoAsked[0].id, version: summary.writtenAt, edit: .adding(videoAsked[0], to: summary, names: videoEvidence.names, sameVoices: true))
             }
+            // Five points from one question, as plain text with a question in each, under a summary that already has eight key
+            // points: what an answer adds then lands far from where it's asked, between those and the first chapter.
+            try await recordings.store.editSummary(recording) { $0.keyPoints += SampleAsk.keyPoints.map { .init(text: $0.text, at: $0.at) } }
+            let long = await recordings.store.summary(recording)!
+            precondition(long.keyPoints.count == 8 && several.points.map(\.times.count) == [2, 3, 1, 2, 3], "The sample must have eight key points and one to three times a point")
+            var page = AskSource(kind: .recording, directory: video, notes: notes, summary: long, names: videoEvidence.names,
+                                 evidence: { videoEvidence }, edit: { try await recordings.editSummary(recording, $0, of: $1) })
+            try await window("ask-recording-points", .recordings, video, [videoAsked[1], several], dark: dark) { $0.open() }
+            try await window("ask-recording-points-add", .recordings, video, [videoAsked[1], several], dark: dark) { [page] in $0.open(); $0.close(); $0.add(several, page) }
+            // Added before, and opened again later with another question asked since: where the lines went, and back to that answer.
+            var kept = several
+            kept.applied = [try await recordings.store.editSummary(recording, .adding(several, to: long, names: videoEvidence.names, sameVoices: true))]
+            page.summary = await recordings.store.summary(recording)
+            try await window("ask-recording-points-added", .recordings, video, [videoAsked[1], kept], dark: dark) { $0.open(); $0.close() }
+            try await window("ask-recording-points-shown", .recordings, video, [kept, videoAsked[1]], dark: dark) { [page, kept] in $0.show(kept, page) }
+            precondition(notes.ask.thread(video).shown.map(\.text) == kept.applied[0].changes.map { $0.after!.text } && notes.ask.thread(video).isAway,
+                         "Show must light the five lines and leave a way back")
+            try await window("ask-recording-points-back", .recordings, video, [kept, videoAsked[1]], dark: dark) { [page, kept] thread in
+                thread.show(kept, page)
+                Task { try? await Task.sleep(for: .milliseconds(400)); thread.back() }
+            }
+            precondition(!notes.ask.thread(video).isAway && notes.ask.thread(video).origin == nil, "Back must lead to the answer it left from")
+            try await recordings.store.editSummary(recording) { $0 = summary }
+
             // Written again over what an answer put in: the page sees the new version arrive, and offers the one it replaced.
             var added = videoAsked[0], again = summary
             let made = try await recordings.store.editSummary(recording, .adding(added, to: summary, names: videoEvidence.names, sameVoices: true))
@@ -2112,6 +2144,19 @@ private enum SampleAsk {
             ("For a moment that's normal, while Sync compares the two sides.", ["normal while it compares"]),
             ("When it stays grey, Sync can't read and write the folder. {Maya}'s said “Read only”.", ["Sync needs to read and write", "Mine said Read only"])]),
         ("Does it need a paid plan?", [])]
+
+    /// An answer in many parts, each a question and its answer in one line.
+    static let several: (String, [Point]) = ("what did they ask along the way and what were the answers?", [
+        ("Do I need an account on the second Mac? Yes, the same one, signed in with the same email.", ["Do I need an account", "The same account, yes"]),
+        ("Does it survive a restart? Yes, once it says enabled.", ["And that survives a restart", "It does once it says enabled", "the service should already be running"]),
+        ("Are the files safe while the folder is grey? Yes.", ["Nothing is deleted on either side"]),
+        ("What happens if we both change the same file? You keep both. The later one stays, and the other is saved next to it with the Mac's name in it.",
+         ["What about conflicts", "You keep both"]),
+        ("How fast is it? About two seconds.", ["shows up on the right in about two seconds", "quicker than I expected", "On the same network it goes directly"])])
+
+    static let keyPoints: [(text: String, at: Double)] = [
+        ("The installer is about 90 megabytes, and the Apple silicon one is marked.", 48), ("Sharing starts in Settings, under Folders.", 226),
+        ("Build folders keep both Macs busy for nothing, so leave them out.", 452), ("Away from home it goes through the relay and takes longer.", 570)]
 
     static func answering(_ points: [Point]) -> NotesModelRunner {
         { request in

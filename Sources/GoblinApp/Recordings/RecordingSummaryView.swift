@@ -129,6 +129,7 @@ struct RecordingSummarySection: View {
             if !summary.overview.isEmpty {
                 Text(verbatim: summary.resolve(summary.overview, names: page.names)).font(.transcript).lineSpacing(3)
                     .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                    .askWords(summary.overview).askLine(summary.overview)
             }
             if !summary.keyPoints.isEmpty {
                 CapsHeader("Key points").accessibilityAddTraits(.isHeader).padding(.top, 22).padding(.bottom, 6)
@@ -163,7 +164,7 @@ struct RecordingSummarySection: View {
             Text("•").foregroundStyle(.secondary).frame(width: 16).accessibilityHidden(true)
             Text(verbatim: summary.resolve(point.text, names: page.names)).lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading).askWords(point.text, point.at)
             if let id = point.moment, !shown.contains(id), let moment = page.moment(id) {
                 RecordingPictureButton(moment: moment, page: page, pixels: 320, aspect: page.shape, radius: 4)
                     // A short recording's summary has no chapters, so this is the only place its pictures show.
@@ -173,7 +174,7 @@ struct RecordingSummarySection: View {
             }
             if let at = point.at { RecordingTime(at: at, page: page).padding(.horizontal, 5) }
         }
-        .font(.transcript).padding(.vertical, 3)
+        .font(.transcript).padding(.vertical, 3).askLine(point.text, point.at)
     }
 
     private func gaps(_ spans: [MeetingScreen.Span]) -> String {
