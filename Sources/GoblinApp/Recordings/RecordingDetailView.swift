@@ -84,7 +84,7 @@ private struct RecordingPageView: View {
             await ask.load()
             // A load that was overtaken leaves it to the one after.
             if let moment, page.loaded, !Task.isCancelled {
-                page.show(at: moment.at, picture: moment.picture)
+                page.show(at: moment.at, picture: moment.picture, source: moment.source)
                 onShownMoment()
             }
         }

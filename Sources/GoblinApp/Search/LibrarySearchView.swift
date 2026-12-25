@@ -21,7 +21,7 @@ struct LibrarySearchView: View {
     /// What's looked through, as the title and the field say it.
     private var scope: String { model.showsMeetings ? "Meetings and Recordings" : "Recordings" }
 
-    private var picked: [LibraryResult] { if case .found(let results, _) = search.meaning { results } else { [] } }
+    private var picked: [LibraryResult] { search.meaning.picked }
 
     private var rows: [LibrarySearchModel.Row] {
         func rows(_ results: [LibraryResult], byMeaning: Bool) -> [LibrarySearchModel.Row] {
@@ -129,7 +129,7 @@ struct LibrarySearchView: View {
         search.selection = row
         let result = (row.byMeaning ? picked : search.results).first { $0.id == row.item }
         let place = row.place.flatMap { index in result.flatMap { $0.places.indices.contains(index) ? $0.places[index] : nil } }
-        model.openLibrary(row.item, at: place?.at, picture: place?.picture)
+        model.openLibrary(row.item, at: place)
     }
 }
 

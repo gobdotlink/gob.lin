@@ -412,13 +412,13 @@ import UniformTypeIdentifiers
     }
 
     /// Where Search sent someone: the playhead there, paused, and the transcript at the line or the picture.
-    func show(at: Double?, picture: Int?) {
+    func show(at: Double?, picture: Int?, source: PassageSource?) {
         let moment = picture.flatMap(moment)
         guard let at = at ?? moment?.at else { return }
         following = false
         if original == .here {
-            // Words on a picture are where it was taken, as with find; a point of the summary keeps its own time.
-            if let moment, let visit = moment.spans.first(where: { $0.start == at }) { player.seek(still(moment, visit)) } else { player.seek(at) }
+            // Words on screen are where find shows them; anything else is at its own time.
+            if source == .screen, let moment, let visit = moment.spans.first { player.seek(still(moment, visit)) } else { player.seek(at) }
         }
         reveal = moment.map { .picture($0.id) } ?? (turns.last { $0.start <= at } ?? turns.first).map { .line($0.id) }
     }

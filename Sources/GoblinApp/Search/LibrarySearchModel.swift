@@ -9,6 +9,8 @@ struct LibraryMoment: Equatable {
     var at: Double?
     /// The shared screen or key picture to show there.
     var picture: Int?
+    /// Where what was found is from.
+    var source: PassageSource?
 }
 
 /// The Search page. It lives with the app and not with the page, so the words, the results and the place someone was at
@@ -20,6 +22,8 @@ struct LibraryMoment: Equatable {
         /// With the model's name, for the line that says who picked them.
         case found([LibraryResult], by: String)
         case failed(String)
+
+        var picked: [LibraryResult] { if case .found(let picked, _) = self { picked } else { [] } }
     }
 
     /// What the arrow keys move through: a meeting or a recording, then its places.
@@ -32,10 +36,10 @@ struct LibraryMoment: Equatable {
     }
 
     @Published var query = "" { didSet { if query != oldValue { typed() } } }
-    @Published private(set) var results: [LibraryResult] = []
+    @Published private(set) var results: [LibraryResult] = [] { didSet { letGo(oldValue, results, byMeaning: false) } }
     /// The words `results` are for; nil until something was looked for.
     @Published private(set) var searched: String?
-    @Published private(set) var meaning = Meaning.idle
+    @Published private(set) var meaning = Meaning.idle { didSet { letGo(oldValue.picked, meaning.picked, byMeaning: true) } }
     @Published var selection: Row?
     /// Showing every place instead of the first few.
     @Published var unfolded: Set<Row> = []
@@ -62,6 +66,14 @@ struct LibraryMoment: Equatable {
     }
 
     var words: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    /// A row is told by its number, so one whose meeting or recording has other places now isn't selected anymore: Return
+    /// would open something else.
+    private func letGo(_ before: [LibraryResult], _ now: [LibraryResult], byMeaning: Bool) {
+        guard let row = selection, row.byMeaning == byMeaning else { return }
+        func places(_ results: [LibraryResult]) -> [LibraryResult.Place]? { results.first { $0.id == row.item }?.places }
+        if places(before) != places(now) { selection = nil }
+    }
 
     // MARK: On this Mac
 
@@ -202,8 +214,8 @@ extension AppModel {
     var showsMeetings: Bool { meetings.enabled || meetingsSync.isOn }
 
     /// Opens a meeting's or a recording's page at a moment, paused.
-    func openLibrary(_ id: LibraryItemID, at: Double? = nil, picture: Int? = nil) {
-        libraryMoment = LibraryMoment(id: id, at: at, picture: picture)
+    func openLibrary(_ id: LibraryItemID, at place: LibraryResult.Place? = nil) {
+        libraryMoment = LibraryMoment(id: id, at: place?.at, picture: place?.picture, source: place?.source)
         switch id {
         case .meeting(let meeting):
             meetings.show(meetingID: meeting)
