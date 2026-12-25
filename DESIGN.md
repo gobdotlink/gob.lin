@@ -234,7 +234,7 @@ Right-clicking or Control-clicking the menu-bar icon opens a native menu instead
 - **Case and plates:** the window background is the case, and each group is a plate with a 10 pt small-caps label above it.
 - **Window chrome:** the sidebar is always visible (no toggle), with the traffic lights inside it. The page title is the window's toolbar title, level with the traffic lights, and the toolbar draws no band, so the case runs to the top of the window. Scroll views use the hard top edge effect, so scrolled content stops at the toolbar and never shows through the title.
 - **Status rows:** a group may end with one status row: a light, a sentence, and either a right-aligned detail or one button.
-- **Sidebar** groups History, Dictionary, Meetings, Recordings, People, Insights and Hoard under Library. Meetings and People appear when recording or meeting sync is on. Recordings, for files and links someone brings in, is always there. Settings contains General, Audio, Writing, Meeting Recording, Privacy & Data and Advanced. Writing and Advanced use segmented controls with the parent row selected throughout.
+- **Sidebar** groups Search, History, Dictionary, Meetings, Recordings, People, Insights and Hoard under Library. Meetings and People appear when recording or meeting sync is on. Recordings, for files and links someone brings in, is always there. Settings contains General, Audio, Writing, Meeting Recording, Privacy & Data and Advanced. Writing and Advanced use segmented controls with the parent row selected throughout.
 - **General:**
   - Keyboard Shortcuts groups Talk Key, Command Mode and Paste Last Dictation with the same compact keycaps and Change… button. Talk Key offers presets, Command Mode can be cleared and Paste Last Dictation can be reset. Show the tap and hold gestures, command provider and how to choose a destination. The cancel key and shortcut status finish the group. While listening to a command, show the captured word count and expected destination in the overlay.
   - Behaviour includes Open at login and Click sounds. Overlay position, preview and expandable suggestions follow.
@@ -342,6 +342,16 @@ Right-clicking or Control-clicking the menu-bar icon opens a native menu instead
 - **A recording's page** is a document to skim: title, length and source, the voices, the video, the summary with its pictures, every picture kept, then the transcript, which sits beside the page (⌥⌘T) when the window has room. Every time on it is moss and plays from there. The bar at the bottom has Play, a strip with each voice's paragraphs over the pictures, and Keep This Picture, then the summary's length and "Tell me what to change…". It opens paused.
 - **Before a summary** the page names the model and the company, and says what would be sent, beside Write Summary. "Summarize new recordings" names the company under it, is off until the person turns it on, and turns itself off when the notes model changes. What a model wrote is plain text, so nothing in a video can become a link.
 
+### Search
+
+`Sources/GoblinApp/Search/`. The first page in the Library (⇧⌘F), for what was said, written or shown in any meeting or recording. The title names what it looks through: "Search Meetings and Recordings", or "Search Recordings" while Meetings is hidden. Dictations have their own search in History.
+
+- **Field** in the toolbar, with the keyboard as soon as the page opens. Results follow the typing. Return moves to them, the arrow keys go through them, Return opens one.
+- **A result** is a plate: the meeting's or the recording's icon, title, date, length and source, the names that match, then up to three places and "Show 4 More". A place has its time in moss, who said it, a snippet with the matching words in semibold, and where it's from: Transcript, Notes, Your notes, On screen or Summary. A click opens the page there, paused. Coming back finds the words, the results and the row as they were.
+- **What a picture looks like** always comes after words that are there, with the picture beside it at 110 pt: "Looks like **car**" and "A guess from the picture". A word the guess doesn't cover is said, never implied: "Partial match, a guess from the picture. I didn't check “red”."
+- **By meaning:** an outlined strip above the results, "Don't remember the words?", says what goes to which company before Search by Meaning (⌘Return) sends it. The button is moss only when the words found nothing. What the model picks goes under "Found by meaning" with its name and a reminder to check; it points at places and never writes an answer. Without a notes model the strip says what's missing, and searching by words works the same.
+- **Nothing found** is the system's empty search view. The Meetings and Recordings lists search only titles and names, so theirs offers Search Transcripts Too.
+
 ### First run
 
 `Sources/GoblinApp/Permissions/OnboardingView.swift` uses a 660 pt window in light or dark. The progress lights label Set up and Try dictation.
@@ -362,7 +372,7 @@ Right-clicking or Control-clicking the menu-bar icon opens a native menu instead
 ## Before you call a UI change done
 
 1. Build and run the signed app with `scripts/build.sh`.
-2. Screenshot every surface you changed in light and in dark. Shoot the overlay over a light app and over a dark app. `scripts/capture-settings.sh <folder> [settings|icloud|history|meetings|popover|onboarding|overlay]` renders every surface from synthetic data without a microphone, and `scripts/check-mascot.sh` checks the overlay's sprite rules.
+2. Screenshot every surface you changed in light and in dark. Shoot the overlay over a light app and over a dark app. `scripts/capture-settings.sh <folder> [settings|icloud|history|meetings|recordings|search|popover|onboarding|overlay]` renders every surface from synthetic data without a microphone, and `scripts/check-mascot.sh` checks the overlay's sprite rules.
 3. Repeat with Reduce Motion and Increase Contrast on.
 4. Check the change against every rule above. Each one either holds, or the pull request says why it doesn't.
 

@@ -12,13 +12,17 @@ struct RecordingDetailView: View {
     var deleting: Binding<RecordingsView.Deletion?> = .constant(nil)
     /// Settings › Meeting Recording, where the notes model is chosen.
     var openNotesSettings: () -> Void = {}
+    /// Where Search asked to open it; shown once the page loads, paused, then `onShownMoment`.
+    var moment: LibraryMoment?
+    var onShownMoment: () -> Void = {}
     /// For screenshots: the page as someone left it (a find, the playhead).
     var previewPage: RecordingPage?
 
     var body: some View {
         // Another recording is another page: its player stops and its find and scroll start over.
         RecordingPageView(recording: recording, controller: controller, revision: controller.revisions[recording.id] ?? 0,
-                          progress: controller.progress[recording.id], page: previewPage, deleting: deleting, openNotesSettings: openNotesSettings)
+                          progress: controller.progress[recording.id], page: previewPage, deleting: deleting, openNotesSettings: openNotesSettings,
+                          moment: moment, onShownMoment: onShownMoment)
             .id(recording.id)
     }
 }
@@ -31,6 +35,8 @@ private struct RecordingPageView: View {
     let progress: RecordingProgress?
     @Binding var deleting: RecordingsView.Deletion?
     let openNotesSettings: () -> Void
+    let moment: LibraryMoment?
+    let onShownMoment: () -> Void
 
     @State private var page: RecordingPage
     /// The transcript beside the page, remembered like an inspector; put away, it closes the page.
@@ -39,13 +45,15 @@ private struct RecordingPageView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(recording: Recording, controller: RecordingsController, revision: Int, progress: RecordingProgress?, page: RecordingPage?,
-         deleting: Binding<RecordingsView.Deletion?>, openNotesSettings: @escaping () -> Void) {
+         deleting: Binding<RecordingsView.Deletion?>, openNotesSettings: @escaping () -> Void, moment: LibraryMoment?, onShownMoment: @escaping () -> Void) {
         self.recording = recording
         self.controller = controller
         self.revision = revision
         self.progress = progress
         _deleting = deleting
         self.openNotesSettings = openNotesSettings
+        self.moment = moment
+        self.onShownMoment = onShownMoment
         _page = State(initialValue: page ?? RecordingPage(recording, controller: controller))
     }
 
@@ -71,6 +79,11 @@ private struct RecordingPageView: View {
         .task(id: LoadKey(recording: recording, revision: revision, reloads: page.reloads)) {
             page.undoManager = undoManager
             await page.load(recording)
+            // A load that was overtaken leaves it to the one after.
+            if let moment, page.loaded, !Task.isCancelled {
+                page.show(at: moment.at, picture: moment.picture)
+                onShownMoment()
+            }
         }
         .onDisappear { page.player.close() }
         .background { QuickLookAnchor(preview: page.preview, items: page.preview.items) }

@@ -20,6 +20,9 @@ struct MeetingDetailView: View {
     /// Open Who's This? on the first voice without a name once the voices load, then say so with `onAskedWho`.
     var askWho = false
     var onAskedWho: () -> Void = {}
+    /// Where Search asked to open it: shown in the transcript once that loads, paused, then `onShownMoment`.
+    var moment: LibraryMoment?
+    var onShownMoment: () -> Void = {}
     /// The transcript beside the page; the toolbar toggles it too.
     @Binding var showsTranscript: Bool
     /// Adds spellings to the Dictionary; says what happened.
@@ -134,6 +137,11 @@ struct MeetingDetailView: View {
             if askWho {
                 if !unnamed.isEmpty { who(nil) }
                 if !lanes.isEmpty { onAskedWho() }
+            }
+            // A load that was overtaken leaves it to the one after.
+            if let moment, detail != nil, !Task.isCancelled {
+                show(moment)
+                onShownMoment()
             }
         }
         .onDisappear { player.stop() }
@@ -631,6 +639,13 @@ struct MeetingDetailView: View {
         showsTranscript = true
         transcriptFocus = MeetingTranscriptPanel.Focus(at: at, line: line)
         if play, player.hasAudio { player.play(max(0, at - 1)...(at + 30)) }
+    }
+
+    private func show(_ moment: LibraryMoment) {
+        guard let at = moment.at else { return }
+        showsTranscript = true
+        transcriptFocus = MeetingTranscriptPanel.Focus(at: at, screen: moment.picture)
+        if player.hasAudio { player.seek(at) }
     }
 
     // MARK: Screens
