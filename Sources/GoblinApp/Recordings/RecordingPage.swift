@@ -73,9 +73,14 @@ import UniformTypeIdentifiers
         /// A yes from before I asked about these: whether it's for this many others, named and not learned from, too.
         case named(Int)
     }
-    /// The voice Who's This? is open for. A name I'd give it meanwhile waits until it closes, instead of taking the popover
-    /// away from what's being typed.
-    @ObservationIgnored var asking: String? {
+    /// The voice Who's This? is open for: the name it had then, and its labels.
+    struct Asking {
+        var voice: String
+        var labels: [String]
+    }
+    /// A name I give it or take off it meanwhile waits until that closes, instead of taking the popover away from what's
+    /// being typed.
+    @ObservationIgnored var asking: Asking? {
         didSet {
             guard asking == nil, heldBack else { return }
             heldBack = false
@@ -176,7 +181,8 @@ import UniformTypeIdentifiers
 
     func load(_ recording: Recording) async {
         self.recording = recording
-        let transcript = await store.transcript(id), names = await store.speakerNames(id), moments = await store.moments(id)
+        var transcript = await store.transcript(id), names = await store.speakerNames(id)
+        let moments = await store.moments(id)
         let given = await store.givenNames(id), hints = await store.voiceHints(id), notVoices = await store.notVoices(id)
         let left = controller.remembersVoices == true && controller.coversNamed == nil ? await store.unlearned().filter { $0 != id }.count : 0
         let summary = await store.summary(id), earlier = await store.earlierSummaries(id), evidence = await store.evidenceRevision(id)
@@ -190,10 +196,11 @@ import UniformTypeIdentifiers
             if let link = recording.source.link { original = .page(link) } else { original = .missing(error.localizedDescription, changed: changed) }
         }
         guard !Task.isCancelled else { return }
-        if let asking, voices.contains(where: { $0.name == asking }), transcript?.turns.contains(where: { $0.speaker == asking }) == false {
-            heldBack = true
-            return
-        }
+        // Only the names wait. In another transcript the same label can be someone else.
+        heldBack = if let asking, let transcript, transcript.createdAt == self.transcript?.createdAt {
+            transcript.turns.contains { asking.labels.contains($0.label ?? $0.speaker) && $0.speaker != asking.voice }
+        } else { false }
+        if heldBack { (transcript, names) = (self.transcript, self.names) }
         // A new summary makes undoing an edit to the last one wrong.
         var replaced: RecordingStore.EarlierSummary?
         if summary?.written != self.summary?.written {
@@ -344,25 +351,24 @@ import UniformTypeIdentifiers
         var id: String { labels[0] }
     }
 
-    /// The voices shown under `name`. Each is changed by itself once I gave any of them that name, so a wrong guess can go
-    /// without the ones that are right. What a person joined stays one.
+    /// The voices shown under `name`. One I gave that name is changed by itself, so a wrong guess can go without the ones
+    /// that are right. What a person joined, or gave one name, stays one.
     func heard(_ name: String) -> [Heard] {
-        let labels = labels(name), guessed = labels.contains { hints.recognized[$0] != nil }
         var lanes: [[String]] = []
-        for label in labels {
-            let lane = { [given] (label: String) in guessed ? given[label] ?? label : name }
+        for label in labels(name) {
+            let lane = { [given] (label: String) in given[label] ?? label }
             if let index = lanes.firstIndex(where: { lane($0[0]) == lane(label) }) { lanes[index].append(label) } else { lanes.append([label]) }
         }
         return lanes.compactMap { lane in turns.first { lane.contains($0.label ?? $0.speaker) }.map { Heard(labels: lane, first: $0) } }
     }
 
-    /// Nobody has said who this one is: the name is mine.
-    func isGuess(_ heard: Heard) -> Bool { heard.labels.contains { hints.recognized[$0] != nil } }
+    /// Nobody has said that these are `voice`: the name is mine, and I'd still give it.
+    func isGuess(_ voice: String, _ labels: [String]) -> Bool { labels.contains { hints.recognized[$0] == voice } }
 
     /// Why a voice has the name I gave it; nil once a person has said who it is. A name given to several voices has one only
-    /// while all of it is mine, unless it's asked for one of them.
-    func reason(_ voice: String, for heard: Heard? = nil) -> String? {
-        guard heard.map({ isGuess($0) }) ?? (hints.recognized.values.contains(voice) && !given.values.contains(voice)) else { return nil }
+    /// while all of it is mine, unless it's asked for the `labels` of one.
+    func reason(_ voice: String, _ labels: [String]? = nil) -> String? {
+        guard labels.map({ isGuess(voice, $0) }) ?? (hints.recognized.values.contains(voice) && !given.values.contains(voice)) else { return nil }
         return "I named this voice because it sounds like \(voice == MeetingPostProcessor.microphoneLabel ? "you" : "\(voice) in People")."
     }
 
@@ -398,7 +404,7 @@ import UniformTypeIdentifiers
         let place = heard.flatMap { labels.count < all.count ? " at \(MeetingTimeline.clock($0.first.start))" : nil } ?? ""
         let before = Dictionary(uniqueKeysWithValues: labels.map { ($0, given[$0] ?? "") })
         // The name I gave, given again, says I was right.
-        let confirms = name == voice && labels.contains { hints.recognized[$0] != nil }
+        let confirms = name == voice && isGuess(voice, labels)
         guard let first = labels.first, case let now = name.isEmpty ? first : name, now != voice || confirms else { return }
         // An empty name takes the name away: a voice named after its own label stays unnamed, however much it sounds like someone.
         controller.nameSpeakers(id, Dictionary(uniqueKeysWithValues: labels.map { ($0, name.isEmpty ? $0 : name) }))

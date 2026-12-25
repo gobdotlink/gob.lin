@@ -39,7 +39,7 @@ struct PeopleSettingsView: View {
                         .disabled(newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         Button("Cancel", role: .cancel) { renaming = nil }
                     } message: {
-                        Text("Meetings and recordings already named keep their names; I use the new one from now on.")
+                        Text("I'll use the new name from now on and update it where I recognized this voice automatically in recordings. Names you chose in meetings and recordings stay the same.")
                     }
                     .confirmationDialog(forgetting.map { $0.isMe ? "Forget your voice?" : "Forget \($0.name)?" } ?? "",
                                         isPresented: Binding(get: { forgetting != nil }, set: { if !$0 { forgetting = nil } })) {
@@ -55,7 +55,7 @@ struct PeopleSettingsView: View {
                         }
                         Button("Cancel", role: .cancel) { forgetting = nil }
                     } message: {
-                        Text("I'll delete every sample of this voice. Meetings and recordings keep the names they have.")
+                        Text("I'll delete all samples of this voice and remove the name where I added it automatically in recordings. Names you chose in meetings and recordings stay the same.")
                     }
                     .onAppear { meetings.refreshPeople() }
                     .onDisappear { player.stop() }

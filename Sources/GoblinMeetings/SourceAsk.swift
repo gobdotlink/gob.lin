@@ -88,6 +88,16 @@ public struct AskEvidence: Sendable {
     let title: String
     let material: RecordingMaterial
     let entries: [Entry]
+    /// Asked right before it's sent: whether names nobody gave still hold.
+    var stillHolds: @Sendable () async -> Bool = { true }
+
+    /// `proceed`, once what this says still holds.
+    func checking(_ proceed: @escaping @Sendable () async -> Bool) -> @Sendable () async -> Bool {
+        { [stillHolds] in
+            guard await stillHolds() else { return false }
+            return await proceed()
+        }
+    }
 
     init(kind: Kind, title: String, turns: [TranscriptTurn], pictures: [RecordingMoment], names: [String: String], revision: String) throws {
         material = RecordingMaterial(turns: turns, moments: pictures)
@@ -202,8 +212,11 @@ extension MeetingStore {
 
 extension RecordingStore {
     public func askEvidence(_ id: UUID) throws -> AskEvidence {
-        try AskEvidence(kind: .recording, title: try recording(id).title, turns: transcript(id)?.turns ?? [], pictures: moments(id),
-                        names: speakerNames(id), revision: MeetingNotesFile.sourceHash(directory(id)))
+        let (names, guesses) = namesAndGuesses(id)
+        var evidence = try AskEvidence(kind: .recording, title: try recording(id).title, turns: transcript(id)?.turns ?? [], pictures: moments(id),
+                                       names: names, revision: MeetingNotesFile.sourceHash(directory(id)))
+        evidence.stillHolds = { await self.stillNames(id, guesses) }
+        return evidence
     }
 }
 
@@ -220,7 +233,7 @@ public enum SourceAsk {
                               runner: NotesModelRunner, proceed: @escaping @Sendable () async -> Bool = { true }) async throws -> SourceAnswer {
         let earlier = Array(earlier.suffix(maximumEarlier)), selection = evidence.selection(question, after: earlier)
         var request = request(question, from: evidence, after: earlier, selection: selection)
-        (request.model, request.effort, request.proceed) = (settings.model, settings.effort, proceed)
+        (request.model, request.effort, request.proceed) = (settings.model, settings.effort, evidence.checking(proceed))
         let points = try points(from: try await runner(request), evidence: evidence, selection: selection)
         return SourceAnswer(question: question, points: points, partial: selection.count < evidence.entries.count, tool: settings.tool.rawValue,
                             model: settings.model, evidence: evidence.revision, speakers: evidence.material.speakers, names: evidence.names)

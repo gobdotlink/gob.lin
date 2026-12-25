@@ -72,9 +72,16 @@ public actor RecordingStore {
     }
 
     /// Voice label → the name it's shown by: the one the person gave it, or whose voice it is for sure.
-    public func speakerNames(_ id: UUID) -> [String: String] {
-        givenNames(id).filter { $0.key != $0.value }.merging(voicesHeard(id).recognized) { $1 }
+    public func speakerNames(_ id: UUID) -> [String: String] { namesAndGuesses(id).names }
+    /// `speakerNames`, and which of them nobody gave.
+    func namesAndGuesses(_ id: UUID) -> (names: [String: String], guesses: [String: String]) {
+        let guesses = voicesHeard(id).recognized
+        return (givenNames(id).filter { $0.key != $0.value }.merging(guesses) { $1 }, guesses)
     }
+    /// Whether voices still go by the names they were recognized under. Asked right before those leave this Mac: someone can
+    /// have been forgotten, or the yes taken back, since. A name confirmed meanwhile holds.
+    func stillNames(_ id: UUID, _ guesses: [String: String]) -> Bool { Self.hold(guesses, in: speakerNames(id)) }
+    static func hold(_ guesses: [String: String], in names: [String: String]) -> Bool { guesses.allSatisfy { names[$0.key] == $0.value } }
     /// Voice label → the name the person gave it. One that names itself had its name taken away, and gets no other by itself.
     public func givenNames(_ id: UUID) -> [String: String] { read([String: String].self, Self.speakersFile, id) ?? [:] }
     /// Labels the person said aren't a voice, such as an outro's music. A name given since wins.
@@ -96,8 +103,9 @@ public actor RecordingStore {
 
     /// What a summary is written from, with its revision, read in one go so nothing changes in between.
     func evidence(_ id: UUID) throws -> RecordingSummaryWriter.Evidence {
-        .init(recording: try recording(id), transcript: transcript(id), names: speakerNames(id), moments: moments(id), frames: framesDirectory(id),
-              media: try? mediaURL(id), revision: evidenceRevision(id))
+        let (names, guesses) = namesAndGuesses(id)
+        return .init(recording: try recording(id), transcript: transcript(id), names: names, moments: moments(id), frames: framesDirectory(id),
+                     media: try? mediaURL(id), revision: evidenceRevision(id), guesses: guesses)
     }
 
     /// Bytes gob.lin itself keeps for a recording.
@@ -535,6 +543,7 @@ public actor RecordingStore {
         // What it taught about voices goes first, as for a meeting: once the folder is gone nothing points back to it.
         try voices?.people.forget(meetingID: VoiceSample.meetingID(ofRecording: id))
         try FileManager.default.removeItem(at: folder)
+        heard[id] = nil
     }
 
     /// Deletes media fetched from a link, keeping everything made from it. Media that can't be deleted keeps its

@@ -63,6 +63,8 @@ public actor LibrarySearch {
         var stamp: [MeetingQuery.Stamp]
         /// A recording's voices, which People can name without any of its files changing.
         var names: [String: String]
+        /// Which of those nobody gave.
+        var guesses: [String: String]
         /// The title, the source, people and categories: found by themselves, and with any line's words ("mira pricing").
         var facts: [(text: String, words: [Int32])]
         var lines: [Line]
@@ -88,6 +90,7 @@ public actor LibrarySearch {
         var item: LibraryResult.Item
         var stamp: [MeetingQuery.Stamp]
         var names: [String: String] = [:]
+        var guesses: [String: String] = [:]
         var passages: [MeetingQuery.Passage]
         var sights: [(moment: RecordingMoment, things: [String])] = []
     }
@@ -111,12 +114,18 @@ public actor LibrarySearch {
     public var isEmpty: Bool { entries.isEmpty }
 
     /// What of these is still there, as of the last read: a deleted screen takes its text with it. Told by where a place is,
-    /// not by its words, which a name or a spelling fix can change.
+    /// not by its words, which a name or a spelling fix can change. Who said it in a recording is as of now.
     public func remaining(_ results: [LibraryResult]) -> [LibraryResult] {
         results.compactMap { result in
             var result = result
             let lines = entries[result.id]?.lines ?? []
-            result.places.removeAll { place in !lines.contains { $0.source == place.source && $0.at == place.at && $0.picture == place.picture } }
+            result.places = result.places.compactMap { place in
+                guard let line = lines.first(where: { $0.source == place.source && $0.at == place.at && $0.picture == place.picture }) else { return nil }
+                var place = place
+                if case .recording = result.id { place.speaker = line.speaker }
+                return place
+            }
+            if case .recording = result.id, let entry = entries[result.id] { result.item.people = entry.item.people }
             result.placeCount = result.places.count
             return result.places.isEmpty ? nil : result
         }
@@ -144,7 +153,7 @@ public actor LibrarySearch {
         for recording in includesRecordings ? await recordings.list() : [] {
             let stamp = MeetingQuery.Stamp.of([RecordingStore.transcriptFile, RecordingStore.speakersFile, RecordingStore.notVoicesFile,
                                                RecordingStore.momentsFile, RecordingStore.summaryFile, RecordingSights.file], in: recordings.directory(recording.id))
-            let names = await recordings.speakerNames(recording.id), notVoices = await recordings.notVoices(recording.id)
+            let (names, guesses) = await recordings.namesAndGuesses(recording.id), notVoices = await recordings.notVoices(recording.id)
             // What isn't a voice can still have another voice's label, from when the two were joined.
             let item = Self.item(recording, title: forAIApps ? MCPBrowse.title(recording) : recording.title,
                                  names: names.filter { !notVoices.contains($0.key) })
@@ -152,7 +161,7 @@ public actor LibrarySearch {
                 changed.append { [recordings] in
                     let moments = await recordings.moments(recording.id)
                     let things = RecordingSights.load(moments, in: recordings.directory(recording.id))
-                    return Read(item: item, stamp: stamp, names: names, passages: await Self.passages(recording, moments, names: names, forAIApps: forAIApps, in: recordings),
+                    return Read(item: item, stamp: stamp, names: names, guesses: guesses, passages: await Self.passages(recording, moments, names: names, forAIApps: forAIApps, in: recordings),
                                 sights: moments.compactMap { moment in things[moment.id].map { (moment, $0) } })
                 }
             }
@@ -182,7 +191,7 @@ public actor LibrarySearch {
     }
 
     private func entry(_ read: Read) -> Entry {
-        Entry(item: read.item, stamp: read.stamp, names: read.names, facts: facts(read.item), lines: read.passages.map { passage in
+        Entry(item: read.item, stamp: read.stamp, names: read.names, guesses: read.guesses, facts: facts(read.item), lines: read.passages.map { passage in
             if let speaker = passage.speaker, speakers[speaker] == nil { speakers[speaker] = number(SearchScorer.words(speaker)) }
             return Line(source: passage.source, speaker: passage.speaker, at: passage.start, picture: passage.picture, text: passage.text,
                         words: number(passage.words))
@@ -319,7 +328,18 @@ public actor LibrarySearch {
     struct Excerpt: Sendable, Equatable {
         var item: LibraryResult.Item
         var place: LibraryResult.Place
+        /// Names in its recording that nobody gave.
+        var guesses: [String: String] = [:]
         var text: String { place.excerpt.map(\.text).joined() }
+    }
+
+    /// All of it is still there, and voices still go by the names they were recognized under.
+    func stillStands(_ excerpts: [Excerpt]) -> Bool {
+        excerpts.allSatisfy { excerpt in
+            guard let entry = entries[excerpt.item.id] else { return false }
+            return RecordingStore.hold(excerpt.guesses, in: entry.names)
+                && entry.lines.contains { $0.source == excerpt.place.source && $0.at == excerpt.place.at && $0.picture == excerpt.place.picture }
+        }
     }
 
     /// The lines closest to any of these wordings, at most a few of each meeting or recording.
@@ -335,7 +355,7 @@ public actor LibrarySearch {
                 if found[key] != nil { found[key]!.score += score; continue }
                 var shown = self.place(entry.lines[key.line], query, weights, limit: characters)
                 shown.excerpt = [ExcerptPart(text: shown.excerpt.map(\.text).joined(), isMatch: false)]
-                found[key] = (score, Excerpt(item: entry.item, place: shown))
+                found[key] = (score, Excerpt(item: entry.item, place: shown, guesses: entry.guesses))
             }
         }
         var taken: [LibraryItemID: Int] = [:]

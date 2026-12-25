@@ -742,6 +742,7 @@ final class RecordingsController: ObservableObject {
             guard !quitting else { return nil }
             if Task.isCancelled { return RecordingWork(await store.summary(id) == nil ? .cancelled : .done) }
             if error is CancellationError { return changed }
+            if case RecordingError.nameChanged = error { return RecordingWork(.cancelled, message: error.localizedDescription) }
             // The tool's own message can hold anything it chose to say back, so it stays private in the log.
             logger.error("summary failed: \(error.localizedDescription, privacy: .private)")
             return RecordingWork(.failed, message: error.localizedDescription)

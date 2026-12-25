@@ -384,14 +384,15 @@ struct VoiceNameButton<Face: View>: View {
             naming = true
         } label: { face.contentShape(Rectangle()) }
             .buttonStyle(.plain)
-            .help(notVoice ? "Change this back to a voice" : page.reason(voice) ?? "Name this voice").accessibilityLabel(voice).accessibilityHint(hint)
+            .help(notVoice ? "Change this back to a voice" : reason ?? "Name this voice").accessibilityLabel(voice).accessibilityHint(hint)
             .popover(isPresented: $naming, arrowEdge: .bottom) { RecordingWhoIsThis(voice: voice, label: label, page: page) { naming = false } }
     }
 
     private var notVoice: Bool { page.notVoices.contains(voice) }
+    private var reason: String? { page.reason(voice, label.map { [$0] }) }
     private var hint: String {
         notVoice ? "Changes this back to a voice" : page.hints.likely[voice].map { "Sounds like \($0). Names this voice" }
-            ?? page.reason(voice).map { "\($0) Renames this voice" } ?? "Names this voice"
+            ?? reason.map { "\($0) Renames this voice" } ?? "Names this voice"
     }
 }
 
@@ -405,16 +406,21 @@ struct RecordingWhoIsThis: View {
     @State private var picked: String?
 
     var body: some View {
-        let heard = page.heard(voice)
-        if let one = heard.first(where: { $0.id == picked }) ?? heard.first(where: { one in label.map { one.labels.contains($0) } ?? false })
-            ?? heard.first(where: { page.isGuess($0) }) ?? heard.first {
+        // The voice it opened for, until the person picks another: never a different one because names changed meanwhile.
+        let heard = page.heard(voice), chosen = picked ?? label
+        if let one = heard.first(where: { one in chosen.map { one.labels.contains($0) } ?? page.isGuess(voice, one.labels) }) ?? (chosen == nil ? heard.first : nil) {
             VStack(alignment: .leading, spacing: 0) {
                 if heard.count > 1 { which(heard, one) }
                 // A view for each, so what was typed or playing for one isn't taken for another.
                 who(one, turns: page.turns.filter { $0.speaker != voice || one.labels.contains($0.label ?? $0.speaker) }).id(one.id)
             }
-            .onAppear { page.asking = voice }
-            .onDisappear { if page.asking == voice { page.asking = nil } }
+            .onChange(of: one.id, initial: true) {
+                picked = one.id
+                page.asking = .init(voice: voice, labels: one.labels)
+            }
+            .onDisappear { if page.asking?.labels == one.labels { page.asking = nil } }
+        } else {
+            Color.clear.frame(width: 1, height: 1).onAppear(perform: onClose)
         }
     }
 
@@ -446,7 +452,7 @@ struct RecordingWhoIsThis: View {
                           question: page.voiceQuestion.map(question),
                           onNotVoice: lane.needsName ? { onClose(); page.markNotVoice(voice, true) } : nil,
                           onIsVoice: notVoice ? { onClose(); page.markNotVoice(voice, false) } : nil,
-                          renaming: !lane.needsName && !notVoice, confirms: page.isGuess(one), player: page.clips,
+                          renaming: !lane.needsName && !notVoice, confirms: page.isGuess(voice, one.labels), player: page.clips,
                           onName: { onClose(); page.rename(voice, one, to: $0) },
                           onRemoveName: { onClose(); page.rename(voice, one, to: "") },
                           // The line can be where this came from, which would scroll away under it.
@@ -471,7 +477,7 @@ struct RecordingWhoIsThis: View {
     }
 
     private func footnote(_ one: RecordingPage.Heard) -> String {
-        if let reason = page.reason(voice, for: one) { return reason }
+        if let reason = page.reason(voice, one.labels) { return reason }
         return page.hints.remembered ? (MeetingTimeline.isUnnamed(voice) ? "If you name this voice, I'll remember it for next time, on this Mac only."
                                     : "I'll remember this voice for next time, on this Mac only.")
             : page.hints.canRemember ? "I only remember voices from meetings. You can change that in People."

@@ -1043,6 +1043,20 @@ struct SettingsCapture {
             let which = RecordingWhoIsThis(voice: "Leo", page: shared) {}.background(Color(nsColor: .windowBackgroundColor))
             try await shoot("recordings-who-shared" + suffix, AnyView(which), NSSize(width: 400, height: 440), dark)
             shared.player.close()
+            // A name taken back while Who's This? is open waits for it to close, and can't be confirmed meanwhile.
+            let open = await opened(), tom = open.heard("Tom")[0]
+            open.asking = .init(voice: "Tom", labels: tom.labels)
+            try await recordings.store.nameSpeakers(known.id, ["Speaker 1": "Speaker 1"])
+            await open.load(known)
+            precondition(open.heard("Tom").map(\.labels) == [tom.labels] && !open.isGuess("Tom", tom.labels), "Who's This? must keep the voice it opened for")
+            open.rename("Tom", tom, to: "Tom")
+            try await decided(["Speaker 1": "Speaker 1", "Speaker 2": "Leo"])
+            open.asking = nil
+            await open.load(known)
+            precondition(open.heard("Tom").isEmpty && open.voices.contains { $0.name == "Speaker 1" }, "What waited must show once it closes")
+            open.player.close()
+            try await recordings.store.nameSpeakers(known.id, ["Speaker 1": ""])
+            try await decided(["Speaker 2": "Leo"])
             // Names a person gave both are one again, as before.
             fresh.rename("Leo", fresh.heard("Leo")[1], to: "Leo")
             try await decided(["Speaker 2": "Leo", "Speaker 3": "Leo"])
