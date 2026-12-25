@@ -5,6 +5,11 @@ name: Build
 on:
   push:
     branches: [main]
+    # A release commit changes only these two files. scripts/release.sh has already built and tested it, and
+    # the Release workflow compiles it again. Pull requests that change them still build.
+    paths-ignore:
+      - Resources/Info.plist
+      - Sources/GoblinCore/GoblinMetadata.swift
   pull_request:
 
 # A newer push to a pull request replaces its unfinished run. Each main push gets its own group, so
