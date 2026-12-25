@@ -843,6 +843,9 @@ struct SettingsCapture {
                 $0.step(1)
                 precondition($0.matches.count == 3 && $0.player.picture == 5, "Find must land on what was only on screen")
             }
+            let editor = RecordingCategoriesEditor(recording: samples.tutorial, controller: recordings)
+            try await shoot("recordings-categories" + suffix, AnyView(editor.background(Color(nsColor: .windowBackgroundColor)).frame(maxHeight: .infinity, alignment: .top)),
+                            NSSize(width: 320, height: 480), dark)
             try await page("out-of-date", samples.stale, height: 1_900)
             try await page("silent", samples.silent, height: 1_900)
             try await page("short", samples.short, height: 1_500)
@@ -1451,7 +1454,8 @@ private enum SampleRecordings {
             return recording
         }
         let file = RecordingSource(name: tutorialMedia.lastPathComponent, file: try RecordingStore.reference(tutorialMedia))
-        let full = try await tutorial("Sharing a folder with Northwind Sync", file, ago: 0)
+        var full = try await tutorial("Sharing a folder with Northwind Sync", file, ago: 0)
+        full = try await store.update(full.id) { $0.categories = .init(format: .tutorial, topics: ["Technology", "Home office"], topicsEdited: true) }
         // Written once at length, then again shorter.
         try await store.save(summary(evidence: store.evidenceRevision(full.id), style: .detailed, ago: 3_600), for: full.id)
         try await store.save(summary(evidence: store.evidenceRevision(full.id), style: .concise, ask: "Make it shorter"), for: full.id)
@@ -1483,6 +1487,7 @@ private enum SampleRecordings {
         var short = silent
         short.id = UUID()
         short.title = "Checkout bug, for the team"
+        short.categories = .init(format: .screenRecording, topics: ["Technology"])
         short.summary = RecordingWork(.done)
         try await store.add(short)
         try await add(phone, to: short.id, in: store)

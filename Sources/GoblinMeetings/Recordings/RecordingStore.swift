@@ -183,6 +183,27 @@ public actor RecordingStore {
         try update(id) { $0.title = title; $0.titled = true }
     }
 
+    /// The person's own choice of format, or none. No summary changes it after.
+    public func setFormat(_ format: RecordingFormat?, of id: UUID) throws {
+        try update(id) { recording in
+            var categories = recording.categories ?? RecordingCategories()
+            (categories.format, categories.formatEdited) = (format, true)
+            recording.categories = categories
+        }
+    }
+
+    /// Adds or removes one topic for the person. No summary changes the topics after.
+    public func setTopic(_ topic: String, _ on: Bool, of id: UUID) throws {
+        guard let topic = RecordingCategories.topic(topic, known: RecordingCategories.standardTopics + list().flatMap { $0.categories?.topics ?? [] })
+        else { return }
+        try update(id) { recording in
+            var categories = recording.categories ?? RecordingCategories()
+            if !on { categories.topics.removeAll { $0 == topic } } else if !categories.topics.contains(topic) { categories.topics.append(topic) }
+            categories.topicsEdited = true
+            recording.categories = categories
+        }
+    }
+
     /// Names a voice; an empty name, or its own label, takes the name away.
     public func nameSpeaker(_ id: UUID, label: String, _ name: String) throws {
         _ = try recording(id)

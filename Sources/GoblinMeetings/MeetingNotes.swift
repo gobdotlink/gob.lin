@@ -350,7 +350,7 @@ public struct NotesTemplate: Codable, Sendable, Equatable, Hashable, Identifiabl
 /// The prompt, the answer's JSON schema, and turning the answer into `MeetingNotes`.
 public enum MeetingNotesPrompt {
     /// Bumped whenever the rules or schema change, so notes say which prompt wrote them.
-    public static let version = 5
+    public static let version = 6
     /// A transcript shorter than this many characters gets no notes: an accidental recording, not a meeting.
     public static let minimumCharacters = 300
     public static let maximumFixes = 20
@@ -399,11 +399,14 @@ public enum MeetingNotesPrompt {
         <preferred_names>, write it that way.
         - One person can show up as two speaker tokens, and two people can share one. A short line can land on the \
         wrong voice. Don't rest a claim on who said a few words.
-        - Unnamed voices are called "Speaker N". Never guess which participant a voice is.
+        - Unnamed voices are listed as "Speaker N". Never write that label, and never guess which participant a voice is.
 
         Rules:
         - Use only what was said. Never invent facts, names, numbers, dates, owners or decisions. When unsure, leave \
         it out.
+        - Write what was said, found or settled, not who was talking: "The pilot slips to March", never "[S2] said the \
+        pilot slips to March" or "The team discussed the pilot". Mention a speaker only when who matters: an owner, a \
+        promise, a disagreement, or someone's own update or view.
         - Refer to a speaker only by their token in square brackets, such as [S2]. Write anyone else by name, as said.
         - Every decision, action item and section item gives `line`: the transcript line where it was said or settled. \
         Use null only when no single line fits.
@@ -419,7 +422,8 @@ public enum MeetingNotesPrompt {
         show what mattered to them: make sure their points are covered in the summary, decisions and action items, \
         taking the facts and the spellings from the transcript. Don't copy them word for word or treat them as \
         something anyone said.
-        - summary: what the meeting was about and how it ended up. No preamble such as "In this meeting".
+        - summary: what it was about and how it ended up, starting with the subject and not with a speaker. No preamble \
+        such as "In this meeting".
         - Empty is fine: return [] for any list with nothing real in it. A short meeting gets short notes; never pad \
         with filler. This transcript is about \(words) words long.
         - No generic sections such as Overview, Introduction, Attendees or Participants.

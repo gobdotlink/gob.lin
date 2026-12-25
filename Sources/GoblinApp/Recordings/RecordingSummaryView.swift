@@ -86,7 +86,7 @@ struct RecordingSummarySection: View {
                 Hairline()
                 Toggle(isOn: $controller.summarizesNew) {
                     Text("Summarize new recordings").font(.status)
-                    Text(Self.automatic(settings)).rowDetail()
+                    Text(RecordingAutomaticSummaries.detail(settings, controller)).rowDetail()
                 }
                 .toggleStyle(PlateToggleStyle()).controlSize(.small)
             }
@@ -99,11 +99,6 @@ struct RecordingSummarySection: View {
         } else {
             placeholder("Install Codex or Claude Code and sign in, and I can write a summary here.", button: "Check Again") { notes.refresh() }
         }
-    }
-
-    /// Who gets new recordings without being asked each time.
-    static func automatic(_ settings: NotesSettings) -> String {
-        "Sends each one's transcript and pictures to \(settings.tool.company). If the notes model changes, I stop."
     }
 
     /// What leaves this Mac.
@@ -217,6 +212,36 @@ struct RecordingSummarySection: View {
     }
 }
 
+/// While a recording is being worked on: whether it gets a summary once it's ready, like the ones after it, and who
+/// would get what. Nothing to show without a notes model; its page offers a summary, or says what's missing, when it's done.
+struct RecordingAutomaticSummaries: View {
+    @ObservedObject var controller: RecordingsController
+    @ObservedObject var notes: MeetingNotesModel
+
+    var body: some View {
+        // A stack, since a group with nothing in it never runs its task.
+        VStack(spacing: 0) {
+            if let settings = notes.settings {
+                Toggle(isOn: $controller.summarizesNew) {
+                    Text("Summarize new recordings").font(.status)
+                    Text(Self.detail(settings, controller)).rowDetail()
+                }
+                .toggleStyle(PlateToggleStyle()).controlSize(.small)
+                .padding(14)
+                .overlay(RoundedRectangle(cornerRadius: Radius.plate, style: .continuous).strokeBorder(.primary.opacity(0.12), lineWidth: 1))
+                .padding(.top, 16)
+            }
+        }
+        .task { await notes.ready() }
+    }
+
+    /// Who gets new recordings without being asked each time, and what.
+    static func detail(_ settings: NotesSettings, _ controller: RecordingsController) -> String {
+        "Sends each one's transcript and pictures to \(settings.tool.company)" + (controller.summarizesWorking ? ", starting with what I'm working on now" : "")
+            + ". If the notes model changes, I stop."
+    }
+}
+
 /// The pictures that illustrate a chapter: one is two-thirds wide, two sit side by side, three or more go in thirds.
 struct RecordingFigures: View {
     let chapter: Int
@@ -306,7 +331,7 @@ struct RecordingAskBar: View {
             Divider()
             Toggle(isOn: $controller.summarizesNew) {
                 Text("Summarize New Recordings")
-                if let settings = notes.settings { Text(RecordingSummarySection.automatic(settings)) }
+                if let settings = notes.settings { Text(RecordingAutomaticSummaries.detail(settings, controller)) }
             }
             .disabled(notes.settings == nil && !controller.summarizesNew)
             Button("Notes Settings…", action: openNotesSettings)

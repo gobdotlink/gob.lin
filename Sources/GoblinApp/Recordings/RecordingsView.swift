@@ -10,6 +10,7 @@ struct RecordingsView: View {
     @State private var selectedID: UUID?
     @State private var search = ""
     @State private var filter = Filter.all
+    @State private var categories = RecordingCategoryFilter()
     @State private var deleting: Deletion?
 
     enum Filter: String, CaseIterable {
@@ -49,7 +50,7 @@ struct RecordingsView: View {
     private var shown: [Recording] {
         let query = search.trimmingCharacters(in: .whitespaces)
         return list.filter { recording in
-            matches(recording, filter) && (query.isEmpty || [recording.title, recording.source.name, recording.source.link?.channel ?? ""]
+            matches(recording, filter) && categories.matches(recording) && (query.isEmpty || [recording.title, recording.source.name, recording.source.link?.channel ?? ""]
                 .contains { $0.localizedCaseInsensitiveContains(query) })
         }
     }
@@ -100,6 +101,7 @@ struct RecordingsView: View {
                 guard let focus else { return }
                 // What was just added shows, whatever the list was narrowed to.
                 (selectedID, search, filter) = (focus, "", .all)
+                categories.show(recordings[focus])
                 recordings.focusedID = nil
             }
             .onChange(of: shown.map(\.id), initial: true) { _, ids in
@@ -127,7 +129,7 @@ struct RecordingsView: View {
 
     @ViewBuilder private var content: some View {
         if recordings.loaded, list.isEmpty {
-            EmptyRecordingsView(chooseFiles: { recordings.chooseFiles() }, pasteLink: { recordings.linkRequest = .new })
+            EmptyRecordingsView(summariesGoTo: recordings.newSummariesGoTo, chooseFiles: { recordings.chooseFiles() }, pasteLink: { recordings.linkRequest = .new })
         } else {
             HStack(spacing: 0) {
                 VStack(spacing: 0) {
@@ -135,7 +137,7 @@ struct RecordingsView: View {
                     Group {
                         if shown.isEmpty, recordings.loaded {
                             if !search.isEmpty { ContentUnavailableView.search(text: search) }
-                            else { Text(filter == .unfinished ? "Everything finished." : filter == .working ? "I'm not working on anything." : "Nothing like that here yet.")
+                            else { Text(!categories.isEmpty ? "Nothing in those categories here." : filter == .unfinished ? "Everything finished." : filter == .working ? "I'm not working on anything." : "Nothing like that here yet.")
                                 .font(.status).foregroundStyle(.secondary) }
                         } else { recordingList }
                     }
@@ -172,18 +174,25 @@ struct RecordingsView: View {
                     Label("\(value.rawValue) · \(list.filter { matches($0, value) }.count.formatted())", systemImage: filter == value ? "checkmark" : value.symbol)
                 }
             }
+            RecordingCategoryMenus(recordings: list, filter: $categories)
         } label: {
             HStack {
-                Text(filter.rawValue).font(.row.weight(.semibold)).lineLimit(1)
+                Text(filtered).font(.row.weight(.semibold)).lineLimit(1)
                 Spacer(minLength: 8)
                 Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
             }
             .contentShape(Rectangle())
         }
         .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
-        .accessibilityLabel("Filter recordings: \(filter.rawValue)")
+        .help(filtered)
+        .accessibilityLabel("Filter recordings: \(filtered)")
         .padding(.horizontal, 16).frame(height: 44)
         .overlay(alignment: .bottom) { Divider() }
+    }
+
+    /// "All Recordings · Podcast · no Gaming".
+    private var filtered: String {
+        ([filter.rawValue] + categories.only.map(\.title).sorted() + categories.hidden.map { "no \($0.title)" }.sorted()).joined(separator: " · ")
     }
 
     /// What gob.lin itself keeps. A person's own files stay where they are and don't count.
@@ -275,6 +284,8 @@ struct RecordingDeleteItems: View {
 
 /// Nothing brought in yet: a rare surface, so the full goblin, quill out and ready to write.
 struct EmptyRecordingsView: View {
+    /// The company new recordings go to for a summary by themselves; nil when none do.
+    var summariesGoTo: String?
     var chooseFiles: () -> Void = {}
     var pasteLink: () -> Void = {}
 
@@ -290,7 +301,8 @@ struct EmptyRecordingsView: View {
                 Button(action: pasteLink) { Label("Paste Link…", systemImage: "link") }
             }
             .controlSize(.large).buttonBorderShape(.capsule).padding(.top, 18)
-            Text("Everything stays on this Mac unless you ask for a summary.")
+            Text(summariesGoTo.map { "I transcribe on this Mac, then send each one's transcript and pictures to \($0) for a summary." }
+                ?? "Everything stays on this Mac unless you ask for a summary.")
                 .font(.meta).foregroundStyle(GoblinBrand.plateDetail).frame(maxWidth: 380).padding(.top, 8)
         }
         .multilineTextAlignment(.center)

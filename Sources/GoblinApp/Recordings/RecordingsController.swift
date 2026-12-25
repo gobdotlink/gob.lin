@@ -35,6 +35,7 @@ final class RecordingsController: ObservableObject {
     static let summarizesNewKey = "recordings.summarizesNew"
     private static let summarizesSinceKey = "recordings.summarizesNew.since"
     private static let summarizesWithKey = "recordings.summarizesNew.model"
+    private static let summarizesWorkingKey = "recordings.summarizesNew.working"
 
     /// Told to stop, and their work hasn't let go yet.
     @Published private(set) var stopping: Set<UUID> = []
@@ -371,6 +372,13 @@ final class RecordingsController: ObservableObject {
 
     func rename(_ id: UUID, to title: String) { edit(id) { [store] in try await store.rename(id, to: title) } }
     func nameSpeaker(_ id: UUID, label: String, _ name: String) { edit(id) { [store] in try await store.nameSpeaker(id, label: label, name) } }
+    func setFormat(_ id: UUID, _ format: RecordingFormat?) { edit(id) { [store] in try await store.setFormat(format, of: id) } }
+    func setTopic(_ id: UUID, _ topic: String, _ on: Bool) { edit(id) { [store] in try await store.setTopic(topic, on, of: id) } }
+
+    /// Every topic to choose from: the ones I know, and the person's own.
+    var topics: [String] {
+        Set(RecordingCategories.standardTopics + recordings.flatMap { $0.categories?.topics ?? [] }).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
 
     /// Keeps the picture at a time in playback.
     func keepPicture(_ id: UUID, at seconds: Double) {
@@ -444,7 +452,8 @@ final class RecordingsController: ObservableObject {
     /// The model summaries go to now, as saved for `summarizesNew`.
     private var summaryModel: String? { notes.settings.map { "\($0.tool.rawValue)/\($0.model ?? "")" } }
 
-    /// Consent applies only to the model shown when automatic summaries are enabled.
+    /// Consent applies only to the model shown when automatic summaries are enabled. What's still being worked on is new
+    /// too, since its page is where most people are asked; what's done isn't.
     private func rememberSummaryModel() {
         guard let model = summaryModel else {
             summarizesNew = false
@@ -452,17 +461,25 @@ final class RecordingsController: ObservableObject {
         }
         defaults.set(Date(), forKey: Self.summarizesSinceKey)
         defaults.set(model, forKey: Self.summarizesWithKey)
+        defaults.set(recordings.filter(\.isUnfinished).map(\.id.uuidString), forKey: Self.summarizesWorkingKey)
     }
 
-    /// The yes to automatic summaries: when, and to which model. Turned off and on again, it's another one.
-    private struct OptIn: Equatable {
-        var since: Date
-        var model: String?
-    }
-
-    private var optIn: OptIn? {
+    private var optIn: RecordingSummaryConsent? {
         guard summarizesNew, let since = defaults.object(forKey: Self.summarizesSinceKey) as? Date else { return nil }
-        return OptIn(since: since, model: defaults.string(forKey: Self.summarizesWithKey))
+        return RecordingSummaryConsent(since: since, model: defaults.string(forKey: Self.summarizesWithKey),
+                                       working: Set((defaults.stringArray(forKey: Self.summarizesWorkingKey) ?? []).compactMap(UUID.init(uuidString:))))
+    }
+
+    /// Whether what's being worked on now gets a summary by itself, or would with a yes given now.
+    var summarizesWorking: Bool {
+        let consent = optIn
+        return recordings.contains { $0.isUnfinished && consent?.covers($0) != false }
+    }
+
+    /// Who new recordings go to without being asked each time ("Anthropic"); nil while none do.
+    var newSummariesGoTo: String? {
+        guard notes.choice != .none else { return nil }
+        return optIn?.model.flatMap { $0.split(separator: "/").first }.flatMap { NotesTool(rawValue: String($0)) }?.company
     }
 
     /// A recording's background work got to the end: says so, and summarizes it if new ones are.
@@ -470,19 +487,26 @@ final class RecordingsController: ObservableObject {
         guard !quitting, removals[id] == nil, let recording = try? await store.recording(id), !recording.isUnfinished,
               recording.transcript.status == .done || recording.pictures.status == .done else { return }
         onReady(recording)
-        let failed = [RecordingStage.download, .transcript, .pictures].contains { recording[$0].canRetry }
-        guard !failed, recording.summary.status == .none, let consent = optIn, recording.addedAt > consent.since else { return }
+        await summarizeNew(recording)
+    }
+
+    /// The one summary a new recording gets by itself, when the person said yes to that.
+    private func summarizeNew(_ recording: Recording) async {
+        let id = recording.id
+        guard let consent = optIn, consent.wants(recording) else { return }
         await notes.ready()
-        // A yes given meanwhile is for recordings added after it.
-        guard optIn == consent else { return }
-        if let model = summaryModel, model != consent.model {
+        // Finding the tools takes a moment, in which the yes can be taken back or a summary asked for by hand.
+        guard !quitting, optIn == consent, let now = try? await store.recording(id), consent.wants(now) else { return }
+        if notes.choice == .none {
+            await setSummary(id, RecordingWork(.cancelled, message: "The notes model is set to None, so I didn't summarize this one."))
+        } else if let model = summaryModel, model != consent.model {
             summarizesNew = false
             await setSummary(id, RecordingWork(.cancelled, message: "The notes model changed, so I stopped summarizing new recordings by myself."))
         } else { writeSummary(id, under: consent) }
     }
 
     /// `consent` is the opt-in an automatic summary rests on; nil when the person asked for this one.
-    private func writeSummary(_ id: UUID, under consent: OptIn? = nil) {
+    private func writeSummary(_ id: UUID, under consent: RecordingSummaryConsent? = nil) {
         guard servicesEnabled, !quitting, summaries[id] == nil, removals[id] == nil else { return }
         let request = consent == nil ? summaryRequests[id] ?? SummaryRequest() : SummaryRequest()
         // Where the page said it goes. Any change of the notes model before it does stops it, as with a meeting's notes.
@@ -557,6 +581,15 @@ final class RecordingsController: ObservableObject {
                 for recording in await store.list().reversed() where recording.isUnfinished { queue.add(recording.id) }
             }
             await reload()
+            guard runs, let consent = optIn else { return }
+            // Ready just before a quit, so nothing was sent yet. One after the other, and adding doesn't wait for them.
+            let left = recordings.filter(consent.wants).map(\.id)
+            Task {
+                for id in left {
+                    if let recording = self[id] { await summarizeNew(recording) }
+                    await summaries[id]?.value
+                }
+            }
         }
     }
 
