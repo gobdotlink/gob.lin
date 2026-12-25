@@ -91,8 +91,12 @@ enum MCPBrowse {
                 work.isEmpty ? nil : "Work: \(work.joined(separator: "; "))"].compactMap { $0 }.joined(separator: "\n")
     }
 
-    /// Only names a person gave a voice, never who one sounds like.
-    private static func people(_ id: UUID, _ store: RecordingStore) async -> [String] { Set(await store.speakerNames(id).values).sorted() }
+    /// Only names a person gave a voice, never who one sounds like. What isn't a voice can still have another voice's label,
+    /// from when the two were joined.
+    private static func people(_ id: UUID, _ store: RecordingStore) async -> [String] {
+        let notVoices = await store.notVoices(id)
+        return Set(await store.speakerNames(id).filter { !notVoices.contains($0.key) }.values).sorted()
+    }
 
     /// The link to a YouTube video or a post on X, built again from its ID; nil for any other, since anywhere else the path
     /// itself can be what lets someone in ("/share/…").

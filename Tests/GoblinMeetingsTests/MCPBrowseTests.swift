@@ -79,6 +79,28 @@ private struct Library {
         #expect(!library.text(try await library.call("list_recordings")).contains("SECRET"))
     }
 
+    /// It can still have another voice's label, from when the two were joined.
+    @Test func whatIsntAVoiceIsNobodyInARecording() async throws {
+        let library = try await Library()
+        defer { try? FileManager.default.removeItem(at: library.root) }
+        func people() async throws -> [String] {
+            let answers = [try await library.call("list_recordings"), try await library.read("get_recording")].map(library.text)
+            return answers.compactMap { $0.split(separator: "\n").first { $0.hasPrefix("People named in it: ") }.map { String($0.dropFirst(20)) } }
+        }
+        func found(_ person: String) async throws -> Bool {
+            library.text(try await library.call("list_recordings", ["person": .string(person)])).contains("# Kiln basics")
+        }
+        try await library.store.markNotVoices(library.id, ["Speaker 2"], true)
+        try await library.store.nameSpeaker(library.id, label: "Speaker 2", "Speaker 3")
+        #expect(try await people() == ["Joanne Field", "Joanne Field"])
+        #expect(try await !found("Speaker 3"))
+        #expect(try await found("Joanne"))
+        // A name given since says it's someone after all.
+        try await library.store.nameSpeaker(library.id, label: "Speaker 2", "Mira Sol")
+        #expect(try await people() == ["Joanne Field, Mira Sol", "Joanne Field, Mira Sol"])
+        #expect(try await found("Mira"))
+    }
+
     @Test func aRecordingComesWithItsSummaryAndPicturesButNoSecrets() async throws {
         let library = try await Library()
         defer { try? FileManager.default.removeItem(at: library.root) }
