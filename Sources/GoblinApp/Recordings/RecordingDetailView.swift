@@ -345,7 +345,8 @@ private struct RecordingHeader: View {
                     Button { page.renaming = title } label: {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Text(title).multilineTextAlignment(.leading)
-                            IconButtonLabel(symbol: "pencil")
+                            // No taller than the title, or everything under it would move when the field takes its place.
+                            IconButtonLabel(symbol: "pencil").padding(.vertical, -2)
                         }
                         .contentShape(.rect)
                     }
@@ -355,7 +356,8 @@ private struct RecordingHeader: View {
                     .accessibilityInputLabels(["Rename", title]).accessibilityAddTraits(.isHeader)
                 }
             }
-            .font(.hero).lineLimit(1...3)
+            // Room for the outline while renaming, there all along so nothing moves.
+            .font(.hero).lineLimit(1...3).padding(.bottom, 4)
             Text(details).font(.status).foregroundStyle(.secondary).monospacedDigit().lineLimit(1).truncationMode(.middle).help(details)
             // The way back to the original has a line of its own, and a link keeps it once its media is gone.
             Group {

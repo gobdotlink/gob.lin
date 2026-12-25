@@ -197,7 +197,8 @@ private struct RecordingLineRow: View {
         VStack(alignment: .leading, spacing: 2) {
             if showsName {
                 VoiceNameButton(voice: turn.speaker, page: page) {
-                    Text(turn.speaker).font(.meta.weight(.semibold)).foregroundStyle(page.colors(turn.speaker) ?? .secondary)
+                    Text(turn.speaker).font(.meta.weight(.semibold))
+                        .foregroundStyle(page.colors(turn.speaker).map { AnyShapeStyle($0) } ?? AnyShapeStyle(GoblinBrand.plateDetail))
                         .underline(MeetingTimeline.isUnnamed(turn.speaker), pattern: .dash)
                 }
                 .padding(.leading, gutter + 8)
@@ -352,7 +353,7 @@ struct RecordingVoices: View {
                             Circle().strokeBorder(color, style: StrokeStyle(lineWidth: voice.needsName ? 1.5 : 4.5, dash: voice.needsName ? [2, 1.5] : []))
                                 .frame(width: 9, height: 9)
                             Text(voice.name).font(.status.weight(.medium)).lineLimit(1)
-                                .foregroundStyle(page.notVoices.contains(voice.name) ? .secondary : .primary)
+                                .foregroundStyle(page.notVoices.contains(voice.name) ? AnyShapeStyle(GoblinBrand.plateDetail) : AnyShapeStyle(.primary))
                             Text(MeetingTimeline.length(voice.talkSeconds)).font(.meta).foregroundStyle(.secondary).monospacedDigit()
                             if voice.needsName {
                                 Text(page.hints.likely[voice.name].map { "\($0)?" } ?? "Who's This?")
