@@ -345,8 +345,9 @@ public actor HistorySyncEngine {
         Self.log.info("Fetched \(saves.count) dictations and \(deletions.count) deletions: \(result.saved) saved, \(result.deleted) deleted, \(result.skippedNewer) newer, \(result.unreadable) unreadable")
         if result.saved + result.deleted > 0 { continuation.yield(.historyChanged) }
         // A page can drop records from before a Delete All, whose deletions go out. The library isn't asked: a page of
-        // dictations changes nothing of its own.
-        await queuePending(library: false)
+        // dictations changes nothing of its own. A full fetch has many pages, and everything else pending was queued as
+        // it began and is again as it ends, before anything is sent, so only the page's own dictations are asked about.
+        await queuePending(library: false, among: fullFetch ? Set(saves.map(\.id)) : nil)
     }
 
     /// A fetch this engine asked for has returned. Unless it succeeded, with every zone and page applied, this device
@@ -423,8 +424,8 @@ public actor HistorySyncEngine {
         // record, so it goes back in the queue.
         let names = Set(sent.map(\.name))
         if !names.isEmpty {
-            let pending = try await store.pendingChanges()
-            var again = pending.saves.map(\.uuidString).filter(names.contains).map(HistorySyncChange.save)
+            let pending = try await store.pendingChanges(among: Set(confirmed.map(\.id)))
+            var again = pending.saves.map { HistorySyncChange.save($0.uuidString) }
             if pending.settings, names.contains(HistorySync.settingsName) { again.append(.save(HistorySync.settingsName)) }
             if !again.isEmpty { await transport?.queue(again) }
         }
@@ -741,11 +742,13 @@ public actor HistorySyncEngine {
         return try await store.outgoingRecord(id: id, pendingOnly: true)
     }
 
-    private func queuePending(history asksHistory: Bool = true, library asksLibrary: Bool = true) async {
+    /// With `ids`, only what those dictations leave to send, besides the settings.
+    private func queuePending(history asksHistory: Bool = true, library asksLibrary: Bool = true, among ids: Set<UUID>? = nil) async {
         guard let transport else { return }
         var changes: [HistorySyncChange] = []
         if asksHistory, historyOn {
-            guard let pending = try? await store.pendingChanges() else { return }
+            let found = if let ids { try? await store.pendingChanges(among: ids) } else { try? await store.pendingChanges() }
+            guard let pending = found else { return }
             changes = pending.saves.map { HistorySyncChange.save($0.uuidString) } + pending.deletions.map { .delete($0.uuidString) }
             if pending.settings { changes.append(.save(HistorySync.settingsName)) }
         }
