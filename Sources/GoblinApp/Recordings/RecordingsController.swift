@@ -470,12 +470,6 @@ final class RecordingsController: ObservableObject {
                                        working: Set((defaults.stringArray(forKey: Self.summarizesWorkingKey) ?? []).compactMap(UUID.init(uuidString:))))
     }
 
-    /// Whether what's being worked on now gets a summary by itself, or would with a yes given now.
-    var summarizesWorking: Bool {
-        let consent = optIn
-        return recordings.contains { $0.isUnfinished && consent?.covers($0) != false }
-    }
-
     /// Who new recordings go to without being asked each time ("Anthropic"); nil while none do.
     var newSummariesGoTo: String? {
         guard notes.choice != .none else { return nil }
@@ -498,7 +492,7 @@ final class RecordingsController: ObservableObject {
         // Finding the tools takes a moment, in which the yes can be taken back or a summary asked for by hand.
         guard !quitting, optIn == consent, let now = try? await store.recording(id), consent.wants(now) else { return }
         if notes.choice == .none {
-            await setSummary(id, RecordingWork(.cancelled, message: "The notes model is set to None, so I didn't summarize this one."))
+            await setSummary(id, RecordingWork(.cancelled, message: "The notes model was set to None, so I didn't summarize this one."))
         } else if let model = summaryModel, model != consent.model {
             summarizesNew = false
             await setSummary(id, RecordingWork(.cancelled, message: "The notes model changed, so I stopped summarizing new recordings by myself."))
