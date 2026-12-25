@@ -135,8 +135,9 @@ struct PermissionChecks {
         reloaded.afterEachCall = false
         reloaded.choice = .automatic
         precondition(!notes.afterEachCall)
-        let codex = NotesToolInstall(tool: .codex, executable: URL(fileURLWithPath: "/usr/bin/true"),
+        var codex = NotesToolInstall(tool: .codex, executable: URL(fileURLWithPath: "/usr/bin/true"),
                                      version: "1.0", signedIn: false, signIn: nil)
+        codex.route = CodexRoute(provider: "openai", addsInstructions: false)
         notes.usePreview(tools: [.codex: .notInstalled, .claudeCode: .notInstalled], models: [:])
         precondition(notes.setupNotesDetail.contains("OpenAI or Anthropic") && notes.setupNotesDetail.contains("Install Codex or Claude Code"))
         notes.usePreview(tools: [.codex: .signedOut(codex), .claudeCode: .notInstalled], models: [:])
@@ -144,6 +145,26 @@ struct PermissionChecks {
         notes.usePreview(tools: [.codex: .ready(codex)],
                          models: [.codex: [NotesModelOption(id: "gpt-5", title: "GPT-5", efforts: [], defaultEffort: nil)]])
         precondition(notes.setupNotesDetail.contains("OpenAI or Anthropic") && notes.setupNotesDetail.contains("GPT-5 through Codex"))
+        precondition(notes.paused == nil && !notes.asksAboutCodexInstructions && !notes.codexUnchecked, "Codex adding nothing needs no answer")
+        func route(_ route: CodexRoute?) {
+            var routed = codex
+            routed.route = route
+            notes.usePreview(tools: [.codex: .ready(routed)], models: notes.models)
+        }
+        route(nil)
+        precondition(notes.codexUnchecked && notes.paused == nil, "A failed check is no pause: the next request asks again")
+        route(CodexRoute(provider: "openai", addsInstructions: true))
+        precondition(notes.paused == .codexAddsInstructions && notes.asksAboutCodexInstructions && notes.settings?.tool == .codex)
+        precondition(notes.setupNotesDetail.contains("Settings › Meeting Recording › Notes"), "Setup says where to look, not that Codex is in use")
+        notes.includesCodexInstructions = true
+        precondition(notes.paused == nil && defaults.bool(forKey: CodexRoute.instructionsKey))
+        route(CodexRoute(provider: "acme", addsInstructions: true))
+        precondition(notes.paused == .codexProvider("acme"), "A yes can't help with another provider")
+        notes.usePreview(tools: [.codex: .signedOut(codex)], models: notes.models)
+        precondition(notes.asksAboutCodexInstructions, "The answer can be taken back while Codex is signed out")
+        route(CodexRoute(provider: "openai", addsInstructions: true))
+        notes.includesCodexInstructions = false
+        precondition(notes.paused == .codexAddsInstructions, "The answer can be taken back")
         defaults.removeObject(forKey: MeetingNotesModel.automaticKey)
         precondition(notes.consented && notes.afterEachCall, "preserve legacy consent")
         defaults.set(true, forKey: MeetingsController.rememberVoicesKey)

@@ -377,7 +377,9 @@ private let settings = NotesSettings(tool: .codex, model: "gpt-6.2-sol", effort:
     #expect(claude.contains("--strict-mcp-config") && claude.contains("--no-session-persistence"))
     #expect(!claude.contains("meeting"))
     let codex = CodexAppServer.arguments(mcpServers: ["docs", "my server"])
-    #expect(codex.contains("features.shell_tool=false") && codex.contains(#"model_provider="openai""#))
+    #expect(codex.contains("features.shell_tool=false"))
+    // A provider set here would send a request past the one the person, or their organisation, set Codex to.
+    #expect(!codex.contains { $0.contains("model_provider") })
     #expect(codex.contains("mcp_servers.docs.enabled=false") && codex.contains(#"mcp_servers."my server".enabled=false"#))
     #expect(!codex.contains("--disable"))
 
@@ -385,6 +387,88 @@ private let settings = NotesSettings(tool: .codex, model: "gpt-6.2-sol", effort:
     let skipped = Set(CodexAppServer.unusedNotifications)
     #expect(skipped.isDisjoint(with: ["error", "item/completed", "turn/completed"]))
     #expect(skipped.isSuperset(of: ["item/started", "item/agentMessage/delta"]))
+}
+
+/// A stand-in for Codex that keeps every line it's handed.
+private struct FakeCodex {
+    let install: NotesToolInstall
+    private let heard: URL
+
+    /// `sources` nil: it doesn't say what it adds.
+    init(in root: URL, sources: String? = "[]", provider: String = "openai", layers: String = #"[{"name":{"type":"user"},"config":{}}]"#) throws {
+        let tool = root.appendingPathComponent("codex-\(UUID().uuidString)")
+        heard = tool.appendingPathExtension("heard")
+        let adds = sources.map { #","instructionSources":\#($0)"# } ?? ""
+        try Data(#"""
+        #!/bin/bash
+        if [ "$1" = mcp ]; then echo "[]"; exit; fi
+        while IFS= read -r line; do
+          printf '%s\n' "$line" >> "$0.heard"
+          id="{$(grep -o '"id":[0-9]*' <<< "$line" | head -1)"
+          case "$line" in
+            *'"config/read"'*) echo "$id"',"result":{"layers":\#(layers)}}' ;;
+            *'"thread/start"'*) echo "$id"',"result":{"thread":{"id":"t"},"modelProvider":"\#(provider)"\#(adds)}}' ;;
+            *'"turn/start"'*) echo "$id"',"result":{}}'
+              echo '{"method":"item/completed","params":{"threadId":"t","item":{"type":"agentMessage","text":"{\"title\":\"A\"}"}}}'
+              echo '{"method":"turn/completed","params":{"threadId":"t","turn":{"status":"completed"}}}' ;;
+            *'"id"'*) echo "$id"',"result":{}}' ;;
+          esac
+        done
+        """#.utf8).write(to: tool)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+        install = NotesToolInstall(tool: .codex, executable: tool, version: nil, signedIn: true, signIn: nil)
+    }
+
+    func write(allowed: Bool) async throws -> Data {
+        try await CodexAppServer.complete(NotesModelRequest(instructions: "THE ASK", input: "THE MEETING"), install: install, instructionsAllowed: { allowed })
+    }
+
+    var told: String { (try? String(contentsOf: heard, encoding: .utf8)) ?? "" }
+}
+
+@Test func codexIsHandedNothingUntilThePersonsInstructionsMayGoAlong() async throws {
+    let root = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    // The second doesn't say what it adds, as an older Codex wouldn't.
+    for sources in [#"["/home/.codex/AGENTS.md"]"#, nil] {
+        let codex = try FakeCodex(in: root, sources: sources)
+        await #expect(throws: MeetingNotesError.codexAddsInstructions) { try await codex.write(allowed: false) }
+        #expect(codex.told.contains("thread/start") && !codex.told.contains("THE ASK") && !codex.told.contains("THE MEETING"))
+        #expect(try await codex.write(allowed: true) == Data(#"{"title":"A"}"#.utf8))
+        #expect(codex.told.contains("THE ASK") && codex.told.contains("THE MEETING"))
+        // The conversation that's used leaves the person's other instructions out, not only the empty one.
+        let used = try #require(codex.told.split(separator: "\n").first { $0.contains("THE ASK") })
+        #expect(used.contains(#""developer_instructions":"""#) && used.contains(#""skills.include_instructions":false"#))
+    }
+    // Nothing of theirs to add: no question to ask.
+    #expect(try await FakeCodex(in: root).write(allowed: false) == Data(#"{"title":"A"}"#.utf8))
+}
+
+@Test func codexSetToAnotherProviderIsHandedNothing() async throws {
+    let root = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let codex = try FakeCodex(in: root, provider: "acme")
+    // A yes to the instructions isn't a yes to another destination.
+    await #expect(throws: MeetingNotesError.codexProvider("acme")) { try await codex.write(allowed: true) }
+    #expect(!codex.told.contains("THE ASK") && !codex.told.contains("THE MEETING"))
+}
+
+@Test func onlyThePersonsOwnCodexInstructionsAreLeftOut() async throws {
+    func layer(_ type: String, _ config: [String: Any]) -> [String: Any] { ["name": ["type": type], "config": config] }
+    let theirs = layer("user", ["developer_instructions": "mine", "skills": ["include_instructions": true]])
+    let own = CodexAppServer.leavingOut([theirs, layer("system", ["model": "m"])])
+    #expect(own.config["developer_instructions"] as? String == "" && own.config["skills.include_instructions"] as? Bool == false && !own.managed)
+    // What an organisation sets stays, wherever it's set, and is asked about like any other instructions.
+    for type in ["system", "mdm", "enterpriseManaged", "legacyManagedConfigTomlFromFile", "legacyManagedConfigTomlFromMdm", "something new"] {
+        let instructions = CodexAppServer.leavingOut([theirs, layer(type, ["developer_instructions": "ours"])])
+        #expect(instructions.config["developer_instructions"] == nil && instructions.managed, "\(type)")
+        let skills = CodexAppServer.leavingOut([theirs, layer(type, ["skills": ["include_instructions": true]])])
+        #expect(skills.config["skills.include_instructions"] == nil && skills.managed, "\(type)")
+    }
+    let root = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let managed = try FakeCodex(in: root, layers: #"[{"name":{"type":"system"},"config":{"developer_instructions":"ours"}}]"#)
+    await #expect(throws: MeetingNotesError.codexAddsInstructions) { try await managed.write(allowed: false) }
 }
 
 @Test func aToolsRunsWithItsOwnFolderFirstOnPath() {

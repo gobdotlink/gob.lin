@@ -141,10 +141,12 @@ public enum MeetingStorage {
     /// `defaults write app.goblin.dictation meetingsKeepAudio -bool true`. Deliberately not in Settings.
     public static let keepAudioDefaultsKey = "meetingsKeepAudio"
 
-    public static var keepAudioFlag: Bool {
+    public static var keepAudioFlag: Bool { appDefaults.bool(forKey: keepAudioDefaultsKey) }
+
+    /// The app's own settings, from the app or from the command line tool.
+    static var appDefaults: UserDefaults {
         // Inside the app its own domain is `.standard`; a suite named after the app's own bundle ID does not work.
-        let defaults = Bundle.main.bundleIdentifier == GoblinMetadata.bundleIdentifier
+        Bundle.main.bundleIdentifier == GoblinMetadata.bundleIdentifier
             ? .standard : (UserDefaults(suiteName: GoblinMetadata.bundleIdentifier) ?? .standard)
-        return defaults.bool(forKey: keepAudioDefaultsKey)
     }
 }

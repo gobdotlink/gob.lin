@@ -63,7 +63,7 @@ extension RecordingsController {
         case .download: "Couldn't fetch it"
         case .transcript: "Couldn't transcribe it"
         case .pictures: "Couldn't find the key pictures"
-        case .summary: "Couldn't write the summary"
+        case .summary: "Couldn't finish the summary"
         }
     }
 }

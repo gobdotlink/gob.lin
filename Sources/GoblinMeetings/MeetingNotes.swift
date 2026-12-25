@@ -854,6 +854,10 @@ public enum MeetingNotesError: Error, LocalizedError, Equatable {
     case timedOut(NotesTool)
     /// The answer wasn't the JSON asked for.
     case unreadableAnswer
+    /// Codex would send the person's own Codex instructions along, and they haven't said it may. This request wasn't sent.
+    case codexAddsInstructions
+    /// Codex is set to use this provider rather than OpenAI. This request wasn't sent.
+    case codexProvider(String)
 
     public var errorDescription: String? {
         switch self {
@@ -864,6 +868,8 @@ public enum MeetingNotesError: Error, LocalizedError, Equatable {
         case .failed(let tool, let message): "\(tool.title) couldn't write the notes: \(message)"
         case .timedOut(let tool): "\(tool.title) took too long to answer."
         case .unreadableAnswer: "The notes came back in a shape I couldn't read. Try again."
+        case .codexAddsInstructions: "I've paused, because Codex would add your personal instructions, such as your AGENTS.md, to what I send. To allow that, turn on “Include my personal Codex instructions” in Settings › Meeting Recording › Notes, or use another notes model."
+        case .codexProvider(let name): "I've paused, because Codex is set to use “\(name)” and I only use it through OpenAI. Set Codex back to OpenAI, or use another notes model. You choose the usual one in Settings › Meeting Recording › Notes."
         }
     }
 }
