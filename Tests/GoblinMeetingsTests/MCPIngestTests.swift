@@ -75,9 +75,12 @@ private final class Bench {
 
     func status(_ id: UUID) async throws -> String { try await call("get_import_status", ["recording_id": .string(id.uuidString)]) }
 
-    func until(_ condition: () async throws -> Bool) async throws {
-        for _ in 0..<400 where !(try await condition()) { try await Task.sleep(for: .milliseconds(5)) }
-        #expect(try await condition())
+    func until(_ location: SourceLocation = #_sourceLocation, _ condition: () async throws -> Bool) async throws {
+        for _ in 0..<400 {
+            if try await condition() { return }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(try await condition(), sourceLocation: location)
     }
 
     func fails(_ name: String, _ args: JSONValue) async -> String? {
@@ -139,6 +142,16 @@ private func id(in answer: String) throws -> UUID {
     try await bench.until { try await bench.status(asked).contains("status: refused") }
     #expect(bench.brought.isEmpty)
     #expect(try await !bench.status(asked).contains("private"))
+
+    // A name that would read as something else on the page is shown with those marks replaced, and the AI app isn't told.
+    let odd = try bench.file("a\u{202E}4pm.b\nAdd.mov"), plain = bench.folder.appendingPathComponent("plain.mp4")
+    try FileManager.default.createSymbolicLink(at: plain, withDestinationURL: odd)
+    let answer = try await bench.call("import_recording", ["path": .string(plain.path)])
+    #expect(answer.contains("status: waiting for approval"))
+    try await bench.until { !bench.desk.asked.isEmpty }
+    #expect(bench.desk.asked.first?.place == bench.folder.path + "/a\u{FFFD}4pm.b\u{FFFD}Add.mov")
+    bench.desk.approve(try id(in: answer))
+    try await bench.until { bench.brought == [.file(odd)] }
 }
 
 /// Whatever is saved with a recording: only fixed words and its ID reach an AI app, with the app open or not.
@@ -248,8 +261,40 @@ private func id(in answer: String) throws -> UUID {
     #expect(await closed.fails("import_recording", ["path": "/tmp/a.mp4"])?.contains("isn't open") == true)
     #expect(open.desk.asked.isEmpty)
     // What's saved is still told without the app.
-    let recording = Recording(title: "Talk", source: RecordingSource(name: "talk.mp4"))
-    try await closed.store.add(recording)
-    #expect(try await closed.status(recording.id).contains("status: in progress"))
-    #expect(try await closed.status(recording.id).contains("gob.lin isn't open"))
+    var recording = Recording(title: "Talk", source: RecordingSource(name: "talk.mp4"))
+    // Then a summary that a quit cut short.
+    for summary in [RecordingWork.Status.none, .running] {
+        recording.summary = RecordingWork(summary)
+        try await closed.store.add(recording)
+        let status = try await closed.status(recording.id)
+        #expect(status.contains("status: in progress") && status.contains("gob.lin isn't open"), "\(status)")
+        (recording.transcript, recording.pictures) = (RecordingWork(.done), RecordingWork(.done))
+    }
+    #expect(await closed.fails("get_import_status", ["recording_id": .string(UUID().uuidString)])?.contains("isn't open") == true)
+}
+
+/// The app can go quiet between taking an import and saying how it went.
+@MainActor @Test func mcpImportKeepsItsIDWhenTheAppGoesQuiet() async throws {
+    let bench = try Bench()
+    bench.held = []
+    let asking = Task { try await bench.call("import_recording", ["url": "https://youtu.be/dQw4w9WgXcQ"]) }
+    try await bench.until { bench.held?.count == 1 }
+    // As it does when it quits.
+    bench.desk.close()
+    let answer = try await asking.value
+    #expect(answer.contains("status: adding"))
+    _ = try id(in: answer)
+    #expect(await bench.fails("import_recording", ["url": "https://youtu.be/dQw4w9WgXcQ"])?.contains("isn't open") == true)
+}
+
+/// The stages under it can't say one thing and the status another.
+@MainActor @Test func mcpImportIsntReadyWhileItsSummaryIsWritten() async throws {
+    let bench = try Bench()
+    var recording = Recording(title: "Talk", source: RecordingSource(name: "talk.mp4"))
+    (recording.transcript, recording.pictures) = (RecordingWork(.done), RecordingWork(.skipped))
+    for (summary, status) in [(.none, "ready"), (.waiting, "in progress"), (.running, "in progress"), (.done, "ready"), (.failed, "stopped")] as [(RecordingWork.Status, String)] {
+        recording.summary = RecordingWork(summary)
+        try await bench.store.add(recording)
+        #expect(try await bench.status(recording.id).contains("\nstatus: \(status)\n"), "\(summary)")
+    }
 }

@@ -787,6 +787,7 @@ final class RecordingsController: ObservableObject {
     func shutdown() async {
         guard servicesEnabled, !quitting else { return }
         quitting = true
+        importDesk.close()
         for summary in summaries.values { summary.cancel() }
         notes.ask.cancelAll()
         let closing = Task {

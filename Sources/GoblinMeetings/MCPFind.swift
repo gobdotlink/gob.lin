@@ -26,7 +26,7 @@ enum MCPFind {
         let scope = reader.string("scope") ?? "both"
         guard ["both", "meetings", "recordings"].contains(scope) else { throw MeetingQuery.Failure.badArgument("scope must be both, meetings or recordings.") }
         let limit = try reader.integer("limit", default: 10, range: 1...LibrarySearch.itemLimit)
-        let offset = try reader.integer("offset", default: 0, range: 0...LibrarySearch.itemLimit)
+        let offset = try reader.integer("offset", default: 0, range: 0...Int.max)
 
         // Only what's asked for and switched on is opened.
         let meetings = scope != "recordings" && context.meetingsEnabled(), recordings = scope != "meetings" && context.recordingsEnabled()
@@ -37,21 +37,20 @@ enum MCPFind {
         await context.search.refresh(meetings: meetings, recordings: recordings, forAIApps: true)
         try Task.checkCancellation()
         // The space says the last word is finished, so it isn't taken as the start of a longer one.
-        let results = await context.search.search(query + " ", characters: excerptCharacters, question: true)
+        let (page, total) = await context.search.page(query + " ", characters: excerptCharacters, question: true, from: offset, limit: limit, sights: guessLimit)
 
         let looked = [meetings ? "meetings" : nil, recordings ? "recordings" : nil].compactMap { $0 }.joined(separator: " and ")
         var lines: [String] = []
-        let page = results.dropFirst(offset).prefix(limit)
-        if results.isEmpty {
+        if total == 0 {
             lines.append("Nothing in \(looked) matches \(MeetingQuery.quoted(flat(query))). Try other words for it, or fewer.")
         } else if page.isEmpty {
-            lines.append("No more: \(results.count) matched in \(looked).")
+            lines.append("No more: \(total) matched in \(looked).")
         } else {
-            lines.append("\(offset + 1)–\(offset + page.count) of \(results.count)\(results.count == LibrarySearch.itemLimit ? " or more" : "") in \(looked), best first. Words that match are in **bold**.")
+            lines.append("\(offset + 1)–\(offset + page.count) of \(total) in \(looked), best first. Words that match are in **bold**.")
         }
         if !off.isEmpty { lines.append("Only \(looked) were searched. \(refusal)") }
         for (index, result) in page.enumerated() { lines += [""] + describe(result, number: offset + index + 1) }
-        if offset + page.count < results.count, !page.isEmpty { lines += ["", "[More: call search_library again with offset \(offset + page.count).]"] }
+        if !page.isEmpty, offset + page.count < total { lines += ["", "[More: call search_library again with offset \(offset + page.count).]"] }
         return [["type": "text", "text": .string(lines.joined(separator: "\n"))]]
     }
 

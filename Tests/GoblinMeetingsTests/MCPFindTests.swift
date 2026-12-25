@@ -39,9 +39,10 @@ import Testing
 
     @discardableResult
     private func recording(_ title: String, _ said: [(String, String)], overview: String? = nil, screen: String? = nil, looks: [String] = [],
-                           link: String? = nil) async throws -> String {
-        let recording = Recording(title: title, source: try link.map { let link = try RecordingLink($0); return RecordingSource(name: link.site, link: link.saved) }
+                           link: String? = nil, format: RecordingFormat? = nil) async throws -> String {
+        var recording = Recording(title: title, source: try link.map { let link = try RecordingLink($0); return RecordingSource(name: link.site, link: link.saved) }
                                   ?? RecordingSource(name: "video.mp4"))
+        recording.categories = format.map { RecordingCategories(format: $0) }
         try await recordings.add(recording)
         try await recordings.save(RecordingTranscript(turns: turns(said), engine: "test", hasWordTimes: false), for: recording.id)
         let images = root.appendingPathComponent("images")
@@ -82,6 +83,10 @@ import Testing
         let red = try await find(["query": "red car"])
         #expect(red.contains("- [00:00:31, at 31] a guess at what a picture shows, picture_ids [1]: car. Nobody checked for: red"))
         #expect(try await find(["query": "garage"]).contains("Only its title, source, people or categories match."))
+        // However many lines match, the pictures are still listed.
+        try await recording("Car park", Array(repeating: ("Speaker 1", "The car is here."), count: 15), looks: ["car"])
+        let car = try await find(["query": "car"])
+        #expect(car.contains("a guess at what a picture shows, picture_ids [1]: car\n   - 10 more places match."), "\(car)")
         #expect(try await find(["query": "volcano"]).hasPrefix("Nothing in meetings and recordings matches “volcano”."))
     }
 
@@ -198,8 +203,43 @@ import Testing
         let first = try await find(["query": "kestrel", "limit": 2])
         #expect(first.hasPrefix("1–2 of 5") && first.contains("offset 2") && first.contains("3 more places match."))
         let last = try await find(["query": "kestrel", "limit": 2, "offset": 4])
-        #expect(titles(first).count == 2 && titles(last).count == 1 && !last.contains("[More"))
+        #expect(titles(first) == ["Call 5", "Call 4"] && titles(last) == ["Call 1"] && !last.contains("[More"))
         #expect(try await find(["query": "kestrel", "offset": 9]).hasPrefix("No more: 5 matched"))
+    }
+
+    /// Each page searches again, and here nothing but the ID tells one meeting from the next.
+    @Test func everyMatchComesOnceHoweverManyThereAre() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        for index in 1...45 { try meeting("Call \(index)", [("You", "Kestrel again.")]) }
+        var seen: [String] = []
+        for offset in stride(from: 0, to: 45, by: 9) {
+            let page = try await find(["query": "kestrel", "limit": 9, "offset": .number(Double(offset))])
+            #expect(page.hasPrefix("\(offset + 1)–\(offset + 9) of 45 in") && page.contains("[More") == (offset < 36), "\(page)")
+            seen += titles(page)
+        }
+        #expect(seen.count == 45 && Set(seen).count == 45)
+        #expect(try await find(["query": "kestrel", "offset": 45]).hasPrefix("No more: 45 matched"))
+    }
+
+    /// Only a meeting says keyboard and dictation, so among recordings nobody does, whatever was searched before.
+    @Test func whatWasSearchedBeforeDoesntChangeTheOrder() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        try meeting("Typing", [("You", "The keyboard does dictation.")])
+        try await recording("Lookalikes", [("Speaker 1", "Every keyword needs a citation.")])
+        try await recording("Pottery", [("Speaker 1", "The glaze ran again.")])
+        let question: JSONValue = ["query": "keyboard dictation glaze kiln", "scope": "recordings"]
+        let before = try await find(question)
+        #expect(titles(before) == ["Lookalikes", "Pottery"])
+        #expect(try await titles(find(["query": "keyboard dictation glaze kiln"])).count == 3)
+        #expect(try await find(question) == before)
+    }
+
+    /// What nearly everything is filed under says little, though nobody says it.
+    @Test func aCategoryManyShareDoesntOutweighWhatWasSaid() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        for index in 1...14 { try await recording("Episode \(index)", [("Speaker 1", "Lunch is at noon."), ("Speaker 1", "The printer is broken.")], format: .podcast) }
+        try await recording("Clay night", [("Speaker 1", "Load the kiln cold."), ("Speaker 1", "A cold kiln won't crack the glaze.")])
+        #expect(try await titles(find(["query": "podcast loading kiln glaze cracks"])).first == "Clay night")
     }
 
     /// A whole question, most of whose words nobody said, over small talk that shares its everyday words.

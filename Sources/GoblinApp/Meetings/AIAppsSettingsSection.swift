@@ -64,8 +64,10 @@ final class AIAppsModel: ObservableObject {
             for app in AIApp.allCases where !busy.contains(app) {
                 group.addTask { (app, await AIAppConnections.state(app, command: command)) }
             }
-            for await (app, state) in group { states[app] = state }
+            for await (app, state) in group where !Task.isCancelled { states[app] = state }
         }
+        // The page went away or was replaced: a lookup cut short reads as not connected, and the next page looks again.
+        guard !Task.isCancelled else { return }
         claudeSessions = claudeSessions.filter { NSRunningApplication(processIdentifier: $0)?.isTerminated == false }
         // Put right elsewhere (in the app, or by hand) since it failed here.
         if let failure, let state = states[failure.app], failure.connecting ? state == .connected : !state.isRegistered { self.failure = nil }

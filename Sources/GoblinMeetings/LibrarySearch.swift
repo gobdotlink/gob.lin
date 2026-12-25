@@ -256,6 +256,13 @@ public actor LibrarySearch {
     /// tells less the more meetings and recordings have it, and "keyword" hardly counts for "keyboard" where someone says keyboard.
     /// In one of a single word, places with only a near-miss come after every place with the word itself.
     public func search(_ text: String, characters: Int = 180, question: Bool = false) -> [LibraryResult] {
+        page(text, characters: characters, question: question).results
+    }
+
+    /// Part of what `search` finds, and how many there are in all. `sights` is how many pictures by what they look like
+    /// there's always room for, however many lines match.
+    func page(_ text: String, characters: Int = 180, question: Bool = false, from offset: Int = 0, limit: Int = itemLimit,
+              sights room: Int = 0) -> (results: [LibraryResult], total: Int) {
         let query = SearchQuery(text)
         let typing = text.last.map { $0.isLetter || $0.isNumber } ?? false
         let long = question && query.terms.count > 3
@@ -268,17 +275,19 @@ public actor LibrarySearch {
         for id in sights.keys where found[id] == nil { found[id] = (0, []) }
         let order = found.map { id, hits in
             // Its best place, a little more for having several, and its title or a person first of all.
-            (id: id, score: hits.facts * 1.5 + (hits.lines.first?.score ?? 0) + 0.15 * hits.lines.dropFirst().prefix(4).reduce(0) { $0 + $1.score })
-        }.sorted { ($0.score, entries[$0.id]!.item.date) > ($1.score, entries[$1.id]!.item.date) } // nothing but pictures scores 0
-        return order.prefix(Self.itemLimit).map { id, _ in
+            (id: id, score: hits.facts * 1.5 + (hits.lines.first?.score ?? 0) + 0.15 * hits.lines.dropFirst().prefix(4).reduce(0) { $0 + $1.score },
+             date: entries[id]!.item.date, name: "\(id)")
+        }.sorted { ($0.score, $0.date, $0.name) > ($1.score, $1.date, $1.name) } // nothing but pictures scores 0; the name keeps pages apart
+        let results = order.dropFirst(offset).prefix(limit).map { id, _, _, _ in
             let entry = entries[id]!, lines = found[id]!.lines, looks = sights[id] ?? []
             let names = entry.item.people + entry.item.labels
             return LibraryResult(item: entry.item,
                                  matched: found[id]!.facts > 0 ? entry.facts.filter { fact in names.contains(fact.text) && fact.words.contains { !weights[Int($0)].isEmpty } }.map(\.text) : [],
                                  places: lines.prefix(Self.placeLimit).map { place(entry.lines[$0.line!], query, weights, limit: characters) }
-                                     + looks.prefix(max(0, Self.placeLimit - lines.count)),
+                                     + looks.prefix(max(room, Self.placeLimit - lines.count)),
                                  placeCount: lines.count + looks.count)
         }
+        return (results, order.count)
     }
 
     /// Pictures that look like what's asked for, the ones covering most of it first. Stricter than words that were said:
@@ -363,8 +372,10 @@ public actor LibrarySearch {
         }
         guard long else { return rows }
         // Someone says the word itself, so one a letter off is more likely another word than a misheard one. Still found,
-        // as it can be misheard elsewhere. "feature" for "features" is no near-miss.
-        for (index, term) in query.terms.enumerated() where rows.contains(where: { !$0.isEmpty && $0[index] == 1 }) {
+        // as it can be misheard elsewhere. "feature" for "features" is no near-miss. The table also has
+        // words of what was let go of, such as every meeting's once only recordings are searched.
+        func isSaid(_ word: Int32) -> Bool { entries.values.contains { $0.lines.contains { $0.words.contains(word) } || $0.facts.contains { $0.words.contains(word) } } }
+        for (index, term) in query.terms.enumerated() where rows.indices.contains(where: { !rows[$0].isEmpty && rows[$0][index] == 1 && isSaid(Int32($0)) }) {
             for word in rows.indices where !rows[word].isEmpty && rows[word][index] < 0.8 && !term.hasPrefix(words[word].normalized) { rows[word][index] *= 0.25 }
         }
         return rows
@@ -385,10 +396,12 @@ public actor LibrarySearch {
         }
 
         var candidates: [(id: LibraryItemID, line: Int, counts: [Double])] = []
+        var known: [LibraryItemID: [Double]] = [:]
         var frequency = [Double](repeating: 0, count: terms), spread = frequency, total = 0.0, length = 0.0
         for (id, entry) in entries {
             total += Double(entry.lines.count)
-            let before = frequency
+            let before = frequency, facts = best(entry.facts.flatMap(\.words))
+            known[id] = facts
             for (index, line) in entry.lines.enumerated() {
                 length += Double(line.words.count)
                 var counts: [Double] = []
@@ -401,7 +414,7 @@ public actor LibrarySearch {
                 guard !counts.isEmpty || !phrases.isEmpty, phrases.allSatisfy({ SearchScorer.contains(line.words, $0) }) else { continue }
                 candidates.append((id, index, counts.isEmpty ? [Double](repeating: 0, count: terms) : counts))
             }
-            for term in 0..<terms where frequency[term] > before[term] { spread[term] += 1 }
+            for term in 0..<terms where frequency[term] > before[term] || facts[term] > 0 { spread[term] += 1 }
         }
         let average = max(1, length / max(1, total))
         func rarity(of count: Double, in total: Double) -> Double { log(1 + (total - count + 0.5) / (count + 0.5)) }
@@ -415,11 +428,9 @@ public actor LibrarySearch {
         let single = question && terms == 1 && phrases.isEmpty
         func standing(_ best: [Double]) -> Double { single && best[0] < 1 ? 1e-6 : 1 }
 
-        var known: [LibraryItemID: [Double]] = [:]
         var hits: [Hit] = []
         for (id, entry) in entries {
-            let facts = best(entry.facts.flatMap(\.words))
-            known[id] = facts
+            let facts = known[id]!
             let found = zip(facts, shares).reduce(Double(phrases.count)) { $1.0 > 0 ? $0 + $1.1 * (long ? $1.0 : 1) : $0 }
             guard found > 0, phrases.allSatisfy({ phrase in entry.facts.contains { SearchScorer.contains($0.words, phrase) } }) else { continue }
             let score = zip(facts, rarity).reduce(phraseScore) { $0 + $1.0 * $1.1 * 2.2 }

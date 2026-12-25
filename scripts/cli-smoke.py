@@ -153,21 +153,29 @@ with tempfile.TemporaryDirectory(prefix="goblin-mcp-smoke-") as temporary:
         assert [answer["id"] for answer in answers] == [1, 2, 3, 4, 5, 6], lines
         return answers, [(answer["result"]["isError"], answer["result"]["content"][0]["text"]) for answer in answers[2:]]
 
-    answers, (meetings, recordings, added, found) = mcp("--root", temporary)
+    # Apart, so each has to be read from the folder that was named for it.
+    root, library = Path(temporary, "meetings"), Path(temporary, "recordings")
+    root.mkdir()
+    broken = Path(temporary, "kestrel.mov")
+    broken.write_text("not a movie")
+    run("recordings", "import", broken, "--root", library, "--one-voice", status=1)
+
+    answers, (meetings, recordings, added, found) = mcp("--root", root)
     assert answers[0]["result"]["serverInfo"]["name"] == "goblin"
     assert [tool["name"] for tool in answers[1]["result"]["tools"]] == [
         "list_meetings", "search_meetings", "get_transcript", "get_notes", "search_library", "list_recordings", "get_recording",
         "get_recording_transcript", "get_key_pictures", "import_recording", "get_import_status"]
     assert meetings == (False, "No meetings match.")
     assert recordings[0] and "--recordings-root" in recordings[1]
-    assert added[0]
+    assert added[0] and "--recordings-root" in added[1]
     # A refusal here names an option, never a switch in the app's Settings.
     assert not found[0] and "--recordings-root" in found[1] and "Settings" not in "".join(text for _, text in (recordings, added, found))
 
     # A recordings folder alone never brings the person's own meetings, and nothing is ever added from here.
-    _, (meetings, recordings, added, found) = mcp("--recordings-root", temporary)
+    _, (meetings, recordings, added, found) = mcp("--recordings-root", library)
     assert meetings[0] and "--root" in meetings[1]
-    assert not recordings[0] and added[0]
+    assert not recordings[0] and "# kestrel\n" in recordings[1]
+    assert added == (True, "Only the gob.lin app can add recordings for an AI app.")
     assert not found[0] and "--root" in found[1] and "Settings" not in found[1]
     for flags in [("--root",), ("--root", "--recordings-root"), ("--root", temporary, "--root", temporary), ("--frob", temporary)]:
         assert json.loads(run("mcp", *flags, status=2).stderr)["error"]["code"] == "usage"

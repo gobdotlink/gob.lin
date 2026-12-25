@@ -147,11 +147,24 @@ private struct Library {
         #expect(first.contains("[00:00:00] Joanne Field: Paragraph number 0\n[00:00:20] Speaker 2: Paragraph number 1\n"))
         #expect(first.contains("offset 2"))
         let last = library.text(try await library.read("get_recording_transcript", ["offset": 28]))
-        #expect(last.contains("paragraphs 29–30 of 30") && !last.contains("more."))
+        #expect(last.contains("paragraphs 29–30 of 30") && last.contains("number 28\n") && last.hasSuffix("number 29") && !last.contains("more."))
         // In the middle of a paragraph starts with it. A client that sends every default along still gets there.
         #expect(library.text(try await library.read("get_recording_transcript", ["at": .number(105.5), "offset": 0, "limit": 1])).contains("Paragraph number 5"))
         for wrong: [String: JSONValue] in [["at": 5, "offset": 2], ["at": 5_000], ["at": "inf"], ["at": -1], ["at": true]] {
             await #expect(throws: MeetingQuery.Failure.self, "\(wrong)") { try await library.read("get_recording_transcript", wrong) }
+        }
+    }
+
+    /// Times are given out as whole seconds, rounded down, and lead back to what they were given for.
+    @Test func aTimeThatWasRoundedDownStillFindsItsParagraph() async throws {
+        let library = try await Library()
+        defer { try? FileManager.default.removeItem(at: library.root) }
+        try await library.store.save(RecordingTranscript(turns: [5, 25.8, 40.2, 40.7, 60].map {
+            TranscriptTurn(speaker: "Speaker 1", label: "Speaker 1", track: .system, start: $0, end: $0 + 0.4, text: "Said at \($0)")
+        }, engine: "test", hasWordTimes: true), for: library.id)
+        for (at, start) in [(0, 5), (24, 5), (25, 25.8), (25.5, 5), (26, 25.8), (40, 40.2), (40.7, 40.7), (41, 40.7), (60, 60), (99, 60)] as [(Double, Double)] {
+            let page = library.text(try await library.read("get_recording_transcript", ["at": .number(at), "limit": 1]))
+            #expect(page.contains("Said at \(start)"), "\(at): \(page)")
         }
     }
 

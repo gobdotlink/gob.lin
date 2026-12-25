@@ -43,10 +43,11 @@ public final class MCPImportDesk {
         public let id: UUID
         public let source: Source
 
-        /// The file's whole path, or the address without its query, which can hold a secret.
+        /// The file's whole path, or the address without its query, which can hold a secret. A link can lead to a file whose
+        /// name would read as something else here, so what would do that is replaced. The AI app isn't told.
         public var place: String {
             switch source {
-            case .file(let file): file.path
+            case .file(let file): String(String.UnicodeScalarView(file.path.unicodeScalars.map { MCPImportDesk.misleads($0) ? "\u{FFFD}" : $0 }))
             case .link(let link): link.saved.page.absoluteString
             }
         }
@@ -86,6 +87,9 @@ public final class MCPImportDesk {
 
     /// Hears the MCP server from now on.
     public func open(root: URL) { port = MCPImportPort(root: root) { [weak self] in self?.answer($0) ?? .init(id: UUID(), state: .unknown) } }
+
+    /// Hears nothing more. What's asked from now on reads as gob.lin being closed.
+    public func close() { port = nil }
 
     /// Answers at once. Until the person said yes, it tells nothing about a file, not even whether there is one.
     @discardableResult
@@ -148,11 +152,11 @@ public final class MCPImportDesk {
         imports[id]?.state = .adding
         enqueue { [self] in
             do {
-                // Turned off while others were being added.
-                guard allowed() else { throw MCPIngest.Failure(Self.off) }
                 if case .file(let file) = source, await Self.real(file).path != file.path {
                     throw MCPIngest.Failure("\(file.lastPathComponent) isn't the file it was when I asked about it.")
                 }
+                // Turned off while others were being added, or while a disk took its time.
+                guard allowed() else { throw MCPIngest.Failure(Self.off) }
                 let added = try await bring(source, id, approved)
                 imports[id]?.state = added.isNew ? .added(added.id) : .existing(added.id)
                 if approved { onApproved(.success(added.id)) }
@@ -167,7 +171,7 @@ public final class MCPImportDesk {
     @concurrent private static func real(_ file: URL) async -> URL { file.resolvingSymlinksInPath() }
 
     /// Would make a path read as something else on the page: a line break, or a mark that turns the text around.
-    private static func misleads(_ scalar: Unicode.Scalar) -> Bool {
+    nonisolated private static func misleads(_ scalar: Unicode.Scalar) -> Bool {
         [.control, .lineSeparator, .paragraphSeparator].contains(scalar.properties.generalCategory) || scalar.properties.isBidiControl
     }
 }

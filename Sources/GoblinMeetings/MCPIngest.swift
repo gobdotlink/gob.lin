@@ -36,17 +36,20 @@ enum MCPIngest {
             // Usually over in a moment, and then the ID is the one it really has. A person's yes isn't waited for.
             for _ in 0..<15 where reply.state == .adding {
                 try await Task.sleep(for: .milliseconds(100))
-                reply = try MCPImportPort.send(.status(reply.id), to: library.root)
+                // It's in already, so an answer that doesn't come doesn't take its ID away.
+                guard let next = try? MCPImportPort.send(.status(reply.id), to: library.root) else { break }
+                reply = next
             }
             if case .refused(let why) = reply.state { throw Failure(why) }
-            return try await answer(reply, library, isOpen: true)
+            return try await answer(reply, library)
         case "get_import_status":
             guard let id = args["recording_id"]?.string.flatMap(UUID.init(uuidString:)) else {
                 throw Failure("recording_id must be the ID import_recording gave.")
             }
             // Without the app, what's saved still says how far it got.
-            let reply = try? MCPImportPort.send(.status(id), to: library.root)
-            return try await answer(reply ?? .init(id: id, state: .unknown), library, isOpen: reply != nil)
+            var reply = MCPImportReply(id: id, state: .unknown), silent: (any Error)?
+            do { reply = try MCPImportPort.send(.status(id), to: library.root) } catch { silent = error }
+            return try await answer(reply, library, silent: silent)
         default:
             throw Failure("There's no tool called \(name).")
         }
@@ -74,7 +77,8 @@ enum MCPIngest {
         }
     }
 
-    private static func answer(_ reply: MCPImportReply, _ library: RecordingStore, isOpen: Bool) async throws -> [JSONValue] {
+    /// `silent` is why the app said nothing: closed, or too busy.
+    private static func answer(_ reply: MCPImportReply, _ library: RecordingStore, silent: (any Error)? = nil) async throws -> [JSONValue] {
         func block(_ lines: [String]) -> [JSONValue] { [["type": "text", "text": .string(lines.joined(separator: "\n"))]] }
         func waiting(_ status: String, _ next: String) -> [JSONValue] { block(["recording_id: \(reply.id.uuidString)", "status: \(status)", next]) }
         var id = reply.id, lines: [String] = []
@@ -88,14 +92,13 @@ enum MCPIngest {
         case .unknown: break
         }
         guard let recording = try? await library.recording(id) else {
-            throw Failure(isOpen ? "I don't know that import. It may have been deleted, or gob.lin was reopened before it was approved."
-                                 : "gob.lin isn't open, and it hasn't added that. Ask the person to open it, then try again.")
+            throw silent ?? Failure("I don't know that import. It may have been deleted, or gob.lin was reopened before it was approved.")
         }
         // No title: a direct link's is the end of its address until someone renames it.
         let stages = RecordingStage.allCases.map { ($0, recording[$0]) }
-        let status = recording.isUnfinished ? "in progress" : stages.contains { $0.1.canRetry } ? "stopped" : "ready"
+        let status = stages.contains { [.waiting, .running].contains($0.1.status) } ? "in progress" : stages.contains { $0.1.canRetry } ? "stopped" : "ready"
         lines = ["recording_id: \(id.uuidString)", "status: \(status)"] + stages.map { "\($0.rawValue): \(line($0, $1.status))" } + lines
-        if recording.isUnfinished, !isOpen { lines.append("gob.lin isn't open, so this goes on once it is.") }
+        if status == "in progress", silent != nil { lines.append("gob.lin isn't open, or is too busy to answer. Nothing goes on while it's closed.") }
         return block(lines)
     }
 }

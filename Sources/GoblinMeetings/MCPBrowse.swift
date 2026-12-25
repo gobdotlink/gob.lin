@@ -152,7 +152,10 @@ enum MCPBrowse {
             return "There's no transcript of this recording.\n\n" + describe(recording, people: [])
         }
         let turns = transcript.turns, named = transcript.showsSpeakers
-        let start = at.map { at in turns.lastIndex { $0.start <= at } ?? 0 } ?? offset
+        // A whole second stands for all of its second, as in `lastStart`.
+        let start = at.map { at in
+            turns.firstIndex { at == at.rounded(.down) && $0.start >= at && $0.start < at + 1 } ?? turns.lastIndex { $0.start <= at } ?? 0
+        } ?? offset
         var lines: [String] = [], used = 0
         for turn in turns.dropFirst(start).prefix(limit) {
             let line = "[\(MeetingQuery.clock(turn.start))] " + (named ? "\(turn.speaker): " : "") + MeetingQuery.truncate(turn.text, nil)
