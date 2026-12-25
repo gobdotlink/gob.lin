@@ -285,32 +285,17 @@ struct PopoverReadyMeeting: View {
 struct PopoverMeetingsList: View {
     let model: AppModel
     @ObservedObject private var meetings: MeetingsController
-    /// A waiting update holds a module above the lists until it's installed.
-    @ObservedObject private var updates: UpdateChecker
+    /// Up to three, as many as fit: `PopoverRows` decides.
+    let rows: Int
     @Environment(\.dismiss) private var dismiss
 
-    /// Up to three rows, as many as fit under the menu bar with everything else the popover shows. The popover doesn't
-    /// scroll, so on a short screen with the ready card up the plate can come down to All Meetings alone.
-    private var rows: Int {
-        let available = (NSScreen.main?.visibleFrame.height ?? 1_000) - Self.restOfPopover - Self.plateChrome
-            - (meetings.visibleUnopenedMeeting == nil ? 0 : Self.readyCard)
-            - (updates.availableVersion == nil ? 0 : Self.updateNotice)
-        return min(3, max(0, Int(available / Self.rowHeight)))
-    }
-    /// Measured heights in points: the popover without this plate, the ready card, the update module, the plate with no
-    /// rows (its header, All Meetings and padding), and one row. A little is kept spare for a problem module.
-    static let restOfPopover: CGFloat = 600
-    static let readyCard: CGFloat = 104
-    static let updateNotice: CGFloat = 58
-    static let plateChrome: CGFloat = 70
-    static let rowHeight: CGFloat = 42
     /// Older meetings are on the page, not here.
     static let recent: TimeInterval = 7 * 86_400
 
-    init(model: AppModel) {
+    init(model: AppModel, rows: Int) {
         self.model = model
+        self.rows = rows
         _meetings = ObservedObject(wrappedValue: model.meetings)
-        _updates = ObservedObject(wrappedValue: model.updates)
     }
 
     private var shown: [StoredMeeting] {

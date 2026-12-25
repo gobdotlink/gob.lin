@@ -277,17 +277,17 @@ private struct RecordingHeader: View {
                 .onChange(of: focused) { _, focused in if focused { before = title } else { save() } }
                 .accessibilityLabel("Recording title")
                 .help("Click to rename the recording")
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(details).font(.status).foregroundStyle(.secondary).monospacedDigit().lineLimit(1).truncationMode(.middle).help(details)
-                Group {
-                    if let link = recording.source.link {
-                        Link(destination: link.page) { Text("Open Page") }.help(link.page.absoluteString)
-                    } else if let file = page.file {
-                        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([file]) }.buttonStyle(.plain)
-                    }
+            Text(details).font(.status).foregroundStyle(.secondary).monospacedDigit().lineLimit(1).truncationMode(.middle).help(details)
+            // The way back to the original has a line of its own, and a link keeps it once its media is gone.
+            Group {
+                if let link = recording.source.link {
+                    Button("Open on \(recording.source.name)", systemImage: "arrow.up.right") { NSWorkspace.shared.open(link.page) }
+                        .help(link.page.absoluteString)
+                } else if let file = page.file {
+                    Button("Show in Finder", systemImage: "folder") { NSWorkspace.shared.activateFileViewerSelecting([file]) }
                 }
-                .font(.status).foregroundStyle(GoblinBrand.mossText).fixedSize()
             }
+            .padding(.top, 6)
         }
         .onAppear { title = recording.title }
         // Picking another recording while typing keeps what was typed.

@@ -236,7 +236,7 @@ struct RecordingsView: View {
         if recordings.canCancel(recording) { Button("Cancel") { recordings.stopWork(recording) } }
         if recordings.canRetry(recording) { Button("Try Again") { recordings.retry(recording.id) } }
         if let link = recording.source.link {
-            Button("Open Link") { NSWorkspace.shared.open(link.page) }
+            Button("Open on \(recording.source.name)") { NSWorkspace.shared.open(link.page) }
         } else {
             Button("Show in Finder") { reveal(recording) }
         }

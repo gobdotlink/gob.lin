@@ -446,6 +446,9 @@ struct SettingsCapture {
                     model.meetings.refreshList()
                     try await Task.sleep(for: .milliseconds(600))
                     model.meetings.previewUnopened(nil)
+                    let tallest = 70 + PopoverRows.rest + PopoverRows.meetingsPlate + PopoverRows.row * 7
+                    let height = NSHostingView(rootView: MenuPopover(model: model)).fittingSize.height
+                    precondition(height <= tallest, "The popover is \(height) pt tall, over the \(tallest) that PopoverRows counts on")
                     try await shoot("popover", popover(model), size: NSSize(width: 420, height: 900))
                     try await shoot("popover-dark", popover(model), size: NSSize(width: 420, height: 900), dark: true)
                     // A call just finished: the ready card, with a voice still to name.
@@ -453,6 +456,28 @@ struct SettingsCapture {
                     try await shoot("popover-meeting-ready", popover(model), size: NSSize(width: 420, height: 1040))
                     try await shoot("popover-meeting-ready-dark", popover(model), size: NSSize(width: 420, height: 1040), dark: true)
                     model.meetings.previewUnopened(nil)
+                    // An import on its way, then one that didn't work, then a file held over the popover.
+                    for (name, download, progress) in [
+                        ("importing", RecordingWork(.running), RecordingProgress(stage: .download, fraction: 0.42)),
+                        ("import-failed", RecordingWork(.failed, message: "That video is private, so I can't fetch it."), nil),
+                    ] {
+                        let link = RecordingSource.Link(identity: "youtube:\(name)", page: URL(string: "https://www.youtube.com/watch?v=northwind07")!)
+                        var recording = Recording(title: "Sharing a folder with Northwind Sync", source: RecordingSource(name: "YouTube", link: link))
+                        recording.download = download
+                        if progress == nil { (recording.transcript, recording.pictures) = (RecordingWork(.cancelled), RecordingWork(.cancelled)) }
+                        try await model.recordings.store.add(recording)
+                        await model.recordings.reload()
+                        model.recordings.usePreview(progress: progress.map { [recording.id: $0] } ?? [:])
+                        for dark in [false, true] {
+                            try await shoot("popover-\(name)" + (dark ? "-dark" : ""), popover(model), size: NSSize(width: 420, height: 900), dark: dark)
+                        }
+                        try await model.recordings.store.delete(recording.id)
+                    }
+                    model.recordings.usePreview(progress: [:])
+                    await model.recordings.reload()
+                    for dark in [false, true] {
+                        try await shoot("popover-drop" + (dark ? "-dark" : ""), popover(model, dropping: true), size: NSSize(width: 420, height: 900), dark: dark)
+                    }
                     model.diagnostics.report(.requiredPermissionsMissing)
                     model.diagnostics.report(.rewriteConfiguration)
                     try await shoot("popover-attention-dark", popover(model), size: NSSize(width: 420, height: 720), dark: true)
@@ -602,10 +627,11 @@ struct SettingsCapture {
         }
     }
 
-    @MainActor private static func popover(_ model: AppModel) -> some View {
+    @MainActor private static func popover(_ model: AppModel, dropping: Bool = false) -> some View {
         ZStack(alignment: .top) {
             Wallpaper()
             MenuPopover(model: model)
+                .overlay { if dropping { RecordingDropPrompt(corner: 22) } }
                 .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(.primary.opacity(0.12), lineWidth: 0.5))
                 .padding(.top, 24)

@@ -22,8 +22,6 @@ extension AppModel {
     var moreMenu: [[MenuCommand]] {
         let missing = (permissions.snapshot.microphone == .authorized ? 0 : 1) + (permissions.snapshot.accessibility ? 0 : 1)
         return [
-            [MenuCommand(title: "Import Recording…") { self.importRecording(link: false) },
-             MenuCommand(title: "Import Link…") { self.importRecording(link: true) }],
             [MenuCommand(title: missing == 0 ? "Permissions…" : "Permissions… (\(missing) off)") { self.permissions.showOnboarding() },
              MenuCommand(title: "Diagnostics…") { self.openSettings(.diagnostics) },
              MenuCommand(title: "Copy Diagnostics") { self.diagnostics.copyDiagnostics() }],
@@ -47,11 +45,17 @@ extension AppModel {
             ])
         }
         // Only Carbon can distinguish tap from hold. A menu key equivalent would paste on key-down.
-        return sections + meetingMenu + [[
+        return sections + meetingMenu + [importMenu + [MenuCommand(title: "Open Recordings") { self.openRecording() }], [
             MenuCommand(title: "Paste Last Dictation", enabled: canPasteLastTranscript,
                         subtitle: insertion.shortcutFailure == nil ? insertion.pasteLabel : nil) { self.pasteLastTranscript() },
             MenuCommand(title: "Settings…", shortcut: KeyboardShortcut(",")) { self.openSettings(.general) },
         ]] + moreMenu
+    }
+
+    /// Bringing in audio, video or a link: the popover's Recordings buttons, and a section of the right-click menu.
+    var importMenu: [MenuCommand] {
+        [MenuCommand(title: "Import Files…") { self.importRecording(link: false) },
+         MenuCommand(title: "Paste Link…") { self.importRecording(link: true) }]
     }
 
     func confirmDiscardCommandResult(_ id: UUID) {
