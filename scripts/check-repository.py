@@ -52,9 +52,13 @@ with subprocess.Popen(
         batch.stdin.flush()
         # A missing object answers with two words, so this raises rather than passing over it.
         _, kind, size = batch.stdout.readline().split()
-        data = batch.stdout.read(int(size) + 1)[:-1]
+        data = batch.stdout.read(int(size))
+        if batch.stdout.read(1) != b"\n":
+            sys.exit(f"Git stopped partway through object {oid.decode()}; the history scan is incomplete.")
         if kind == b"blob":
             inspect(raw_path.decode("utf-8", "surrogateescape"), data, "history")
+if batch.returncode:
+    raise subprocess.CalledProcessError(batch.returncode, batch.args)
 
 for path, source, kind in sorted(issues):
     print(f"{source}: {path}: {kind}", file=sys.stderr)
