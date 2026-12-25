@@ -43,12 +43,13 @@ enum PeopleSync {
     }
 
     /// What of People goes to iCloud: what meetings taught. Voices from recordings, and people known only from them, stay
-    /// here with the recordings. `known` are the people iCloud was told of: you stay there when recordings are all that's
-    /// left of your voice, as when nothing is.
+    /// here with the recordings, and so does a You no meeting taught. `known` are the people iCloud was told of: you stay
+    /// there when recordings are all that's left of your voice, as when nothing is.
     static func shared(_ document: PeopleStore.Document, known: [String: MeetingSyncLedger.PersonRow]) -> PeopleStore.Document {
         var shared = document
         shared.people = document.people.compactMap { person in
-            guard !person.isOnlyFromRecordings || (person.isMe && known[person.id.uuidString] != nil) else { return nil }
+            guard !person.isOnlyFromRecordings
+                || ((person.isMe || person.samples.isEmpty) && known[person.id.uuidString] != nil) else { return nil }
             var person = person
             person.samples = person.meetingSamples
             return person
@@ -58,12 +59,18 @@ enum PeopleSync {
     }
 
     /// `shared` as People keeps it, with what `document`'s recordings taught put back under whoever each person is now, or
-    /// on their own when nobody shared is them.
-    static func joined(_ shared: PeopleStore.Document, keepingRecordingsOf document: PeopleStore.Document) -> PeopleStore.Document {
+    /// on their own when nobody shared is them. `known` is what `shared(_:known:)` was asked with: a You without samples it
+    /// left out for that stays too.
+    static func joined(_ shared: PeopleStore.Document, keepingRecordingsOf document: PeopleStore.Document,
+                       known: [String: MeetingSyncLedger.PersonRow]) -> PeopleStore.Document {
         var joined = shared
-        for person in document.people where !person.recordingIDs.isEmpty {
+        for person in document.people
+        where !person.recordingIDs.isEmpty || (person.samples.isEmpty && known[person.id.uuidString] == nil) {
             let samples = person.samples.filter { $0.recordingID != nil }
+            // Merged into someone on another device, they're whoever holds what meetings taught of their voice.
+            let taught = Set(person.meetingSamples.map(\.id))
             if let index = joined.people.firstIndex(where: { $0.id == person.id })
+                ?? joined.people.firstIndex(where: { $0.samples.contains { taught.contains($0.id) } })
                 ?? joined.people.firstIndex(where: { ($0.isMe && person.isMe) || PeopleStore.sameName($0.name, person.name) }) {
                 joined.people[index].samples += samples
             } else {
@@ -221,8 +228,9 @@ extension MeetingStore {
         ledger.peopleStamp = nil
         let edited = Self.edited(people)
         return try people.updateDocument { whole in
-            var document = PeopleSync.shared(whole, known: ledger.people)
-            defer { whole = PeopleSync.joined(document, keepingRecordingsOf: whole) }
+            let known = ledger.people
+            var document = PeopleSync.shared(whole, known: known)
+            defer { whole = PeopleSync.joined(document, keepingRecordingsOf: whole, known: known) }
             let before = document
             // What changed here since the last look gets its marks first, so nothing removed here comes back.
             note(document, edited: edited, &ledger)

@@ -125,7 +125,7 @@ final class AppModel: ObservableObject {
             meetings.refreshPeople()
             if meetings.people != before { meetings.recheckVoices() }
         }
-        meetings.forgetRecordingVoices = { [recordings] in try await recordings.store.forgetVoices() }
+        meetings.forgetRecordingVoices = { [recordings] in try await recordings.forgetVoices() }
         permissions = PermissionModel(snapshot: servicesEnabled ? nil : .init(microphone: .notDetermined, accessibility: false, inputMonitoring: false), monitorSystem: servicesEnabled, diagnostics: diagnostics)
         pasteboard = servicesEnabled ? .general : .withUniqueName()
         insertion = TextInsertionService(pasteboard: pasteboard, defaults: defaults, registerShortcuts: servicesEnabled)

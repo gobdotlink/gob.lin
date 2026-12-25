@@ -32,9 +32,12 @@ public struct RecordingVoiceHints: Sendable, Equatable {
 }
 
 enum RecordingVoiceprints {
+    /// Remembering was turned off while they were being made.
+    private struct TurnedOff: Error {}
+
     /// Makes a recording's voiceprints from its transcript and media, once, while voices in recordings are remembered.
     static func make(_ id: UUID, in store: RecordingStore, pause: @escaping RecordingPause) async throws {
-        guard let options = store.remembering, let transcript = await store.transcriptForVoices(id) else { return }
+        guard store.remembering != nil, let transcript = await store.transcriptForVoices(id) else { return }
         // shortcut: holds the whole track, as telling the voices apart does and with the same limit. Reading only the
         // stretches used would do, if memory ever matters here.
         let limit = Int(RecordingTranscriber.longestForVoices * MeetingAudio.sampleRate)
@@ -45,11 +48,15 @@ enum RecordingVoiceprints {
             samples += block
             try await pause()
         }
-        let voices = try await VoiceStretches.voices(in: transcript.turns, audio: [.system: samples], inPerson: false) { stretch in
-            try await pause()
-            return try await options.embed(stretch)
-        }
-        try Task.checkCancellation()
-        try await store.save(voices, from: transcript, for: id)
+        do {
+            let voices = try await VoiceStretches.voices(in: transcript.turns, audio: [.system: samples], inPerson: false) { stretch in
+                try await pause()
+                // Asked again for every voice: after a no, no more voiceprints are made, not even to be dropped.
+                guard let options = store.remembering else { throw TurnedOff() }
+                return try await options.embed(stretch)
+            }
+            try Task.checkCancellation()
+            try await store.save(voices, from: transcript, for: id)
+        } catch is TurnedOff {}
     }
 }

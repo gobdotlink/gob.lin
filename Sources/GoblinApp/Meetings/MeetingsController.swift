@@ -385,7 +385,11 @@ final class MeetingsController: ObservableObject {
         if servicesEnabled, !defaults.bool(forKey: Self.rememberVoicesKey) {
             let store = library.store
             // Kept as the pending cleanup, so turning Remember voices on straight away waits for it.
-            voiceCleanup = Task { if await store.hasVoiceprints() { await forgetVoices() } }
+            voiceCleanup = Task {
+                if await store.hasVoiceprints() { return await forgetVoices() }
+                // Only recordings' may be left.
+                do { try await forgetRecordingVoices() } catch { voiceCleanupFailure = error.localizedDescription }
+            }
         }
         gate.observeWaits { [weak self] milliseconds in
             Task { @MainActor in self?.dictationWaited(milliseconds) }
