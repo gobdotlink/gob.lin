@@ -44,7 +44,7 @@ struct RecordingCategoriesEditor: View {
             LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)], alignment: .leading, spacing: 7) {
                 ForEach(controller.topics, id: \.self) { topic in
                     Toggle(topic, isOn: Binding { categories.topics.contains(topic) } set: { controller.setTopic(recording.id, topic, $0) })
-                        .toggleStyle(.checkbox).lineLimit(1)
+                        .toggleStyle(.checkbox).tint(GoblinBrand.moss).lineLimit(1)
                 }
             }
             .accessibilityElement(children: .contain).accessibilityLabel("Topics")
