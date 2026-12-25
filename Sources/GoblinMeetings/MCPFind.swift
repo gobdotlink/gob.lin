@@ -88,7 +88,12 @@ enum MCPFind {
         // get_key_pictures knows a recording's pictures; a meeting's screens are numbered in its notes.
         if let picture = place.picture { from += isMeeting ? " \(picture)" : ", picture_ids [\(picture)]" }
         if let speaker = place.speaker { from += " by \(flat(speaker))" }
-        let time = place.at.map { "[\(MeetingQuery.clock($0)), at \(Int(max(0, $0)))] " } ?? ""
+        // To the thousandth, rounded up, for get_recording_transcript: another paragraph can start in the same second.
+        let isExact = !isMeeting && place.source == .transcript
+        let time = place.at.map { at in
+            let seconds = isExact ? (max(0, at) * 1000).rounded(.up) / 1000 : max(0, at).rounded(.down)
+            return "[\(MeetingQuery.clock(at)), at \(Int(exactly: seconds).map(String.init) ?? String(seconds))] "
+        } ?? ""
         let text = flat(place.excerpt.map { $0.isMatch && place.source != .sight ? "**\($0.text)**" : $0.text }.joined())
         let unchecked = place.unchecked.isEmpty ? "" : ". Nobody checked for: \(place.unchecked.joined(separator: ", "))"
         return "\(time)\(from): \(text)\(unchecked)"

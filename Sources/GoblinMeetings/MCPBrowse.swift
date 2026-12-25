@@ -152,9 +152,9 @@ enum MCPBrowse {
             return "There's no transcript of this recording.\n\n" + describe(recording, people: [])
         }
         let turns = transcript.turns, named = transcript.showsSpeakers
-        // A whole second stands for all of its second, as in `lastStart`.
+        // A whole second stands for all of its second, as in `lastStart`, and for a start that search rounded up to it.
         let start = at.map { at in
-            turns.firstIndex { at == at.rounded(.down) && $0.start >= at && $0.start < at + 1 } ?? turns.lastIndex { $0.start <= at } ?? 0
+            turns.firstIndex { at == at.rounded(.down) && $0.start > at - 0.001 && $0.start < at + 1 } ?? turns.lastIndex { $0.start <= at } ?? 0
         } ?? offset
         var lines: [String] = [], used = 0
         for turn in turns.dropFirst(start).prefix(limit) {
@@ -318,7 +318,7 @@ enum MCPBrowse {
          "description": "Reads what was said in a recording as timed paragraphs, with who said each when voices were told apart. Long transcripts come in pages: when more remains, the answer ends with the offset to pass next. Pass at to start at a time.",
          "inputSchema": ["type": "object", "additionalProperties": false, "required": ["recording_id"], "properties": [
             "recording_id": recordingID,
-            "at": ["type": "number", "minimum": 0, "description": "Seconds from the start: begins with the paragraph being said then. Not together with offset."],
+            "at": ["type": "number", "minimum": 0, "description": "Seconds from the start: begins with the paragraph being said then or, for a whole second, the first that starts within it. Not together with offset."],
             "limit": ["type": "integer", "minimum": 1, "maximum": 500, "default": 100, "description": "Paragraphs. A page can end sooner when they're long."],
             "offset": offset,
          ]],

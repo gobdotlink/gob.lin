@@ -207,6 +207,22 @@ import Testing
         #expect(try await find(["query": "kestrel", "offset": 9]).hasPrefix("No more: 5 matched"))
     }
 
+    /// A short reply can start in the same second as what was found.
+    @Test func aTimeLeadsBackToTheParagraphItWasGivenFor() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let context = MCPLibraryContext(recordings: recordings, search: library, meetingsEnabled: { true }, recordingsEnabled: { true }, importsEnabled: { false })
+        let id = try await recording("Garage tour", [])
+        for (start, given) in [(40, "40"), (40.7, "40.7"), (40.70049, "40.701"), (40.9996, "41")] as [(Double, String)] {
+            let turns = [(5, "Welcome."), (start == 40 ? 39.5 : 40.2, "Yeah."), (start, "The kestrel parts."), (41, "Yeah.")].map {
+                TranscriptTurn(speaker: "Speaker 1", label: "Speaker 1", track: .system, start: $0, end: $0 + 0.4, text: $1)
+            }
+            try await recordings.save(RecordingTranscript(turns: turns, engine: "test", hasWordTimes: true), for: #require(UUID(uuidString: id)))
+            #expect(try await find(["query": "kestrel"]).contains("- [00:00:40, at \(given)] said"))
+            let page = try await MCPBrowse.call("get_recording_transcript", ["recording_id": .string(id), "at": .number(#require(Double(given))), "limit": 1], context: context)
+            #expect(page.first?["text"]?.string?.contains("kestrel") == true, "\(given): \(page)")
+        }
+    }
+
     /// Each page searches again, and here nothing but the ID tells one meeting from the next.
     @Test func everyMatchComesOnceHoweverManyThereAre() async throws {
         defer { try? FileManager.default.removeItem(at: root) }
