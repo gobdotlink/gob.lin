@@ -581,7 +581,7 @@ private struct PrivacySettingsView: View {
                     ?? " when a model is available"
                 parts.append("Automatic notes send \(MeetingNotesModel.notesInputs) to \(recipient)\(detail).")
             } else {
-                parts.append("Automatic notes are paused.")
+                parts.append("Automatic notes are paused" + (notes.paused == nil ? "." : ", as Meeting Recording › Notes explains."))
             }
         }
         return parts.joined(separator: " ")

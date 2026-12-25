@@ -152,6 +152,7 @@ struct PermissionChecks {
         }
         route("openai")
         precondition(notes.paused == .codexAddsInstructions && notes.asksAboutCodexInstructions && notes.settings?.tool == .codex)
+        precondition(notes.setupNotesDetail.contains("Settings › Meeting Recording › Notes"), "Setup says where to look, not that Codex is in use")
         notes.includesCodexInstructions = true
         precondition(notes.paused == nil && defaults.bool(forKey: CodexRoute.instructionsKey))
         notes.includesCodexInstructions = false

@@ -34,6 +34,16 @@ struct MeetingNotesSettingsSection: View {
                 Text(modelLine).rowDetail()
                 Text("Notes run through Codex or Claude Code as installed and signed in on this Mac, so they count toward that plan's limits. gob.lin never sees your sign-in. Best Available picks, from what's signed in, the model that kept closest to what was said when tested on real calls: GPT-6.2-Sol through Codex, or Fable through Claude Code.")
             }
+            if model.asksAboutCodexInstructions {
+                Toggle(isOn: Binding(get: { model.includesCodexInstructions }, set: { model.includesCodexInstructions = $0 })) {
+                    Text("Include my personal Codex instructions")
+                    Text("Codex sends these, such as AGENTS.md, with notes, summaries and more, to OpenAI or your gateway.").rowDetail()
+                    Text("They're what you wrote for Codex itself, such as the AGENTS.md in your .codex folder, and anything your organisation added. Codex puts them in every request, and I can't leave them out.")
+                    Text("I use Codex for meeting notes and recording summaries, whether you ask or they're automatic, and for the goblin command. Anything else I ask Codex carries them too.")
+                    Text("They go where the meeting or recording goes: to OpenAI, or to the gateway your Codex settings use for it.")
+                    Text("While this is off, I send Codex nothing and don't switch to another model by myself. I leave out your list of skills and the instructions in your Codex settings, unless your organisation set them.")
+                }
+            }
             if let settings = model.settings, let modelID = settings.model, let option = model.option(settings.tool, modelID), !option.efforts.isEmpty {
                 LabeledContent {
                     Picker("Thinking", selection: Binding(get: { model.effort }, set: { model.effort = $0 })) {
@@ -45,13 +55,6 @@ struct MeetingNotesSettingsSection: View {
                 } label: {
                     Text("Thinking")
                     Text("Now \((settings.effort ?? option.defaultEffort ?? "the model's default").capitalized). Higher takes longer and uses more of your plan.").rowDetail()
-                }
-            }
-            if model.asksAboutCodexInstructions {
-                Toggle(isOn: Binding(get: { model.includesCodexInstructions }, set: { model.includesCodexInstructions = $0 })) {
-                    Text("Include my Codex instructions")
-                    Text("Codex adds them to everything it sends to OpenAI. While this is off, I don't use Codex.").rowDetail()
-                    Text("They're what you or your organisation wrote for Codex, such as the AGENTS.md in your .codex folder. Codex puts them in front of every request, along with the meeting or recording, and can't leave them out. If your Codex settings name another server for OpenAI, it all goes there. I leave out your list of skills and the instructions in your Codex settings, unless your organisation set them. While this is off I send Codex nothing, and I never switch to another model by myself.")
                 }
             }
             LabeledContent {
@@ -131,7 +134,7 @@ struct MeetingNotesSettingsSection: View {
         if case .codexProvider(let name) = problem {
             return "Paused: Codex is set to use “\(name)”, and I only use it through OpenAI. Choose another notes model, or set Codex back."
         }
-        return "Paused until you include your Codex instructions or choose another notes model."
+        return "Paused until you include your personal Codex instructions or choose another notes model."
     }
 
     /// "Codex 0.169.0 is signed in with ChatGPT, and Claude Code 2.1.323 with your Claude plan".

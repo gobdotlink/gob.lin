@@ -202,6 +202,7 @@ final class MeetingNotesModel: ObservableObject {
         let selected: NotesTool? = if case .model(let tool, _) = choice { tool } else { nil }
         let required = selected?.title ?? "Codex or Claude Code"
         if scanning || (discovers && tools.isEmpty) { return "\(sharing) Looking for \(required)…" }
+        if paused != nil { return "\(sharing) Codex needs a look first, in Settings › Meeting Recording › Notes." }
         if let settings { return "\(sharing) Currently using \(describe(settings))." }
         if let tool = unlistedTool, selected == nil || selected == tool {
             return "\(sharing) I couldn’t load the models for \(tool.title). Check again in Meeting Recording."

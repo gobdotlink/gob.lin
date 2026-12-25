@@ -859,8 +859,8 @@ public enum MeetingNotesError: Error, LocalizedError, Equatable {
         case .failed(let tool, let message): "\(tool.title) couldn't write the notes: \(message)"
         case .timedOut(let tool): "\(tool.title) took too long to answer."
         case .unreadableAnswer: "The notes came back in a shape I couldn't read. Try again."
-        case .codexAddsInstructions: "Codex adds your Codex instructions to everything it sends to OpenAI, so I haven't sent anything. To go ahead, turn on “Include my Codex instructions” in Settings › Meeting Recording, or choose another notes model there."
-        case .codexProvider(let name): "Codex is set to use “\(name)”, and I only use Codex through OpenAI, so I haven't sent anything. Choose another notes model in Settings › Meeting Recording, or set Codex back to OpenAI."
+        case .codexAddsInstructions: "I haven't sent anything, because Codex would add your personal instructions, such as your AGENTS.md. To allow that, turn on “Include my personal Codex instructions” in Settings › Meeting Recording › Notes, or choose another notes model there."
+        case .codexProvider(let name): "I haven't sent anything, because Codex is set to use “\(name)” and I only use it through OpenAI. Choose another notes model in Settings › Meeting Recording › Notes, or set Codex back to OpenAI."
         }
     }
 }
