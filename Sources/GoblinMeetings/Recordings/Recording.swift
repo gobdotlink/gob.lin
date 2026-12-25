@@ -54,6 +54,10 @@ public struct Recording: Codable, Sendable, Identifiable, Equatable {
 
     /// Work the background worker still has to do. The summary is asked for separately.
     public var isUnfinished: Bool { [download, transcript, pictures].contains { $0.status == .waiting || $0.status == .running } }
+
+    /// Adding its link again fetches it again when that failed. When someone stopped it, only a person's asking does. The
+    /// later stages don't say who stopped them: a failed fetch cancels them too.
+    public func fetchesAgain(askedByPerson: Bool) -> Bool { download.status == .failed || (askedByPerson && download.status == .cancelled) }
 }
 
 /// The work done on a recording, in the order it runs.

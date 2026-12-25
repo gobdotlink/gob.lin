@@ -189,11 +189,12 @@ final class RecordingsController: ObservableObject {
         return (id, true)
     }
 
-    private func bring(_ link: RecordingLink, as id: UUID = UUID()) async throws -> (id: UUID, isNew: Bool) {
+    /// `askedByPerson` is false for what an AI app adds without a yes to that one: what someone stopped then stays stopped.
+    private func bring(_ link: RecordingLink, as id: UUID = UUID(), askedByPerson: Bool = true) async throws -> (id: UUID, isNew: Bool) {
         let source = RecordingSource(name: link.site, link: link.saved)
         if let here = await store.existing(source), removals[here.id] == nil {
             // Pasted again because the saved address wasn't enough, or in the hope it works this time.
-            if let stage = wantsLink.removeValue(forKey: here.id) ?? (here.download.canRetry ? .download : nil) { run(here.id, stage, link: link) }
+            if let stage = wantsLink.removeValue(forKey: here.id) ?? (here.fetchesAgain(askedByPerson: askedByPerson) ? .download : nil) { run(here.id, stage, link: link) }
             return (here.id, false)
         }
         try await store.add(Recording(id: id, title: Self.title(of: link), source: source))
@@ -204,11 +205,11 @@ final class RecordingsController: ObservableObject {
     /// What connected AI apps ask to add, while the person lets them. It goes the same way in as everything else.
     private func makeImportDesk() -> MCPImportDesk {
         let desk = MCPImportDesk(allowed: { [defaults] in defaults.bool(forKey: MCPLibraryAccess.recordingsKey) && defaults.bool(forKey: MCPLibraryAccess.importsKey) },
-                                 enqueue: { [weak self] in self?.bringIn($0) }) { [weak self] source, id in
+                                 enqueue: { [weak self] in self?.bringIn($0) }) { [weak self] source, id, approved in
             guard let self else { throw CancellationError() }
             switch source {
             case .file(let file): return try await bring(file, as: id)
-            case .link(let link): return try await bring(link, as: id)
+            case .link(let link): return try await bring(link, as: id, askedByPerson: approved)
             }
         }
         desk.onApproved = { [weak self] in

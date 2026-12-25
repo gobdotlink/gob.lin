@@ -34,14 +34,20 @@ private final class Bench {
         }
         holder.bench = self
         desk = MCPImportDesk(allowed: { [unowned self] in on.withLock { $0.recordings && $0.imports } },
-                             enqueue: { [unowned self] work in if held != nil { held?.append(work) } else { Task { await work() } } }) { [unowned self] source, id in
+                             enqueue: { [unowned self] work in if held != nil { held?.append(work) } else { Task { await work() } } }) { [unowned self] source, id, approved in
             brought.append(source)
             let made: RecordingSource, link: RecordingLink?
             switch source {
             case .file(let file): (made, link) = (RecordingSource(name: file.lastPathComponent, file: try RecordingStore.reference(file)), nil)
             case .link(let given): (made, link) = (RecordingSource(name: given.site, link: given.saved), given)
             }
-            if let here = await self.store.existing(made) { return (here.id, false) }
+            if let here = await self.store.existing(made) {
+                if link != nil, here.fetchesAgain(askedByPerson: approved) {
+                    try await self.store.update(here.id) { $0.download = RecordingWork(.waiting) }
+                    queue.add(here.id, link: link)
+                }
+                return (here.id, false)
+            }
             try await self.store.add(Recording(id: id, title: made.name, source: made))
             queue.add(id, link: link)
             return (id, true)
@@ -162,6 +168,36 @@ private func id(in answer: String) throws -> UUID {
     }
     #expect(bench.desk.asked.last?.place == "https://example.com/clip.mp4" && bench.desk.asked.last?.hidesQuery == true)
     #expect(bench.fetched.withLock { $0.count } == 1)
+}
+
+/// The standing yes to YouTube isn't one to undo a stop. What failed is fetched again, and so is anything a person says yes to.
+@MainActor @Test func mcpImportLeavesWhatWasStoppedUntilAPersonAsks() async throws {
+    let bench = try Bench(), video = "https://youtu.be/dQw4w9WgXcQ", clip = "https://example.com/clip.mp4"
+    func fetches(of url: String) -> Int { bench.fetched.withLock { $0.count { $0.hasSuffix(url.suffix(11)) } } }
+    func leave(_ id: UUID, _ status: RecordingWork.Status) async throws {
+        try await bench.until { bench.queue.isEmpty }
+        // A failed fetch leaves what comes after it cancelled as well.
+        try await bench.store.update(id) { ($0.download, $0.transcript, $0.pictures) = (RecordingWork(status), RecordingWork(.cancelled), RecordingWork(.cancelled)) }
+    }
+
+    _ = try await bench.call("import_recording", ["url": .string(video)])
+    let made = try #require(await bench.store.list().first?.id)
+    try await leave(made, .cancelled)
+    let answer = try await bench.call("import_recording", ["url": .string(video)])
+    #expect(answer.contains("status: stopped\ndownload: stopped. The person can choose Try Again"))
+    #expect(bench.queue.isEmpty && fetches(of: video) == 1)
+    try await leave(made, .failed)
+    _ = try await bench.call("import_recording", ["url": .string(video)])
+    try await bench.until { bench.queue.isEmpty && fetches(of: video) == 2 }
+
+    for round in 1...2 {
+        let asked = try id(in: try await bench.call("import_recording", ["url": .string(clip)]))
+        #expect(fetches(of: clip) == round - 1)
+        bench.desk.approve(asked)
+        try await bench.until { bench.queue.isEmpty && fetches(of: clip) == round }
+        try await leave(#require(await bench.store.list().first { $0.id != made }?.id), .cancelled)
+    }
+    #expect(await bench.store.list().count == 2)
 }
 
 @MainActor @Test func mcpImportRefusesWhatItCannotUse() async throws {

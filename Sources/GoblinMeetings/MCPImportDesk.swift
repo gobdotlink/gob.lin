@@ -70,14 +70,15 @@ public final class MCPImportDesk {
     @ObservationIgnored private var port: MCPImportPort?
     private let allowed: @MainActor () -> Bool
     private let enqueue: @MainActor (@escaping @MainActor () async -> Void) -> Void
-    private let bring: @MainActor (Source, UUID) async throws -> (id: UUID, isNew: Bool)
+    private let bring: @MainActor (_ source: Source, _ id: UUID, _ approved: Bool) async throws -> (id: UUID, isNew: Bool)
     /// What came of one the person said yes to.
     @ObservationIgnored public var onApproved: @MainActor (Result<UUID, any Error>) -> Void = { _ in }
 
     /// `allowed` is asked for every request and again right before anything is read or fetched. `enqueue` runs work after
-    /// what's being added now, and `bring` adds one under an ID or finds it already here: both the app's own.
+    /// what's being added now, and `bring` adds one under an ID or finds it already here: both the app's own. `bring` is
+    /// told whether the person said yes to this one.
     public init(allowed: @escaping @MainActor () -> Bool, enqueue: @escaping @MainActor (@escaping @MainActor () async -> Void) -> Void,
-                bring: @escaping @MainActor (Source, UUID) async throws -> (id: UUID, isNew: Bool)) {
+                bring: @escaping @MainActor (_ source: Source, _ id: UUID, _ approved: Bool) async throws -> (id: UUID, isNew: Bool)) {
         self.allowed = allowed
         self.enqueue = enqueue
         self.bring = bring
@@ -152,7 +153,7 @@ public final class MCPImportDesk {
                 if case .file(let file) = source, await Self.real(file).path != file.path {
                     throw MCPIngest.Failure("\(file.lastPathComponent) isn't the file it was when I asked about it.")
                 }
-                let added = try await bring(source, id)
+                let added = try await bring(source, id, approved)
                 imports[id]?.state = added.isNew ? .added(added.id) : .existing(added.id)
                 if approved { onApproved(.success(added.id)) }
             } catch {
