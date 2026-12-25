@@ -72,6 +72,11 @@ struct MeetingsView: View {
                 }
                 if let meeting = selected, list.contains(where: { $0.id == meeting.id }) {
                     ToolbarSpacer(.fixed)
+                    ToolbarItem {
+                        AskButton(kind: .meeting) { meetings.notes.ask.thread(meeting.directory).open() }
+                            .disabled(meeting.state != .ready || meeting.speakers.isEmpty)
+                    }
+                    ToolbarSpacer(.fixed)
                     ToolbarItemGroup {
                         Button(showsTranscript ? "Hide Transcript" : "Show Transcript", systemImage: "sidebar.right") { showsTranscript.toggle() }
                             .keyboardShortcut("t", modifiers: [.command, .option])
@@ -122,7 +127,9 @@ struct MeetingsView: View {
             .alert(deletionTitle, isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), presenting: deleting) { deletion in
                 switch deletion {
                 case .audio(let meeting): Button("Delete Audio", role: .destructive) { edit { try await store.deleteAudio(meeting.id) } }
-                case .meeting(let meeting): Button("Delete Meeting", role: .destructive) { edit { try await store.delete(meeting.id); meetings.recheckVoices() } }
+                case .meeting(let meeting): Button("Delete Meeting", role: .destructive) {
+                    edit { try await store.delete(meeting.id); meetings.notes.ask.forget(meeting.directory); meetings.recheckVoices() }
+                }
                 case .notes(let meeting): Button("Delete Notes", role: .destructive) {
                     guard !meetings.notes.writing.contains(meeting.id) else { deleting = nil; return }
                     edit { try await meetings.notes.deleteNotes(meeting.id) }

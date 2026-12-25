@@ -1,0 +1,267 @@
+import AppKit
+import GoblinMeetings
+import Observation
+import os
+
+/// The meeting or recording a page asks about: where its questions are kept, how to read it, and its notes or summary.
+@MainActor struct AskSource {
+    let kind: AskEvidence.Kind
+    let directory: URL
+    let notes: MeetingNotesModel
+    /// What's shown on the page, for answers to go into; nil before there is one.
+    var summary: (any EditableSummary)?
+    /// The transcript was made again since the summary was written, so its voices may be numbered differently.
+    var summaryIsStale = false
+    /// It's being written right now, which would replace any change made to it.
+    var summaryIsBusy = false
+    /// Label → the voice's current name.
+    var names: [String: String] = [:]
+    let evidence: @Sendable () async throws -> AskEvidence
+    /// Changes lines of the summary, shows them on the page, and returns what was changed.
+    let edit: @MainActor (SummaryEdit) async throws -> SummaryEdit
+
+    /// "notes" or "summary".
+    var summaryName: String { kind == .meeting ? "notes" : "summary" }
+}
+
+/// Every conversation open since launch, one per meeting or recording, so a question keeps running and a draft stays
+/// while the person looks at something else. What was answered is kept in the source's own folder.
+@MainActor final class AskThreads {
+    private var threads: [String: AskThread] = [:]
+
+    func thread(_ directory: URL) -> AskThread {
+        if let thread = threads[directory.path] { return thread }
+        let thread = AskThread(directory: directory)
+        threads[directory.path] = thread
+        return thread
+    }
+
+    /// The meeting or recording was deleted, and its folder with it.
+    func forget(_ directory: URL) { threads.removeValue(forKey: directory.path)?.cancel() }
+
+    func cancelAll() { for thread in threads.values { thread.cancel() } }
+}
+
+/// The questions asked about one meeting or recording, and the one being answered.
+@MainActor @Observable final class AskThread {
+    enum Work: Equatable {
+        case asking(String)
+        /// Working out what an answer changes in the summary.
+        case rewriting(UUID)
+    }
+
+    struct Failure: Equatable {
+        /// What was being done, for Try Again; nil when trying again wouldn't help.
+        var work: Work?
+        var message: String
+    }
+
+    /// What Add or Rewrite would change, before it does.
+    struct Preview: Equatable {
+        var answer: UUID
+        var edit: SummaryEdit
+        /// Changes the person unticked.
+        var skipped: Set<UUID> = []
+
+        var chosen: SummaryEdit { SummaryEdit(changes: edit.changes.filter { !skipped.contains($0.id) }) }
+    }
+
+    let directory: URL
+    private(set) var answers: [SourceAnswer] = []
+    private(set) var loaded = false
+    /// The transcript as it is now; answers from another one can't change the summary.
+    private(set) var revision: String?
+    var draft = ""
+    /// The bar under the page asks questions, in place of its field for changing the summary.
+    private(set) var isOpen = false
+    /// Bumped to bring the latest question into view.
+    private(set) var returns = 0
+    /// Put the keyboard in the field, once it's there.
+    var startsTyping = false
+    /// The conversation is on screen.
+    var isInView = false
+    var work: Work?
+    var failure: Failure?
+    var preview: Preview?
+    @ObservationIgnored private var task: Task<Void, Never>?
+    @ObservationIgnored private var saving: Task<Void, Never>?
+    @ObservationIgnored private let logger = Logger(subsystem: "app.goblin.dictation", category: "ask")
+
+    init(directory: URL) { self.directory = directory }
+
+    var isEmpty: Bool { answers.isEmpty && work == nil && failure == nil }
+
+    /// Reads what was asked before, once, and which transcript this is, each time the page loads.
+    func load() async {
+        let directory = directory
+        let (saved, revision) = await Task.detached { (SourceChat.read(directory), MeetingNotesFile.sourceHash(directory)) }.value
+        self.revision = revision
+        guard !loaded else { return }
+        answers = saved
+        loaded = true
+    }
+
+    /// Shows the field, or comes back to it and to the latest answer from wherever a citation led.
+    func open() {
+        isOpen = true
+        startsTyping = true
+        returns += 1
+    }
+
+    func close() { isOpen = false }
+    func cancel() { task?.cancel() }
+
+    // MARK: Asking
+
+    static func question(_ text: String) -> String? {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty || text.count > SourceAsk.maximumQuestion ? nil : text
+    }
+
+    func ask(_ text: String, _ source: AskSource) {
+        guard loaded, work == nil, let question = Self.question(text), let settings = source.notes.settings else { return }
+        if draft == text { draft = "" }
+        run(.asking(question), source, settings) { [weak self] runner, proceed in
+            let evidence = try await source.evidence()
+            let answer = try await SourceAsk.answer(question, from: evidence, after: self?.answers ?? [], settings: settings, runner: runner, proceed: proceed)
+            // Stopped just as it arrived: the question is back in the field.
+            try Task.checkCancellation()
+            guard let self else { return }
+            revision = evidence.revision
+            answers.append(answer)
+            save()
+            AccessibilityNotification.Announcement(answer.points.isEmpty ? "I couldn't find that." : "Answered.").post()
+        }
+        returns += 1
+    }
+
+    func tryAgain(_ source: AskSource) {
+        guard let work = failure?.work else { return }
+        switch work {
+        case .asking(let question): ask(question, source)
+        case .rewriting(let id): if let answer = answers.first(where: { $0.id == id }) { rewrite(answer, source) }
+        }
+    }
+
+    /// One request at a time. The model the person was shown has to be the one it goes to: a change in Settings while
+    /// it gets ready stops it.
+    private func run(_ work: Work, _ source: AskSource, _ settings: NotesSettings,
+                     _ body: @escaping @MainActor (@escaping NotesModelRunner, @escaping @Sendable () async -> Bool) async throws -> Void) {
+        let notes = source.notes, choice = notes.choice, kind = source.kind
+        failure = nil
+        preview = nil
+        guard case .ready(let install) = notes.tools[settings.tool] else {
+            failure = Failure(work: work, message: (notes.tools[settings.tool] == .notInstalled ? MeetingNotesError.notInstalled(settings.tool)
+                : .signedOut(settings.tool)).localizedDescription)
+            return
+        }
+        let wanted: @MainActor @Sendable () -> Bool = {
+            let now = notes.settings
+            return notes.choice == choice && now?.tool == settings.tool && now?.model == settings.model && (kind == .recording || notes.meetingsEnabled())
+        }
+        self.work = work
+        task = Task {
+            do {
+                try await body(NotesTools.runner(install), { await wanted() })
+            } catch {
+                if error is CancellationError || Task.isCancelled {
+                    if case .asking(let question) = work, draft.isEmpty { draft = question }
+                } else {
+                    failure = Failure(work: work, message: Self.message(error))
+                    // The tool's own message can hold anything it chose to say back, so it stays private in the log.
+                    logger.error("ask failed: \(error.localizedDescription, privacy: .private)")
+                }
+            }
+            self.work = nil
+        }
+    }
+
+    static func message(_ error: any Error) -> String {
+        switch error {
+        case MeetingNotesError.failed(let tool, let message): "\(tool.title) couldn't answer: \(message)"
+        case MeetingNotesError.unreadableAnswer: "The answer came back in a shape I couldn't read."
+        case MeetingNotesError.noTranscript: "There's no transcript to ask about yet."
+        default: error.localizedDescription
+        }
+    }
+
+    func clear() {
+        cancel()
+        (answers, failure, preview) = ([], nil, nil)
+        save()
+    }
+
+    /// In order, so an older save can't land on a newer one.
+    private func save() {
+        let answers = answers, directory = directory, before = saving
+        saving = Task {
+            await before?.value
+            do { try await Task.detached { try SourceChat.write(answers, to: directory) }.value } catch {
+                // Deleted meanwhile, there's nowhere to keep it and nothing to say.
+                guard FileManager.default.fileExists(atPath: directory.path) else { return }
+                failure = Failure(work: nil, message: "I couldn't save these questions. \(error.localizedDescription)")
+            }
+        }
+    }
+
+    // MARK: Into the summary
+
+    /// Only an answer from the transcript as it is now, with a summary to put it in.
+    func canChangeSummary(_ answer: SourceAnswer, _ source: AskSource) -> Bool {
+        source.summary != nil && !answer.points.isEmpty && answer.evidence == revision
+    }
+
+    /// What this answer changed is still in the summary, which may have been written again since.
+    func applied(_ answer: SourceAnswer, _ source: AskSource) -> SummaryEdit? {
+        guard let edit = answer.applied, let summary = source.summary, edit.isIn(summary) else { return nil }
+        return edit
+    }
+
+    func add(_ answer: SourceAnswer, _ source: AskSource) {
+        guard work == nil, let summary = source.summary else { return }
+        failure = nil
+        preview = Preview(answer: answer.id, edit: .adding(answer, to: summary, names: source.names, sameVoices: !source.summaryIsStale))
+    }
+
+    func rewrite(_ answer: SourceAnswer, _ source: AskSource) {
+        guard work == nil, let summary = source.summary, let settings = source.notes.settings else { return }
+        run(.rewriting(answer.id), source, settings) { [weak self] runner, proceed in
+            let edit = try await SourceAsk.rewrite(summary, with: answer, from: try await source.evidence(), settings: settings, runner: runner, proceed: proceed)
+            try Task.checkCancellation()
+            self?.preview = Preview(answer: answer.id, edit: edit)
+        }
+    }
+
+    func apply(_ source: AskSource, undo manager: UndoManager?) {
+        guard let preview, !source.summaryIsBusy, !preview.chosen.changes.isEmpty else { return }
+        self.preview = nil
+        Task {
+            do {
+                let made = try await source.edit(preview.chosen)
+                guard !made.changes.isEmpty, let index = answers.firstIndex(where: { $0.id == preview.answer }) else {
+                    failure = Failure(work: nil, message: "The \(source.summaryName) changed meanwhile, so I left \(source.kind == .meeting ? "them" : "it") alone. Try once more.")
+                    return
+                }
+                answers[index].applied = made
+                save()
+                let left = preview.chosen.changes.count - made.changes.count
+                if left > 0 { failure = Failure(work: nil, message: "\(left == 1 ? "One line" : "\(left) lines") changed meanwhile, so I left \(left == 1 ? "it" : "them") alone.") }
+                // Goes when the page's own Undo is used, or it would try twice.
+                manager?.registerUndo(withTarget: self) { thread in MainActor.assumeIsolated { thread.undo(preview.answer, source, manager) } }
+                manager?.setActionName("Change \(source.summaryName.capitalized)")
+            } catch { failure = Failure(work: nil, message: error.localizedDescription) }
+        }
+    }
+
+    func undo(_ id: UUID, _ source: AskSource, _ manager: UndoManager?) {
+        guard let index = answers.firstIndex(where: { $0.id == id }), let applied = answers[index].applied else { return }
+        manager?.removeAllActions(withTarget: self)
+        Task {
+            do {
+                _ = try await source.edit(applied.reversed)
+                if let index = answers.firstIndex(where: { $0.id == id }) { answers[index].applied = nil }
+                save()
+            } catch { failure = Failure(work: nil, message: error.localizedDescription) }
+        }
+    }
+}

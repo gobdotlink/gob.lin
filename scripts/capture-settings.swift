@@ -526,6 +526,13 @@ struct SettingsCapture {
                         try await shoot(name, view, size: size, dark: dark, settle: .milliseconds(1_200))
                     }
                 }
+                if wanted("ask") {
+                    try await captureAsk(model, weekly: sampleMeetings.weekly, files: directory.appendingPathComponent("ask", isDirectory: true),
+                                         size: compactSize ?? NSSize(width: 1180, height: 860), defaults: defaults) { name, view, size, dark in
+                        // Long enough for the page to load and then scroll to the question.
+                        try await shoot(name, view, size: size, dark: dark, settle: .milliseconds(1_900))
+                    }
+                }
                 if wanted("overlay") {
                     for (name, overlay) in overlayPhases() {
                         try await shoot("overlay-\(name)", ZStack { Wallpaper(); DictationOverlay(model: overlay) },
@@ -945,6 +952,108 @@ struct SettingsCapture {
             notes.usePreview(tools: SampleMeetings.notesTools, models: SampleMeetings.notesModels)
         }
         await search.usePreview("", meetings: true)
+    }
+
+    /// Ask on a meeting and on a recording, in the window as it's used: before the first question, answered, what an answer
+    /// would change, changed, and back from a citation with a draft still in the field; then what stops it.
+    @MainActor private static func captureAsk(_ model: AppModel, weekly: String, files: URL, size: NSSize, defaults: UserDefaults,
+                                              shoot: (String, AnyView, NSSize, Bool) async throws -> Void) async throws {
+        guard let notes = model.meetings.notes else { return }
+        let meetings = model.meetings.library.store, recordings = model.recordings
+        let settings = NotesSettings(tool: .codex, model: "gpt-6.2-sol", effort: "medium")
+        model.meetings.refreshList()
+        // Written already when the Recordings shots came first.
+        var tutorial = await recordings.store.list().first { $0.title == "Sharing a folder with Northwind Sync" && $0.source.link == nil }
+        if tutorial == nil {
+            try FileManager.default.createDirectory(at: files, withIntermediateDirectories: true)
+            tutorial = try await SampleRecordings.write(in: recordings.store, files: files).tutorial
+            await recordings.reload()
+        }
+        let recording = tutorial!.id
+
+        /// Asks through the real code with a made-up model, so every time shown is one it looked up.
+        func answers(_ evidence: AskEvidence, _ questions: [(String, [SampleAsk.Point])]) async throws -> [SourceAnswer] {
+            var answers: [SourceAnswer] = []
+            for (question, points) in questions {
+                answers.append(try await SourceAsk.answer(question, from: evidence, after: answers, settings: settings, runner: SampleAsk.answering(points)))
+            }
+            return answers
+        }
+        // As the page has it: listing the meetings follows links in the path, and a conversation is found by its path.
+        let folder = await meetings.list().first { $0.id == weekly }!.directory, evidence = try await meetings.askEvidence(weekly)
+        let asked = try await answers(evidence, SampleAsk.meeting)
+        let source = AskSource(kind: .meeting, directory: folder, notes: notes, summary: try await meetings.notes(weekly), names: evidence.names,
+                               evidence: { evidence }, edit: { try await meetings.editNotes(weekly, $0) })
+        let rewrite = try await SourceAsk.rewrite(source.summary!, with: asked[0], from: evidence, settings: settings, runner: SampleAsk.rewriting)
+        precondition(rewrite.changes.count == 2, "The sample rewrite must reword a line and add one")
+        let video = recordings.store.directory(recording), videoEvidence = try await recordings.store.askEvidence(recording)
+        let videoAsked = try await answers(videoEvidence, SampleAsk.recording)
+
+        /// The page with these questions already asked. `then` is what the person does once it's showing.
+        func window(_ name: String, _ page: SettingsSection, _ folder: URL, _ answers: [SourceAnswer], transcript: Bool = false, dark: Bool,
+                    then: @escaping @MainActor (AskThread) -> Void) async throws {
+            notes.ask.forget(folder)
+            try SourceChat.write(answers, to: folder)
+            defaults.set(transcript, forKey: MeetingsView.showsTranscriptKey)
+            model.settingsSelection = page
+            if page == .meetings { model.meetings.focusedMeetingID = weekly } else { recordings.focusedID = recording }
+            let thread = notes.ask.thread(folder)
+            let doing = Task { try await Task.sleep(for: .milliseconds(900)); then(thread) }
+            try await shoot(name + (dark ? "-dark" : ""), AnyView(SettingsView(model: model, speechModels: model.speechModels)), size, dark)
+            try await doing.value
+        }
+        for dark in [false, true] {
+            try await window("ask-meeting-first", .meetings, folder, [], dark: dark) { $0.open() }
+            try await window("ask-meeting", .meetings, folder, asked, dark: dark) { $0.open() }
+            try await window("ask-meeting-closed", .meetings, folder, asked, dark: dark) { $0.open(); $0.close() }
+            try await window("ask-meeting-back", .meetings, folder, asked, transcript: true, dark: dark) { thread in
+                thread.draft = "Could support get the wording before"
+                thread.open()
+            }
+            // Away from the answers, with the transcript beside: the draft stays, next to the way back.
+            try await window("ask-meeting-citation", .meetings, folder, Array(asked.prefix(1)), transcript: true, dark: dark) { thread in
+                thread.draft = "Could support get the wording before"
+                thread.open()
+                thread.isInView = false
+            }
+            try await window("ask-meeting-rewrite", .meetings, folder, Array(asked.prefix(1)), dark: dark) { thread in
+                thread.open()
+                thread.preview = .init(answer: asked[0].id, edit: rewrite)
+            }
+            try await window("ask-meeting-changed", .meetings, folder, Array(asked.prefix(1)), dark: dark) { thread in
+                thread.open()
+                thread.preview = .init(answer: asked[0].id, edit: rewrite)
+                thread.apply(source, undo: nil)
+                Task { try? await Task.sleep(for: .milliseconds(300)); NotificationCenter.default.post(name: .meetingsEdited, object: nil) }
+            }
+            // Out again, or the next shots would start with it.
+            let changed = SourceChat.read(folder).first?.applied
+            precondition(changed?.changes.count == 2, "Applying must change the notes")
+            _ = try await meetings.editNotes(weekly, changed!.reversed)
+
+            try await window("ask-recording", .recordings, video, videoAsked, dark: dark) { $0.open() }
+            let summary = await recordings.store.summary(recording)!
+            try await window("ask-recording-add", .recordings, video, Array(videoAsked.prefix(1)), dark: dark) { thread in
+                thread.open()
+                thread.preview = .init(answer: videoAsked[0].id, edit: .adding(videoAsked[0], to: summary, names: videoEvidence.names, sameVoices: true))
+            }
+            let next = "What happens to a folder while it's grey?"
+            try await window("ask-recording-working", .recordings, video, Array(videoAsked.prefix(1)), dark: dark) { thread in
+                thread.work = .asking(next)
+                thread.open()
+            }
+            try await window("ask-recording-failed", .recordings, video, Array(videoAsked.prefix(1)), dark: dark) { thread in
+                thread.failure = .init(work: .asking(next), message: AskThread.message(MeetingNotesError.failed(.codex, "You've hit your usage limit.")))
+                thread.open()
+            }
+            notes.usePreview(tools: [.codex: .notInstalled, .claudeCode: .notInstalled], models: [:])
+            try await window("ask-recording-no-model", .recordings, video, [], dark: dark) { $0.open() }
+            notes.usePreview(tools: SampleMeetings.notesTools, models: SampleMeetings.notesModels)
+        }
+        for folder in [folder, video] {
+            notes.ask.forget(folder)
+            try SourceChat.write([], to: folder)
+        }
     }
 
     /// A Hoard some weeks in: most of it found before the Hoard, the rest found lately, two of them still new.
@@ -1879,5 +1988,58 @@ private enum SampleRecordings {
         let second = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16_000)!
         second.frameLength = 16_000
         for _ in 0..<seconds { try file.write(from: second) }
+    }
+}
+
+/// Questions about the sample meeting and video, and a made-up notes model that answers them. It finds the lines and the
+/// voices it cites in what it was sent, as a real one does.
+private enum SampleAsk {
+    /// `said` is words of each line it rests on; {Name} in the text is a voice.
+    typealias Point = (text: String, said: [String])
+
+    static let meeting: [(String, [Point])] = [
+        ("Why isn't PDF export in this sprint?", [
+            ("PDF still drops page breaks, while the CSV path already works.", ["the PDF one still drops page breaks"]),
+            ("{Sam Okafor} suggested shipping CSV on its own, and the release notes will say PDF follows in two weeks.",
+             ["ship CSV on its own", "the release notes say CSV now"])]),
+        ("Who's fixing it?", [("{Speaker 3} picked up the page-break fix.", ["pick up the page-break fix"])]),
+        ("What will the fix cost?", [])]
+
+    static let recording: [(String, [Point])] = [
+        ("Why did the folder go grey?", [
+            ("For a moment that's normal, while Sync compares the two sides.", ["normal while it compares"]),
+            ("When it stays grey, Sync can't read and write the folder. {Maya}'s said “Read only”.", ["Sync needs to read and write", "Mine said Read only"])]),
+        ("Does it need a paid plan?", [])]
+
+    static func answering(_ points: [Point]) -> NotesModelRunner {
+        { request in
+            try JSONSerialization.data(withJSONObject: ["answered": !points.isEmpty, "points": points.map { point in
+                ["text": voices(point.text, in: request.input), "lines": point.said.map { line(saying: $0, in: request.input) }, "pictures": [Int]()] as [String: Any]
+            }])
+        }
+    }
+
+    /// One line of the notes sharpened, and one added.
+    static let rewriting: NotesModelRunner = { request in
+        let rows = request.input.components(separatedBy: "<summary>\n").last!.split(separator: "\n")
+        let row = rows.firstIndex { $0.contains("Release notes will say CSV now") }! + 1
+        return try JSONSerialization.data(withJSONObject: [
+            "changes": [["line": row, "text": "Release notes will say CSV now and PDF in two weeks, because PDF still drops page breaks.",
+                         "lines": [line(saying: "the release notes say CSV now", in: request.input)], "pictures": [Int]()] as [String: Any]],
+            "additions": [["text": voices("Shipping CSV on its own was {Sam Okafor}'s suggestion.", in: request.input),
+                           "lines": [line(saying: "ship CSV on its own", in: request.input)], "pictures": [Int]()] as [String: Any]]])
+    }
+
+    private static func line(saying words: String, in input: String) -> Int {
+        guard let line = input.split(separator: "\n").first(where: { $0.hasPrefix("#") && $0.contains(words) }),
+              let number = Int(line.dropFirst().prefix(while: \.isNumber)) else { fatalError("Nobody in the sample says “\(words)”") }
+        return number
+    }
+
+    private static func voices(_ text: String, in input: String) -> String {
+        text.replacing(/{(.+?)}/) { match in
+            guard let row = input.split(separator: "\n").first(where: { $0.contains(#/^S\d+: /#) && $0.contains(": \(match.1)") }) else { fatalError("No voice called \(match.1)") }
+            return "[\(row.prefix { $0 != ":" })]"
+        }
     }
 }
