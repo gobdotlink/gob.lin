@@ -74,32 +74,28 @@ jobs:
           exit "$failed"
 
   xcode:
-    name: ${{ matrix.job }}
     runs-on: macos-26
-    strategy:
-      fail-fast: false
-      matrix:
-        job: [xcode, iphone]
     steps:
       - uses: actions/checkout@v4
       - id: xcode
         run: echo "build=$(xcodebuild -version | awk '/Build version/ {print $3}')" >> "$GITHUB_OUTPUT"
-      # Each SDK gets its own DerivedData, including Xcode's CompilationCache.noindex.
+      # Both SDKs share one DerivedData, including Xcode's CompilationCache.noindex.
       - uses: actions/cache@v6
         with:
           path: DerivedData
-          key: derived-data-v2-${{ matrix.job }}-${{ steps.xcode.outputs.build }}-${{ hashFiles('Package.resolved') }}
-          restore-keys: derived-data-v2-${{ matrix.job }}-${{ steps.xcode.outputs.build }}-
+          key: derived-data-v3-${{ steps.xcode.outputs.build }}-${{ hashFiles('Package.resolved') }}
+          restore-keys: derived-data-v3-${{ steps.xcode.outputs.build }}-
       # gob.lin runs on Apple silicon only, so an Intel slice would be built for nothing.
       - name: Build Xcode app without local signing credentials
-        if: matrix.job == 'xcode'
         run: >-
           xcodebuild -project Goblin.xcodeproj -scheme Goblin -configuration Release ARCHS=arm64
           -derivedDataPath DerivedData COMPILATION_CACHE_ENABLE_CACHING=YES
           SWIFT_COMPILATION_MODE=singlefile SWIFT_OPTIMIZATION_LEVEL=-O
           COMPILER_INDEX_STORE_ENABLE=NO CODE_SIGNING_ALLOWED=NO build
+      # On the same runner: each extra job waits for a Mac of its own, and this build is under a minute.
+      # It runs after a failed Mac build too, so one run reports both.
       - name: Build the shared libraries for iPhone
-        if: matrix.job == 'iphone'
+        if: ${{ !cancelled() }}
         run: >-
           xcodebuild -scheme GoblinMeetings -destination generic/platform=iOS
           -derivedDataPath DerivedData COMPILATION_CACHE_ENABLE_CACHING=YES
