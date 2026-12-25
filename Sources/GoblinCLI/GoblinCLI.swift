@@ -56,6 +56,10 @@ struct GoblinCLI {
                 try await MeetingsCommand.run(arguments)
                 return
             }
+            if arguments.first == "recordings", !RecordingsCommand.needsSpeechModel(arguments) {
+                try await RecordingsCommand.run(arguments)
+                return
+            }
             if arguments == ["models"] {
                 let models = SpeechModelCatalog.supported.map { model in
                     ["id": model.id, "name": model.name, "purpose": model.purpose, "detail": model.detail,
@@ -104,6 +108,8 @@ struct GoblinCLI {
                                          previewAvailable: model.capabilities.livePreview)
             } else if arguments.first == "meetings" {
                 try await MeetingsCommand.run(arguments, engine: runtime.engine, recognition: options)
+            } else if arguments.first == "recordings" {
+                try await RecordingsCommand.run(arguments, engine: runtime.engine, recognition: options)
             } else if arguments.first == "benchmark" {
                 try await SpeechBenchmark.run(Array(arguments.dropFirst()), engine: runtime.engine, options: options)
             } else {
@@ -365,6 +371,12 @@ private struct GoblinCommands {
       goblin meetings notes <id> [--tool codex|claude] [--notes-model <id>] [--thinking <level>] [--out <file>]
                                                    Write notes with your own Codex or Claude Code; sends the transcript
       goblin meetings notes-tools                  Codex and Claude Code on this Mac, their models, and the pick
+      goblin recordings import <file or link> --root <dir>
+                                                   Transcribe a file or link and keep a video's telling pictures
+      goblin recordings list | show <id> [--markdown]  Recordings as JSON (or a Markdown note) [--root <dir>]
+      goblin recordings summarize <id> --root <dir> [--tool codex|claude]
+                                                   Write a summary with your own Codex or Claude Code; sends the
+                                                   transcript and pictures
       --model-dir <path> overrides the model cache for any command.
       --model <id> chooses a catalog model. --language auto|<code> sets recognition language.
 

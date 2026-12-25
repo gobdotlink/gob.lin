@@ -78,7 +78,7 @@ struct MeetingNotesSettingsSection: View {
                 Text("Write notes after each call")
                 Text(model.automaticNotesDetail).rowDetail()
             }
-            .disabled(model.choice == .none && !model.afterEachCall)
+            .disabled(!model.afterEachCall && (model.choice == .none || !model.recordingEnabled()))
             statusRow
         } header: { CapsHeader("Notes") }
         .task { model.refresh() }
@@ -88,7 +88,7 @@ struct MeetingNotesSettingsSection: View {
     }
 
     private var modelLine: String {
-        if model.choice == .none { return "Off. No notes model receives your meetings." }
+        if model.choice == .none { return "Off. No notes model receives your meetings or recordings." }
         guard let settings = model.settings else {
             if model.scanning { return "Looking for Codex and Claude Code…" }
             if let tool = model.unlistedTool { return "\(tool.title) is signed in, but I couldn't get its models. Check Again below." }

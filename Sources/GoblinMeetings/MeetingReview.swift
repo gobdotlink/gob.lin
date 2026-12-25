@@ -330,18 +330,19 @@ extension MeetingDay {
         for meeting in meetings.sorted(by: { $0.startedAt > $1.startedAt }) {
             let day = calendar.startOfDay(for: meeting.startedAt)
             if groups.last?.day == day { groups[groups.count - 1].meetings.append(meeting); continue }
-            let title: String
-            if calendar.isDate(day, inSameDayAs: now) { title = "Today" }
-            else if let yesterday = calendar.date(byAdding: .day, value: -1, to: calendar.startOfDay(for: now)),
-                    calendar.isDate(day, inSameDayAs: yesterday) { title = "Yesterday" }
-            else {
-                var style = Date.FormatStyle.dateTime.weekday(.wide).month().day()
-                style.calendar = calendar
-                style.timeZone = calendar.timeZone
-                title = day.formatted(style)
-            }
-            groups.append(MeetingDay(day: day, title: title, meetings: [meeting]))
+            groups.append(MeetingDay(day: day, title: title(day, now: now, calendar: calendar), meetings: [meeting]))
         }
         return groups
+    }
+
+    /// "Today", "Yesterday" or "Thursday, July 9".
+    public static func title(_ day: Date, now: Date = Date(), calendar: Calendar = .current) -> String {
+        if calendar.isDate(day, inSameDayAs: now) { return "Today" }
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: calendar.startOfDay(for: now)),
+           calendar.isDate(day, inSameDayAs: yesterday) { return "Yesterday" }
+        var style = Date.FormatStyle.dateTime.weekday(.wide).month().day()
+        style.calendar = calendar
+        style.timeZone = calendar.timeZone
+        return day.formatted(style)
     }
 }

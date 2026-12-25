@@ -1,0 +1,396 @@
+import AppKit
+import GoblinMeetings
+import SwiftUI
+
+/// One recording, as a document to skim instead of watching it all: its title and where it came from, the video, the
+/// summary with its pictures, every picture kept, and the transcript. A bar under the page holds playback and a field to
+/// change the summary. Every time on the page goes back to that moment in the original.
+struct RecordingDetailView: View {
+    let recording: Recording
+    @ObservedObject var controller: RecordingsController
+    /// What the list asks about deleting.
+    var deleting: Binding<RecordingsView.Deletion?> = .constant(nil)
+    /// Settings › Meeting Recording, where the notes model is chosen.
+    var openNotesSettings: () -> Void = {}
+    /// For screenshots: the page as someone left it (a find, the playhead).
+    var previewPage: RecordingPage?
+
+    var body: some View {
+        // Another recording is another page: its player stops and its find and scroll start over.
+        RecordingPageView(recording: recording, controller: controller, revision: controller.revisions[recording.id] ?? 0,
+                          progress: controller.progress[recording.id], page: previewPage, deleting: deleting, openNotesSettings: openNotesSettings)
+            .id(recording.id)
+    }
+}
+
+private struct RecordingPageView: View {
+    let recording: Recording
+    let controller: RecordingsController
+    /// Bumped when anything of this recording changed on disk.
+    let revision: Int
+    let progress: RecordingProgress?
+    @Binding var deleting: RecordingsView.Deletion?
+    let openNotesSettings: () -> Void
+
+    @State private var page: RecordingPage
+    /// The transcript beside the page, remembered like an inspector; put away, it closes the page.
+    @AppStorage("recordings.transcriptBeside") private var wantsBeside = true
+    @Environment(\.undoManager) private var undoManager
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(recording: Recording, controller: RecordingsController, revision: Int, progress: RecordingProgress?, page: RecordingPage?,
+         deleting: Binding<RecordingsView.Deletion?>, openNotesSettings: @escaping () -> Void) {
+        self.recording = recording
+        self.controller = controller
+        self.revision = revision
+        self.progress = progress
+        _deleting = deleting
+        self.openNotesSettings = openNotesSettings
+        _page = State(initialValue: page ?? RecordingPage(recording, controller: controller))
+    }
+
+    private struct LoadKey: Equatable {
+        var recording: Recording
+        var revision: Int
+        var reloads: Int
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            // Sound alone reads down one page. Beside a video, only where the page keeps a readable width.
+            let fits = page.hasVideo && page.hasScript && geometry.size.width - RecordingTranscriptPanel.width >= 380
+            let beside = fits && wantsBeside
+            HStack(spacing: 0) {
+                document(beside: beside, narrow: geometry.size.width - (beside ? RecordingTranscriptPanel.width : 0) < 520)
+                if beside { RecordingTranscriptPanel(page: page).transition(.opacity) }
+            }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: beside)
+            .onChange(of: beside, initial: true) { page.transcriptBeside = beside }
+            .toolbar { tools(fits: fits) }
+        }
+        .task(id: LoadKey(recording: recording, revision: revision, reloads: page.reloads)) {
+            page.undoManager = undoManager
+            await page.load(recording)
+        }
+        .onDisappear { page.player.close() }
+        .background { QuickLookAnchor(preview: page.preview, items: page.preview.items) }
+        .background { RecordingInput(page: page) }
+        // Here and not beside the field, which isn't there to hear it while it's far down the page.
+        .background { Button("Find") { page.find(beside: page.transcriptBeside) }.keyboardShortcut("f").disabled(!page.hasScript).opacity(0).accessibilityHidden(true) }
+    }
+
+    private func document(beside: Bool, narrow: Bool) -> some View {
+        VStack(spacing: 0) {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        // Not lazy, so the video keeps its place while the page scrolls.
+                        top(narrow: narrow).id(Self.top)
+                        if page.loaded, page.hasScript, !beside {
+                            LazyVStack(alignment: .leading, spacing: 0, pinnedViews: .sectionHeaders) {
+                                Section {
+                                    RecordingTranscriptRows(page: page, beside: false).padding(.horizontal, -6)
+                                } header: {
+                                    RecordingTranscriptHeader(page: page).padding(.top, 12).background(GoblinBrand.plate)
+                                }
+                            }
+                            .padding(.top, 16).id(RecordingTranscriptHeader.place)
+                        }
+                    }
+                    .padding(.horizontal, narrow ? 24 : 32).padding(.top, 24).padding(.bottom, 28)
+                    .frame(maxWidth: 760, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                }
+                .scrollEdgeEffectStyle(.hard, for: .top)
+                .onScrollPhaseChange { _, phase in if !beside, phase == .interacting || phase == .tracking { page.following = false } }
+                .background { if !beside { RecordingScroller(page: page, proxy: proxy) } }
+                .overlay(alignment: .bottom) {
+                    HStack(alignment: .bottom) {
+                        if !beside { ShowCurrentLineButton(page: page) }
+                        Spacer(minLength: 8)
+                        RecordingDockedVideo(page: page) {
+                            // Or the next line said would scroll the page away again.
+                            if !beside { page.following = false }
+                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.25)) { proxy.scrollTo(Self.top, anchor: .top) }
+                        }
+                    }
+                    .padding(12)
+                }
+            }
+            if page.loaded { bar(narrow: narrow) }
+        }
+        // Space and the arrows play and move once the page has the keyboard, as in any player; fields and buttons keep
+        // theirs. `RecordingInput` does the same after a click.
+        .focusable().focusEffectDisabled()
+        .onKeyPress(.space) { key { page.togglePlay() } }
+        .onKeyPress(.leftArrow) { key { page.player.skip(-5) } }
+        .onKeyPress(.rightArrow) { key { page.player.skip(5) } }
+        .frame(maxWidth: .infinity)
+    }
+
+    private static let top = "top"
+
+    private func key(_ action: () -> Void) -> KeyPress.Result {
+        guard page.original == .here else { return .ignored }
+        action()
+        return .handled
+    }
+
+    @ViewBuilder private func bar(narrow: Bool) -> some View {
+        // With the media gone there are only times to open its page at, once something has a time, or the media to fetch again.
+        let plays = page.original == .here || page.canPlay && (page.hasScript || page.summary != nil || !page.moments.isEmpty
+            || recording.download.status == .done && !recording.isUnfinished)
+        if plays || page.summary != nil {
+            VStack(alignment: .leading, spacing: 8) {
+                if plays { RecordingPlayerBar(page: page, narrow: narrow) }
+                if page.summary != nil {
+                    RecordingAskBar(page: page, recording: recording, controller: controller, notes: controller.notes,
+                                    writing: progress?.stage == .summary || [.waiting, .running].contains(recording.summary.status),
+                                    openNotesSettings: openNotesSettings)
+                }
+            }
+            .padding(.horizontal, 20).padding(.vertical, 10)
+            .frame(maxWidth: .infinity)
+            .background(.bar)
+            .overlay(alignment: .top) { Hairline() }
+        }
+    }
+
+    @ViewBuilder private func top(narrow: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            RecordingHeader(page: page, recording: recording)
+            if page.loaded {
+                RecordingVoices(page: page).padding(.top, page.hasVoices ? 12 : 0)
+                if let change = page.change { MeetingChangeLine(message: change.message, onUndo: { page.undoChange() }).padding(.top, 14) }
+                if case .missing(let why, let changed) = page.original { missing(why, changed: changed).padding(.top, 14) }
+                // Reconnecting runs what failed for want of the file again, so the notice above covers it.
+                if recording.isUnfinished || !page.isMissing {
+                    RecordingWorkView(recording: recording, controller: controller, progress: progress).padding(.top, 14)
+                }
+                if page.hasVideo, page.original == .here { RecordingInlineVideo(page: page).padding(.top, 18) }
+                if page.hasScript || !page.moments.isEmpty || page.summary != nil, !recording.isUnfinished || page.summary != nil {
+                    RecordingSummarySection(page: page, recording: recording, controller: controller, notes: controller.notes,
+                                            progress: progress?.stage == .summary ? progress : nil, openNotesSettings: openNotesSettings)
+                        .padding(.top, 22)
+                }
+                if let soon { Text(soon).font(.status).foregroundStyle(GoblinBrand.plateDetail).padding(.top, 16) }
+                // Without speech the pictures are the transcript, and are all there with the text on them.
+                if !page.moments.isEmpty, !page.turns.isEmpty || !page.hasScript { RecordingPicturesSection(page: page, narrow: narrow).padding(.top, 26) }
+                if let nothing { Text(nothing).font(.status).foregroundStyle(GoblinBrand.plateDetail).padding(.top, 20) }
+            }
+        }
+    }
+
+    /// While there's nothing to read yet: what will be here.
+    private var soon: String? {
+        guard recording.isUnfinished, !page.hasScript, page.moments.isEmpty else { return nil }
+        let sees = page.hasVideo || recording.media == nil
+        let what = sees ? "I transcribe it and find its key pictures on this Mac. They show up here as they're ready."
+            : "I transcribe it on this Mac. The transcript shows up here when it's ready."
+        return what + (page.original == .here ? " You can play it already." : "")
+    }
+
+    /// Everything ran and there's nothing to read: why there's no transcript.
+    private var nothing: String? {
+        guard !recording.isUnfinished, !page.hasScript, recording.transcript.status == .skipped else { return nil }
+        return recording.transcript.message
+    }
+
+    private func missing(_ why: String, changed: Bool) -> some View {
+        RecordingNotice {
+            StatusRow(.waiting, Text(why + (page.hasScript || page.summary != nil ? " Everything I made from it is still here." : ""))) {
+                // Another version is another recording, so there's nothing to reconnect.
+                if changed { Button("Choose Files…") { controller.chooseFiles() } } else { Button("Reconnect…") { controller.reconnect(recording.id) } }
+            }
+        }
+    }
+
+    @ToolbarContentBuilder private func tools(fits: Bool) -> some ToolbarContent {
+        // Apart from the list's Add and Cancel.
+        ToolbarSpacer(.fixed)
+        ToolbarItemGroup {
+            if fits {
+                Button(wantsBeside ? "Hide Transcript Panel" : "Show Transcript Panel", systemImage: "sidebar.right") { wantsBeside.toggle() }
+                    .keyboardShortcut("t", modifiers: [.command, .option])
+                    .help(wantsBeside ? "Move the transcript under the page (⌥⌘T)" : "Show the transcript beside the page (⌥⌘T)")
+            } else if page.hasScript {
+                // Without room beside the page it's at the end of it.
+                Button("Go to Transcript", systemImage: "text.quote") { page.goesToTranscript = true }
+                    .keyboardShortcut("t", modifiers: [.command, .option])
+                    .help("Go to the transcript, further down (⌥⌘T)")
+            }
+            RecordingCopyMenu(page: page)
+            Button("Export…", systemImage: "square.and.arrow.up") { page.export() }
+                .disabled(!page.hasScript && page.summary == nil)
+                .help("Save as Markdown or plain text")
+            Menu("Delete", systemImage: "trash") { RecordingDeleteItems(recording: recording, deleting: $deleting) }
+                .menuIndicator(.hidden)
+                .help("Delete the fetched media, or the whole recording")
+        }
+    }
+}
+
+private struct RecordingCopyMenu: View {
+    let page: RecordingPage
+    @State private var copied = false
+
+    var body: some View {
+        Menu(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc") {
+            Button("Copy Transcript") { copy(.words) }.disabled(page.turns.isEmpty)
+            Button("Copy Summary") { copy(.summary) }.disabled(page.summary == nil)
+            Button("Copy All as Markdown") { copy(.everything) }
+        }
+        .menuIndicator(.hidden)
+        .disabled(!page.hasScript && page.summary == nil)
+        .help("Copy the transcript, the summary, or both as Markdown")
+    }
+
+    private func copy(_ part: RecordingPage.Part) {
+        Task {
+            guard let text = await page.text(part) else { return }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+            copied = true
+            try? await Task.sleep(for: .seconds(1.6))
+            copied = false
+        }
+    }
+}
+
+// MARK: - The top of the page
+
+/// The title, renamed in place, then when it was added, how long it is, where it came from, and the way back there.
+private struct RecordingHeader: View {
+    let page: RecordingPage
+    let recording: Recording
+    @State private var title = ""
+    /// The title when the field was clicked, so one that arrives meanwhile isn't put back by leaving it.
+    @State private var before: String?
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            TextField("Title", text: $title, axis: .vertical)
+                .textFieldStyle(.plain).font(.hero).lineLimit(1...3)
+                .focused($focused)
+                .onSubmit { focused = false }
+                .onChange(of: focused) { _, focused in if focused { before = title } else { save() } }
+                .accessibilityLabel("Recording title")
+                .help("Click to rename the recording")
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text(details).font(.status).foregroundStyle(.secondary).monospacedDigit().lineLimit(1).truncationMode(.middle).help(details)
+                Group {
+                    if let link = recording.source.link {
+                        Link(destination: link.page) { Text("Open Page") }.help(link.page.absoluteString)
+                    } else if let file = page.file {
+                        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([file]) }.buttonStyle(.plain)
+                    }
+                }
+                .font(.status).foregroundStyle(GoblinBrand.mossText).fixedSize()
+            }
+        }
+        .onAppear { title = recording.title }
+        // Picking another recording while typing keeps what was typed.
+        .onDisappear { save() }
+        .onChange(of: recording.title) { _, now in if !focused { title = now } }
+    }
+
+    private var details: String {
+        let added = "Added " + recording.addedAt.formatted(.dateTime.day().month(.wide))
+        return [recording.media.map { MeetingTimeline.length($0.duration) }, recording.source.name, recording.source.link?.channel, added]
+            .compactMap { $0 }.joined(separator: " · ")
+    }
+
+    private func save() {
+        guard let before else { return }
+        self.before = nil
+        let typed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if typed.isEmpty || typed == before { title = recording.title } else if typed != recording.title { page.controller.rename(recording.id, to: typed) }
+    }
+}
+
+/// What's being done and what comes after it, or what didn't work, in the words its row in the list uses. Gone once
+/// everything is ready.
+private struct RecordingWorkView: View {
+    let recording: Recording
+    @ObservedObject var controller: RecordingsController
+    let progress: RecordingProgress?
+
+    private static let stages: [RecordingStage] = [.download, .transcript, .pictures]
+    private var stopped: [RecordingStage] { Self.stages.filter { recording[$0].canRetry } }
+
+    var body: some View {
+        // The summary says how it's doing where it's written.
+        if progress?.stage != .summary, recording.isUnfinished || !stopped.isEmpty, let status = controller.status(recording) {
+            RecordingNotice {
+                VStack(alignment: .leading, spacing: 9) {
+                    StatusRow(status.light, Text(words(status)).monospacedDigit()) {
+                        HStack(spacing: 10) {
+                            if let progress, progress.state == .running, !controller.yielding.contains(recording.id), controller.canCancel(recording) {
+                                bar(progress)
+                            }
+                            if controller.canCancel(recording) { Button("Cancel") { controller.stopWork(recording) }.fixedSize() }
+                            else if controller.canRetry(recording) { Button("Try Again") { controller.retry(recording.id) }.fixedSize() }
+                        }
+                    }
+                    if let alongside {
+                        StatusRow(.waiting, Text(RecordingsController.words(alongside)).monospacedDigit()) {
+                            // Under the bar above: Cancel there stops both.
+                            HStack(spacing: 10) { bar(alongside); Button("Cancel") {}.fixedSize().hidden() }
+                        }
+                    }
+                    ForEach(also, id: \.self) { StatusRow(recording.isUnfinished ? .off : .problem, Text($0)) }
+                }
+            }
+        }
+    }
+
+    /// The other of the two that run side by side, while there's nothing holding both up.
+    private var alongside: RecordingProgress? {
+        controller.canCancel(recording) && !controller.yielding.contains(recording.id) ? controller.alongside[recording.id] : nil
+    }
+
+    private func bar(_ progress: RecordingProgress) -> some View {
+        ProgressView(value: progress.fraction).progressViewStyle(.linear).tint(GoblinBrand.moss)
+            .frame(minWidth: 40, idealWidth: 90, maxWidth: 90).accessibilityLabel(RecordingsController.words(progress))
+    }
+
+    /// The row's words, and why.
+    private func words(_ status: RecordingStatus) -> String {
+        guard !recording.isUnfinished else { return status.text }
+        // The reason says what didn't work by itself.
+        if let reason = status.reason { return reason }
+        guard status.light == .off else { return status.text }
+        if stopped.contains(.download) { return status.text + " before I fetched it" }
+        return status.text + (stopped == [.transcript] ? " before the transcript was done" : stopped == [.pictures] ? " before the pictures were done"
+            : " before the transcript and pictures were done")
+    }
+
+    /// What's next, or what else went wrong for another reason.
+    private var also: [String] {
+        if recording.isUnfinished {
+            return Self.stages.filter { recording[$0].status == .waiting && $0 != alongside?.stage }.compactMap { stage in
+                switch stage {
+                case .download: "Then fetch it from \(recording.source.name)"
+                case .transcript: "Then transcribe it"
+                case .pictures: "Then find the key pictures"
+                case .summary: nil
+                }
+            }
+        }
+        let reasons = stopped.filter { recording[$0].status == .failed }.compactMap { recording[$0].message }
+        return reasons.dropFirst().filter { $0 != reasons.first }
+    }
+}
+
+/// A quiet box for something to know or do about the page, as on a meeting's.
+struct RecordingNotice<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        content
+            .padding(.horizontal, 12).padding(.vertical, 9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: Radius.plate, style: .continuous))
+    }
+}

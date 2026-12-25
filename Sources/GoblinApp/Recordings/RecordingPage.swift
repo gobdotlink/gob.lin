@@ -1,0 +1,361 @@
+import AppKit
+import GoblinMeetings
+import Observation
+import UniformTypeIdentifiers
+
+/// What a recording's page shows and does: everything read from the store, the player, and find. The views take this
+/// one object, so a tick of progress or of the playhead redraws only the small views that read it.
+@Observable @MainActor final class RecordingPage {
+    /// Where a time on the page plays from.
+    enum Original: Equatable {
+        case opening
+        /// On this Mac, in the player.
+        case here
+        /// The media went and the link stays, so times open its page instead.
+        case page(RecordingSource.Link)
+        /// The person's file is missing, or is another version now; says which.
+        case missing(String, changed: Bool)
+    }
+
+    /// The transcript in order, with each picture where it first showed.
+    enum Row: Identifiable, Equatable {
+        case line(TranscriptTurn, showsName: Bool)
+        case picture(RecordingMoment)
+
+        enum ID: Hashable { case line(UUID), picture(Int) }
+        var id: ID {
+            switch self {
+            case .line(let turn, _): .line(turn.id)
+            case .picture(let moment): .picture(moment.id)
+            }
+        }
+    }
+
+    struct Change {
+        var message: String
+        var undo: () -> Void
+    }
+
+    let id: UUID
+    @ObservationIgnored let controller: RecordingsController
+    let player = RecordingPlayer()
+    let preview = ScreenPreview()
+    private(set) var recording: Recording
+
+    private(set) var loaded = false
+    private(set) var original = Original.opening
+    /// The file in Finder: the person's own, not media fetched into gob.lin's folder.
+    private(set) var file: URL?
+    private(set) var transcript: RecordingTranscript?
+    private(set) var rows: [Row] = []
+    /// One lane per voice, named ones first by how long they talked.
+    private(set) var voices: [MeetingLane] = []
+    /// More than one voice was told apart, even if they share a name now, so the name can still be changed.
+    private(set) var hasVoices = false
+    private(set) var colors = VoiceColors([])
+    private(set) var names: [String: String] = [:]
+    private(set) var moments: [RecordingMoment] = []
+    private(set) var summary: RecordingSummary?
+    /// The transcript or the pictures changed after the summary was written.
+    private(set) var isStale = false
+    private(set) var earlier: [RecordingStore.EarlierSummary] = []
+    private(set) var change: Change?
+    /// Set for a moment after a picture was kept from playback.
+    private(set) var keptPicture = false
+    /// Bumped to read the store again after a change made here.
+    private(set) var reloads = 0
+
+    // MARK: Showing
+
+    /// The transcript follows the line being said, until the person scrolls it away.
+    var following = false
+    /// A row to scroll to, once.
+    var reveal: Row.ID?
+    /// Scroll to where the transcript starts, once.
+    var goesToTranscript = false
+    /// Put the keyboard in the find field, once it's there.
+    var startsFind = false
+    /// The transcript sits beside the page, so playing from anywhere can move it without moving the page.
+    @ObservationIgnored var transcriptBeside = false
+    /// The video on the page is in view; otherwise a small one stays in the corner while it plays.
+    var videoInView = true
+    var dockClosed = false
+    @ObservationIgnored weak var undoManager: UndoManager?
+
+    // MARK: Find
+
+    var query = "" { didSet { if query != oldValue { find() } } }
+    private(set) var matches: [RecordingFind.Match] = []
+    /// The match last gone to.
+    private(set) var match: Int?
+
+    init(_ recording: Recording, controller: RecordingsController) {
+        id = recording.id
+        self.recording = recording
+        self.controller = controller
+    }
+
+    private var store: RecordingStore { controller.store }
+    var hasVideo: Bool { recording.media?.hasVideo ?? !moments.isEmpty }
+    var turns: [TranscriptTurn] { transcript?.turns ?? [] }
+    var length: Double { max(recording.media?.duration ?? 0, turns.last?.end ?? 0, moments.last?.at ?? 0, 1) }
+    /// Something to read in time order: speech, or text read off the pictures.
+    var hasScript: Bool { !turns.isEmpty || moments.contains { !($0.text ?? "").isEmpty } }
+    /// Width over height, as the video is shown. Pictures keep it too, so an upright phone video's aren't cropped to a strip.
+    var shape: CGFloat {
+        guard let media = recording.media, media.width > 0, media.height > 0 else { return 1.6 }
+        return min(3, max(0.4, CGFloat(media.width) / CGFloat(media.height)))
+    }
+    var isDocked: Bool { hasVideo && !videoInView && !dockClosed && player.started && !player.inPictureInPicture }
+
+    func moment(_ id: Int) -> RecordingMoment? { moments.first { $0.id == id } }
+    func imageURL(_ moment: RecordingMoment) -> URL { store.imageURL(moment, of: id) }
+
+    // MARK: Loading
+
+    func load(_ recording: Recording) async {
+        self.recording = recording
+        let transcript = await store.transcript(id), names = await store.speakerNames(id), moments = await store.moments(id)
+        let summary = await store.summary(id), earlier = await store.earlierSummaries(id), evidence = await store.evidenceRevision(id)
+        var original = Original.opening, media: URL?
+        do {
+            media = try await store.mediaURL(id)
+            original = .here
+        } catch {
+            var changed = false
+            if case RecordingError.mediaChanged = error { changed = true }
+            if let link = recording.source.link { original = .page(link) } else { original = .missing(error.localizedDescription, changed: changed) }
+        }
+        guard !Task.isCancelled else { return }
+        // A new summary makes undoing an edit to the last one wrong.
+        if summary?.written != self.summary?.written { forget() }
+        let marked = { (moments: [RecordingMoment]) in moments.filter { $0.reason == .marked }.count }
+        if loaded, marked(moments) > marked(self.moments) { flashKept() }
+        self.names = names
+        self.summary = summary
+        self.earlier = earlier
+        isStale = summary.map { $0.written.evidence != evidence } ?? false
+        if transcript != self.transcript || moments != self.moments || !loaded {
+            self.transcript = transcript
+            self.moments = moments
+            voices = MeetingTimeline.lanes(turns)
+            hasVoices = (transcript?.labels.count ?? 0) > 1
+            colors = VoiceColors(turns.map(\.speaker))
+            rows = Self.rows(turns, moments, named: hasVoices)
+            player.follow(turns, moments)
+            preview.items = moments.map { ScreenPreview.Item(id: $0.id, url: imageURL($0), title: title($0)) }
+            find()
+        }
+        file = recording.source.file == nil ? nil : media
+        player.load(media, at: recording.source.link?.startAt ?? 0)
+        self.original = original
+        loaded = true
+    }
+
+    static func rows(_ turns: [TranscriptTurn], _ moments: [RecordingMoment], named: Bool) -> [Row] {
+        var pending = moments.sorted { ($0.spans.first?.start ?? $0.at) < ($1.spans.first?.start ?? $1.at) }[...]
+        var rows: [Row] = [], previous: String?
+        for turn in turns {
+            while let next = pending.first, next.spans.first?.start ?? next.at <= turn.start {
+                rows.append(.picture(next))
+                pending.removeFirst()
+            }
+            rows.append(.line(turn, showsName: named && previous != turn.speaker))
+            previous = turn.speaker
+        }
+        return rows + pending.map(Row.picture)
+    }
+
+    // MARK: Playing
+
+    /// Times on the page do something: play, or open the link's page.
+    var canPlay: Bool {
+        switch original {
+        case .here, .page: true
+        case .opening, .missing: false
+        }
+    }
+
+    var isMissing: Bool { if case .missing = original { true } else { false } }
+
+    /// Plays from just before `at`, or opens the link's page there. `inScript`: asked for on the transcript itself, so
+    /// it follows along even when it's part of the page.
+    func play(from at: Double, lead: Double = RecordingPlayer.lead, inScript: Bool = false) {
+        switch original {
+        case .here:
+            following = inScript || transcriptBeside
+            dockClosed = false
+            player.play(from: at - lead)
+        case .page(let link):
+            NSWorkspace.shared.open(link.page(at: max(0, at - lead)))
+        case .opening, .missing: break
+        }
+    }
+
+    /// "Play from 4:02", or "Open YouTube at 4:02" once the media is gone.
+    func playTitle(_ at: Double) -> String {
+        guard case .page(let link) = original else { return "Play From \(MeetingTimeline.clock(at))" }
+        return link.page(at: 1) == link.page ? "Open \(recording.source.name)" : "Open \(recording.source.name) at \(MeetingTimeline.clock(at))"
+    }
+
+    func togglePlay() {
+        following = transcriptBeside
+        dockClosed = false
+        player.toggle()
+    }
+
+    func keepPicture() { controller.keepPicture(id, at: player.time) }
+
+    private func flashKept() {
+        keptPicture = true
+        Task {
+            try? await Task.sleep(for: .seconds(1.6))
+            keptPicture = false
+        }
+    }
+
+    // MARK: Pictures
+
+    /// "Picture at 4.02, shown 3 times": Quick Look's title and the name Save As offers.
+    func title(_ moment: RecordingMoment) -> String {
+        let visits = moment.spans.count > 1 ? ", shown \(moment.spans.count) times" : ""
+        return "Picture at \(MeetingTimeline.clock(moment.at).replacingOccurrences(of: ":", with: "."))" + visits
+    }
+
+    /// Opens Quick Look on a picture, stepping through all of them.
+    func open(_ moment: RecordingMoment) { preview.open(moment.id) }
+
+    func remove(_ moment: RecordingMoment, fromChapter chapter: Int) {
+        guard let summary, summary.chapters.indices.contains(chapter),
+              let place = summary.chapters[chapter].moments.firstIndex(of: moment.id) else { return }
+        controller.removePicture(moment.id, fromChapter: chapter, of: id)
+        let store = store, id = id, picture = moment.id
+        changed("Took the picture out of “\(summary.resolve(summary.chapters[chapter].title, names: names))”.") { [weak self] in
+            Task {
+                try? await store.editSummary(id) { summary in
+                    guard summary.chapters.indices.contains(chapter), !summary.chapters[chapter].moments.contains(picture) else { return }
+                    summary.chapters[chapter].moments.insert(picture, at: min(place, summary.chapters[chapter].moments.count))
+                }
+                self?.reloads += 1
+            }
+        }
+    }
+
+    // MARK: Voices
+
+    /// Every label shown under `name`: naming two voices the same joins them on the page.
+    private func labels(_ name: String) -> [String] {
+        turns.reduce(into: []) { labels, turn in
+            let label = turn.label ?? turn.speaker
+            if turn.speaker == name, !labels.contains(label) { labels.append(label) }
+        }
+    }
+
+    func rename(_ voice: String, to name: String) {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let labels = labels(voice), before = labels.map { ($0, names[$0] ?? "") }
+        // Nothing typed takes the name away.
+        guard let first = labels.first, case let now = name.isEmpty ? first : name, now != voice else { return }
+        for label in labels { controller.nameSpeaker(id, label: label, name) }
+        changed(MeetingTimeline.isUnnamed(voice) ? "Named \(voice) \(now)." : "Renamed \(voice) to \(now).") { [weak self] in
+            guard let self else { return }
+            for (label, old) in before { controller.nameSpeaker(id, label: label, old) }
+        }
+    }
+
+    // MARK: Undo
+
+    private func changed(_ message: String, undo: @escaping () -> Void) {
+        undoManager?.removeAllActions(withTarget: self)
+        change = Change(message: message, undo: undo)
+        undoManager?.registerUndo(withTarget: self) { page in MainActor.assumeIsolated { page.undoChange() } }
+    }
+
+    func undoChange() {
+        let undo = change?.undo
+        forget()
+        undo?()
+    }
+
+    private func forget() {
+        change = nil
+        undoManager?.removeAllActions(withTarget: self)
+    }
+
+    // MARK: Find
+
+    /// ⌘F: brings the field into view first where the transcript is further down the page.
+    func find(beside: Bool) {
+        if !beside { goesToTranscript = true }
+        startsFind = true
+    }
+
+    private func find() {
+        matches = RecordingFind.matches(query, turns: turns, moments: moments)
+        match = nil
+    }
+
+    /// The next match or the one before, around the ends. Moves the playhead without starting it.
+    func step(_ by: Int) {
+        guard !matches.isEmpty else { return }
+        let next = match.map { ($0 + by + matches.count) % matches.count } ?? (by > 0 ? 0 : matches.count - 1)
+        match = next
+        dockClosed = false
+        if original == .here { player.seek(player.playing ? matches[next].at - RecordingPlayer.lead : still(matches[next])) }
+    }
+
+    /// Where a paused video shows a match: the picture itself for what was on screen, just before the words for what was said.
+    private func still(_ found: RecordingFind.Match) -> Double {
+        guard case .shown(let id, let visit, _) = found.place, let moment = moment(id), moment.spans.indices.contains(visit - 1) else {
+            return found.at - RecordingPlayer.lead
+        }
+        let span = moment.spans[visit - 1]
+        return span.start <= moment.at && moment.at < span.end ? moment.at : min(span.start + 0.5, (span.start + span.end) / 2)
+    }
+
+    func play(_ found: RecordingFind.Match) {
+        match = found.id
+        play(from: found.at)
+    }
+
+    /// Leaves find and shows the match where it is in the transcript.
+    func showInTranscript(_ found: RecordingFind.Match) {
+        query = ""
+        following = false
+        reveal = switch found.place {
+        case .said(let turn): .line(turn)
+        case .shown(let moment, _, _): .picture(moment)
+        }
+    }
+
+    // MARK: Copy and export
+
+    enum Part { case words, summary, everything }
+
+    func text(_ part: Part) async -> String? {
+        switch part {
+        case .words: transcript.map(RecordingPlainText.words)
+        case .summary: summary == nil ? nil : try? await store.markdown(id, transcript: false)
+        case .everything: try? await store.markdown(id)
+        }
+    }
+
+    /// Asks where to save, as Markdown or plain text, and writes it whole or not at all.
+    func export() {
+        let markdown = UTType(filenameExtension: "md", conformingTo: .plainText) ?? .plainText
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = recording.title.replacingOccurrences(of: "/", with: "-")
+        panel.allowedContentTypes = [markdown, .plainText]
+        panel.showsContentTypes = true
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let plain = panel.currentContentType == .plainText && url.pathExtension.lowercased() != "md"
+        Task {
+            do {
+                let text = plain ? RecordingPlainText.export(recording, summary: summary, transcript: transcript, moments: moments, names: names)
+                    : try await store.markdown(id)
+                try Data(text.utf8).write(to: url, options: .atomic)
+            } catch { controller.problem = "I couldn't save it. \(error.localizedDescription)" }
+        }
+    }
+}

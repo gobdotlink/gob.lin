@@ -1,0 +1,419 @@
+import CryptoKit
+import Foundation
+
+/// The recordings on disk, one folder each, named by ID. All file access goes through this actor. It never writes to,
+/// moves or deletes a file outside its root: a person's own file is only ever read.
+public actor RecordingStore {
+    static let recordFile = "recording.json"
+    static let transcriptFile = "transcript.json"
+    static let speakersFile = "speakers.json"
+    static let momentsFile = "moments.json"
+    static let summaryFile = "summary.json"
+    static let framesFolder = "frames"
+    static let earlierFolder = "summaries"
+    static let earlierLimit = 10
+    /// Fetched media goes this long after it was fetched, as meeting audio does; what was made from it stays.
+    public static let fetchedMediaRetention: TimeInterval = 7 * 86_400
+
+    public static var defaultRoot: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("gob.lin/Recordings", isDirectory: true)
+    }
+
+    public nonisolated let root: URL
+
+    public init(root: URL = RecordingStore.defaultRoot) { self.root = root.standardizedFileURL }
+
+    // MARK: Reading
+
+    /// Newest first. A folder whose record can't be read is left out, and left alone.
+    public func list() -> [Recording] {
+        let folders = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+        return folders.compactMap { UUID(uuidString: $0.lastPathComponent).flatMap { try? recording($0) } }
+            .sorted { ($0.addedAt, $0.id.uuidString) > ($1.addedAt, $1.id.uuidString) }
+    }
+
+    public func recording(_ id: UUID) throws -> Recording {
+        guard let recording = read(Recording.self, Self.recordFile, id) else { throw RecordingError.notFound }
+        return recording
+    }
+
+    public nonisolated func directory(_ id: UUID) -> URL { root.appendingPathComponent(id.uuidString, isDirectory: true) }
+    public nonisolated func framesDirectory(_ id: UUID) -> URL { directory(id).appendingPathComponent(Self.framesFolder, isDirectory: true) }
+    public nonisolated func imageURL(_ moment: RecordingMoment, of id: UUID) -> URL { framesDirectory(id).appendingPathComponent(moment.file) }
+
+    /// The transcript with the names the person gave its voices.
+    public func transcript(_ id: UUID) -> RecordingTranscript? {
+        guard var transcript = read(RecordingTranscript.self, Self.transcriptFile, id) else { return nil }
+        let names = speakerNames(id)
+        for index in transcript.turns.indices {
+            let label = transcript.turns[index].label ?? transcript.turns[index].speaker
+            transcript.turns[index].label = label
+            transcript.turns[index].speaker = names[label] ?? label
+        }
+        return transcript
+    }
+
+    /// Voice label → the name the person gave it.
+    public func speakerNames(_ id: UUID) -> [String: String] { read([String: String].self, Self.speakersFile, id) ?? [:] }
+    public func moments(_ id: UUID) -> [RecordingMoment] { (read([RecordingMoment].self, Self.momentsFile, id) ?? []).sorted { ($0.at, $0.id) < ($1.at, $1.id) } }
+    public func summary(_ id: UUID) -> RecordingSummary? { read(RecordingSummary.self, Self.summaryFile, id) }
+
+    /// Changes when the transcript's words or the pictures change; naming a voice doesn't count.
+    public func evidenceRevision(_ id: UUID) -> String {
+        var hash = SHA256()
+        for file in [Self.transcriptFile, Self.momentsFile] {
+            if let data = try? Data(contentsOf: directory(id).appendingPathComponent(file)) { hash.update(data: data) }
+        }
+        return hash.finalize().prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// What a summary is written from, with its revision, read in one go so nothing changes in between.
+    func evidence(_ id: UUID) throws -> RecordingSummaryWriter.Evidence {
+        .init(recording: try recording(id), transcript: transcript(id), names: speakerNames(id), moments: moments(id), frames: framesDirectory(id),
+              media: try? mediaURL(id), revision: evidenceRevision(id))
+    }
+
+    /// Bytes gob.lin itself keeps for a recording.
+    public func bytes(_ id: UUID) -> Int {
+        let files = FileManager.default.enumerator(at: directory(id), includingPropertiesForKeys: [.fileSizeKey])
+        return (files?.allObjects as? [URL] ?? []).reduce(0) { $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+    }
+
+    // MARK: The media itself
+
+    /// Where the media can be read now. Throws `mediaMissing` or `mediaChanged` for a file that moved out of reach or
+    /// was replaced, and for fetched media that isn't there.
+    public func mediaURL(_ id: UUID) throws -> URL { try mediaURL(id, sampled: nil) }
+
+    /// `sampled` is a reference just made, used instead of reading the file again when it's the one found.
+    private func mediaURL(_ id: UUID, sampled: RecordingSource.File?) throws -> URL {
+        var recording = try recording(id)
+        if let link = recording.source.link {
+            guard let name = link.mediaFile, let url = Self.owned(name, in: directory(id)), FileManager.default.fileExists(atPath: url.path) else {
+                throw RecordingError.mediaMissing(recording.title)
+            }
+            return url
+        }
+        guard let file = recording.source.file else { throw RecordingError.mediaMissing(recording.source.name) }
+        var stale = false
+        // The bookmark follows a file that was renamed or moved; the path finds one saved again in place, which gets a
+        // new identity on disk.
+        let resolved = (try? URL(resolvingBookmarkData: file.bookmark, options: [.withoutUI, .withoutMounting], bookmarkDataIsStale: &stale))
+            .flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
+        let url = (resolved ?? URL(fileURLWithPath: file.path)).standardizedFileURL
+        guard let now = sampled?.path == url.path ? sampled : (try? Self.reference(url)) else { throw RecordingError.mediaMissing(recording.source.name) }
+        guard now.bytes == file.bytes, abs(now.modified.timeIntervalSince(file.modified)) < 2,
+              file.sampleDigest == nil || file.sampleDigest == now.sampleDigest else {
+            throw RecordingError.mediaChanged(recording.source.name)
+        }
+        if stale || now.path != file.path {
+            recording.source.file = now
+            recording.source.name = url.lastPathComponent
+            try? write(recording, Self.recordFile, id)
+        }
+        return url
+    }
+
+    /// A reference to a person's file. Throws for a folder or something that can't be read.
+    public static func reference(_ url: URL) throws -> RecordingSource.File {
+        let url = url.standardizedFileURL
+        let name = url.lastPathComponent
+        guard url.isFileURL, let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
+              values.isRegularFile == true else { throw RecordingError.notAFile(name) }
+        guard FileManager.default.isReadableFile(atPath: url.path), let bookmark = try? url.bookmarkData() else { throw RecordingError.unreadable(name) }
+        var file = RecordingSource.File(bookmark: bookmark, path: url.path, bytes: values.fileSize ?? 0, modified: values.contentModificationDate ?? .distantPast)
+        // Catch a different take of the same length without rereading an entire movie.
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let block = 64 * 1024
+        var hash = SHA256()
+        for offset in [0, max(0, (file.bytes - block) / 2), max(0, file.bytes - block)] {
+            try handle.seek(toOffset: UInt64(offset))
+            hash.update(data: try handle.read(upToCount: block) ?? Data())
+        }
+        file.sampleDigest = Data(hash.finalize())
+        return file
+    }
+
+    /// Reconnect a moved file. Older records only have size, modification time and duration.
+    public func reconnect(_ id: UUID, to url: URL, duration: Double) throws {
+        var recording = try recording(id)
+        let file = try Self.reference(url)
+        guard let old = recording.source.file, old.bytes == file.bytes,
+              old.sampleDigest.map({ $0 == file.sampleDigest }) ?? (abs(old.modified.timeIntervalSince(file.modified)) < 2),
+              recording.media.map({ abs($0.duration - duration) < 0.5 }) ?? true else { throw RecordingError.differentFile(url.lastPathComponent) }
+        recording.source.file = file
+        recording.source.name = url.lastPathComponent
+        try write(recording, Self.recordFile, id)
+    }
+
+    // MARK: Adding and changing
+
+    /// The recording already made from this file or link, unchanged since.
+    public func existing(_ source: RecordingSource) -> Recording? {
+        list().first { recording in
+            if let link = source.link { return recording.source.link?.identity == link.identity }
+            guard let file = source.file, let known = recording.source.file, known.bytes == file.bytes,
+                  known.sampleDigest == nil || known.sampleDigest == file.sampleDigest,
+                  abs(known.modified.timeIntervalSince(file.modified)) < 2 else { return false }
+            // The same path, or a file that moved: what the bookmark now resolves to.
+            return known.path == file.path || (try? mediaURL(recording.id, sampled: file))?.path == file.path
+        }
+    }
+
+    public func add(_ recording: Recording) throws {
+        try FileManager.default.createDirectory(at: directory(recording.id), withIntermediateDirectories: true)
+        try write(recording, Self.recordFile, recording.id)
+    }
+
+    /// Changes a recording's record. Throws `notFound` once it was deleted, so late work can't bring it back.
+    @discardableResult
+    public func update(_ id: UUID, _ change: @Sendable (inout Recording) -> Void) throws -> Recording {
+        var recording = try recording(id)
+        change(&recording)
+        recording.id = id
+        try write(recording, Self.recordFile, id)
+        return recording
+    }
+
+    public func rename(_ id: UUID, to title: String) throws {
+        let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return }
+        try update(id) { $0.title = title; $0.titled = true }
+    }
+
+    /// Names a voice; an empty name, or its own label, takes the name away.
+    public func nameSpeaker(_ id: UUID, label: String, _ name: String) throws {
+        _ = try recording(id)
+        var names = speakerNames(id)
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        names[label] = name.isEmpty || name == label ? nil : name
+        try write(names, Self.speakersFile, id)
+    }
+
+    /// Replaces the transcript at once. The one before stays whole until then. Names stay only when the voices were
+    /// told apart the same way, since "Speaker 2" of another pass can be someone else.
+    public func save(_ transcript: RecordingTranscript, for id: UUID) throws {
+        _ = try recording(id)
+        if let before = read(RecordingTranscript.self, Self.transcriptFile, id), before.labels != transcript.labels {
+            try? FileManager.default.removeItem(at: directory(id).appendingPathComponent(Self.speakersFile))
+        }
+        try write(transcript, Self.transcriptFile, id)
+    }
+
+    /// Replaces the pictures a scan found with a new scan's, whose images are in `folder`. Pictures the person kept,
+    /// and ones a summary shows, stay as they are; the rest get IDs after every ID used so far.
+    public func replaceMoments(_ found: [RecordingMoment], imagesIn folder: URL, for id: UUID) throws {
+        _ = try recording(id)
+        let cited = Set((summary(id).map(Self.cited) ?? []) + earlierSummaries(id).flatMap { Self.cited($0.summary) })
+        let old = moments(id)
+        let kept = old.filter { $0.reason == .marked || cited.contains($0.id) }
+        let added = try index(found, from: folder, beside: kept, of: id, after: old.map(\.id).max() ?? 0)
+        let keep = Set((kept + added).map(\.file))
+        for moment in old where !keep.contains(moment.file) { try? FileManager.default.removeItem(at: imageURL(moment, of: id)) }
+    }
+
+    /// Adds pictures beside the ones there: one the person kept, or ones a summary looked up. Returns them with their
+    /// own IDs, in the order given.
+    @discardableResult
+    public func addMoments(_ found: [RecordingMoment], imagesIn folder: URL, for id: UUID) throws -> [RecordingMoment] {
+        _ = try recording(id)
+        let old = moments(id)
+        return try index(found, from: folder, beside: old, of: id, after: old.map(\.id).max() ?? 0)
+    }
+
+    /// Changes one picture's text, such as after reading it again.
+    public func setText(_ text: String, ofMoment momentID: Int, in id: UUID) throws {
+        var all = moments(id)
+        guard let index = all.firstIndex(where: { $0.id == momentID }) else { return }
+        all[index].text = text
+        try write(all.sorted { $0.id < $1.id }, Self.momentsFile, id)
+    }
+
+    /// Moves new pictures' images in and saves them beside `kept`. When either fails, the images moved so far go again,
+    /// and what was saved before still stands: `last` is past every ID in it.
+    private func index(_ found: [RecordingMoment], from folder: URL, beside kept: [RecordingMoment], of id: UUID, after last: Int) throws -> [RecordingMoment] {
+        try FileManager.default.createDirectory(at: framesDirectory(id), withIntermediateDirectories: true)
+        var added: [RecordingMoment] = []
+        do {
+            for var moment in found {
+                let source = folder.appendingPathComponent(moment.file)
+                moment.id = last + added.count + 1
+                // Not named by ID: another process can be giving out the same one, and neither may touch the other's image.
+                moment.file = "\(UUID().uuidString).heic"
+                try FileManager.default.moveItem(at: source, to: imageURL(moment, of: id))
+                added.append(moment)
+            }
+            try write((kept + added).sorted { $0.id < $1.id }, Self.momentsFile, id)
+        } catch {
+            for moment in added { try? FileManager.default.removeItem(at: imageURL(moment, of: id)) }
+            throw error
+        }
+        return added
+    }
+
+    // MARK: Summaries
+
+    /// Saves a summary; the one before it goes to the earlier versions.
+    public func save(_ summary: RecordingSummary, for id: UUID) throws {
+        _ = try recording(id)
+        if let before = self.summary(id) {
+            let folder = directory(id).appendingPathComponent(Self.earlierFolder, isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let kept = UUID().uuidString
+            try write(before, "\(Self.earlierFolder)/\(kept).json", id)
+            // The one just put away always stays: it can be an old one someone went back to.
+            for old in earlierSummaries(id).filter({ $0.id != kept }).dropFirst(Self.earlierLimit - 1) {
+                try? FileManager.default.removeItem(at: folder.appendingPathComponent("\(old.id).json"))
+            }
+        }
+        try write(summary, Self.summaryFile, id)
+    }
+
+    /// Saves what the writer wrote and the pictures it looked up, whose images are in `folder`, in one go. It's marked
+    /// as written from what's here now only when nothing but those pictures changed since `evidence`.
+    func publish(_ written: RecordingSummaryWriter.Written, imagesIn folder: URL, for id: UUID) throws -> RecordingSummary {
+        var summary = written.summary
+        let unchanged = evidenceRevision(id) == summary.written.evidence
+        let added = try addMoments(written.added, imagesIn: folder, for: id)
+        summary.renumber(Dictionary(zip(written.added.map(\.id), added.map(\.id)), uniquingKeysWith: { first, _ in first }))
+        if unchanged { summary.written.evidence = evidenceRevision(id) }
+        try save(summary, for: id)
+        return summary
+    }
+
+    public struct EarlierSummary: Sendable, Identifiable, Equatable {
+        public let id: String
+        public let summary: RecordingSummary
+    }
+
+    /// Newest first.
+    public func earlierSummaries(_ id: UUID) -> [EarlierSummary] {
+        let folder = directory(id).appendingPathComponent(Self.earlierFolder, isDirectory: true)
+        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+        return files.compactMap { url in
+            read(RecordingSummary.self, "\(Self.earlierFolder)/\(url.lastPathComponent)", id)
+                .map { EarlierSummary(id: url.deletingPathExtension().lastPathComponent, summary: $0) }
+        }
+        .sorted { $0.summary.written.createdAt > $1.summary.written.createdAt }
+    }
+
+    /// Goes back to an earlier version; the current one takes its place among them.
+    public func restoreSummary(_ earlier: String, for id: UUID) throws {
+        guard let found = earlierSummaries(id).first(where: { $0.id == earlier }) else { throw RecordingError.notFound }
+        try save(found.summary, for: id)
+        try? FileManager.default.removeItem(at: directory(id).appendingPathComponent("\(Self.earlierFolder)/\(earlier).json"))
+    }
+
+    /// Changes the summary in place, such as taking a picture out of a chapter.
+    public func editSummary(_ id: UUID, _ change: @Sendable (inout RecordingSummary) -> Void) throws {
+        guard var summary = summary(id) else { return }
+        change(&summary)
+        try write(summary, Self.summaryFile, id)
+    }
+
+    static func cited(_ summary: RecordingSummary) -> [Int] {
+        summary.keyPoints.compactMap(\.moment) + summary.chapters.flatMap { $0.moments + $0.points.compactMap(\.moment) }
+    }
+
+    // MARK: Removing
+
+    /// Deletes what gob.lin keeps for a recording. The person's own file isn't in the folder, so it can't go with it.
+    public func delete(_ id: UUID) throws {
+        let folder = directory(id)
+        guard FileManager.default.fileExists(atPath: folder.path) else { return }
+        try FileManager.default.removeItem(at: folder)
+    }
+
+    /// Deletes media fetched from a link, keeping everything made from it. Media that can't be deleted keeps its
+    /// reference, so it can go another time.
+    public func deleteFetchedMedia(_ id: UUID) throws {
+        guard let name = try recording(id).source.link?.mediaFile else { return }
+        if let url = Self.owned(name, in: directory(id)) {
+            do { try FileManager.default.removeItem(at: url) } catch CocoaError.fileNoSuchFile {}
+        }
+        try update(id) { $0.source.link?.mediaFile = nil }
+    }
+
+    /// Once at launch: work a quit cut short waits again, and fetched media past its week goes.
+    public func recover(now: Date = Date()) {
+        // What work still wrote after its recording was deleted, when a quit came before that could go too.
+        for folder in (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
+        where UUID(uuidString: folder.lastPathComponent) != nil && !FileManager.default.fileExists(atPath: folder.appendingPathComponent(Self.recordFile).path) {
+            try? FileManager.default.removeItem(at: folder)
+        }
+        for recording in list() {
+            if RecordingStage.allCases.contains(where: { recording[$0].status == .running }) {
+                _ = try? update(recording.id) { recording in
+                    for stage in RecordingStage.allCases where recording[stage].status == .running {
+                        // A summary sends things out, so it never starts again by itself.
+                        recording[stage] = stage == .summary ? RecordingWork(.failed, message: "I was still writing this when gob.lin quit.") : RecordingWork(.waiting)
+                    }
+                }
+            }
+            if !recording.isUnfinished, let link = recording.source.link, link.mediaFile != nil,
+               now.timeIntervalSince(link.fetchedAt ?? recording.addedAt) > Self.fetchedMediaRetention {
+                try? deleteFetchedMedia(recording.id)
+            }
+            // Anything half written: downloads, scans and summaries that never finished.
+            for folder in [scratch(recording.id), summaryScratch(recording.id)] { try? FileManager.default.removeItem(at: folder) }
+        }
+    }
+
+    /// A folder for work in progress, inside the recording's own so finishing is a rename on one disk, and deleting the
+    /// recording takes it along. Emptied at launch.
+    public nonisolated func scratch(_ id: UUID) -> URL { directory(id).appendingPathComponent("working", isDirectory: true) }
+
+    /// The same for summaries, which can be written while the worker is on another stage. Each run has a folder in it.
+    nonisolated func summaryScratch(_ id: UUID) -> URL { directory(id).appendingPathComponent("summarizing", isDirectory: true) }
+
+    // MARK: Export
+
+    /// The recording as Markdown: front matter, the summary, then the transcript.
+    public func markdown(_ id: UUID, summary includesSummary: Bool = true, transcript includesTranscript: Bool = true) throws -> String {
+        let recording = try recording(id)
+        let transcript = transcript(id)
+        let summary = includesSummary ? summary(id).map { RecordingSummaryMarkdown.export($0, moments: moments(id), names: speakerNames(id)) } : nil
+        let turns = includesTranscript ? transcript?.turns ?? [] : []
+        if !includesTranscript { return ["# \(RecordingSummaryMarkdown.plain(recording.title))", summary].compactMap { $0 }.joined(separator: "\n\n") + "\n" }
+        // Without speech, what was on screen is what there is to read, as on the page.
+        let shown = turns.isEmpty ? RecordingPlainText.shown(moments(id)).map { "- [\(WordAssembly.timestamp($0.at))] \(RecordingSummaryMarkdown.plain($0.text))" } : []
+        let notes = [summary, shown.isEmpty ? nil : "## On screen\n\n" + shown.joined(separator: "\n")].compactMap { $0 }.joined(separator: "\n\n")
+        return MeetingMarkdown.export(title: recording.title, date: recording.addedAt, duration: recording.media?.duration ?? 0,
+                                      app: recording.source.link?.page.absoluteString ?? recording.source.name, participants: [],
+                                      speakers: transcript.map { transcript in
+                                          transcript.labels.count > 1 ? transcript.labels.map { speakerNames(id)[$0] ?? $0 } : []
+                                      } ?? [], turns: turns, notes: notes)
+    }
+
+    // MARK: Files
+
+    /// A file of ours inside a recording's folder; nil for a name that would lead out of it.
+    private static func owned(_ name: String, in directory: URL) -> URL? {
+        guard !name.isEmpty, !name.hasPrefix("."), !name.contains("/") else { return nil }
+        return directory.appendingPathComponent(name)
+    }
+
+    /// Dates keep their fractions of a second: files dropped together are told apart, and listed, by them.
+    private static var encoder: JSONEncoder {
+        let encoder = JSONEncoder.pretty
+        encoder.dateEncodingStrategy = .secondsSince1970
+        return encoder
+    }
+    private static var decoder: JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        return decoder
+    }
+
+    private func read<Value: Decodable>(_ type: Value.Type, _ file: String, _ id: UUID) -> Value? {
+        (try? Data(contentsOf: directory(id).appendingPathComponent(file))).flatMap { try? Self.decoder.decode(type, from: $0) }
+    }
+
+    private func write(_ value: some Encodable, _ file: String, _ id: UUID) throws {
+        guard FileManager.default.fileExists(atPath: directory(id).path) else { throw RecordingError.notFound }
+        do { try Self.encoder.encode(value).write(to: directory(id).appendingPathComponent(file), options: .atomic) }
+        catch CocoaError.fileWriteOutOfSpace { throw RecordingError.noSpace }
+    }
+}

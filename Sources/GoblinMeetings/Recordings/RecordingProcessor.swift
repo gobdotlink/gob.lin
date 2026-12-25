@@ -1,0 +1,146 @@
+import Foundation
+import GoblinEngines
+
+/// Takes one recording through its waiting stages: fetch it, then transcribe it and find its key pictures side by side.
+/// Each stage saves its own result, and one that fails leaves the others' results and work alone. The app runs it for
+/// several recordings at once, which wait for each other only at the same stage; the CLI for one.
+public struct RecordingProcessor: Sendable {
+    public let store: RecordingStore
+    /// Yields to dictation by itself (`MeetingSpeechEngine`).
+    let engine: any PCMSpeechEngine
+    let options: RecognitionOptions
+    /// Tells voices apart; nil leaves every line to one voice.
+    let diarizer: MeetingDiarizer?
+    let log: @Sendable (String) -> Void
+    private let lanes = RecordingLanes()
+
+    public init(store: RecordingStore, engine: any PCMSpeechEngine, options: RecognitionOptions = .init(), diarizer: MeetingDiarizer?,
+                log: @escaping @Sendable (String) -> Void = { _ in }) {
+        self.store = store
+        self.engine = engine
+        self.options = options
+        self.diarizer = diarizer
+        self.log = log
+    }
+
+    /// Runs what's waiting. `link` is the address as pasted, when it's still in memory. A cancelled job leaves the
+    /// stage it was in `running` and the ones after it `waiting`: only the caller knows whether that's a stop or a quit.
+    public func run(_ id: UUID, link: RecordingLink? = nil, pause: @escaping RecordingPause = { try Task.checkCancellation() },
+                    progress: @escaping @Sendable (RecordingProgress) -> Void = { _ in }) async throws {
+        defer { try? FileManager.default.removeItem(at: store.scratch(id)) }
+        let run: @Sendable (RecordingStage) async throws -> Void = { try await step($0, id, link: link, pause: pause, progress: progress) }
+        try await run(.download)
+        // Neither needs the other: one is the sound, one is the picture.
+        async let transcript: Void = run(.transcript)
+        async let pictures: Void = run(.pictures)
+        _ = try await (transcript, pictures)
+    }
+
+    /// One stage, when it's waiting: its turn, its work, and how that ended, saved.
+    private func step(_ stage: RecordingStage, _ id: UUID, link: RecordingLink?, pause: @escaping RecordingPause,
+                      progress: @escaping @Sendable (RecordingProgress) -> Void) async throws {
+        guard try await store.recording(id)[stage].status == .waiting else { return }
+        if !lanes.enter(stage) {
+            progress(RecordingProgress(stage: stage, state: .waiting))
+            try await lanes.wait(stage)
+        }
+        defer { lanes.leave(stage) }
+        try await store.update(id) { $0[stage] = RecordingWork(.running) }
+        progress(RecordingProgress(stage: stage))
+        // A folder each, since two stages can be at it.
+        let scratch = store.scratch(id).appendingPathComponent(stage.rawValue, isDirectory: true)
+        do {
+            try? FileManager.default.removeItem(at: scratch)
+            try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+            try await pause()
+            let result = try await perform(stage, id, link: link, scratch: scratch, pause: pause, progress: progress)
+            try Task.checkCancellation()
+            try await store.update(id) { $0[stage] = result }
+        } catch where error is CancellationError || Task.isCancelled {
+            throw CancellationError()
+        } catch RecordingError.notFound {
+            throw RecordingError.notFound
+        } catch {
+            log("\(stage.rawValue) failed: \(type(of: error))")
+            let message = (error as? CocoaError)?.code == .fileWriteOutOfSpace ? RecordingError.noSpace.localizedDescription : error.localizedDescription
+            try await store.update(id) { recording in
+                recording[stage] = RecordingWork(.failed, message: message)
+                // Nothing after a failed fetch can run, and it runs again with it.
+                if stage == .download {
+                    for later in [RecordingStage.transcript, .pictures] where recording[later].status == .waiting { recording[later] = RecordingWork(.cancelled) }
+                }
+            }
+        }
+        progress(RecordingProgress(stage: stage, state: .ended))
+    }
+
+    private func perform(_ stage: RecordingStage, _ id: UUID, link: RecordingLink?, scratch: URL, pause: @escaping RecordingPause,
+                         progress: @escaping @Sendable (RecordingProgress) -> Void) async throws -> RecordingWork {
+        let report: @Sendable (Double?) -> Void = { progress(RecordingProgress(stage: stage, fraction: $0)) }
+        switch stage {
+        case .download:
+            guard let source = try await store.recording(id).source.link else { return RecordingWork(.done) }
+            guard let link = try link ?? RecordingLink(saved: source) else { throw RecordingError.freshLinkNeeded }
+            let fetched = try await RecordingDownloader.fetch(link, into: scratch, progress: progress, log: log)
+            try await keep(fetched, for: id)
+            return RecordingWork(.done)
+
+        case .transcript:
+            let (url, facts) = try await open(id)
+            guard facts.hasAudio else { return RecordingWork(.skipped, message: "It has no sound.") }
+            let transcript = try await RecordingTranscriber.transcribe(url, facts: facts, engine: engine, options: options, diarizer: diarizer,
+                                                                       pause: pause, progress: progress, log: log)
+            try Task.checkCancellation()
+            try await store.save(transcript, for: id)
+            return transcript.turns.isEmpty ? RecordingWork(.skipped, message: "Nobody said anything I could make out.") : RecordingWork(.done)
+
+        case .pictures:
+            let (url, facts) = try await open(id)
+            guard facts.hasVideo else { return RecordingWork(.skipped, message: "It has no picture.") }
+            let found = try await RecordingPictures.scan(url, facts: facts, into: scratch, pause: pause, progress: report, log: log)
+            try Task.checkCancellation()
+            try await store.replaceMoments(found, imagesIn: scratch, for: id)
+            return RecordingWork(.done)
+
+        case .summary:
+            return RecordingWork(.none)
+        }
+    }
+
+    /// Makes fetched media the recording's own. Everything that can refuse it comes first, and the stage is done in the
+    /// same save as the file, so a quit never leaves media that has to be fetched again.
+    func keep(_ fetched: RecordingDownloader.Fetched, for id: UUID) async throws {
+        // A page or a broken file never becomes a recording.
+        let facts = try await RecordingMedia.inspect(fetched.file)
+        // Fetched again, it has to fit the times saved from it before. Another encoding of it can differ a little in length.
+        let before = try await store.evidence(id), hasTimes = before.transcript?.turns.isEmpty == false || !before.moments.isEmpty
+        if hasTimes, let known = before.recording.media,
+           abs(known.duration - facts.duration) > 2 || (known.hasAudio && !facts.hasAudio) || (known.hasVideo && !facts.hasVideo) {
+            throw RecordingError.download("What's at that link now doesn't match this recording, so I kept what I had. "
+                + "To keep both versions, add the new one as a file or use a different link.")
+        }
+        let name = "media." + (fetched.file.pathExtension.isEmpty ? "mp4" : fetched.file.pathExtension)
+        let kept = store.directory(id).appendingPathComponent(name)
+        try Task.checkCancellation()
+        try? FileManager.default.removeItem(at: kept)
+        try FileManager.default.moveItem(at: fetched.file, to: kept)
+        try await store.update(id) { recording in
+            recording.source.link?.mediaFile = name
+            recording.source.link?.fetchedAt = Date()
+            if let channel = fetched.channel { recording.source.link?.channel = channel }
+            recording.media = facts
+            if let chapters = fetched.chapters, !chapters.isEmpty { recording.chapters = chapters }
+            if let title = fetched.title, !title.isEmpty, !recording.titled { recording.title = title }
+            recording.download = RecordingWork(.done)
+        }
+    }
+
+    /// The media and what it holds, read once and kept.
+    private func open(_ id: UUID) async throws -> (URL, RecordingMediaFacts) {
+        let url = try await store.mediaURL(id)
+        if let facts = try await store.recording(id).media { return (url, facts) }
+        let facts = try await RecordingMedia.inspect(url)
+        try await store.update(id) { $0.media = facts }
+        return (url, facts)
+    }
+}

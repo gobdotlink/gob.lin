@@ -13,6 +13,7 @@ public actor MeetingSpeechEngine: PCMSpeechEngine {
     private let dictationEngine: @Sendable () async throws -> (any PCMSpeechEngine)?
     private let onSource: @Sendable (String) -> Void
     private let onDownload: @Sendable (Double?) -> Void
+    private let shouldYield: @Sendable () async -> Bool
     private var own: SpeechModelRuntime?
     private var ownReady: Task<Void, any Error>?
     private var source: String?
@@ -22,8 +23,10 @@ public actor MeetingSpeechEngine: PCMSpeechEngine {
     /// meeting's own Parakeet has downloaded (0...1) the first time it's needed, then nil once it's done or failed;
     /// it's never called when the model is already on this Mac.
     public init(gate: SpeechPriorityGate, dictationEngine: @escaping @Sendable () async throws -> (any PCMSpeechEngine)?,
+         shouldYield: @escaping @Sendable () async -> Bool = { false },
          onSource: @escaping @Sendable (String) -> Void = { _ in }, onDownload: @escaping @Sendable (Double?) -> Void = { _ in }) {
         self.gate = gate
+        self.shouldYield = shouldYield
         self.dictationEngine = dictationEngine
         self.onSource = onSource
         self.onDownload = onDownload
@@ -77,11 +80,23 @@ public actor MeetingSpeechEngine: PCMSpeechEngine {
         // The engine is found before waiting for a turn, so loading a model never counts as time dictation waited.
         let engine = try await resolve()
         do {
-            return try await gate.runBackground { try await engine.transcribe(samples: samples, options: options) }
+            return try await decode(engine, samples, options)
         } catch SpeechRuntimeError.modelNotInstalled {
             // Dictation's model was unloaded or switched while this chunk waited; look it up once more.
             let engine = try await resolve()
-            return try await gate.runBackground { try await engine.transcribe(samples: samples, options: options) }
+            return try await decode(engine, samples, options)
+        }
+    }
+
+    private func decode(_ engine: any PCMSpeechEngine, _ samples: [Float], _ options: RecognitionOptions) async throws -> TranscriptionResult {
+        while true {
+            let result: TranscriptionResult? = try await gate.runBackground {
+                // A meeting can begin while an import is loading its model or waiting for the gate.
+                if await shouldYield() { return nil }
+                return try await engine.transcribe(samples: samples, options: options)
+            }
+            if let result { return result }
+            repeat { try await Task.sleep(for: .milliseconds(500)) } while await shouldYield()
         }
     }
 
@@ -98,13 +113,8 @@ public actor MeetingSpeechEngine: PCMSpeechEngine {
         let runtime = own ?? SpeechRuntimeFactory.make(SpeechModelCatalog.parakeet)
         own = runtime
         let ready = ownReady ?? Task { [onDownload] in
-            let downloading = OSAllocatedUnfairLock(initialState: false)
-            defer { if downloading.withLock({ $0 }) { onDownload(nil) } }
-            _ = try await runtime.store.ensureAvailable { update in
-                guard update.phase == .downloading else { return }
-                downloading.withLock { $0 = true }
-                onDownload(update.fractionCompleted ?? 0)
-            }
+            try await MeetingModelInstaller.shared.install(runtime.store, onDownload: onDownload)
+            try Task.checkCancellation()
             try await runtime.engine.prepare()
         }
         ownReady = ready
@@ -120,5 +130,65 @@ public actor MeetingSpeechEngine: PCMSpeechEngine {
         guard description != source else { return }
         source = description
         onSource(description)
+    }
+}
+
+/// Meetings and imports load separate engines but install the same files.
+actor MeetingModelInstaller {
+    static let shared = MeetingModelInstaller()
+    private typealias Updates = AsyncThrowingStream<Double, Error>
+    private struct Listeners {
+        var latest: Double?
+        var streams: [UUID: Updates.Continuation] = [:]
+    }
+    private var listeners = OSAllocatedUnfairLock(initialState: Listeners())
+    private var running: Task<Void, Never>?
+
+    func install(_ store: any SpeechModelAcquiring, onDownload: @Sendable (Double?) -> Void) async throws {
+        try Task.checkCancellation()
+        if running?.isCancelled != false {
+            // Drain a cancelled writer before a new one touches the same files.
+            let previous = running
+            listeners = OSAllocatedUnfairLock(initialState: Listeners())
+            running = Task { [listeners] in
+                await previous?.value
+                do {
+                    try Task.checkCancellation()
+                    _ = try await store.ensureAvailable { update in
+                        guard update.phase == .downloading else { return }
+                        let fraction = update.fractionCompleted ?? 0
+                        listeners.withLock { state in
+                            state.latest = fraction
+                            for stream in state.streams.values { stream.yield(fraction) }
+                        }
+                    }
+                    listeners.withLock { for stream in $0.streams.values { stream.finish() } }
+                } catch {
+                    listeners.withLock { for stream in $0.streams.values { stream.finish(throwing: error) } }
+                }
+                if !Task.isCancelled { running = nil }
+            }
+        }
+
+        let id = UUID(), current = listeners, transfer = running
+        let (updates, stream) = Updates.makeStream(bufferingPolicy: .bufferingNewest(1))
+        current.withLock { state in
+            state.streams[id] = stream
+            if let latest = state.latest { stream.yield(latest) }
+        }
+        var downloading = false
+        defer {
+            let last = current.withLock { state in
+                state.streams[id] = nil
+                return state.streams.isEmpty
+            }
+            if last { transfer?.cancel() }
+            if downloading { onDownload(nil) }
+        }
+        for try await fraction in updates {
+            downloading = true
+            onDownload(fraction)
+        }
+        try Task.checkCancellation()
     }
 }

@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import GoblinCore
 import GoblinEngines
 import GoblinMeetings
@@ -490,6 +491,11 @@ struct SettingsCapture {
                 if wanted("meetings") {
                     try await captureMeetings(model, to: destination) { name, view, size, dark in try await shoot(name, view, size: size, dark: dark) }
                 }
+                if wanted("recordings") {
+                    try await captureRecordings(model, empty: empty, files: directory, compactSize: compactSize) { name, view, size, dark in
+                        try await shoot(name, view, size: size, dark: dark, settle: .milliseconds(1_200))
+                    }
+                }
                 if wanted("overlay") {
                     for (name, overlay) in overlayPhases() {
                         try await shoot("overlay-\(name)", ZStack { Wallpaper(); DictationOverlay(model: overlay) },
@@ -793,6 +799,71 @@ struct SettingsCapture {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(dark ? Color(white: 0.16) : Color(white: 0.93))
             try await shoot("menu-bar-headset\(dark ? "-dark" : "")", AnyView(icons), NSSize(width: 520, height: 140), dark)
+        }
+    }
+
+    /// Recordings in the Library, then a recording's page in every state, at the width it gets in the window, whole where
+    /// it runs longer than one; and wide, with the transcript beside it.
+    @MainActor private static func captureRecordings(_ model: AppModel, empty: AppModel, files: URL, compactSize: NSSize?,
+                                                     shoot: (String, AnyView, NSSize, Bool) async throws -> Void) async throws {
+        let recordings = model.recordings
+        let samples = try await SampleRecordings.write(in: recordings.store, files: files)
+        await recordings.reload()
+        let work = [samples.working.id: RecordingProgress(stage: .transcript, fraction: 0.42),
+                    samples.writing.id: RecordingProgress(stage: .summary, fraction: 0.4, detail: "Choosing pictures")]
+        let alongside = [samples.working.id: RecordingProgress(stage: .pictures, fraction: 0.07)]
+        for dark in [false, true] {
+            let suffix = dark ? "-dark" : "", window = compactSize ?? NSSize(width: 1180, height: 860)
+            recordings.usePreview(progress: work, alongside: alongside)
+            for (name, shown) in [("", samples.tutorial), ("-list-working", samples.working)] {
+                model.settingsSelection = .recordings
+                recordings.focusedID = shown.id
+                try await shoot("recordings" + name + suffix, AnyView(SettingsView(model: model, speechModels: model.speechModels)), window, dark)
+            }
+            empty.settingsSelection = .recordings
+            try await shoot("recordings-empty" + suffix, AnyView(SettingsView(model: empty)), window, dark)
+            let sheet = RecordingLinkSheet(recordings: recordings, request: .new, text: "https://www.youtube.com/watch?v=northwind09", canFetchPages: false)
+            try await shoot("recordings-link" + suffix, AnyView(sheet.background(Color(nsColor: .windowBackgroundColor)).frame(maxHeight: .infinity, alignment: .top)),
+                            NSSize(width: 460, height: 300), dark)
+
+            func page(_ name: String, _ recording: Recording, height: CGFloat = 860, width: CGFloat = compactSize == nil ? 649 : 439,
+                      prepare: (RecordingPage) async -> Void = { _ in }) async throws {
+                let page = RecordingPage(recording, controller: recordings)
+                await page.load(recording)
+                await prepare(page)
+                let view = RecordingDetailView(recording: recording, controller: recordings, previewPage: page).background(GoblinBrand.plate)
+                try await shoot("recordings-" + name + suffix, AnyView(view), NSSize(width: width, height: height), dark)
+                page.player.close()
+            }
+            try await page("tutorial", samples.tutorial, height: 4_200) { $0.player.seek(246) }
+            try await page("tutorial-window", samples.tutorial)
+            try await page("tutorial-wide", samples.tutorial, width: 1_000) { $0.player.seek(246) }
+            try await page("find", samples.tutorial, width: 1_000) {
+                $0.query = "unavailable"
+                $0.step(1)
+                precondition($0.matches.count == 3 && $0.player.picture == 5, "Find must land on what was only on screen")
+            }
+            try await page("out-of-date", samples.stale, height: 1_900)
+            try await page("silent", samples.silent, height: 1_900)
+            try await page("short", samples.short, height: 1_500)
+            try await page("memo", samples.memo, height: 1_100)
+            try await page("link-gone", samples.gone, height: 1_500)
+            try await page("working", samples.working)
+            recordings.usePreview(progress: work, yielding: true)
+            try await page("yielding", samples.working)
+            recordings.usePreview(progress: work, alongside: alongside)
+            var stopped = samples.working
+            (stopped.transcript, stopped.pictures) = (RecordingWork(.cancelled), RecordingWork(.cancelled))
+            recordings.usePreview(progress: [:])
+            try await page("stopped", stopped)
+            recordings.usePreview(progress: work, alongside: alongside)
+            try await page("waiting", samples.waiting, height: 420)
+            try await page("missing", samples.missing, height: 1_100)
+            try await page("failed", samples.failed, height: 420)
+            try await page("writing", samples.writing, height: 1_100)
+            recordings.notes.usePreview(tools: [.codex: .notInstalled, .claudeCode: .notInstalled], models: [:])
+            try await page("no-notes-model", samples.memo, height: 560)
+            recordings.notes.usePreview(tools: SampleMeetings.notesTools, models: SampleMeetings.notesModels)
         }
     }
 
@@ -1148,41 +1219,50 @@ private enum SampleMeetings {
                                      placed: Set(notes?.sections.flatMap { $0.screens ?? [] } ?? []))
     }
 
+    // Drawn pictures: a line of text, a box and a browser window, measured from the top left.
+
+    static func color(_ hex: UInt32, _ alpha: CGFloat = 1) -> CGColor {
+        CGColor(srgbRed: CGFloat(hex >> 16 & 0xFF) / 255, green: CGFloat(hex >> 8 & 0xFF) / 255, blue: CGFloat(hex & 0xFF) / 255, alpha: alpha)
+    }
+    static func text(_ string: String, _ size: CGFloat, _ x: CGFloat, _ y: CGFloat, weight: NSFont.Weight = .regular, hex: UInt32 = 0x222222,
+              mono: Bool = false, in context: CGContext) {
+        let font = mono ? NSFont.monospacedSystemFont(ofSize: size, weight: weight) : NSFont.systemFont(ofSize: size, weight: weight)
+        let line = CTLineCreateWithAttributedString(NSAttributedString(string: string, attributes: [.font: font, .foregroundColor: NSColor(cgColor: color(hex))!]))
+        context.textPosition = CGPoint(x: x, y: CGFloat(context.height) - y)
+        CTLineDraw(line, context)
+    }
+    static func box(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat, _ hex: UInt32, radius: CGFloat = 10, in context: CGContext) {
+        context.setFillColor(color(hex))
+        context.addPath(CGPath(roundedRect: CGRect(x: x, y: CGFloat(context.height) - y - h, width: w, height: h), cornerWidth: radius, cornerHeight: radius, transform: nil))
+        context.fillPath()
+    }
+    /// A browser window around `draw`, with a tab and an address.
+    static func browser(_ url: String, _ tab: String, _ draw: (CGContext) -> Void) -> CGImage {
+        let context = CGContext(data: nil, width: 1600, height: 1000, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        box(0, 0, 1600, 1000, 0xFFFFFF, radius: 0, in: context)
+        box(0, 0, 1600, 96, 0xDFE2E7, radius: 0, in: context)
+        for (index, hex) in [0xFF5F57, 0xFEBC2E, 0x28C840].enumerated() { box(21 + CGFloat(index) * 24, 21, 14, 14, UInt32(hex), radius: 7, in: context) }
+        box(110, 10, 330, 38, 0xFFFFFF, in: context)
+        text(tab, 17, 130, 36, in: context)
+        box(20, 56, 1560, 32, 0xFFFFFF, radius: 16, in: context)
+        text(url, 17, 52, 78, hex: 0x555555, in: context)
+        draw(context)
+        return context.makeImage()!
+    }
+
+    static func writeHEIC(_ image: CGImage, to url: URL) {
+        guard let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.heic.identifier as CFString, 1, nil) else { return }
+        CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.7] as CFDictionary)
+        CGImageDestinationFinalize(destination)
+    }
+
     /// Five shared screens for the weekly sync, drawn here: Sam shows the export page, the changelog and the schema,
     /// Priya two charts. Saved as HEIC with screens.json, as a call would leave them.
     static func writeScreens(in directory: URL) throws -> [MeetingScreen] {
         let folder = MeetingScreens.folderURL(in: directory)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let width = 1600, height = 1000
-        func color(_ hex: UInt32, _ alpha: CGFloat = 1) -> CGColor {
-            CGColor(srgbRed: CGFloat(hex >> 16 & 0xFF) / 255, green: CGFloat(hex >> 8 & 0xFF) / 255, blue: CGFloat(hex & 0xFF) / 255, alpha: alpha)
-        }
-        func text(_ string: String, _ size: CGFloat, _ x: CGFloat, _ y: CGFloat, weight: NSFont.Weight = .regular, hex: UInt32 = 0x222222,
-                  mono: Bool = false, in context: CGContext) {
-            let font = mono ? NSFont.monospacedSystemFont(ofSize: size, weight: weight) : NSFont.systemFont(ofSize: size, weight: weight)
-            let line = CTLineCreateWithAttributedString(NSAttributedString(string: string, attributes: [.font: font, .foregroundColor: NSColor(cgColor: color(hex))!]))
-            context.textPosition = CGPoint(x: x, y: CGFloat(height) - y)
-            CTLineDraw(line, context)
-        }
-        func box(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat, _ hex: UInt32, radius: CGFloat = 10, in context: CGContext) {
-            context.setFillColor(color(hex))
-            context.addPath(CGPath(roundedRect: CGRect(x: x, y: CGFloat(height) - y - h, width: w, height: h), cornerWidth: radius, cornerHeight: radius, transform: nil))
-            context.fillPath()
-        }
-        /// A browser window around `draw`, with a tab and an address.
-        func browser(_ url: String, _ tab: String, _ draw: (CGContext) -> Void) -> CGImage {
-            let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
-            box(0, 0, 1600, 1000, 0xFFFFFF, radius: 0, in: context)
-            box(0, 0, 1600, 96, 0xDFE2E7, radius: 0, in: context)
-            for (index, hex) in [0xFF5F57, 0xFEBC2E, 0x28C840].enumerated() { box(21 + CGFloat(index) * 24, 21, 14, 14, UInt32(hex), radius: 7, in: context) }
-            box(110, 10, 330, 38, 0xFFFFFF, in: context)
-            text(tab, 17, 130, 36, in: context)
-            box(20, 56, 1560, 32, 0xFFFFFF, radius: 16, in: context)
-            text(url, 17, 52, 78, hex: 0x555555, in: context)
-            draw(context)
-            return context.makeImage()!
-        }
         let export = browser("app.northwind.dev/settings/export", "Export · Northwind") { context in
             text("Export", 40, 80, 190, weight: .bold, hex: 0x111111, in: context)
             text("Download every project as a file you can open anywhere.", 20, 80, 236, hex: 0x666666, in: context)
@@ -1240,9 +1320,7 @@ private enum SampleMeetings {
         for (index, (image, sharer, start, end)) in images.enumerated() {
             let id = index + 1
             let url = folder.appendingPathComponent(MeetingScreen.fileName(for: id))
-            guard let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.heic.identifier as CFString, 1, nil) else { continue }
-            CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.7] as CFDictionary)
-            CGImageDestinationFinalize(destination)
+            writeHEIC(image, to: url)
             screens.append(MeetingScreen(id: id, file: MeetingScreen.fileName(for: id), spans: [.init(start: start, end: end)], sharer: sharer,
                                          source: "Zoom", width: width, height: height, text: id == 3 ? "GET /v2/tasks" : nil))
         }
@@ -1346,5 +1424,359 @@ private enum SampleMeetings {
         data.append(contentsOf: Array("data".utf8)); append(UInt32(samples * 2))
         for index in 0..<samples { append(Int16(truncatingIfNeeded: Int(sin(Double(index) * 0.05) * 40))) }
         try data.write(to: url)
+    }
+}
+
+/// Recordings brought in from files and links, as the store keeps them: a video tutorial with its summary, a silent
+/// phone recording, a voice memo, a link whose video is gone, and ones still being worked on. Every picture is drawn here.
+private enum SampleRecordings {
+    struct Samples {
+        var tutorial, stale, silent, short, memo, gone, working, waiting, missing, failed, writing: Recording
+    }
+
+    static func write(in store: RecordingStore, files: URL) async throws -> Samples {
+        let day: TimeInterval = 86_400
+        let tutorialMedia = files.appendingPathComponent("Sharing a folder with Northwind Sync.mov")
+        let screens = tutorialScreens()
+        try await writeVideo(screens.flatMap { screen in screen.spans.map { (screen.image, $0.lowerBound) } }, length: 872, to: tutorialMedia)
+
+        func tutorial(_ title: String, _ source: RecordingSource, ago: TimeInterval) async throws -> Recording {
+            var recording = Recording(title: title, addedAt: Date().addingTimeInterval(-ago), source: source)
+            recording.media = RecordingMediaFacts(duration: 872, hasAudio: true, hasVideo: true, width: 1600, height: 1000)
+            for stage in [RecordingStage.download, .transcript, .pictures, .summary] { recording[stage] = RecordingWork(.done) }
+            try await store.add(recording)
+            try await store.save(RecordingTranscript(turns: tutorialTurns(), engine: "parakeet", hasWordTimes: true), for: recording.id)
+            try await add(screens, to: recording.id, in: store)
+            try await store.nameSpeaker(recording.id, label: "Speaker 1", "Maya")
+            return recording
+        }
+        let file = RecordingSource(name: tutorialMedia.lastPathComponent, file: try RecordingStore.reference(tutorialMedia))
+        let full = try await tutorial("Sharing a folder with Northwind Sync", file, ago: 0)
+        // Written once at length, then again shorter.
+        try await store.save(summary(evidence: store.evidenceRevision(full.id), style: .detailed, ago: 3_600), for: full.id)
+        try await store.save(summary(evidence: store.evidenceRevision(full.id), style: .concise, ask: "Make it shorter"), for: full.id)
+
+        let stale = try await tutorial("Northwind Sync, take two", file, ago: day)
+        try await store.save(summary(evidence: "older", style: .concise, gaps: [.init(start: 430, end: 520)]), for: stale.id)
+
+        let page = URL(string: "https://www.youtube.com/watch?v=northwind01")!
+        let gone = try await tutorial("Sharing a folder with Northwind Sync",
+                                      RecordingSource(name: "YouTube", link: .init(identity: "youtube:northwind01", page: page, channel: "Northwind")), ago: 9 * day)
+        try await store.save(summary(evidence: store.evidenceRevision(gone.id), style: .concise), for: gone.id)
+
+        var writing = try await tutorial("Northwind Sync release walkthrough", file, ago: 2 * day)
+        writing = try await store.update(writing.id) { $0.summary = RecordingWork(.running) }
+
+        // A phone's screen, upright and without a word said.
+        let phoneMedia = files.appendingPathComponent("Checkout bug.mov")
+        let phone = phoneScreens()
+        try await writeVideo(phone.flatMap { screen in screen.spans.map { (screen.image, $0.lowerBound) } }, length: 48, to: phoneMedia)
+        var silent = Recording(title: "Checkout bug", addedAt: Date().addingTimeInterval(-day),
+                               source: RecordingSource(name: phoneMedia.lastPathComponent, file: try RecordingStore.reference(phoneMedia)))
+        silent.media = RecordingMediaFacts(duration: 48, hasAudio: false, hasVideo: true, width: 590, height: 1278)
+        silent.transcript = RecordingWork(.skipped, message: "This video has no sound.")
+        silent.pictures = RecordingWork(.done)
+        try await store.add(silent)
+        try await add(phone, to: silent.id, in: store)
+
+        // The same with its summary, too short for chapters.
+        var short = silent
+        short.id = UUID()
+        short.title = "Checkout bug, for the team"
+        short.summary = RecordingWork(.done)
+        try await store.add(short)
+        try await add(phone, to: short.id, in: store)
+        var brief = await summary(evidence: store.evidenceRevision(short.id), style: .concise)
+        brief.overview = "Paying for a two-item bag fails with a server error, and the app returns to the bag without saying the order wasn't placed."
+        brief.keyPoints = [.init(text: "Pay $40 stays on “Paying…” for about five seconds.", at: 22, moment: 3),
+                           .init(text: "It ends in “Error 502. Try again later.”", at: 27, moment: 4), .init(text: "The bag comes back with both items still in it.", at: 31)]
+        brief.chapters = []
+        brief.written.images = phone.count
+        try await store.save(brief, for: short.id)
+
+        let memoMedia = files.appendingPathComponent("New Recording 12.m4a")
+        try writeSilence(seconds: 214, to: memoMedia)
+        var memo = Recording(title: "New Recording 12", addedAt: Date().addingTimeInterval(-3 * day),
+                             source: RecordingSource(name: memoMedia.lastPathComponent, file: try RecordingStore.reference(memoMedia)))
+        memo.media = RecordingMediaFacts(duration: 214, hasAudio: true, hasVideo: false)
+        memo.transcript = RecordingWork(.done)
+        memo.pictures = RecordingWork(.skipped, message: "There's no video to take pictures from.")
+        try await store.add(memo)
+        try await store.save(RecordingTranscript(turns: memoTurns(), engine: "whisper", hasWordTimes: false), for: memo.id)
+
+        // Its disk isn't connected.
+        var lost = memo
+        lost.id = UUID()
+        lost.title = "Site visit, north entrance"
+        lost.source = RecordingSource(name: "Site visit.m4a", file: .init(bookmark: Data(), path: "/Volumes/Field Recorder/Site visit.m4a", bytes: 1, modified: .distantPast))
+        try await store.add(lost)
+        try await store.save(RecordingTranscript(turns: memoTurns(), engine: "parakeet", hasWordTimes: true), for: lost.id)
+
+        var working = Recording(title: "Quarterly planning workshop",
+                                source: RecordingSource(name: tutorialMedia.lastPathComponent, file: try RecordingStore.reference(tutorialMedia)))
+        working.media = RecordingMediaFacts(duration: 872, hasAudio: true, hasVideo: true, width: 1600, height: 1000)
+        working.transcript = RecordingWork(.running)
+        try await store.add(working)
+
+        let link = RecordingSource(name: "YouTube", link: .init(identity: "youtube:northwind02", page: URL(string: "https://www.youtube.com/watch?v=northwind02")!))
+        let waiting = Recording(title: "YouTube recording", source: link)
+        try await store.add(waiting)
+        var failed = Recording(title: "YouTube recording", addedAt: Date().addingTimeInterval(-day), source: RecordingSource(name: "YouTube", link: .init(
+            identity: "youtube:northwind03", page: URL(string: "https://www.youtube.com/watch?v=northwind03")!)))
+        failed.download = RecordingWork(.failed, message: "YouTube says this video is private.")
+        failed.transcript = RecordingWork(.cancelled)
+        failed.pictures = RecordingWork(.cancelled)
+        try await store.add(failed)
+
+        return Samples(tutorial: full, stale: stale, silent: silent, short: short, memo: memo, gone: gone, working: working, waiting: waiting,
+                       missing: lost, failed: failed, writing: writing)
+    }
+
+    // MARK: Words
+
+    /// Words spread evenly over a line, as a speech model with word times would give them.
+    private static func words(_ text: String, _ start: Double, _ end: Double) -> [TranscriptWord] {
+        let parts = text.split(separator: " "), step = (end - start) / Double(max(parts.count, 1))
+        let rows = parts.enumerated().map { ["text": String($1), "start": start + Double($0) * step, "end": start + Double($0 + 1) * step] as [String: Any] }
+        // The type has no public initialiser, but reads like any saved transcript.
+        return (try? JSONDecoder().decode([TranscriptWord].self, from: JSONSerialization.data(withJSONObject: rows))) ?? []
+    }
+
+    private static func turns(_ lines: [(String, Double, String)], until end: Double) -> [TranscriptTurn] {
+        lines.enumerated().map { index, line in
+            let next = index + 1 < lines.count ? lines[index + 1].1 : end
+            let stop = min(next - 0.4, line.1 + Double(line.2.split(separator: " ").count) * 0.38)
+            return TranscriptTurn(speaker: line.0, label: line.0, track: .system, start: line.1, end: stop, text: line.2, words: words(line.2, line.1, stop))
+        }
+    }
+
+    static func tutorialTurns() -> [TranscriptTurn] {
+        let maya = "Speaker 1", guest = "Speaker 2"
+        return turns([
+            (maya, 2, "Hi, I'm Maya. In this one we'll take two Macs, share one folder between them, and check that it still works after a restart."),
+            (maya, 21, "You need Northwind Sync 3.2 or later on both. If you're on 3.1, update first, because the older version can't see shared folders at all."),
+            (maya, 48, "Go to the downloads page and take the one marked Apple silicon. The installer is about 90 megabytes."),
+            (guest, 74, "Do I need an account on the second Mac as well?"),
+            (maya, 79, "The same account, yes. Sign in with the same email on both, otherwise you're sharing with yourself as a stranger and it asks for an invitation."),
+            (maya, 118, "If you'd rather use the Terminal, it's one line. Install it, then start the service so it comes back after a restart."),
+            (maya, 163, "You'll see it say running. That's the part most people skip, and then they wonder why nothing syncs on Monday."),
+            (guest, 201, "And that survives a restart?"),
+            (maya, 206, "It does once it says enabled. We'll test that at the end."),
+            (maya, 226, "Now the folder. Open Settings, then Folders, and press Add. I'm choosing Projects, about four gigabytes."),
+            (maya, 251, "Give it a second. On the other Mac the same folder turns up with a small cloud next to it. Accept it there."),
+            (guest, 284, "Mine went grey for a moment and came back."),
+            (maya, 289, "That's normal while it compares the two sides. If it stays grey, check the folder's permissions, because Sync needs to read and write."),
+            (maya, 331, "Let me show that. Get Info on the folder, Sharing and Permissions, and your user should say Read and Write. Mine said Read only."),
+            (maya, 372, "Change it, then press Try Again in Sync. You don't need to remove the folder and add it back."),
+            (guest, 408, "So the files are safe while it's grey?"),
+            (maya, 413, "Yes. Nothing is deleted on either side while a folder is grey. It only stops copying."),
+            (maya, 452, "Next, what not to sync. Build folders and node modules change constantly, and they'll keep both Macs busy for nothing."),
+            (maya, 486, "Add a file called dot syncignore at the top of the folder. One pattern per line, the same as git ignore."),
+            (maya, 531, "Now let's check it. I'll make a file on the left Mac, and it shows up on the right in about two seconds."),
+            (guest, 566, "That's quicker than I expected."),
+            (maya, 570, "On the same network it goes directly from one Mac to the other. Away from home it goes through the relay and takes longer."),
+            (maya, 612, "This is the activity page. The first copy is the tall bar, and after that it's only the changes."),
+            (maya, 668, "Then restart the second Mac. When it's back, the service should already be running, with no window open."),
+            (maya, 727, "And there it is. Both folders are green, and the file I made while it was off has arrived."),
+            (guest, 771, "What about conflicts, if we both change the same file?"),
+            (maya, 776, "You keep both. The later one stays, and the other is saved next to it with the Mac's name in it."),
+            (maya, 829, "That's all of it. The ignore file and the commands are in the description. Thanks for watching."),
+        ], until: 872)
+    }
+
+    static func memoTurns() -> [TranscriptTurn] {
+        let me = "Speaker 1"
+        return turns([
+            (me, 1, "Okay, notes from the walk through the north entrance before I forget them."),
+            (me, 14, "The ramp is fine, but the handrail stops about a metre short of the door, so that has to be extended before the inspection."),
+            (me, 43, "The door closer is too strong. I had to lean on it, and someone in a wheelchair won't get through on their own. Ask Dana whether we can swap it for a powered one."),
+            (me, 81, "Lighting is good until about the third bay, then two fixtures are out. Those are on the electrician's list already."),
+            (me, 112, "The sign still says deliveries. It needs the new name, and it should be lit, because after five you can't read it from the street."),
+            (me, 149, "Budget wise, the rail and the closer fit in what's left. The sign doesn't, so I'd move that to January."),
+            (me, 183, "Last thing, take photos on Thursday when the scaffolding is down, and send them with the report."),
+        ], until: 214)
+    }
+
+    static func summary(evidence: String, style: NotesStyle, ask: String? = nil, ago: TimeInterval = 0, gaps: [MeetingScreen.Span] = []) -> RecordingSummary {
+        typealias Point = RecordingSummary.Point
+        return RecordingSummary(
+            title: "Sharing a folder with Northwind Sync",
+            overview: "[S1] sets up Northwind Sync on two Macs, shares one folder between them, and shows that it keeps working after a restart. Most trouble comes from two things: the service isn't enabled, or the folder is read-only.",
+            keyPoints: [Point(text: "Both Macs need version 3.2 or later and the same account.", at: 21),
+                        Point(text: "Enable the service, or syncing stops at the next restart.", at: 163, moment: 3),
+                        Point(text: "A grey folder means Sync can't read or write it. Nothing is deleted while it's grey.", at: 289, moment: 6),
+                        Point(text: "If two people change the same file, both copies are kept.", at: 776)],
+            chapters: [.init(title: "Install it on both Macs", start: 48, end: 226, points: [
+                            Point(text: "Download the Apple silicon version, about 90 MB, and sign in with the same email on both.", at: 48),
+                            Point(text: "Or install it from the Terminal and enable the service in one go.", at: 118, moment: 3)], moments: [2, 3]),
+                       .init(title: "Share the folder", start: 226, end: 452, points: [
+                            Point(text: "In Settings › Folders, add the folder, then accept it on the other Mac.", at: 226),
+                            Point(text: "“Folder unavailable” appears for a moment when permissions are wrong.", at: 246, moment: 5),
+                            Point(text: "Set the folder to Read & Write in Get Info, then press Try Again.", at: 331)], moments: [6]),
+                       .init(title: "Leave out what changes constantly", start: 452, end: 531, points: [
+                            Point(text: "Put a .syncignore file at the top of the folder, one pattern per line.", at: 486)], moments: []),
+                       .init(title: "Check that it survives a restart", start: 531, end: 872, points: [
+                            Point(text: "A new file arrives in about two seconds on the same network.", at: 531),
+                            Point(text: "After the restart both folders are green, with no window open.", at: 727),
+                            Point(text: "[S2] asks about conflicts: the later version stays, and the other is saved beside it.", at: 776)], moments: [9, 8, 10])],
+            written: .init(tool: "codex", model: "gpt-6.2-sol", effort: "low", style: style, ask: ask, createdAt: Date().addingTimeInterval(-ago),
+                           seconds: 24, requests: 2, images: 9, evidence: evidence, speakers: ["S1": "Speaker 1", "S2": "Speaker 2"], gaps: gaps, promptVersion: 1))
+    }
+
+    // MARK: Pictures
+
+    struct Screen {
+        var image: CGImage
+        var spans: [Range<Double>]
+        var reason: RecordingMoment.Reason = .scene
+        var text: String
+    }
+
+    private static func add(_ screens: [Screen], to id: UUID, in store: RecordingStore) async throws {
+        let folder = store.scratch(id)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let moments = screens.enumerated().map { index, screen in
+            let name = "\(index).heic"
+            SampleMeetings.writeHEIC(screen.image, to: folder.appendingPathComponent(name))
+            return RecordingMoment(id: index + 1, file: name, at: screen.spans[0].lowerBound + 0.5, spans: screen.spans.map { .init(start: $0.lowerBound, end: $0.upperBound) },
+                                   width: screen.image.width, height: screen.image.height, reason: screen.reason, text: screen.text)
+        }
+        try await store.addMoments(moments, imagesIn: folder, for: id)
+    }
+
+    static func tutorialScreens() -> [Screen] {
+        typealias Draw = SampleMeetings
+        func page(_ heading: String, _ detail: String, _ url: String, _ rows: [(String, String, UInt32)]) -> CGImage {
+            Draw.browser(url, "Northwind Sync") { context in
+                Draw.text(heading, 44, 80, 200, weight: .bold, hex: 0x111111, in: context)
+                Draw.text(detail, 23, 80, 250, hex: 0x666666, in: context)
+                for (index, (name, state, hex)) in rows.enumerated() {
+                    let y = 310 + CGFloat(index) * 130
+                    Draw.box(80, y, 1440, 104, 0xF4F6F5, radius: 14, in: context)
+                    Draw.box(116, y + 42, 20, 20, hex, radius: 10, in: context)
+                    Draw.text(name, 28, 160, y + 62, weight: .semibold, hex: 0x111111, in: context)
+                    Draw.text(state, 23, 1_080, y + 62, hex: 0x555555, in: context)
+                }
+            }
+        }
+        func terminal(_ lines: [(String, UInt32)]) -> CGImage {
+            canvas(1600, 1000, 0x1C1E20) { context in
+                Draw.box(0, 0, 1600, 60, 0x34373A, radius: 0, in: context)
+                Draw.text("maya — zsh", 20, 740, 38, hex: 0xCCCCCC, in: context)
+                for (index, (line, hex)) in lines.enumerated() { Draw.text(line, 30, 60, 140 + CGFloat(index) * 58, hex: hex, mono: true, in: context) }
+            }
+        }
+        let title = canvas(1600, 1000, 0x23443A) { context in
+            Draw.text("Share a folder", 104, 130, 440, weight: .bold, hex: 0xFFFFFF, in: context)
+            Draw.text("between two Macs with Northwind Sync", 50, 136, 530, hex: 0xBFE0CF, in: context)
+            Draw.box(136, 600, 220, 8, 0xF2A417, radius: 4, in: context)
+        }
+        let green: UInt32 = 0x2B7D4F, grey: UInt32 = 0xAAAAAA
+        let folders = page("Folders", "Kept the same on every Mac you sign in to.", "sync.northwind.dev/folders",
+                           [("Projects", "Up to date", green), ("Photos", "Up to date", green), ("Receipts", "Up to date", green)])
+        let unavailable = page("Folders", "Kept the same on every Mac you sign in to.", "sync.northwind.dev/folders",
+                               [("Projects", "Folder unavailable", 0xE5484D), ("Photos", "Up to date", green), ("Receipts", "Up to date", green)])
+        let activity = Draw.browser("sync.northwind.dev/activity", "Northwind Sync") { context in
+            Draw.text("Activity", 44, 80, 200, weight: .bold, hex: 0x111111, in: context)
+            for (index, value) in [0.95, 0.3, 0.12, 0.08, 0.16, 0.1, 0.22, 0.07, 0.11, 0.05, 0.09, 0.06].enumerated() {
+                Draw.box(120 + CGFloat(index) * 116, 880 - CGFloat(value) * 600, 74, CGFloat(value) * 600, 0x3E8E6A, radius: 6, in: context)
+            }
+        }
+        return [
+            Screen(image: title, spans: [0..<46, 830..<872], text: "Share a folder between two Macs with Northwind Sync"),
+            Screen(image: page("Downloads", "Version 3.2.1, for macOS 15 and later.", "northwind.dev/downloads",
+                               [("Apple silicon", "91 MB", green), ("Intel", "97 MB", grey)]), spans: [46..<117], text: "Downloads\nVersion 3.2.1\nApple silicon 91 MB\nIntel 97 MB"),
+            Screen(image: terminal([("$ brew install northwind-sync", 0xFFFFFF), ("==> Installing northwind-sync 3.2.1", 0x8FD0AE), ("$ northwind-sync enable", 0xFFFFFF),
+                                    ("Service enabled. It starts when you log in.", 0x8FD0AE), ("$ northwind-sync status", 0xFFFFFF), ("running, 0 folders", 0x8FD0AE)]),
+                   spans: [117..<224], text: "$ brew install northwind-sync\n$ northwind-sync enable\nService enabled. It starts when you log in.\n$ northwind-sync status\nrunning, 0 folders"),
+            Screen(image: folders, spans: [224..<243, 380..<450, 531..<610], text: "Folders\nProjects Up to date\nPhotos Up to date\nReceipts Up to date"),
+            Screen(image: unavailable, spans: [243..<247, 284..<289, 366..<371], reason: .brief, text: "Folders\nProjects Folder unavailable\nPhotos Up to date"),
+            Screen(image: page("Projects Info", "Sharing & Permissions", "Get Info", [("maya (Me)", "Read only", 0xE5484D), ("staff", "Read only", grey), ("everyone", "No Access", grey)]),
+                   spans: [331..<352], text: "Projects Info\nSharing & Permissions\nmaya (Me) Read only"),
+            Screen(image: terminal([("# .syncignore", 0x8C9196), ("node_modules/", 0xFFFFFF), (".build/", 0xFFFFFF), ("*.log", 0xFFFFFF)]), spans: [486..<530],
+                   text: "# .syncignore\nnode_modules/\n.build/\n*.log"),
+            Screen(image: activity, spans: [610..<666], text: "Activity"),
+            Screen(image: page("hello.txt", "Arrived from Left Mac 2 seconds ago.", "sync.northwind.dev/folders/projects", [("hello.txt", "2 seconds ago", green), ("budget.numbers", "Yesterday", grey)]),
+                   spans: [540..<566], reason: .change, text: "hello.txt\nArrived from Left Mac 2 seconds ago"),
+            Screen(image: page("Folders", "Right Mac, after a restart.", "sync.northwind.dev/folders", [("Projects", "Up to date", green), ("Photos", "Up to date", green)]),
+                   spans: [727..<768], reason: .marked, text: "Folders\nRight Mac, after a restart\nProjects Up to date"),
+            Screen(image: page("Conflicts", "Both versions are kept.", "sync.northwind.dev/conflicts", [("plan.txt", "From Left Mac, kept", green), ("plan (Right Mac).txt", "Saved beside it", 0xF2A417)]),
+                   spans: [776..<828], text: "Conflicts\nplan.txt From Left Mac, kept\nplan (Right Mac).txt Saved beside it"),
+        ]
+    }
+
+    static func phoneScreens() -> [Screen] {
+        typealias Draw = SampleMeetings
+        func phone(_ heading: String, _ lines: [String], button: String, _ hex: UInt32, alert: String? = nil) -> CGImage {
+            canvas(590, 1278, 0xFFFFFF) { context in
+                Draw.text("9:41", 26, 52, 60, weight: .semibold, hex: 0x111111, in: context)
+                Draw.text(heading, 48, 40, 190, weight: .bold, hex: 0x111111, in: context)
+                for (index, line) in lines.enumerated() {
+                    Draw.box(40, 240 + CGFloat(index) * 140, 510, 116, 0xF3F4F6, radius: 18, in: context)
+                    Draw.text(line, 28, 70, 308 + CGFloat(index) * 140, hex: 0x222222, in: context)
+                }
+                Draw.box(40, 1_110, 510, 92, hex, radius: 26, in: context)
+                Draw.text(button, 30, 70, 1_166, weight: .semibold, hex: 0xFFFFFF, in: context)
+                guard let alert else { return }
+                Draw.box(60, 480, 470, 210, 0x2A2D31, radius: 28, in: context)
+                Draw.text("Something went wrong", 30, 96, 556, weight: .bold, hex: 0xFFFFFF, in: context)
+                Draw.text(alert, 25, 96, 616, hex: 0xC8CCD1, in: context)
+            }
+        }
+        let bag = ["Canvas tote   $24", "Enamel mug   $16"]
+        return [Screen(image: phone("Your bag", bag, button: "Check Out", 0x111111), spans: [0..<9, 31..<48], text: "Your bag\nCanvas tote $24\nEnamel mug $16\nCheck Out"),
+                Screen(image: phone("Payment", ["Card ending 4242", "Total   $40"], button: "Pay $40", 0x2B6CB0), spans: [9..<22], text: "Payment\nCard ending 4242\nTotal $40\nPay $40"),
+                Screen(image: phone("Payment", ["Card ending 4242", "Total   $40"], button: "Paying…", 0x8DA9C4), spans: [22..<27], reason: .change, text: "Payment\nPaying…"),
+                Screen(image: phone("Payment", ["Card ending 4242", "Total   $40"], button: "Pay $40", 0x2B6CB0, alert: "Error 502. Try again later."), spans: [27..<31], reason: .brief,
+                       text: "Something went wrong\nError 502. Try again later.")]
+    }
+
+    private static func canvas(_ width: Int, _ height: Int, _ hex: UInt32, _ draw: (CGContext) -> Void) -> CGImage {
+        let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        SampleMeetings.box(0, 0, CGFloat(width), CGFloat(height), hex, radius: 0, in: context)
+        draw(context)
+        return context.makeImage()!
+    }
+
+    // MARK: Media
+
+    /// A video of still pictures, one frame each, so minutes of it take a moment to write and a few hundred kilobytes.
+    static func writeVideo(_ pictures: [(CGImage, Double)], length: Double, to url: URL) async throws {
+        let pictures = pictures.sorted { $0.1 < $1.1 }, first = pictures[0].0
+        let size = (width: first.width / 2 * 2, height: first.height / 2 * 2)
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: size.width, AVVideoHeightKey: size.height])
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA, kCVPixelBufferWidthKey as String: size.width, kCVPixelBufferHeightKey as String: size.height])
+        writer.add(input)
+        guard writer.startWriting() else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
+        writer.startSession(atSourceTime: .zero)
+        for (image, at) in pictures {
+            while !input.isReadyForMoreMediaData {
+                guard writer.status == .writing else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            var buffer: CVPixelBuffer?
+            guard let pool = adaptor.pixelBufferPool, CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer) == kCVReturnSuccess, let buffer else { throw CocoaError(.fileWriteUnknown) }
+            CVPixelBufferLockBaseAddress(buffer, [])
+            CGContext(data: CVPixelBufferGetBaseAddress(buffer), width: size.width, height: size.height, bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
+                      space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)?
+                .draw(image, in: CGRect(x: 0, y: 0, width: size.width, height: size.height))
+            CVPixelBufferUnlockBaseAddress(buffer, [])
+            guard adaptor.append(buffer, withPresentationTime: CMTime(seconds: at, preferredTimescale: 600)) else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
+        }
+        input.markAsFinished()
+        writer.endSession(atSourceTime: CMTime(seconds: length, preferredTimescale: 600))
+        await writer.finishWriting()
+        guard writer.status == .completed else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
+    }
+
+    static func writeSilence(seconds: Int, to url: URL) throws {
+        let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
+        let file = try AVAudioFile(forWriting: url, settings: [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 16_000, AVNumberOfChannelsKey: 1])
+        let second = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16_000)!
+        second.frameLength = 16_000
+        for _ in 0..<seconds { try file.write(from: second) }
     }
 }
