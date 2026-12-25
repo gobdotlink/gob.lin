@@ -133,7 +133,8 @@ struct MeetingDetailView: View {
             // Concrete bounds avoid an overlay sizing pass querying the lazy transcript's content.
             ZStack(alignment: .trailing) {
                 HStack(spacing: 0) {
-                    document(colors, shared, isCovered: showsTranscript && !beside)
+                    // Ask puts the panel away, below, and its field takes the keyboard before that's done.
+                    document(colors, shared, isCovered: showsTranscript && !beside && !ask.startsTyping)
                     if showsTranscript, beside { Color.clear.frame(width: MeetingTranscriptPanel.width) }
                 }
                 .frame(width: geometry.size.width, height: geometry.size.height)
