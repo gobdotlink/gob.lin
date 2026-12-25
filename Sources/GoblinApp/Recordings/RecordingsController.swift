@@ -758,9 +758,9 @@ final class RecordingsController: ObservableObject {
         if runs {
             importDesk.open(root: store.root)
             // Turned off in Settings: what an AI app still wanted added goes at once.
-            watchingAccess = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification).sink { [weak self] _ in
-                Task { @MainActor in self?.importDesk.recheck() }
-            }
+            watchingAccess = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in self?.importDesk.recheck() }
         }
         adding = Task {
             if runs {
