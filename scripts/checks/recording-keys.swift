@@ -15,7 +15,7 @@ struct RecordingKeyChecks {
     @MainActor static var passedOn = false
 
     @MainActor static func main() {
-        NSApplication.shared.setActivationPolicy(.prohibited)
+        PageApp.shared.setActivationPolicy(.prohibited)
         PageWindow.keepOthersOut()
         Task {
             do { try await check() } catch { failures.append("\(error)") }
@@ -86,6 +86,7 @@ struct RecordingKeyChecks {
         NSApp.perform(NSSelectorFromString("accessibilitySetValue:forAttribute:"), with: true, with: "AXEnhancedUserInterface")
         _ = element("", in: window.contentView!)
         try await settle(0.5)
+        try await renamesAloud(recording.id, recordings, window)
         for (button, prompt) in [("Speaker 1", "Someone else…"), ("Add Categories", "Another topic")] {
             guard let button = element(button, in: window.contentView!) else { failures.append("No button “\(button)”"); continue }
             _ = button.accessibilityPerformPress?()
@@ -203,6 +204,35 @@ struct RecordingKeyChecks {
         try await press(.undo, in: window)
         try await settle(0.5)
         if let name = await recordings.store.speakerNames(recording)["Speaker 1"] { failures.append("⌘Z on its own page left the voice as “\(name)”") }
+    }
+
+    /// Pressed as VoiceOver presses it, the title still gets the keyboard, but not from a field that took it right after.
+    @MainActor static func renamesAloud(_ recording: UUID, _ recordings: RecordingsController, _ window: NSWindow) async throws {
+        PageApp.page = window
+        defer { PageApp.page = nil }
+        let ask = recordings.notes.ask.thread(recordings.store.directory(recording))
+        func rename(_ from: String) {
+            guard let button = element(recordings[recording]?.title ?? "", in: window.contentView!) else { return failures.append("VoiceOver, from \(from): no title to press") }
+            _ = button.accessibilityPerformPress?()
+        }
+        func holder() -> String? { ((window.firstResponder as? NSTextView)?.delegate as? NSTextField)?.placeholderString }
+        for from in ["Ask", "the page"] {
+            if from == "the page" { ask.close(); window.makeFirstResponder(nil) }
+            try await settle(0.5)
+            rename(from)
+            try await settle(0.5)
+            if holder() != "Title" { failures.append("VoiceOver, from \(from): the title was pressed, and the keyboard is with \(holder() ?? "no field")") }
+            page(in: window)?.renaming = nil
+            try await settle(0.3)
+        }
+        ask.open()
+        try await settle(0.5)
+        rename("Ask")
+        window.makeFirstResponder(field("Ask about this recording…", in: window))
+        try await settle(0.5)
+        if holder() != "Ask about this recording…" { failures.append("VoiceOver: the title took the keyboard back from Ask; it's with \(holder() ?? "no field")") }
+        page(in: window)?.renaming = nil
+        try await settle(0.3)
     }
 
     private final class Before {
@@ -367,6 +397,12 @@ private struct ShownRecording: View {
     @ObservedObject var recordings: RecordingsController
 
     var body: some View { if let recording = recordings[shown.id] { RecordingDetailView(recording: recording, controller: recordings).padding(.top, 60) } }
+}
+
+/// Its key window is the page's, as far as the page can tell.
+private final class PageApp: NSApplication {
+    static weak var page: NSWindow?
+    override var keyWindow: NSWindow? { Self.page }
 }
 
 /// Clear and far from every display, and key as far as its views can tell.
