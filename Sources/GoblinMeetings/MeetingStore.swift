@@ -457,13 +457,13 @@ public actor MeetingStore {
             // Read again: a name given meanwhile may have filled some in.
             guard let saved = MeetingVoices.read(directory) else { continue }
             var names = MeetingPostProcessor.givenNames(directory)
-            let guesses = saved.guesses(beside: names)
             let people = voiceOptions.people.people().map { person in
                 var person = person
                 person.samples.removeAll { $0.meetingID == meeting.id }
                 return person
             }
-            let open = saved.voices.filter { VoiceMatching.waitsForName($0.label, names: names) && guesses[$0.label] == nil }
+            // A guess stays one, shown or not: this would save its name.
+            let open = saved.voices.filter { VoiceMatching.waitsForName($0.label, names: names) && saved.matches[$0.label]?.filled != true }
             let matches = VoiceMatching.bestPerLane(VoiceMatching.match(open, people: people, participants: MeetingParticipants.read(directory),
                                                                         inPerson: meeting.kind == .inPerson), names: names)
             var updated = saved

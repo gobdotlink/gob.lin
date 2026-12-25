@@ -310,6 +310,13 @@ private func threeCalls(in root: URL) async throws -> (store: MeetingStore, peop
     let shown = try await speakers(ids[1])
     #expect(shown.count == 2 && shown.contains("Mira"))
 
+    // The name arriving for the other voice hides the guess, and learning from saved meetings doesn't turn it into a name.
+    let other = try #require(shown.first { $0 != "Mira" })
+    try MeetingPostProcessor.writeSpeakerNames([other: "Mira"], to: folder)
+    try await store.learnVoices()
+    #expect(try await store.speakerNames(ids[1]) == [other: "Mira"])
+    try await store.setSpeakerNames(ids[1], [:])
+
     try await store.forgetVoices()
     #expect(try await speakers(ids[1]) == ["Speaker 1", "Speaker 2"])
     #expect(try await speakers(ids[0]) == ["Mira", "Speaker 2"])
