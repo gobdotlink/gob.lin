@@ -168,7 +168,7 @@ private func id(in answer: String) throws -> UUID {
     let bench = try Bench()
     for url in ["file:///etc/hosts", "http://example.com/a.mp4", "ftp://example.com/a.mp4", "javascript:alert(1)", "data:audio/wav;base64,AA", "smb://nas/a.mp4",
                 "https://localhost/a.mp4", "https://127.1/a.mp4", "https://[::1]/a.mp4", "https://me:pw@example.com/a.mp4", "/etc/hosts",
-                "https://www.youtube.com/playlist?list=PL123"] {
+                "https://www.youtube.com/playlist?list=PL123", "https://example.com/" + String(repeating: "a", count: 2000) + ".mp4"] {
         #expect(await bench.fails("import_recording", ["url": .string(url)]) != nil, "\(url)")
     }
     for path in ["talk.mp4", "~/talk.mp4", "file:///tmp/talk.mp4", "https://example.com/a.mp4", "/tmp/a\nb.mp4", "/tmp/\u{202E}4pm.a", "/" + String(repeating: "a", count: 2000)] {

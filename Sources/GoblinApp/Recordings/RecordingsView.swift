@@ -293,6 +293,9 @@ struct ImportRequestRow: View {
             .foregroundStyle(.primary).disabled(ready != ask.id)
         }
         .padding(.horizontal, 16).padding(.vertical, 10)
+        // The page's own least width. The window asks how small it can get at no width at all, where the words would wrap
+        // a letter a line and push the whole page, these buttons too, out of the window.
+        .frame(minWidth: 751)
         .overlay(alignment: .bottom) { Divider() }
         .task(id: ask.id) {
             try? await Task.sleep(for: .seconds(1))

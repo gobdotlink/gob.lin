@@ -113,6 +113,8 @@ public final class MCPImportDesk {
         case .link(let text):
             let link: RecordingLink
             do { link = try RecordingLink(text) } catch { return refuse(error.localizedDescription) }
+            // The person sees all of what they say yes to, and one that filled the page would push the buttons off it.
+            guard link.saved.page.absoluteString.utf8.count < Int(PATH_MAX) else { return refuse("That address is too long to show in full, so I can't ask about it.") }
             imports[id] = Import(request: request, state: .asking)
             // Its address was made again from the video's ID, so nothing else goes along. Any other could carry off what
             // the AI app has read here.

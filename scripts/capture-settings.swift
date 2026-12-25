@@ -896,6 +896,8 @@ struct SettingsCapture {
             recordings.importDesk.answer(.link("https://media.example.com/northwind/launch-talk.mp4?signature=sample"))
             recordings.importDesk.answer(.file("/Users/sam/Movies/Northwind/Launch talk.mp4"))
             for _ in 0..<200 where recordings.importDesk.asked.count < 2 { try await Task.sleep(for: .milliseconds(10)) }
+            precondition(NSHostingView(rootView: SettingsView(model: model, speechModels: model.speechModels)).fittingSize.height <= window.height,
+                         "What an AI app asks for makes the page taller than its window, so nothing on it shows.")
             try await shoot("recordings-ai-app-asks" + suffix, AnyView(SettingsView(model: model, speechModels: model.speechModels)), window, dark)
             for key in [MCPLibraryAccess.recordingsKey, MCPLibraryAccess.importsKey] { defaults.removeObject(forKey: key) }
             recordings.importDesk.recheck()
