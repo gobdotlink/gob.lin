@@ -271,7 +271,7 @@ private func saved(_ points: [(String, Double)], speakers: [String: String] = [:
     #expect(summary.keyPoints.map(\.text) == ["It opens at nine.", "The kiln is new.", "Glazes cost extra."])
     // Read back as it is after opening the page again.
     let kept = try JSONDecoder().decode(SummaryEdit.self, from: JSONEncoder().encode(made))
-    #expect(kept.changes(in: summary).map(\.after?.text) == ["The kiln is new.", "Glazes cost extra."])
+    #expect(SummaryEdit(changes: kept.changes.reversed()).changes(in: summary).map(\.after?.text) == ["The kiln is new.", "Glazes cost extra."])
     summary.keyPoints.remove(at: 1)
     #expect(kept.changes(in: summary).map(\.after?.text) == ["Glazes cost extra."])
     summary.keyPoints[1].text = "Glazes cost more."

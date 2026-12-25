@@ -375,6 +375,20 @@ private final class Bench: Sendable {
     #expect(bench.people.people().map(\.name) == ["Sam"])
 }
 
+@Test func forgettingYourselfCoversRecordingsThatCallYouYou() async throws {
+    let bench = try Bench()
+    let first = try await bench.recording([(1, 10), (2, 6)]), other = try await bench.recording([(1, 10), (3, 6)])
+    try await bench.store.nameSpeakers(first, ["Speaker 1": "Will"])
+    try await bench.store.nameSpeakers(other, ["Speaker 1": "You", "Speaker 2": "Sam"])
+    try await bench.makeVoiceprints(first)
+    try bench.people.update { $0[0].isMe = true }
+    let me = try #require(bench.people.people().first)
+    try await bench.store.leaveOut(me)
+    try bench.people.remove(me.id)
+    try await bench.makeVoiceprints(other)
+    #expect(bench.people.people().map(\.name) == ["Sam"])
+}
+
 @Test func peopleLearnFromAllThroughARecordingAndVoicesAreComparedByTheirLongestStretches() async throws {
     let bench = try Bench()
     let id = try await bench.interview()
@@ -392,6 +406,8 @@ private final class Bench: Sendable {
     #expect(windows.first == 2.5...7.5 && windows.last == 152.5...157.5)
     #expect(abs(windows.reduce(0) { $0 + $1.upperBound - $1.lowerBound } - VoiceStretches.budget) < 0.001)
     #expect(VoiceStretches.spread([20...40, 0...10, 50...51]) == [0...10, 20...40, 50...51])
+    // Just enough without the scraps, so they stay out.
+    #expect(VoiceStretches.spread([0...45, 50...51]) == [0...45])
 }
 
 @Test func voicesLearnedFromTheLongestStretchesAreLearnedAgainOnce() async throws {

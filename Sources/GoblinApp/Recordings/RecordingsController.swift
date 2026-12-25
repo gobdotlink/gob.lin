@@ -493,6 +493,8 @@ final class RecordingsController: ObservableObject {
             await before?.value
             for id in await store.unlearned() + store.outdated() {
                 guard !quitting, coversNamed == true else { return }
+                // A cloud drive can have taken one back while the others were listened to.
+                guard await store.hasMediaHere(id) else { continue }
                 await listen(to: id)
                 await queue.finished(id)
             }

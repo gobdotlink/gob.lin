@@ -72,6 +72,7 @@ struct RecordingKeyChecks {
         window.makeFirstResponder(nil)
         try await plays("Nothing focused", page, window)
         window.makeFirstResponder(field("Find in this recording", in: window))
+        if holder(in: window) != "Find in this recording" { failures.append("Find didn't take the keyboard, so Tab has nowhere to start") }
         for _ in 0..<4 where window.firstResponder is NSTextView { try await press(.tab, in: window) }
         if window.firstResponder is NSTextView { failures.append("Tab never got to the page") }
         try await plays("Tabbed to", page, window)
@@ -144,7 +145,7 @@ struct RecordingKeyChecks {
         try await press(.enter, in: window)
         reads("Return")
         try await titled(recording, "Memo 1", "Return")
-        if let page = page(in: window) { try await plays("Renamed", page, window) }
+        if let page = page(in: window) { try await plays("Renamed", page, window) } else { failures.append("Renamed: no page") }
 
         try await rename("Click beside")
         try await type("two")
@@ -201,6 +202,7 @@ struct RecordingKeyChecks {
         try await show(recording)
         page(in: window)?.rename("Speaker 1", to: "Maya")
         try await settle(0.7)
+        if await recordings.store.speakerNames(recording)["Speaker 1"] != "Maya" { failures.append("The voice wasn't named, so there's nothing to undo") }
         try await press(.undo, in: window)
         try await settle(0.5)
         if let name = await recordings.store.speakerNames(recording)["Speaker 1"] { failures.append("⌘Z on its own page left the voice as “\(name)”") }
@@ -213,9 +215,9 @@ struct RecordingKeyChecks {
         let ask = recordings.notes.ask.thread(recordings.store.directory(recording))
         func rename(_ from: String) {
             guard let button = element(recordings[recording]?.title ?? "", in: window.contentView!) else { return failures.append("VoiceOver, from \(from): no title to press") }
-            _ = button.accessibilityPerformPress?()
+            if button.accessibilityPerformPress?() != true { failures.append("VoiceOver, from \(from): the title can't be pressed") }
         }
-        func holder() -> String? { ((window.firstResponder as? NSTextView)?.delegate as? NSTextField)?.placeholderString }
+        func holder() -> String? { Self.holder(in: window) }
         for from in ["Ask", "the page"] {
             if from == "the page" { ask.close(); window.makeFirstResponder(nil) }
             try await settle(0.5)
@@ -281,7 +283,7 @@ struct RecordingKeyChecks {
         guard let field = field(prompt, in: window) else { return failures.append("No field “\(prompt)”") }
         window.makeFirstResponder(field)
         try await settle()
-        guard let editor = window.firstResponder as? NSTextView else { return failures.append("“\(prompt)” didn't take the keyboard") }
+        guard let editor = window.firstResponder as? NSTextView, holder(in: window) == prompt else { return failures.append("“\(prompt)” didn't take the keyboard") }
         editor.selectAll(nil)
         try await rest(page)
         // "a b", the space selected and replaced: "acb". Then a space at the end, and a letter a word back.
@@ -372,6 +374,9 @@ struct RecordingKeyChecks {
         }
         return window.contentView.flatMap(find)
     }
+
+    /// The field with the keyboard, by its prompt.
+    @MainActor static func holder(in window: NSWindow) -> String? { ((window.firstResponder as? NSTextView)?.delegate as? NSTextField)?.placeholderString }
 
     @MainActor static func field(_ prompt: String, in window: NSWindow) -> NSTextField? {
         func find(_ view: NSView) -> NSTextField? {

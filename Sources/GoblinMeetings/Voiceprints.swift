@@ -268,7 +268,7 @@ public enum VoiceStretches {
         let clean = clean.sorted { $0.lowerBound < $1.lowerBound }
         let long = clean.filter { $0.upperBound - $0.lowerBound >= 3 }
         let speech = seconds(long) >= budget ? long : clean, total = seconds(speech), window = 5.0
-        guard total > budget else { return clean }
+        guard total > budget else { return speech }
         let share = total * window / budget
         return (0..<Int(budget / window)).flatMap { index -> [ClosedRange<Double>] in
             // In seconds of this voice's own speech, so a window can end one piece and begin the next.
