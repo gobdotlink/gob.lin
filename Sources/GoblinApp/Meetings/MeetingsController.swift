@@ -6,6 +6,19 @@ import GoblinMeetings
 import os
 import UserNotifications
 
+/// How loud the recording's two tracks are, in dBFS. On its own, so a new reading redraws the meters and nothing else
+/// that watches `MeetingsController`.
+@MainActor
+final class MeetingLevels: ObservableObject {
+    struct Reading: Equatable {
+        var microphone: Float = -100
+        var system: Float = -100
+    }
+
+    /// Set on every tick of a recording, changed or not, so the Sidekick's bars are half a second apart.
+    @Published fileprivate(set) var reading = Reading()
+}
+
 /// Meeting recording, without any UI: the Meetings switch, the "Record this call?" offer, one recording at a time with
 /// its live transcript, auto-stop, and processing afterwards. Views observe `phase` and `meetings` and call the actions.
 @MainActor
@@ -24,12 +37,8 @@ final class MeetingsController: ObservableObject {
         var app: String
         var bundleID: String?
         var startedAt: Date
-        var microphoneLevel: Float = -100
-        var systemLevel: Float = -100
         /// The newest live lines, oldest first.
         var lines: [MeetingLine] = []
-        /// Chunks waiting for the speech model.
-        var backlog = 0
         /// The call app's own mute state, when its window shows one.
         var muted: Bool?
         /// When the call app let go of the mic; recording stops `releaseTimeout` later once the call is quiet.
@@ -166,7 +175,7 @@ final class MeetingsController: ObservableObject {
 
     @Published private(set) var phase: Phase = .off {
         didSet {
-            // Levels and live lines change the recording many times a second; only a change of kind is logged.
+            // Live lines change the recording every few seconds; only a change of kind is logged.
             if phase.name != oldValue.name { logger.notice("phase: \(oldValue.name, privacy: .public) → \(self.phase.name, privacy: .public)") }
             // The offer for that call ended, however it ended: what was heard goes with it.
             if let listening, phase.offeredID != listening.id { discardListening() }
@@ -175,6 +184,8 @@ final class MeetingsController: ObservableObject {
             }
         }
     }
+    /// The recording's levels, apart from `phase` because they change on every tick.
+    let levels = MeetingLevels()
     @Published private(set) var meetings: [MeetingSummary] = []
     @Published private(set) var notificationStatus: UNAuthorizationStatus?
     /// Apps whose calls aren't offered any more.
@@ -882,6 +893,16 @@ final class MeetingsController: ObservableObject {
         self.markedAt = markedAt
     }
 
+    /// For `scripts/checks`: a recording fed by a synthetic session, so a check can `tick` it. Ignored in the running app.
+    func preview(_ recording: Recording, session: MeetingSession) {
+        guard !servicesEnabled else { return }
+        self.session = session
+        systemSoundAt = Date()
+        microphoneSoundAt = Date()
+        lidWasClosed = AudioInputDevices.lidClosed()
+        phase = .recording(recording)
+    }
+
     // MARK: Shared screens
 
     /// Starts keeping shared screens on a call recording, once Keep shared screens is on. Without Screen Recording it
@@ -1311,6 +1332,7 @@ final class MeetingsController: ObservableObject {
         }
         offered = nil
         recording.dictating = speaking
+        levels.reading = .init()
         phase = .recording(recording)
         // The offer may have loaded the model before this recording existed, with nowhere to say so.
         Task { [weak self] in
@@ -1503,12 +1525,11 @@ final class MeetingsController: ObservableObject {
         }
     }
 
-    private func tick() {
+    /// Every half second while a call records. Most ticks change only the levels, so those stay out of `phase`.
+    func tick() {
         guard case .recording(var recording) = phase, let session else { return }
-        let levels = session.levels
-        recording.microphoneLevel = levels.microphone
-        recording.systemLevel = levels.system
-        recording.backlog = session.backlog
+        let heard = session.levels
+        levels.reading = .init(microphone: heard.microphone, system: heard.system)
         recording.microphone = session.microphoneInUse
         let trouble = session.captureTrouble
         recording.microphoneLost = trouble.microphoneLost
@@ -1535,8 +1556,8 @@ final class MeetingsController: ObservableObject {
             dropMutedLines(from: &recording, timeline: timeline)
         }
         let now = Date()
-        if levels.system > Self.quietLevel { systemSoundAt = now }
-        if levels.microphone > Self.quietLevel { microphoneSoundAt = now }
+        if heard.system > Self.quietLevel { systemSoundAt = now }
+        if heard.microphone > Self.quietLevel { microphoneSoundAt = now }
         if recording != self.recording { phase = .recording(recording) }
         if recording.inPerson {
             // Nobody lets go of a mic in a room: after a long quiet stretch, ask instead of stopping.
