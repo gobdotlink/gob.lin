@@ -1,4 +1,6 @@
+import CryptoKit
 import Foundation
+import Synchronization
 import Testing
 @testable import GoblinEngines
 
@@ -84,5 +86,199 @@ func theMeetingSpeakerModelIsPinnedLikeTheSpeechModels(preset: String) throws {
             Issue.record("A changed file was treated as verified")
         } catch SpeechModelStoreError.invalidCache { }
         try Data("good".utf8).write(to: url)
+    }
+}
+
+/// Serves one pinned file the way a bad connection would. Each test's file has its own repository, so tests can run side by side.
+private final class DroppingServer: URLProtocol, @unchecked Sendable {
+    /// Bytes sent before the connection drops (nil sends the rest), or a status with no file behind it.
+    enum Reply { case send(Int?), restart(Int?), status(Int), wrongRange, tooMuch }
+    private struct Site { var data: Data, replies: [Reply], after: Reply, offsets: [Int] = [] }
+    private static let sites = Mutex<[String: Site]>([:])
+
+    static func serve(_ data: Data, _ replies: [Reply] = [], then after: Reply, sha256: String? = nil) -> SpeechModelAsset {
+        let repository = "test/\(UUID().uuidString)"
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        sites.withLock { $0[repository] = Site(data: data, replies: replies, after: after) }
+        return SpeechModelAsset(repository: repository, revision: String(repeating: "a", count: 40), path: "weight.bin",
+                                destination: "weight.bin", size: Int64(data.count), sha256: sha256 ?? digest)
+    }
+
+    /// Where each request asked to start.
+    static func offsets(_ asset: SpeechModelAsset) -> [Int] { sites.withLock { $0[asset.repository]?.offsets ?? [] } }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        let repository = request.url!.pathComponents[1...2].joined(separator: "/")
+        let asked = request.value(forHTTPHeaderField: "Range").flatMap { Int($0.dropFirst("bytes=".count).dropLast()) } ?? 0
+        let (data, reply) = Self.sites.withLock { sites in
+            sites[repository]!.offsets.append(asked)
+            let site = sites[repository]!
+            if !site.replies.isEmpty { sites[repository]!.replies.removeFirst() }
+            return (site.data, site.replies.first ?? site.after)
+        }
+        switch reply {
+        case .send(let count): send(data, from: asked, count: count)
+        case .restart(let count): send(data, from: 0, count: count)
+        case .status(let status): respond(status); client?.urlProtocolDidFinishLoading(self)
+        case .wrongRange: respond(206, ["Content-Range": "bytes 0-1/2"]); client?.urlProtocolDidFinishLoading(self)
+        case .tooMuch:
+            respond(200)
+            client?.urlProtocol(self, didLoad: data + Data([0]))
+            client?.urlProtocolDidFinishLoading(self)
+        }
+    }
+
+    private func respond(_ status: Int, _ headers: [String: String] = [:]) {
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!,
+                            cacheStoragePolicy: .notAllowed)
+    }
+
+    /// Ends early without an error, which the downloader takes for a lost connection: a stub's error can overtake its bytes.
+    private func send(_ data: Data, from start: Int, count: Int?) {
+        respond(start > 0 ? 206 : 200, start > 0 ? ["Content-Range": "bytes \(start)-\(data.count - 1)/\(data.count)"] : [:])
+        let end = min(data.count, start + (count ?? data.count))
+        if end > start { client?.urlProtocol(self, didLoad: data[start..<end]) }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+@Suite struct InterruptedModelDownloadTests {
+    private static let mebibyte = 1_048_576
+    private static let file = Data((0..<(8 * mebibyte)).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ $0 >> 13) })
+    private let data = Self.file
+    private let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    private var destination: URL { directory.appendingPathComponent("weight.bin") }
+    private var partial: URL { destination.appendingPathExtension("partial") }
+
+    private struct Outcome { var error: Error?, pauses: [Int64] = [], progress: [Int64] = [] }
+
+    /// Downloads without waiting out the pauses between attempts, which it returns in seconds.
+    private func download(_ asset: SpeechModelAsset, keeping: Data? = nil) async throws -> Outcome {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try keeping?.write(to: partial)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [DroppingServer.self]
+        let pauses = Mutex<[Int64]>([]), progress = Mutex<[Int64]>([])
+        var outcome = Outcome()
+        do {
+            try await ModelAssetDownload.download(asset, to: destination, configuration: configuration, pause: { pause in
+                pauses.withLock { $0.append(pause.components.seconds) }
+            }, progress: { bytes in progress.withLock { $0.append(bytes) } })
+        } catch { outcome.error = error }
+        outcome.pauses = pauses.withLock { $0 }
+        outcome.progress = progress.withLock { $0 }
+        return outcome
+    }
+
+    private func cleanUp() { try? FileManager.default.removeItem(at: directory) }
+
+    @Test func aFileOutlastsMoreDropsThanAttemptsWhileItKeepsGrowing() async throws {
+        defer { cleanUp() }
+        let step = Self.mebibyte
+        let asset = DroppingServer.serve(data, then: .send(step))
+        let outcome = try await download(asset)
+        #expect(outcome.error == nil)
+        #expect(try Data(contentsOf: destination) == data)
+        // Every request carries on from the last byte kept, after the shortest pause.
+        #expect(DroppingServer.offsets(asset) == (0..<8).map { $0 * step })
+        #expect(outcome.pauses == Array(repeating: 1, count: 7))
+        #expect(outcome.progress == outcome.progress.sorted() && outcome.progress.last == asset.size)
+    }
+
+    @Test func smallGainsCountOnceTheyAddUp() async throws {
+        defer { cleanUp() }
+        let asset = DroppingServer.serve(data, then: .send(Self.mebibyte / 2))
+        let outcome = try await download(asset)
+        #expect(outcome.error == nil && DroppingServer.offsets(asset).count == 16)
+        #expect(outcome.pauses.max() == 1)
+    }
+
+    @Test(arguments: [0, 1_000]) func aTrickleOrNothingStillGivesUpAfterFourAttempts(bytes: Int) async throws {
+        defer { cleanUp() }
+        let asset = DroppingServer.serve(data, then: .send(bytes))
+        let outcome = try await download(asset)
+        #expect((outcome.error as? URLError)?.code == .networkConnectionLost)
+        #expect(DroppingServer.offsets(asset) == (0..<4).map { $0 * bytes })
+        #expect(outcome.pauses == [1, 2, 4])
+        #expect(ModelAssetDownload.fileSize(partial) == Int64(4 * bytes))
+    }
+
+    @Test func pausesGrowOnlyWhileNothingArrives() async throws {
+        defer { cleanUp() }
+        let step = 2 * Self.mebibyte
+        let asset = DroppingServer.serve(data, [.send(step), .status(500), .status(503), .status(500), .send(step), .status(429), .send(0)], then: .send(nil))
+        let outcome = try await download(asset)
+        #expect(outcome.error == nil && outcome.pauses == [1, 1, 2, 4, 1, 1, 2])
+        #expect(try Data(contentsOf: destination) == data)
+    }
+
+    @Test func aServerThatStartsAgainEachTimeRunsOutOfAttempts() async throws {
+        defer { cleanUp() }
+        let asset = DroppingServer.serve(data, then: .restart(3 * Self.mebibyte))
+        #expect(try await download(asset).error is URLError)
+        // The first attempt broke new ground; the four after it only cover it again.
+        #expect(DroppingServer.offsets(asset).count == 5)
+    }
+
+    @Test(arguments: [DroppingServer.Reply.status(416), .wrongRange, .tooMuch])
+    fileprivate func losingThePartialIsNeverProgress(reply: DroppingServer.Reply) async throws {
+        defer { cleanUp() }
+        // The file regrows between refusals, but never past where it had been.
+        let grow = DroppingServer.Reply.send(3 * Self.mebibyte)
+        let asset = DroppingServer.serve(data, [grow, reply, grow, reply, reply], then: .send(nil))
+        #expect(try await download(asset).error is ModelAssetDownloadError)
+        #expect(DroppingServer.offsets(asset) == [0, 3 * Self.mebibyte, 0, 3 * Self.mebibyte, 0])
+        #expect(!FileManager.default.fileExists(atPath: partial.path) && !FileManager.default.fileExists(atPath: destination.path))
+    }
+
+    @Test func aRefusalOrBadChecksumAfterProgressIsFinal() async throws {
+        defer { cleanUp() }
+        let missing = DroppingServer.serve(data, [.send(2 * Self.mebibyte)], then: .status(404))
+        guard case ModelAssetDownloadError.response(404)? = try await download(missing).error else { Issue.record("A 404 was retried"); return }
+        #expect(DroppingServer.offsets(missing).count == 2)
+        #expect(ModelAssetDownload.fileSize(partial) == Int64(2 * Self.mebibyte))
+        try FileManager.default.removeItem(at: partial)
+
+        let damaged = DroppingServer.serve(data, then: .send(3 * Self.mebibyte), sha256: String(repeating: "0", count: 64))
+        guard case ModelAssetDownloadError.invalidDigest? = try await download(damaged).error else { Issue.record("Damaged bytes were accepted"); return }
+        #expect(DroppingServer.offsets(damaged).count == 3)
+        #expect(!FileManager.default.fileExists(atPath: partial.path) && !FileManager.default.fileExists(atPath: destination.path))
+    }
+
+    @Test func bytesKeptFromAnEarlierLaunchAreNotProgress() async throws {
+        defer { cleanUp() }
+        let kept = data.prefix(5 * Self.mebibyte)
+        let stuck = DroppingServer.serve(data, then: .send(0))
+        #expect(try await download(stuck, keeping: kept).error is URLError)
+        #expect(DroppingServer.offsets(stuck) == Array(repeating: kept.count, count: 4))
+
+        let working = DroppingServer.serve(data, then: .send(Self.mebibyte))
+        #expect(try await download(working, keeping: kept).error == nil)
+        #expect(DroppingServer.offsets(working) == [5, 6, 7].map { $0 * Self.mebibyte })
+        #expect(try Data(contentsOf: destination) == data)
+    }
+
+    @Test func cancellingBetweenAttemptsStopsAtOnceAndKeepsTheBytes() async throws {
+        defer { cleanUp() }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let asset = DroppingServer.serve(data, then: .send(2 * Self.mebibyte))
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [DroppingServer.self]
+        let (paused, pausing) = AsyncStream.makeStream(of: Void.self)
+        let task = Task { [destination] in
+            defer { pausing.finish() }
+            try await ModelAssetDownload.download(asset, to: destination, configuration: configuration, pause: { _ in
+                pausing.yield()
+                try await Task.sleep(for: .seconds(3_600))
+            }, progress: { _ in })
+        }
+        for await _ in paused { break }
+        task.cancel()
+        await #expect(throws: CancellationError.self) { try await task.value }
+        #expect(DroppingServer.offsets(asset) == [0])
+        #expect(ModelAssetDownload.fileSize(partial) == Int64(2 * Self.mebibyte))
     }
 }
