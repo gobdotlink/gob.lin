@@ -1498,7 +1498,8 @@ final class MeetingsController: ObservableObject {
             recording.voiceOrder.append(line.speaker)
         }
         if snapshot.track == .system { recording.namesLive = true }
-        phase = .recording(recording)
+        // Most updates place nobody new, and publishing redraws every view that watches the call.
+        if recording != self.recording { phase = .recording(recording) }
     }
 
     /// The session's capture dropped out or came back, or the live transcript left speech for after the call.
