@@ -171,7 +171,7 @@ public final class LiveSpeakers: @unchecked Sendable {
         }
     }
 
-    /// The meeting's folder: its participant list limits who a voice can be, as after the call, and voices People
+    /// The meeting's folder: its participant list helps tell who a voice is, as after the call, and voices People
     /// learned from this same meeting aren't matched against it.
     public func record(in folder: URL) {
         queue.async { self.folder = folder }
@@ -333,7 +333,7 @@ public final class LiveSpeakers: @unchecked Sendable {
                     let participants = folder.map(MeetingParticipants.read) ?? MeetingParticipants()
                     match = VoiceMatching.match([voice], people: people, participants: participants, inPerson: false)["\(slot)"]
                     print = embedding
-                    yours = people.first(where: \.isMe)?.samples.map(\.embedding) ?? []
+                    yours = people.first(where: \.isMe)?.meetingSamples.map(\.embedding) ?? []
                     // Without the person's name: a log line outlives Turn Off and Forget.
                     let you = track == .microphone
                         ? MicrophoneVoices.similarityToYou(embedding, samples: yours).map { String(format: ", you at %.2f", $0) } ?? "" : ""

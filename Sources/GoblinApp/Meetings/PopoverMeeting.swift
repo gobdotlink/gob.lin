@@ -77,8 +77,6 @@ struct PopoverMeeting: View {
 private struct PopoverRecording: View {
     @ObservedObject var meetings: MeetingsController
     let recording: MeetingsController.Recording
-    @State private var microphone = Array(repeating: 0.0, count: 26)
-    @State private var system = Array(repeating: 0.0, count: 26)
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -97,20 +95,7 @@ private struct PopoverRecording: View {
                         .buttonBorderShape(.capsule).controlSize(.small)
                 }
             }
-            Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
-                if recording.inPerson {
-                    meterRow("Room", levels: microphone, note: recording.microphoneLost ? "Not heard: the mic dropped out"
-                             : recording.microphoneSilence != nil ? "Not heard: \(recording.microphone?.device.name ?? "the mic") is silent"
-                             : recording.dictating ? "Left out while you dictate" : nil)
-                } else {
-                    meterRow("You", levels: microphone, note: recording.microphoneLost ? "Not heard: the mic dropped out"
-                             : recording.microphoneSilence != nil ? "Not heard: \(recording.microphone?.device.name ?? "the mic") is silent"
-                             : recording.muted == true ? "Left out while you're muted"
-                             : recording.dictating ? "Left out while you dictate" : nil)
-                    meterRow("Them", levels: system, note: meetings.systemAudioPermission == .denied ? "Not heard: System Audio Recording is off"
-                             : recording.systemAudioLost ? "Not heard: I lost the call's sound" : nil)
-                }
-            }
+            PopoverMeters(levels: meetings.levels, recording: recording, systemAudioOff: meetings.systemAudioPermission == .denied)
             lines
             HStack(spacing: 6) {
                 Button { meetings.mark() } label: {
@@ -126,8 +111,6 @@ private struct PopoverRecording: View {
             .buttonBorderShape(.capsule).controlSize(.small)
         }
         .moduleBackground()
-        .onChange(of: recording.microphoneLevel) { _, level in microphone = Array((microphone + [SidekickModel.meter(level)]).suffix(26)) }
-        .onChange(of: recording.systemLevel) { _, level in system = Array((system + [SidekickModel.meter(level)]).suffix(26)) }
     }
 
     @ViewBuilder private var lines: some View {
@@ -167,6 +150,42 @@ private struct PopoverRecording: View {
         }
     }
 
+    /// "2 marks · 3 screens": what's been kept so far, each only once there is one.
+    static func counts(_ recording: MeetingsController.Recording) -> String? {
+        let marks = recording.marks.count, screens = recording.screens.count
+        let parts = [marks > 0 ? "\(marks) \(marks == 1 ? "mark" : "marks")" : nil,
+                     screens > 0 ? "\(screens) \(screens == 1 ? "screen" : "screens")" : nil].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+}
+
+/// You and Them levels (the room's, in person), or why a track isn't heard. On its own, so a new level redraws only this.
+private struct PopoverMeters: View {
+    @ObservedObject var levels: MeetingLevels
+    let recording: MeetingsController.Recording
+    let systemAudioOff: Bool
+    @State private var microphone = Array(repeating: 0.0, count: 26)
+    @State private var system = Array(repeating: 0.0, count: 26)
+
+    var body: some View {
+        Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
+            if recording.inPerson {
+                meterRow("Room", levels: microphone, note: recording.microphoneLost ? "Not heard: the mic dropped out"
+                         : recording.microphoneSilence != nil ? "Not heard: \(recording.microphone?.device.name ?? "the mic") is silent"
+                         : recording.dictating ? "Left out while you dictate" : nil)
+            } else {
+                meterRow("You", levels: microphone, note: recording.microphoneLost ? "Not heard: the mic dropped out"
+                         : recording.microphoneSilence != nil ? "Not heard: \(recording.microphone?.device.name ?? "the mic") is silent"
+                         : recording.muted == true ? "Left out while you're muted"
+                         : recording.dictating ? "Left out while you dictate" : nil)
+                meterRow("Them", levels: system, note: systemAudioOff ? "Not heard: System Audio Recording is off"
+                         : recording.systemAudioLost ? "Not heard: I lost the call's sound" : nil)
+            }
+        }
+        .onChange(of: levels.reading.microphone) { _, level in microphone = Array((microphone + [SidekickModel.meter(level)]).suffix(26)) }
+        .onChange(of: levels.reading.system) { _, level in system = Array((system + [SidekickModel.meter(level)]).suffix(26)) }
+    }
+
     private func meterRow(_ label: String, levels: [Double], note: String?) -> some View {
         GridRow {
             Text(label).font(.meta).foregroundStyle(.secondary).gridColumnAlignment(.leading)
@@ -187,14 +206,6 @@ private struct PopoverRecording: View {
             }
         }
         .accessibilityElement(children: .combine)
-    }
-
-    /// "2 marks · 3 screens": what's been kept so far, each only once there is one.
-    static func counts(_ recording: MeetingsController.Recording) -> String? {
-        let marks = recording.marks.count, screens = recording.screens.count
-        let parts = [marks > 0 ? "\(marks) \(marks == 1 ? "mark" : "marks")" : nil,
-                     screens > 0 ? "\(screens) \(screens == 1 ? "screen" : "screens")" : nil].compactMap { $0 }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 }
 
@@ -279,57 +290,42 @@ struct PopoverReadyMeeting: View {
 
 // MARK: Recent meetings
 
+extension MeetingsController {
+    /// The last week's, newest first; older ones are on the page. The ready card already shows its meeting while it's up,
+    /// and the meeting module the one recording.
+    var recentMeetings: [StoredMeeting] {
+        let since = Date().addingTimeInterval(-7 * 86_400), card = visibleUnopenedMeeting?.id
+        return meetings.filter { $0.startedAt >= since && $0.id != card && $0.state != .recording }
+    }
+}
+
 /// The last week's meetings, one click from the menu bar, drawn like the dictation rows. A meeting with voices to name
-/// says how many, in amber. All Meetings opens the page; the plate is there whenever Meetings is on. Recording starts from
-/// the Record menu in the popover's header.
+/// says how many, in amber. All Meetings opens the page, and is there without the label when there's no row to name; the
+/// plate is there whenever Meetings is on. Recording starts from the Record menu in the popover's header.
 struct PopoverMeetingsList: View {
     let model: AppModel
     @ObservedObject private var meetings: MeetingsController
-    /// A waiting update holds a module above the lists until it's installed.
-    @ObservedObject private var updates: UpdateChecker
+    /// Up to three, as many as fit: `PopoverRows` decides.
+    let rows: Int
     @Environment(\.dismiss) private var dismiss
 
-    /// Up to three rows, as many as fit under the menu bar with everything else the popover shows. The popover doesn't
-    /// scroll, so on a short screen with the ready card up the plate can come down to All Meetings alone.
-    private var rows: Int {
-        let available = (NSScreen.main?.visibleFrame.height ?? 1_000) - Self.restOfPopover - Self.plateChrome
-            - (meetings.visibleUnopenedMeeting == nil ? 0 : Self.readyCard)
-            - (updates.availableVersion == nil ? 0 : Self.updateNotice)
-        return min(3, max(0, Int(available / Self.rowHeight)))
-    }
-    /// Measured heights in points: the popover without this plate, the ready card, the update module, the plate with no
-    /// rows (its header, All Meetings and padding), and one row. A little is kept spare for a problem module.
-    static let restOfPopover: CGFloat = 600
-    static let readyCard: CGFloat = 104
-    static let updateNotice: CGFloat = 58
-    static let plateChrome: CGFloat = 70
-    static let rowHeight: CGFloat = 42
-    /// Older meetings are on the page, not here.
-    static let recent: TimeInterval = 7 * 86_400
-
-    init(model: AppModel) {
+    init(model: AppModel, rows: Int) {
         self.model = model
+        self.rows = rows
         _meetings = ObservedObject(wrappedValue: model.meetings)
-        _updates = ObservedObject(wrappedValue: model.updates)
-    }
-
-    private var shown: [StoredMeeting] {
-        let since = Date().addingTimeInterval(-Self.recent)
-        // The ready card already shows its meeting while it's up, and the meeting module the one recording.
-        let card = meetings.visibleUnopenedMeeting?.id
-        return Array(meetings.meetings.filter { meeting in
-            meeting.startedAt >= since && meeting.id != card && meeting.state != .recording
-        }.prefix(rows))
     }
 
     var body: some View {
         if meetings.enabled {
+            let shown = meetings.recentMeetings.prefix(rows), labelled = !shown.isEmpty || meetings.meetings.isEmpty
             VStack(spacing: 2) {
-                HStack(spacing: 8) {
-                    CapsHeader("Meetings")
-                    Spacer(minLength: 8)
+                if labelled {
+                    HStack(spacing: 8) {
+                        CapsHeader("Meetings")
+                        Spacer(minLength: 8)
+                    }
+                    .padding(.horizontal, PopoverModule.bleed).frame(height: PopoverModule.header).padding(.bottom, 2)
                 }
-                .padding(.horizontal, PopoverModule.bleed).frame(height: PopoverModule.header).padding(.bottom, 2)
                 ForEach(shown) { meeting in
                     PopoverMeetingRow(meeting: meeting) { dismiss.then { model.openMeeting(meeting.id) } }
                 }
@@ -340,7 +336,7 @@ struct PopoverMeetingsList: View {
                     menuItem("All Meetings", chevron: true, inset: PopoverModule.bleed) { dismiss.then { model.openMeeting() } }
                 }
             }
-            .padding(.horizontal, PopoverModule.inset - PopoverModule.bleed).padding(.top, 6).padding(.bottom, 8)
+            .padding(.horizontal, PopoverModule.inset - PopoverModule.bleed).padding(.top, 6).padding(.bottom, labelled ? 8 : 6)
             .moduleBackground(padded: false)
         }
     }

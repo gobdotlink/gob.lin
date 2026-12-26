@@ -122,7 +122,7 @@ struct AudioCaptureCheck {
             precondition(abs(audio.sampleCount - Int64((Double(total) * 16_000 / rate).rounded(.up))) <= 1)
             evidence.report(label: "converter \(Int(rate))Hz stereo → mono", audio: audio)
             let data = try Data(contentsOf: audio.fileURL)
-            precondition(data.count == 44 + Int(audio.sampleCount) * 4)
+            precondition(data.count == 44 + Int(audio.sampleCount) * 2)
         }
         // A take outlives its microphone: a 48 kHz stereo device drops out, the take moves to a 24 kHz mono
         // one (a Bluetooth headset's call rate), and the timeline stays contiguous with the outage as silence.
@@ -230,13 +230,23 @@ struct AudioCaptureCheck {
         file.preserve()
         let brokenTail = try FileHandle(forWritingTo: file.partialURL)
         try brokenTail.seekToEnd()
-        var uncheckpointedSample: Float = 0.75
+        var uncheckpointedSample: Int16 = 24_576
         try withUnsafeBytes(of: &uncheckpointedSample) { try brokenTail.write(contentsOf: Data($0)) }
-        try brokenTail.write(contentsOf: Data([1, 2])); try brokenTail.close()
+        try brokenTail.write(contentsOf: Data([1])); try brokenTail.close()
         let recovered = try CaptureFile.recover(in: directory)
         precondition(recovered.count == 1)
         let recoveredFile = try AVAudioFile(forReading: recovered[0])
         precondition(recoveredFile.length == 4)
+        // A recording an earlier version left behind: 32-bit float samples, the last one cut short.
+        var old = Data("RIFF\0\0\0\0WAVEfmt ".utf8)
+        for value in [16, 3 | 1 << 16, 16_000, 64_000, 4 | 32 << 16] as [UInt32] { withUnsafeBytes(of: value.littleEndian) { old.append(contentsOf: $0) } }
+        old.append(contentsOf: Data("data\0\0\0\0".utf8))
+        for value in [0.125, 0.25, -0.5] as [Float] { withUnsafeBytes(of: value) { old.append(contentsOf: $0) } }
+        try (old + [1, 2]).write(to: directory.appendingPathComponent(UUID().uuidString + ".partial.wav"))
+        let oldFile = try AVAudioFile(forReading: CaptureFile.recover(in: directory)[0])
+        let oldSamples = AVAudioPCMBuffer(pcmFormat: oldFile.processingFormat, frameCapacity: 8)!
+        try oldFile.read(into: oldSamples)
+        precondition(oldFile.length == 3 && oldSamples.floatChannelData![0][2] == -0.5)
         let cancelled = try CaptureFile(sessionID: UUID(), directory: directory)
         try cancelled.append([1, 2, 3]); try cancelled.cancel()
         precondition(!FileManager.default.fileExists(atPath: cancelled.partialURL.path))
@@ -414,7 +424,7 @@ struct AudioCaptureCheck {
         let saved = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 3200)!
         try file.read(into: saved)
         precondition(audio.sampleCount == 3200 && saved.frameLength == 3200)
-        precondition(saved.floatChannelData![0][3199] == 0.75, "The last pre-stop samples must reach the durable file")
+        precondition(abs(saved.floatChannelData![0][3199] - 0.75) < 1e-4, "The last pre-stop samples must reach the durable file")
         // A cancelled deadline cannot poison a resumed session, including an already-covered cutoff.
         processor.resume()
         let nextID = UUID(), nextBase = mach_absolute_time() - ticks * 2

@@ -41,18 +41,12 @@ public actor VoiceprintEmbedder {
     static let shortestSamples = 400
 
     init(directory: URL) throws {
+        // The model is 32-bit, which the Neural Engine doesn't run. A GPU is slower at stretches this short and keeps
+        // over a gigabyte once it has seen a few lengths, and an iPhone finishing a meeting in the background has none.
         let cpu = MLModelConfiguration()
         cpu.computeUnits = .cpuOnly
-        // The model is 32-bit, which the Neural Engine doesn't run. An iPhone finishes a meeting in the background,
-        // where iOS allows no GPU work, so there it stays on the CPU.
-        #if os(iOS)
-        let embedding = cpu
-        #else
-        let embedding = MLModelConfiguration()
-        embedding.computeUnits = .cpuAndGPU
-        #endif
         preprocessor = try MLModel(contentsOf: directory.appendingPathComponent("\(VoiceprintModel.preprocessor).mlmodelc"), configuration: cpu)
-        model = try MLModel(contentsOf: directory.appendingPathComponent("\(VoiceprintModel.model).mlmodelc"), configuration: embedding)
+        model = try MLModel(contentsOf: directory.appendingPathComponent("\(VoiceprintModel.model).mlmodelc"), configuration: cpu)
     }
 
     /// Downloads and checks the pinned files when they're missing, then loads them.
@@ -172,7 +166,12 @@ public struct MeetingVoice: Codable, Sendable, Hashable {
     /// The longest clean stretch, for playing the voice back from People while the audio is kept.
     public var clipStart: Double
     public var clipEnd: Double
+    /// From the longest stretches. What a voice is compared by, always.
     public var embedding: [Float]
+    /// A recording's only: from stretches all through it, and what People learns in place of `embedding`. Someone can
+    /// sound unlike themselves in a studio and outdoors, and the longest stretches are often all one of those. A voice is
+    /// never compared by this one: against a person learned from the longest stretches, it can sound more like someone else.
+    public var spread: [Float]? = nil
 
     public init(label: String, track: MeetingTrack, seconds: Double, clipStart: Double, clipEnd: Double, embedding: [Float]) {
         self.label = label
@@ -193,6 +192,10 @@ public struct MeetingVoices: Codable, Sendable, Equatable {
         public var similarity: Float
         /// Close enough that I named the voice; otherwise it's offered in Who's this?.
         public var named: Bool
+        /// Filled in by checking a saved meeting again after a name was given in another (`MeetingStore.recheckVoices`).
+        /// The name stays here and out of speakers.json: the meeting shows it, but it's nobody's word, so it isn't
+        /// synced, People doesn't learn from it, and the next check decides it anew.
+        public var filled: Bool? = nil
 
         public init(personID: UUID, name: String, similarity: Float, named: Bool) {
             self.personID = personID
@@ -209,6 +212,15 @@ public struct MeetingVoices: Codable, Sendable, Equatable {
     public init(voices: [MeetingVoice] = [], matches: [String: Match] = [:]) {
         self.voices = voices
         self.matches = matches
+    }
+
+    /// The names a check filled in, label → name, for the labels speakers.json (`given`) says nothing about. One never
+    /// joins two voices: it stands back when the name is given to another, or another was merged into its label.
+    func guesses(beside given: [String: String]) -> [String: String] {
+        let taken = Set(given.values)
+        return matches.filter { label, match in
+            match.filled == true && given[label] == nil && !taken.contains(match.name) && !taken.contains(label)
+        }.mapValues(\.name)
     }
 
     public static func read(_ directory: URL) -> MeetingVoices? {
@@ -236,6 +248,44 @@ public enum VoiceStretches {
     /// each word one speaker, so those would otherwise slip into whoever got the words.
     public static func pieces(of label: String, in turns: [TranscriptTurn], track: MeetingTrack, crossTrack: Bool,
                               overlaps: [ClosedRange<Double>] = []) -> [ClosedRange<Double>] {
+        var chosen: [ClosedRange<Double>] = []
+        var total = 0.0
+        for piece in clean(label, in: turns, track: track, crossTrack: crossTrack, overlaps: overlaps)
+            .sorted(by: { ($0.upperBound - $0.lowerBound) > ($1.upperBound - $1.lowerBound) }) where total < budget {
+            // The last piece is cut to what's left of the budget.
+            let length = min(piece.upperBound - piece.lowerBound, budget - total)
+            guard length >= shortestPiece || chosen.isEmpty else { break }
+            chosen.append(piece.lowerBound...(piece.lowerBound + length))
+            total += length
+        }
+        return chosen.sorted { $0.lowerBound < $1.lowerBound }
+    }
+
+    /// `budget` seconds from all through what a voice said, in windows evenly apart. Pieces under 3 s are left out when
+    /// the others are enough. A voice that said no more than `budget` is taken whole, as `pieces` does.
+    static func spread(_ clean: [ClosedRange<Double>]) -> [ClosedRange<Double>] {
+        func seconds(_ pieces: [ClosedRange<Double>]) -> Double { pieces.reduce(0) { $0 + ($1.upperBound - $1.lowerBound) } }
+        let clean = clean.sorted { $0.lowerBound < $1.lowerBound }
+        let long = clean.filter { $0.upperBound - $0.lowerBound >= 3 }
+        let speech = seconds(long) >= budget ? long : clean, total = seconds(speech), window = 5.0
+        guard total > budget else { return speech }
+        let share = total * window / budget
+        return (0..<Int(budget / window)).flatMap { index -> [ClosedRange<Double>] in
+            // In seconds of this voice's own speech, so a window can end one piece and begin the next.
+            let start = Double(index) * share + (share - window) / 2
+            var before = 0.0
+            return speech.compactMap { piece in
+                let length = piece.upperBound - piece.lowerBound
+                defer { before += length }
+                let from = max(start - before, 0), to = min(start + window - before, length)
+                return to > from ? (piece.lowerBound + from)...(piece.lowerBound + to) : nil
+            }
+        }
+    }
+
+    /// Everything a voice said with nobody else heard.
+    private static func clean(_ label: String, in turns: [TranscriptTurn], track: MeetingTrack, crossTrack: Bool,
+                              overlaps: [ClosedRange<Double>]) -> [ClosedRange<Double>] {
         let mine = turns.filter { ($0.label ?? $0.speaker) == label && $0.track == track }
         let others = (turns.filter { other in
             (other.label ?? other.speaker) != label && (other.track == track || crossTrack)
@@ -249,16 +299,7 @@ public enum VoiceStretches {
             }
             if run.upperBound - cursor >= shortestPiece { pieces.append(cursor...run.upperBound) }
         }
-        var chosen: [ClosedRange<Double>] = []
-        var total = 0.0
-        for piece in pieces.sorted(by: { ($0.upperBound - $0.lowerBound) > ($1.upperBound - $1.lowerBound) }) where total < budget {
-            // The last piece is cut to what's left of the budget.
-            let length = min(piece.upperBound - piece.lowerBound, budget - total)
-            guard length >= shortestPiece || chosen.isEmpty else { break }
-            chosen.append(piece.lowerBound...(piece.lowerBound + length))
-            total += length
-        }
-        return chosen.sorted { $0.lowerBound < $1.lowerBound }
+        return pieces
     }
 
     /// Post-processing already has the samples. Backfilling saved meetings needs just the chosen pieces.
@@ -333,17 +374,17 @@ public enum VoiceStretches {
     }
 
     /// `spans` are the speaker model's, for each track it listened to: the call's, in the room the microphone, and a
-    /// call's microphone too when it was shared.
+    /// call's microphone too when it was shared. `spreading` makes each voice's `spread` too.
     public static func voices(in turns: [TranscriptTurn], audio: [MeetingTrack: [Float]], inPerson: Bool,
                               spans: [MeetingTrack: [DiarizedSpan]] = [:], microphoneExcluded: [ClosedRange<Double>] = [],
-                              embed: VoiceprintEmbed) async throws -> [MeetingVoice] {
+                              spreading: Bool = false, embed: VoiceprintEmbed) async throws -> [MeetingVoice] {
         try await voices(in: turns, audio: audio.mapValues(Audio.decoded), inPerson: inPerson, spans: spans,
-                         microphoneExcluded: microphoneExcluded, embed: embed)
+                         microphoneExcluded: microphoneExcluded, spreading: spreading, embed: embed)
     }
 
     private static func voices(in turns: [TranscriptTurn], audio: [MeetingTrack: Audio], inPerson: Bool,
                                spans: [MeetingTrack: [DiarizedSpan]], microphoneExcluded: [ClosedRange<Double>],
-                               embed: VoiceprintEmbed) async throws -> [MeetingVoice] {
+                               spreading: Bool = false, embed: VoiceprintEmbed) async throws -> [MeetingVoice] {
         let overlapping = spans.mapValues(overlaps)
         var seen: [(String, MeetingTrack)] = []
         for turn in turns where !seen.contains(where: { $0.0 == (turn.label ?? turn.speaker) && $0.1 == turn.track }) {
@@ -355,15 +396,21 @@ public enum VoiceStretches {
             try Task.checkCancellation()
             guard let recording = audio[track], recording.count > 0 else { continue }
             // The mic hears the call's playback; the call's track never hears the mic.
-            let pieces = pieces(of: label, in: turns, track: track, crossTrack: !inPerson && track == .microphone,
-                                overlaps: (overlapping[track] ?? []) + (track == .microphone ? microphoneExcluded : []))
+            let crossTrack = !inPerson && track == .microphone
+            let overlaps = (overlapping[track] ?? []) + (track == .microphone ? microphoneExcluded : [])
+            let pieces = pieces(of: label, in: turns, track: track, crossTrack: crossTrack, overlaps: overlaps)
             let seconds = pieces.reduce(0) { $0 + ($1.upperBound - $1.lowerBound) }
             guard seconds >= minimumSeconds, let longest = pieces.max(by: { ($0.upperBound - $0.lowerBound) < ($1.upperBound - $1.lowerBound) }) else {
                 continue
             }
             let embedding = try await embed(recording.samples(pieces))
-            voices.append(MeetingVoice(label: label, track: track, seconds: seconds, clipStart: longest.lowerBound,
-                                       clipEnd: min(longest.upperBound, longest.lowerBound + 12), embedding: embedding))
+            var voice = MeetingVoice(label: label, track: track, seconds: seconds, clipStart: longest.lowerBound,
+                                     clipEnd: min(longest.upperBound, longest.lowerBound + 12), embedding: embedding)
+            if spreading {
+                let all = spread(clean(label, in: turns, track: track, crossTrack: crossTrack, overlaps: overlaps))
+                voice.spread = all == pieces ? embedding : try await embed(recording.samples(all))
+            }
+            voices.append(voice)
         }
         return voices
     }

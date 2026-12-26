@@ -208,6 +208,25 @@ public enum SpeakerSuggestions {
         return Array(result.prefix(limit))
     }
 
+    /// What "Who's this?" offers, likeliest first: who the voice sounds like (`heard`), then the participant list's
+    /// names without a voice (`listed`). Someone new still sounds a little like whoever is closest in People, so a name
+    /// on the list that People doesn't know (`known`) goes ahead of a lookalike the call didn't list. Not when more
+    /// voices came through than names (`sharedRoom`): then a name on the list can be a meeting room's.
+    public static func ordered(heard: [SpeakerSuggestion], listed: [SpeakerSuggestion], participants: MeetingParticipants,
+                               known: [String], sharedRoom: Bool, limit: Int = 3) -> [SpeakerSuggestion] {
+        func contains(_ names: [String], _ name: String) -> Bool { names.contains { $0.caseInsensitiveCompare(name) == .orderedSame } }
+        let rest = listed.filter { !contains(heard.map(\.name), $0.name) }
+        let new = sharedRoom ? [] : rest.filter { !contains(known, $0.name) }
+        guard !new.isEmpty else { return Array((heard + rest).prefix(limit)) }
+        // "Speaker 2" is another voice of this meeting, which no list would have.
+        let lookalikes = heard.filter { !MeetingTimeline.isUnnamed($0.name) && !contains(participants.all, $0.name) }
+        let likely = heard.filter { !lookalikes.contains($0) }
+        // Two at most, and always room for whoever it sounds like.
+        let first = new.prefix(lookalikes.isEmpty ? 2 : max(0, min(2, limit - 1 - likely.count)))
+        let result = likely + first + lookalikes + rest.filter { !first.contains($0) }
+        return Array(result.prefix(limit))
+    }
+
     /// People the call's participant list says were there whom no voice is named after yet, in the list's order.
     /// Never this Mac's own person.
     public static func unmatched(lanes: [MeetingLane], participants: MeetingParticipants) -> [String] {
@@ -311,18 +330,19 @@ extension MeetingDay {
         for meeting in meetings.sorted(by: { $0.startedAt > $1.startedAt }) {
             let day = calendar.startOfDay(for: meeting.startedAt)
             if groups.last?.day == day { groups[groups.count - 1].meetings.append(meeting); continue }
-            let title: String
-            if calendar.isDate(day, inSameDayAs: now) { title = "Today" }
-            else if let yesterday = calendar.date(byAdding: .day, value: -1, to: calendar.startOfDay(for: now)),
-                    calendar.isDate(day, inSameDayAs: yesterday) { title = "Yesterday" }
-            else {
-                var style = Date.FormatStyle.dateTime.weekday(.wide).month().day()
-                style.calendar = calendar
-                style.timeZone = calendar.timeZone
-                title = day.formatted(style)
-            }
-            groups.append(MeetingDay(day: day, title: title, meetings: [meeting]))
+            groups.append(MeetingDay(day: day, title: title(day, now: now, calendar: calendar), meetings: [meeting]))
         }
         return groups
+    }
+
+    /// "Today", "Yesterday" or "Thursday, July 9".
+    public static func title(_ day: Date, now: Date = Date(), calendar: Calendar = .current) -> String {
+        if calendar.isDate(day, inSameDayAs: now) { return "Today" }
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: calendar.startOfDay(for: now)),
+           calendar.isDate(day, inSameDayAs: yesterday) { return "Yesterday" }
+        var style = Date.FormatStyle.dateTime.weekday(.wide).month().day()
+        style.calendar = calendar
+        style.timeZone = calendar.timeZone
+        return day.formatted(style)
     }
 }

@@ -6,6 +6,19 @@ import GoblinMeetings
 import os
 import UserNotifications
 
+/// How loud the recording's two tracks are, in dBFS. On its own, so a new reading redraws the meters and nothing else
+/// that watches `MeetingsController`.
+@MainActor
+final class MeetingLevels: ObservableObject {
+    struct Reading: Equatable {
+        var microphone: Float = -100
+        var system: Float = -100
+    }
+
+    /// Set on every tick of a recording, changed or not, so the Sidekick's bars are half a second apart.
+    @Published fileprivate(set) var reading = Reading()
+}
+
 /// Meeting recording, without any UI: the Meetings switch, the "Record this call?" offer, one recording at a time with
 /// its live transcript, auto-stop, and processing afterwards. Views observe `phase` and `meetings` and call the actions.
 @MainActor
@@ -24,12 +37,8 @@ final class MeetingsController: ObservableObject {
         var app: String
         var bundleID: String?
         var startedAt: Date
-        var microphoneLevel: Float = -100
-        var systemLevel: Float = -100
         /// The newest live lines, oldest first.
         var lines: [MeetingLine] = []
-        /// Chunks waiting for the speech model.
-        var backlog = 0
         /// The call app's own mute state, when its window shows one.
         var muted: Bool?
         /// When the call app let go of the mic; recording stops `releaseTimeout` later once the call is quiet.
@@ -166,7 +175,7 @@ final class MeetingsController: ObservableObject {
 
     @Published private(set) var phase: Phase = .off {
         didSet {
-            // Levels and live lines change the recording many times a second; only a change of kind is logged.
+            // Live lines change the recording every few seconds; only a change of kind is logged.
             if phase.name != oldValue.name { logger.notice("phase: \(oldValue.name, privacy: .public) → \(self.phase.name, privacy: .public)") }
             // The offer for that call ended, however it ended: what was heard goes with it.
             if let listening, phase.offeredID != listening.id { discardListening() }
@@ -175,6 +184,8 @@ final class MeetingsController: ObservableObject {
             }
         }
     }
+    /// The recording's levels, apart from `phase` because they change on every tick.
+    let levels = MeetingLevels()
     @Published private(set) var meetings: [MeetingSummary] = []
     @Published private(set) var notificationStatus: UNAuthorizationStatus?
     /// Apps whose calls aren't offered any more.
@@ -235,8 +246,8 @@ final class MeetingsController: ObservableObject {
     let library: MeetingLibrary
     /// Notes after each call, and the settings for them.
     private(set) var notes: MeetingNotesModel!
-    /// Which AI apps can read meetings through gob.lin's MCP server.
-    let aiApps = AIAppsModel()
+    /// Which AI apps can read meetings and recordings through gob.lin's MCP server.
+    let aiApps: AIAppsModel
     /// The dictionary's spellings, which notes may correct a misheard name to. Set by the app model.
     var vocabulary: @MainActor () -> [String] = { [] }
     let defaults: UserDefaults
@@ -353,6 +364,7 @@ final class MeetingsController: ObservableObject {
     init(defaults: UserDefaults, servicesEnabled: Bool, speechModels: SpeechModelService, gate: SpeechPriorityGate,
          root: URL = MeetingStorage.root) {
         self.defaults = defaults
+        aiApps = AIAppsModel(defaults: defaults)
         self.servicesEnabled = servicesEnabled
         self.speechModels = speechModels
         self.gate = gate
@@ -366,7 +378,7 @@ final class MeetingsController: ObservableObject {
                                  rememberVoices: { rememberVoices.value }, voiceModelDownload: relay.send)
         let people = library.people
         // Names in People read right in every transcript, even meetings they weren't matched in.
-        MeetingVocabulary.peopleNames = { rememberVoices.value ? people.people().map(\.name) : [] }
+        MeetingVocabulary.peopleNames = { rememberVoices.value ? people.namesFromMeetings() : [] }
         if servicesEnabled {
             MeetingDetector.removeLog(at: root.deletingLastPathComponent().appendingPathComponent("detection.jsonl"),
                                       unless: defaults.bool(forKey: MeetingStorage.debugLogKey))
@@ -385,7 +397,11 @@ final class MeetingsController: ObservableObject {
         if servicesEnabled, !defaults.bool(forKey: Self.rememberVoicesKey) {
             let store = library.store
             // Kept as the pending cleanup, so turning Remember voices on straight away waits for it.
-            voiceCleanup = Task { if await store.hasVoiceprints() { await forgetVoices() } }
+            voiceCleanup = Task {
+                if await store.hasVoiceprints() { return await forgetVoices() }
+                // Only recordings' may be left.
+                do { try await forgetRecordingVoices() } catch { voiceCleanupFailure = error.localizedDescription }
+            }
         }
         gate.observeWaits { [weak self] milliseconds in
             Task { @MainActor in self?.dictationWaited(milliseconds) }
@@ -756,6 +772,8 @@ final class MeetingsController: ObservableObject {
             voiceCleanupFailure = nil
             learnFromRecordedMeetings()
         } else {
+            // A yes for recordings was given on top of this one: turned on again, they're asked about again.
+            if defaults.bool(forKey: RecordingsController.rememberVoicesKey) { defaults.removeObject(forKey: RecordingsController.rememberVoicesKey) }
             defaults.removeObject(forKey: Self.learningPendingKey)
             // Learning still running stops first, so it can't write voiceprints back after they're deleted.
             let learning = voiceLearning
@@ -809,15 +827,20 @@ final class MeetingsController: ObservableObject {
         }
     }
 
+    /// The voiceprints of recordings, which go with the rest. Set by the app model.
+    var forgetRecordingVoices: @MainActor () async throws -> Void = {}
+
     /// Deletes every voiceprint; a failure stays in Settings with Try Again until it works.
     func forgetVoices() async {
-        do {
-            try await library.store.forgetVoices()
-            voiceCleanupFailure = nil
-        } catch {
-            logger.error("couldn't forget voices: \(error.localizedDescription, privacy: .private)")
-            voiceCleanupFailure = error.localizedDescription
+        var failure: String?
+        // Recordings first: one that was still learning has finished by then, so People is emptied after it.
+        for forget in [forgetRecordingVoices, { [library] in try await library.store.forgetVoices() }] {
+            do { try await forget() } catch {
+                logger.error("couldn't forget voices: \(error.localizedDescription, privacy: .private)")
+                failure = failure.map { "\($0) \(error.localizedDescription)" } ?? error.localizedDescription
+            }
         }
+        voiceCleanupFailure = failure
         refreshList()
     }
 
@@ -837,6 +860,17 @@ final class MeetingsController: ObservableObject {
         }
         refreshPeople()
         NotificationCenter.default.post(name: .meetingsEdited, object: nil)
+        recheckVoices()
+    }
+
+    /// People changed from outside a meeting's page (a sample removed, a meeting deleted): the names filled in from it
+    /// are decided again.
+    func recheckVoices() {
+        Task {
+            guard await library.store.recheckVoices().changed > 0 else { return }
+            refreshList()
+            NotificationCenter.default.post(name: .meetingsEdited, object: nil)
+        }
     }
 
     // MARK: Screenshots
@@ -857,6 +891,16 @@ final class MeetingsController: ObservableObject {
         systemAudioPermission = systemAudio
         self.sidekickVisible = sidekickVisible
         self.markedAt = markedAt
+    }
+
+    /// For `scripts/checks`: a recording fed by a synthetic session, so a check can `tick` it. Ignored in the running app.
+    func preview(_ recording: Recording, session: MeetingSession) {
+        guard !servicesEnabled else { return }
+        self.session = session
+        systemSoundAt = Date()
+        microphoneSoundAt = Date()
+        lidWasClosed = AudioInputDevices.lidClosed()
+        phase = .recording(recording)
     }
 
     // MARK: Shared screens
@@ -1288,6 +1332,7 @@ final class MeetingsController: ObservableObject {
         }
         offered = nil
         recording.dictating = speaking
+        levels.reading = .init()
         phase = .recording(recording)
         // The offer may have loaded the model before this recording existed, with nowhere to say so.
         Task { [weak self] in
@@ -1481,12 +1526,11 @@ final class MeetingsController: ObservableObject {
         }
     }
 
-    private func tick() {
+    /// Every half second while a call records. Most ticks change only the levels, so those stay out of `phase`.
+    func tick() {
         guard case .recording(var recording) = phase, let session else { return }
-        let levels = session.levels
-        recording.microphoneLevel = levels.microphone
-        recording.systemLevel = levels.system
-        recording.backlog = session.backlog
+        let heard = session.levels
+        levels.reading = .init(microphone: heard.microphone, system: heard.system)
         recording.microphone = session.microphoneInUse
         let trouble = session.captureTrouble
         recording.microphoneLost = trouble.microphoneLost
@@ -1513,8 +1557,8 @@ final class MeetingsController: ObservableObject {
             dropMutedLines(from: &recording, timeline: timeline)
         }
         let now = Date()
-        if levels.system > Self.quietLevel { systemSoundAt = now }
-        if levels.microphone > Self.quietLevel { microphoneSoundAt = now }
+        if heard.system > Self.quietLevel { systemSoundAt = now }
+        if heard.microphone > Self.quietLevel { microphoneSoundAt = now }
         if recording != self.recording { phase = .recording(recording) }
         if recording.inPerson {
             // Nobody lets go of a mic in a room: after a long quiet stretch, ask instead of stopping.
@@ -1912,7 +1956,7 @@ final class MeetingsController: ObservableObject {
 
 extension MeetingsController {
     /// Whether `task` ends within `limit`; it carries on either way.
-    fileprivate static func finishes(_ task: Task<Void, Never>, within limit: Duration) async -> Bool {
+    static func finishes(_ task: Task<Void, Never>, within limit: Duration) async -> Bool {
         // A race rather than a task group, which would wait for the task anyway.
         await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
             let answered = OSAllocatedUnfairLock(initialState: false)
@@ -1928,7 +1972,7 @@ extension MeetingsController {
 /// Carries the speaker model's download progress from the store's worker back to the controller, which doesn't
 /// exist yet when the store is made.
 /// A Bool in UserDefaults read from background work. UserDefaults is thread-safe; it just isn't marked Sendable.
-private final class DefaultsFlag: @unchecked Sendable {
+final class DefaultsFlag: @unchecked Sendable {
     private let defaults: UserDefaults
     private let key: String
 

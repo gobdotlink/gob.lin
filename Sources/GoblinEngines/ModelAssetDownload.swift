@@ -23,10 +23,13 @@ enum ModelAssetDownload {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         var hash = SHA256()
-        while let bytes = try handle.read(upToCount: 1_048_576), !bytes.isEmpty {
+        // Each block is autoreleased: without a pool the whole file, up to half a gigabyte, stays in memory to the end.
+        while try autoreleasepool(invoking: {
+            guard let bytes = try handle.read(upToCount: 1_048_576), !bytes.isEmpty else { return false }
             try Task.checkCancellation()
             hash.update(data: bytes)
-        }
+            return true
+        }) {}
         return hash.finalize().map { String(format: "%02x", $0) }.joined()
     }
 

@@ -132,7 +132,7 @@ disk image. See
 
 - `Sources/GoblinCore`: portable Swift domain and pipeline code; no AppKit.
 - `Sources/GoblinEngines`: shared `SpeechEngine` protocol and engine adapters.
-- `Sources/GoblinMeetings`: meeting recording, call detection, transcripts and speaker separation.
+- `Sources/GoblinMeetings`: meeting recording, call detection, transcripts and speaker separation, and imported recordings.
 - `Sources/GoblinApp`: SwiftUI/AppKit menu bar app and windows.
 - `Sources/GoblinCLI`: `goblin` command-line companion.
 - `Resources`: app metadata and hardened-runtime entitlements.
@@ -187,6 +187,18 @@ duration never becomes a guessed speed. Typing saved compares those same words a
 40 words a minute, a typical typing speed, with the audio time. Days use the entry start in the Mac’s current
 calendar/time zone; a current streak can end today or yesterday.
 
+## Recordings
+
+Click the goblin in the menu bar, then **Import Files…** or **Paste Link…**, or drop audio,
+video or a link on the Library window. gob.lin transcribes it on your Mac, tells the voices
+apart, and keeps the pictures from a video that show something new, with their text
+searchable. **Write Summary** turns it into illustrated notes with your own Codex or
+Claude Code; points play from their place in the original. It works with Meetings off.
+
+Direct links to media files work as they are. YouTube and other video pages need
+[yt-dlp](https://github.com/yt-dlp/yt-dlp), which gob.lin doesn't include:
+`brew install yt-dlp ffmpeg deno`. See [privacy](PRIVACY.md#recordings).
+
 ## Meetings
 
 Turn on **Record meetings** in Settings → Meeting Recording. Recording, automatic
@@ -203,9 +215,11 @@ after a week unless the meeting is starred. It needs System Audio Recording and
 Notifications; see [permissions](docs/permissions.md#meetings) and
 [privacy](PRIVACY.md#meetings).
 
-Claude, Claude Code, Codex and ChatGPT for Mac can search and read your meetings
-through gob.lin's read-only MCP server. With Record meetings on, connect them in
-Settings → Meeting Recording → AI apps; if Claude is open when you connect it, quit and
+## AI apps
+
+Claude, Claude Code, Codex and ChatGPT for Mac can search and read your meetings and
+recordings through gob.lin's MCP server. Connect them in Settings → Meeting Recording →
+AI apps, with Record meetings on or off; if Claude is open when you connect it, quit and
 reopen it so it loads the server. Codex, the Codex app and ChatGPT for Mac share
 Codex's settings, so connecting one needs a `codex` executable, on your PATH or inside
 ChatGPT or the Codex app. Any other app that takes local stdio MCP servers can start it
@@ -216,10 +230,24 @@ that asks for the command and its arguments separately takes them like this:
 { "command": "/Applications/gob.lin.app/Contents/MacOS/GoblinApp", "args": ["mcp"] }
 ```
 
-The server gives out no meeting data while Record meetings is off. Its tools are
-`list_meetings`, `search_meetings`, `get_transcript` and `get_notes`. For development,
-`goblin mcp [--root <dir>]` serves the same tools from the CLI for whatever meetings
-folder it's given, like `goblin meetings show`.
+What a connected app can use depends on three switches, checked on every request:
+
+| On | Tools |
+|---|---|
+| Record meetings | `list_meetings`, `search_meetings`, `get_transcript`, `get_notes` |
+| Let AI apps read recordings (off at first) | `list_recordings`, `get_recording`, `get_recording_transcript`, `get_key_pictures` |
+| Let AI apps add recordings as well (off at first) | `import_recording`, `get_import_status` |
+
+`search_library` looks through whichever of meetings and recordings are on. Adding a
+recording needs gob.lin open: a YouTube link starts right away, and a file or any other
+link waits for your yes in Recordings. Ask in your own words, such as “What did people
+say about onboarding, in my meetings and in the talks I saved?”; the app breaks that into
+searches and can cite the title and time behind each point.
+
+For development, `goblin mcp [--root <dir>] [--recordings-root <dir>]` serves a meetings
+folder and a recordings folder from the CLI, whatever the switches say. With neither, it
+serves your own meetings; recordings always need their folder named, and naming only that
+leaves meetings out. It never adds recordings.
 
 ## CLI evaluation
 
@@ -296,7 +324,7 @@ Native Swift, macOS 26+, distributed as a direct download.
 - Optional LLM rewriting, global tone controls, and recoverable history with raw text, final text, and audio.
 - Settings for microphone, hotkeys, model status, dictionary, rewriting, tone, and history retention.
 
-Learning from corrections, context integration, per-app styles, snippets, file transcription, on-device rewriting, and additional model selection are tracked for later in Linear.
+Learning from corrections, context integration, per-app styles, snippets, on-device rewriting, and additional model selection are tracked for later in Linear.
 
 ## Milestones
 

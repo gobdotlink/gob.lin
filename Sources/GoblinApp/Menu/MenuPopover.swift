@@ -1,5 +1,6 @@
 import AppKit
 import GoblinCore
+import GoblinMeetings
 import SwiftUI
 
 /// The popover behind the menu-bar icon: everything used daily, one click deep.
@@ -10,35 +11,63 @@ struct MenuPopover: View {
     let model: AppModel
     @Environment(\.dismiss) private var dismiss
     @State private var eyes = GoblinEyes()
+    /// The height of whatever is up between the header and the lists: problems, an update, a meeting.
+    @State private var above: CGFloat = 0
+    /// The most the screen it's on has room for.
+    @State private var height = MenuPopover.screenHeight
+    @State private var scroll = ScrollPosition(edge: .top)
+
+    /// Between the menu bar and the Dock, less a gap, so a full panel never runs into the Dock.
+    private static var screenHeight: CGFloat { (NSScreen.main?.visibleFrame.height ?? 1_000) - 8 }
 
     var body: some View {
-        VStack(spacing: 8) {
-            PopoverHeader(model: model, eyes: eyes)
-            PopoverNotices(model: model)
-            PopoverMeeting(meetings: model.meetings)
-            PopoverReadyMeeting(model: model)
-            PopoverRecents(model: model)
-            PopoverMeetingsList(model: model)
-            VStack(spacing: 2) {
-                PopoverMicrophone(preview: model.audioPreview, microphones: model.microphones) { dismiss.then { model.openSettings(.audio) } }
-                PopoverCleanup(model: model)
-                PopoverProfile(model: model)
+        VStack(spacing: 0) {
+            PopoverHeader(model: model, eyes: eyes).padding(.horizontal, 8)
+            // As tall as what's in it. When that's more than the screen has, this scrolls between the header and Settings.
+            ScrollView {
+                VStack(spacing: 8) {
+                    VStack(spacing: 8) {
+                        // In the header's place, so that what's up gets its gap and nothing leaves none.
+                        Color.clear.frame(height: 0)
+                        PopoverNotices(model: model)
+                        PopoverMeeting(meetings: model.meetings)
+                        PopoverReadyMeeting(model: model)
+                    }
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { above = $0 }
+                    PopoverLists(model: model, height: height - PopoverRows.header - above)
+                    VStack(spacing: 2) {
+                        PopoverMicrophone(preview: model.audioPreview, microphones: model.microphones) { dismiss.then { model.openSettings(.audio) } }
+                        PopoverCleanup(model: model)
+                        PopoverProfile(model: model)
+                    }
+                    .padding(.horizontal, PopoverModule.inset - PopoverModule.bleed).padding(.vertical, 6)
+                    .moduleBackground(padded: false)
+                }
+                .padding(.horizontal, 8)
             }
-            .padding(.horizontal, PopoverModule.inset - PopoverModule.bleed).padding(.vertical, 6)
-            .moduleBackground(padded: false)
-            PopoverFooter(model: model)
+            .scrollPosition($scroll).scrollBounceBehavior(.basedOnSize).scrollIndicatorsFlash(onAppear: true)
+            .frame(maxHeight: height - PopoverRows.pinned).fixedSize(horizontal: false, vertical: true)
+            PopoverFooter(model: model).padding(.horizontal, 8).padding(.top, 8)
         }
-        .padding(8)
+        .padding(.vertical, 8)
         .frame(width: 360)
+        .acceptsRecordings(model.recordings, corner: 22) { dismiss.then { model.openRecording() } }
         // The model's preferences, as in Settings, so a harness with its own reads its own.
         .defaultAppStorage(model.defaults)
         // The gaps between modules count too, so the eyes don't snap back between rows.
         .contentShape(.rect)
         .onContinuousHover(coordinateSpace: .global, perform: eyes.follow)
-        .onAppear { model.closePopover = { dismiss() } }
+        .onAppear {
+            model.closePopover = { dismiss() }
+            height = Self.screenHeight
+        }
+        // The main screen is the popover's own once it has the keyboard. The Dock can also move while it's open.
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in height = Self.screenHeight }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in height = Self.screenHeight }
         .onDisappear {
             model.closePopover = nil
             eyes.gaze = .ahead
+            scroll.scrollTo(edge: .top)
         }
     }
 }
@@ -476,20 +505,84 @@ private struct PopoverProfile: View {
     }
 }
 
+// MARK: Lists
+
+/// How many rows the lists get, so that everything shows at once on a short screen too. They shrink in turns: neither
+/// empties while the other is long. Past the last step the popover scrolls.
+struct PopoverRows: Equatable {
+    var dictations: Int
+    var meetings: Int
+
+    /// Heights in points, which the popover screenshots check. The header, then everything that stays put when the rest
+    /// scrolls: the header, Insights and Settings, the gap over them and the panel's padding.
+    static let header: CGFloat = 70
+    static let pinned: CGFloat = 152
+    /// Everything from Dictations down without a row in it, the gaps, the panel's padding and a line under Microphone
+    /// included, so that line arriving moves nothing above it.
+    static let rest: CGFloat = 407
+    /// What Meetings adds before its rows (its label, All Meetings, padding and gap), and how much of that its label is.
+    static let meetingsPlate: CGFloat = 78
+    static let meetingsLabel: CGFloat = 30
+    static let row: CGFloat = 42
+
+    /// Dictations and meetings, tallest first.
+    private static let steps = [(4, 3), (4, 2), (3, 2), (3, 1), (2, 1), (3, 0), (2, 0)]
+
+    /// `height` is what the screen leaves under the header and what's up with it. `dictations` and `meetings` are the
+    /// most there's a use for; nil while Meetings is off.
+    init(height: CGFloat, dictations most: Int, meetings recent: Int?, importing: Bool) {
+        let room = height - Self.rest - (importing ? Self.row : 0)
+        let steps = Self.steps.map { (min($0.0, most), min($0.1, recent ?? 0)) }
+        let step = steps.first { dictations, meetings in
+            let plate = recent == nil ? 0 : Self.meetingsPlate - (meetings == 0 ? Self.meetingsLabel : 0)
+            return plate + Self.row * CGFloat(dictations + meetings) <= room
+        }
+        (dictations, meetings) = step ?? steps[steps.count - 1]
+    }
+}
+
+/// What you said, what you recorded and what you brought in, sharing the height that's left.
+private struct PopoverLists: View {
+    @ObservedObject var model: AppModel
+    let height: CGFloat
+    @ObservedObject private var meetings: MeetingsController
+    @ObservedObject private var recordings: RecordingsController
+
+    init(model: AppModel, height: CGFloat) {
+        self.model = model
+        self.height = height
+        _meetings = ObservedObject(wrappedValue: model.meetings)
+        _recordings = ObservedObject(wrappedValue: model.recordings)
+    }
+
+    var body: some View {
+        // Before the first meeting the label stays, over the line that says what goes there.
+        let height = meetings.enabled && meetings.meetings.isEmpty ? height - PopoverRows.meetingsLabel : height
+        // An unsaved command result has a notice above, and leaves dictations two rows.
+        let rows = PopoverRows(height: height, dictations: model.unsavedCommandID == nil ? 4 : 2,
+                               meetings: meetings.enabled ? meetings.recentMeetings.count : nil, importing: recordings.unfinishedImport != nil)
+        PopoverRecents(model: model, rows: rows.dictations)
+        PopoverMeetingsList(model: model, rows: rows.meetings)
+        PopoverRecordings(model: model)
+    }
+}
+
 // MARK: Recents
 
-/// Leave room for the command recovery notice. Typing in Search never resizes the popover.
+/// Typing in Search never resizes the popover.
 private struct PopoverRecents: View {
     @ObservedObject var model: AppModel
-    private var rows: Int { model.unsavedCommandID == nil ? 4 : 2 }
+    /// `PopoverRows` decides.
+    let rows: Int
     @ObservedObject private var history: HistoryModel
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
     @State private var recent: [HistoryEntry] = []
     @FocusState private var searching: Bool
 
-    init(model: AppModel) {
+    init(model: AppModel, rows: Int) {
         self.model = model
+        self.rows = rows
         _history = ObservedObject(wrappedValue: model.history)
     }
 
@@ -674,6 +767,83 @@ private struct RecentRow: View {
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isButton)
         .accessibilityAction { open() }
+    }
+}
+
+// MARK: Recordings
+
+extension RecordingsController {
+    /// The import to tell about in the menu bar: the one being worked on, or else the newest that's still waiting, or else
+    /// the newest that didn't work or is being summarized. After a day only the page tells.
+    var unfinishedImport: Recording? {
+        let open = recordings.filter { recording in
+            recording.addedAt > Date().addingTimeInterval(-86_400) && status(recording).map { $0.light != .off } ?? false
+        }
+        return open.first { $0.isUnfinished && progress[$0.id]?.state == .running } ?? open.first(where: \.isUnfinished) ?? open.first
+    }
+}
+
+/// Bringing in a file or a link is always here, by name. Under it, only while there is one: the import on its way.
+private struct PopoverRecordings: View {
+    let model: AppModel
+    @ObservedObject private var recordings: RecordingsController
+    @Environment(\.dismiss) private var dismiss
+    @State private var hovered = false
+
+    init(model: AppModel) {
+        self.model = model
+        _recordings = ObservedObject(wrappedValue: model.recordings)
+    }
+
+    var body: some View {
+        VStack(spacing: 2) {
+            HStack(spacing: 6) {
+                Button { dismiss.then { model.openRecording() } } label: {
+                    // No glyph before it: with one, the two capsules don't fit beside it by name.
+                    HStack(spacing: 5) {
+                        Text("Recordings").fixedSize()
+                        Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(.tertiary)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.leading, PopoverModule.bleed).frame(maxHeight: .infinity).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).accessibilityLabel("Open Recordings")
+                ForEach(model.importMenu, id: \.title) { command in
+                    Button(command.title) { dismiss.then(command.perform) }
+                }
+                .font(.status).buttonStyle(.bordered).buttonBorderShape(.capsule).fixedSize()
+            }
+            .padding(.trailing, PopoverModule.bleed).frame(height: SettingRow.height)
+            .modifier(SettingRow())
+            if let recording = recordings.unfinishedImport, let status = recordings.status(recording) { row(recording, status) }
+        }
+        .padding(.horizontal, PopoverModule.inset - PopoverModule.bleed).padding(.vertical, 6)
+        .moduleBackground(padded: false)
+    }
+
+    /// Drawn like the meeting rows, with where it stands in place of its facts.
+    private func row(_ recording: Recording, _ status: RecordingStatus) -> some View {
+        Button { dismiss.then { model.openRecording(recording.id) } } label: {
+            HStack(spacing: 10) {
+                circle(recording.symbol, on: false, size: SettingRow.circle)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(recording.title).lineLimit(1)
+                    HStack(spacing: 5) { StatusLight(state: status.light); Text(status.text).monospacedDigit() }
+                        .font(.meta).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 4)
+            }
+            .font(.row)
+            .padding(.vertical, 5).padding(.horizontal, PopoverModule.bleed)
+            .frame(height: 40)
+            .background(hovered ? AnyShapeStyle(.quaternary.opacity(0.7)) : AnyShapeStyle(.clear),
+                        in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .help(status.reason ?? "")
+        .accessibilityElement(children: .combine)
     }
 }
 

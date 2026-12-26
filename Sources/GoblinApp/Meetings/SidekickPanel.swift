@@ -5,8 +5,26 @@ import GoblinEngines
 import GoblinMeetings
 import SwiftUI
 
-/// What the Sidekick shows besides the recording itself: window or pill, notes or not, the mark being labelled, a
-/// short confirmation line, and recent levels for its meters.
+/// The Sidekick's last five levels of each track, oldest first. Apart from `SidekickModel`, so a new one redraws only
+/// the meters.
+@MainActor
+final class SidekickLevels: ObservableObject {
+    @Published private(set) var microphone = Array(repeating: 0.0, count: 5)
+    @Published private(set) var system = Array(repeating: 0.0, count: 5)
+
+    func push(microphone: Float, system: Float) {
+        self.microphone = Array((self.microphone + [SidekickModel.meter(microphone)]).suffix(5))
+        self.system = Array((self.system + [SidekickModel.meter(system)]).suffix(5))
+    }
+
+    func reset() {
+        microphone = Array(repeating: 0, count: 5)
+        system = microphone
+    }
+}
+
+/// What the Sidekick shows besides the recording itself: window or pill, notes or not, the mark being labelled, and a
+/// short confirmation line.
 @MainActor
 final class SidekickModel: ObservableObject {
     /// The pill instead of the window.
@@ -22,8 +40,7 @@ final class SidekickModel: ObservableObject {
     var labelDraft = ""
     /// "Copied 12 lines.", for a couple of seconds.
     @Published var flash: String?
-    @Published private(set) var microphoneLevels = Array(repeating: 0.0, count: 5)
-    @Published private(set) var systemLevels = Array(repeating: 0.0, count: 5)
+    let levels = SidekickLevels()
     /// The consent reminder at the top of the captions, until dismissed for this recording.
     @Published var showsConsent = true
     /// Captures only: open scrolled back to the oldest line, with the scroller showing.
@@ -43,16 +60,6 @@ final class SidekickModel: ObservableObject {
         self.collapsed = collapsed
         self.expanded = expanded
         self.keepOnTop = keepOnTop
-    }
-
-    func push(microphone: Float, system: Float) {
-        microphoneLevels = Array((microphoneLevels + [Self.meter(microphone)]).suffix(5))
-        systemLevels = Array((systemLevels + [Self.meter(system)]).suffix(5))
-    }
-
-    func resetLevels() {
-        microphoneLevels = Array(repeating: 0, count: 5)
-        systemLevels = microphoneLevels
     }
 
     func say(_ line: String) {
@@ -191,12 +198,10 @@ final class SidekickController: NSObject, NSWindowDelegate {
         meetings.willStop = { [weak self] in if self?.model.editingMark != nil { self?.commitLabel() } }
         meetings.$phase.combineLatest(meetings.$sidekickVisible).sink { [weak self] phase, visible in
             guard let self else { return }
-            if case .recording(let recording) = phase {
-                self.model.push(microphone: recording.microphoneLevel, system: recording.systemLevel)
-                self.setShown(visible)
-            } else {
-                self.setShown(false)
-            }
+            if case .recording = phase { self.setShown(visible) } else { self.setShown(false) }
+        }.store(in: &subscriptions)
+        meetings.levels.$reading.sink { [model] reading in
+            model.levels.push(microphone: reading.microphone, system: reading.system)
         }.store(in: &subscriptions)
         NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification).sink { [weak self] _ in
             Task { @MainActor in self?.keepOnScreen() }
@@ -212,7 +217,7 @@ final class SidekickController: NSObject, NSWindowDelegate {
         shown = show
         fadeOut?.cancel()
         if show {
-            model.resetLevels()
+            model.levels.reset()
             if model.editingMark != nil { endLabel(leaveField: false) }
             if model.collapsed { placePill(from: windowFrame(expanded: model.expanded)) } else { setWindowFrame(windowFrame(expanded: model.expanded), animated: false) }
             let showing = current

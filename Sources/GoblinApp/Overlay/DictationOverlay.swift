@@ -376,7 +376,8 @@ private struct OverlayBubble: View {
                 Image(systemName: "checkmark.circle.fill").font(.system(size: 15)).foregroundStyle(GoblinBrand.neon)
                 Text("\(Text(ready.title).fontWeight(.semibold)) is ready").font(.row).lineLimit(1)
                 Text(ready.detail).font(.status).foregroundStyle(.white.opacity(0.5)).monospacedDigit().lineLimit(1)
-                Button("Open") { model.perform(.openMeeting(id: ready.meetingID)) }.buttonStyle(OverlayPillStyle()).accessibilityLabel("Open").padding(.leading, 2)
+                Button("Open") { model.perform(ready.recordingID.map(OverlayAction.openRecording) ?? .openMeeting(id: ready.meetingID)) }
+                    .buttonStyle(OverlayPillStyle()).accessibilityLabel("Open").padding(.leading, 2)
             }
         case .meetingInterrupted(let notice):
             VStack(alignment: .leading, spacing: 0) {

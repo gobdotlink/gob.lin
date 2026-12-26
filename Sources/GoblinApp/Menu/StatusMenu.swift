@@ -45,11 +45,17 @@ extension AppModel {
             ])
         }
         // Only Carbon can distinguish tap from hold. A menu key equivalent would paste on key-down.
-        return sections + meetingMenu + [[
+        return sections + meetingMenu + [importMenu + [MenuCommand(title: "Open Recordings") { self.openRecording() }], [
             MenuCommand(title: "Paste Last Dictation", enabled: canPasteLastTranscript,
                         subtitle: insertion.shortcutFailure == nil ? insertion.pasteLabel : nil) { self.pasteLastTranscript() },
             MenuCommand(title: "Settings…", shortcut: KeyboardShortcut(",")) { self.openSettings(.general) },
         ]] + moreMenu
+    }
+
+    /// Bringing in audio, video or a link: the popover's Recordings buttons, and a section of the right-click menu.
+    var importMenu: [MenuCommand] {
+        [MenuCommand(title: "Import Files…") { self.importRecording(link: false) },
+         MenuCommand(title: "Paste Link…") { self.importRecording(link: true) }]
     }
 
     func confirmDiscardCommandResult(_ id: UUID) {

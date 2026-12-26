@@ -45,15 +45,32 @@ struct GoblinCLI {
                 return
             }
             if arguments.first == "mcp" {
-                // The meetings MCP server on stdio, as the app runs it; --root reads another meetings folder.
-                guard arguments.count == 1 || (arguments.count == 3 && arguments[1] == "--root" && !arguments[2].hasPrefix("--")) else {
-                    throw CommandError.usage("Usage: goblin mcp [--root <dir>]")
+                // The MCP server on stdio, as the app runs it, but without the app's switches. Recordings only come from a
+                // folder named here, and naming one leaves the person's own meetings out.
+                var folders: [String: URL] = [:], rest = arguments.dropFirst()
+                while let option = rest.popFirst() {
+                    guard ["--root", "--recordings-root"].contains(option), folders[option] == nil,
+                          let value = rest.popFirst(), !value.hasPrefix("--") else {
+                        throw CommandError.usage("Usage: goblin mcp [--root <dir>] [--recordings-root <dir>]")
+                    }
+                    folders[option] = URL(fileURLWithPath: value, isDirectory: true)
                 }
-                MeetingsMCPServer.serveStandardIO(root: arguments.count == 3 ? URL(fileURLWithPath: arguments[2], isDirectory: true) : MeetingStorage.root)
+                let meetings = folders["--root"], recordings = folders["--recordings-root"]
+                MeetingsMCPServer.serveStandardIO(root: meetings ?? MeetingStorage.root, recordingsRoot: recordings) { source in
+                    switch source {
+                    case .meetings: meetings != nil || recordings == nil ? nil : "This server reads only a recordings folder. Start it with --root <dir> too for meetings."
+                    case .recordings: recordings != nil ? nil : "This server reads only meetings. Start it with --recordings-root <dir> for recordings."
+                    case .imports: "Only the gob.lin app can add recordings for an AI app."
+                    }
+                }
             }
             if arguments.first == "meetings", !MeetingsCommand.needsSpeechModel(arguments) {
                 // Meeting folders only; no speech model is loaded.
                 try await MeetingsCommand.run(arguments)
+                return
+            }
+            if arguments.first == "recordings", !RecordingsCommand.needsSpeechModel(arguments) {
+                try await RecordingsCommand.run(arguments)
                 return
             }
             if arguments == ["models"] {
@@ -104,6 +121,8 @@ struct GoblinCLI {
                                          previewAvailable: model.capabilities.livePreview)
             } else if arguments.first == "meetings" {
                 try await MeetingsCommand.run(arguments, engine: runtime.engine, recognition: options)
+            } else if arguments.first == "recordings" {
+                try await RecordingsCommand.run(arguments, engine: runtime.engine, recognition: options)
             } else if arguments.first == "benchmark" {
                 try await SpeechBenchmark.run(Array(arguments.dropFirst()), engine: runtime.engine, options: options)
             } else {
@@ -354,7 +373,8 @@ private struct GoblinCommands {
       goblin rewrite-eval <dictionary-eval.jsonl> --glossary <terms> | --no-glossary
                                                    Saved AI cleanup over those results; sends transcripts to the provider
         [--source raw|text] [--concurrency 4] [--context <contexts.json>]
-      goblin mcp [--root <dir>]                   Meetings MCP server on stdio, as GoblinApp mcp runs it
+      goblin mcp [--root <dir>] [--recordings-root <dir>]
+                                                  MCP server on stdio, as GoblinApp mcp runs it
       goblin meetings list | show <id> [--markdown]  Meetings as JSON (or a Markdown note) [--root <dir>]
       goblin meetings process <folder> [--preset offline|fast32|fast128]
                                                    Diarize and write the transcript; downloads the diarizer on first use
@@ -365,6 +385,12 @@ private struct GoblinCommands {
       goblin meetings notes <id> [--tool codex|claude] [--notes-model <id>] [--thinking <level>] [--out <file>]
                                                    Write notes with your own Codex or Claude Code; sends the transcript
       goblin meetings notes-tools                  Codex and Claude Code on this Mac, their models, and the pick
+      goblin recordings import <file or link> --root <dir>
+                                                   Transcribe a file or link and keep a video's telling pictures
+      goblin recordings list | show <id> [--markdown]  Recordings as JSON (or a Markdown note) [--root <dir>]
+      goblin recordings summarize <id> --root <dir> [--tool codex|claude]
+                                                   Write a summary with your own Codex or Claude Code; sends the
+                                                   transcript and pictures
       --model-dir <path> overrides the model cache for any command.
       --model <id> chooses a catalog model. --language auto|<code> sets recognition language.
 

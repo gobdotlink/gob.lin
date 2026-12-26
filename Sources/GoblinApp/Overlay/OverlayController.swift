@@ -50,7 +50,7 @@ enum OverlayPhase: Equatable {
         case .profileQuestion: "Which profile?"
         case .meetingOffer: "Record this call?"
         case .meetingRecording: "Recording"
-        case .meetingReady: "Meeting ready"
+        case .meetingReady(let ready): ready.recordingID == nil ? "Meeting ready" : "Recording ready"
         case .meetingInterrupted: "Recording stopped"
         case .meetingQuiet: "Still recording"
         case .error: "Needs attention"
@@ -108,6 +108,8 @@ struct ProfileQuestion: Equatable {
 
 struct MeetingReady: Equatable {
     var meetingID: String
+    /// A recording brought in, not a meeting: Open goes to Recordings.
+    var recordingID: UUID? = nil
     var title: String
     /// "42 min · 1 voice to name".
     var detail: String
@@ -151,6 +153,7 @@ enum OverlayAction {
     case placeApp(ProfileQuestion, profile: String?)
     case recordMeeting(bundleID: String), dismissMeetingOffer, systemAudioSettings
     case openMeeting(id: String), recordRest, dismissInterruption, keepGoing, stopMeeting
+    case openRecording(UUID)
 }
 
 enum OverlayPosition: String, CaseIterable {

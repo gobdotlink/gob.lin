@@ -1,14 +1,15 @@
 import GoblinMeetings
 import SwiftUI
 
-/// Naming a voice, in a popover over the meeting's page so the transcript stays in reach: three clips to listen to,
-/// names it could be and why, and a name field that completes from People and the call's list. With more than one
-/// voice to name it walks through them ("1 of 3"), longest talker first. Renaming a named voice uses the same view
-/// with the field ready. On a call that listed fewer people than I heard, the shared-laptop case waits behind a
-/// disclosure. In person there's no participant list, so it offers That's Me first, as it does for someone heard
-/// beside you on a call's mic.
+/// Naming a voice, in a popover over the meeting's or recording's page so the transcript stays in reach: three clips to
+/// listen to, names it could be and why, and a name field that completes from People and the call's list, with a menu of
+/// everyone it could be. With more than one voice to name it walks through them ("1 of 3"), longest talker first. Renaming
+/// a named voice uses the same view with the field ready. On a call that listed fewer people than I heard, the
+/// shared-laptop case waits behind a disclosure. In person there's no participant list, so it offers That's Me first, as it
+/// does for someone heard beside you on a call's mic.
 struct WhoIsThisView: View {
-    let meeting: StoredMeeting
+    /// Nil for a voice in a recording, which came through no call and has no list of who was there.
+    let meeting: StoredMeeting?
     let lane: MeetingLane
     let lanes: [MeetingLane]
     let turns: [TranscriptTurn]
@@ -19,13 +20,29 @@ struct WhoIsThisView: View {
     var people: [String] = []
     /// Remember voices is on, so the name given here is learned.
     var remembersVoices = false
+    /// What becomes of the voice once it's named, where that's not as in a meeting.
+    var footnote: String? = nil
+    /// Something to answer about remembering voices; nil when there's nothing to ask.
+    var question: Question? = nil
+    struct Question {
+        let title, detail, yes, no: String
+        let answer: (Bool) -> Void
+    }
+    /// Says it's music or another sound, for good, unlike Not Now; nil where that can't be said.
+    var onNotVoice: (() -> Void)? = nil
+    /// Takes that back. Set once it was said, and then there's nobody to name.
+    var onIsVoice: (() -> Void)? = nil
     /// Renaming a voice that already has a name: no suggestions, the field filled in.
     var renaming = false
+    /// The name it has is my guess, so leaving it as it is and saying so confirms it.
+    var confirms = false
     /// "1 of 3" while walking through several voices; nil for one.
     var position: (index: Int, count: Int)? = nil
     let player: MeetingPlayer
     let onName: (String) -> Void
     var onSkip: (() -> Void)? = nil
+    /// Takes the name away again; nil where that can't be done here.
+    var onRemoveName: (() -> Void)? = nil
     /// The clip's own line, shown in the transcript.
     var onShowInTranscript: (TranscriptTurn) -> Void = { _ in }
     let onClose: () -> Void
@@ -35,16 +52,18 @@ struct WhoIsThisView: View {
     @State private var laptopOwner = ""
     @FocusState private var fieldFocused: Bool
 
-    private var inPerson: Bool { meeting.kind == .inPerson }
+    private var inPerson: Bool { meeting?.kind == .inPerson }
+    /// The call's app, or what stands in for it.
+    private var source: String? { meeting.flatMap { $0.source.isEmpty ? nil : $0.source } }
     /// On a call, a voice from this Mac's mic that isn't you: someone in the room, who the call never listed.
     private var besideYou: Bool { !inPerson && lane.isOnMicrophoneOnly }
     private var clips: [TranscriptTurn] { MeetingTimeline.clips(of: lane.name, in: turns) }
     private var suggestions: [SpeakerSuggestion] {
         guard !renaming else { return [] }
-        // A voice that sounds like someone comes first; the participant list fills in the rest.
-        let listed = inPerson || besideYou ? [] : SpeakerSuggestions.suggestions(lanes: lanes, participants: participants)
-        let heard = voiceSuggestions.filter { $0.name != lane.name }
-        return Array((heard + listed.filter { item in !heard.contains { $0.name == item.name } }).prefix(3))
+        let listed = inPerson || besideYou ? []
+            : SpeakerSuggestions.suggestions(lanes: lanes, participants: participants, limit: participants.all.count)
+        return SpeakerSuggestions.ordered(heard: voiceSuggestions.filter { $0.name != lane.name }, listed: listed,
+                                          participants: participants, known: people, sharedRoom: extraVoices > 0)
     }
     private var extraVoices: Int {
         renaming || inPerson || besideYou ? 0 : SpeakerSuggestions.extraVoices(lanes: lanes, participants: participants)
@@ -80,6 +99,13 @@ struct WhoIsThisView: View {
             .prefix(6).map { $0 }
     }
 
+    /// This page's other voices, for one person heard as two.
+    private var otherVoices: [String] { lanes.map(\.name).filter { $0 != lane.name } }
+    /// Everyone else to pick from.
+    private var everyone: [String] {
+        people.filter { name in !lanes.contains { $0.name.caseInsensitiveCompare(name) == .orderedSame } }
+    }
+
     /// Whether the typed name is someone already known, or someone new.
     private var typedIsNew: Bool {
         let known = people + participants.all + lanes.map(\.name)
@@ -96,17 +122,7 @@ struct WhoIsThisView: View {
                     clipRow(clip)
                 }
             }
-            if !choices.isEmpty {
-                CapsHeader("Could be").padding(.top, 14).padding(.bottom, 4)
-                VStack(spacing: 0) {
-                    ForEach(Array(choices.enumerated()), id: \.offset) { index, choice in
-                        if index > 0 { Hairline() }
-                        choiceRow(choice, index: index)
-                    }
-                }
-            }
-            if extraVoices > 0 { sharedLaptopLine.padding(.top, 12) }
-            nameField.padding(.top, 14)
+            if onIsVoice == nil { naming }
             footer.padding(.top, 14)
         }
         .padding(18)
@@ -124,10 +140,27 @@ struct WhoIsThisView: View {
         .onDisappear { player.stop() }
     }
 
+    /// Who it could be, and what else can be said about it.
+    @ViewBuilder private var naming: some View {
+        if !choices.isEmpty {
+            CapsHeader("Could be").padding(.top, 14).padding(.bottom, 4)
+            VStack(spacing: 0) {
+                ForEach(Array(choices.enumerated()), id: \.offset) { index, choice in
+                    if index > 0 { Hairline() }
+                    choiceRow(choice, index: index)
+                }
+            }
+        }
+        if extraVoices > 0 { sharedLaptopLine.padding(.top, 12) }
+        nameField.padding(.top, 14)
+        if let onNotVoice { notVoiceLine(onNotVoice).padding(.top, 14) }
+        if let question { ask(question).padding(.top, onNotVoice == nil ? 14 : 10) }
+    }
+
     private var header: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(renaming ? "Rename \(lane.name)" : "Who's This?").font(.cardTitle)
+                Text(onIsVoice != nil ? "Not a Voice" : renaming ? "Rename \(lane.name)" : "Who's This?").font(.cardTitle)
                 Text(lead).font(.status).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
@@ -139,17 +172,22 @@ struct WhoIsThisView: View {
 
     private var lead: String {
         let talked = MeetingTimeline.length(lane.talkSeconds)
+        if onIsVoice != nil { return "Heard for \(talked). I won't ask for a name or suggest one for this sound." }
         // A lane someone merged from both tracks came through neither alone.
         let mixed = Set(lane.stretches.map(\.track)).count > 1
-        return inPerson || mixed ? "\(lane.name) talked for \(talked)."
+        return meeting == nil || inPerson || mixed ? "\(lane.name) talked for \(talked)."
             : besideYou ? "\(lane.name) talked for \(talked), through your mic."
-            : "\(lane.name) talked for \(talked), through the \(meeting.source.isEmpty ? "call" : meeting.source) audio."
+            : "\(lane.name) talked for \(talked), through the \(source ?? "call") audio."
     }
 
     private var typedName: String { typed.trimmingCharacters(in: .whitespacesAndNewlines) }
 
+    private var isUnchanged: Bool { typedName == lane.name }
+    private var canUseTyped: Bool { !typedName.isEmpty && (!isUnchanged || confirms) }
+
     private func useTyped() {
-        if !typedName.isEmpty { onName(typedName) }
+        // In a meeting, Return on the name as it is closes this.
+        if canUseTyped || meeting != nil && !typedName.isEmpty { onName(typedName) }
     }
 
     private func clipRow(_ clip: TranscriptTurn) -> some View {
@@ -212,14 +250,47 @@ struct WhoIsThisView: View {
                         ForEach(completions, id: \.self) { name in Text(name).textInputCompletion(name) }
                     }
                     .accessibilityLabel("Name for \(lane.name)")
-                Button(renaming ? "Rename" : "Use Name", action: useTyped)
-                    .disabled(typedName.isEmpty || typedName == lane.name)
+                if !otherVoices.isEmpty || !everyone.isEmpty {
+                    Menu {
+                        if !otherVoices.isEmpty {
+                            Section("Same Voice As") { ForEach(otherVoices, id: \.self) { name in Button(name) { onName(name) } } }
+                        }
+                        if !everyone.isEmpty {
+                            Section("People") { ForEach(everyone, id: \.self) { name in Button(name) { onName(name) } } }
+                        }
+                    } label: { IconButtonLabel(symbol: "chevron.down") }
+                    .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+                    .help("Choose someone I know, or another voice here")
+                    .accessibilityLabel("Choose a name for \(lane.name)")
+                }
+                Button(confirms && isUnchanged ? "Confirm" : renaming ? "Rename" : "Use Name", action: useTyped)
+                    .disabled(!canUseTyped)
                     .keyboardShortcut(typedName.isEmpty ? nil : .defaultAction)
+                    // Only while Return presses it, when the system fills it. Before that it stays the grey of a button that's off.
+                    .tint(typedName.isEmpty ? nil : GoblinBrand.moss)
             }
             if typedIsNew, typedName != lane.name {
                 Text("New person: I haven't heard of \(typedName) before.").font(.meta).foregroundStyle(.secondary)
             }
         }
+    }
+
+    /// Apart from Not Now, which only closes this, and from what the footer says about naming.
+    private func notVoiceLine(_ mark: @escaping () -> Void) -> some View {
+        VStack(spacing: 10) {
+            Hairline()
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Music or another sound?").font(.status)
+                    Text("I won't ask about it again in this recording.").font(.meta).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                Button("Not a Voice", action: mark)
+            }
+            // The question after it brings its own.
+            if question == nil { Hairline() }
+        }
+        .accessibilityElement(children: .contain)
     }
 
     /// The rare case of two people on one laptop: a quiet line until it's wanted.
@@ -236,21 +307,41 @@ struct WhoIsThisView: View {
             }
             .padding(.top, 6)
         } label: {
-            Text("Two people on one laptop? \(meeting.source.isEmpty ? "The call" : meeting.source) listed \(participants.all.count == 1 ? "1 person" : "\(participants.all.count) people"), but I heard \(participants.all.count + extraVoices).")
+            Text("Two people on one laptop? \(source ?? "The call") listed \(participants.all.count == 1 ? "1 person" : "\(participants.all.count) people"), but I heard \(participants.all.count + extraVoices).")
                 .font(.status).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
         .onChange(of: sharedLaptop) { _, open in if open, laptopOwner.isEmpty { laptopOwner = owners.first ?? "" } }
     }
 
+    private func ask(_ question: Question) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Hairline()
+            Text(question.title).font(.row.weight(.semibold)).padding(.top, 6)
+            Text(question.detail)
+                .font(.meta).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                Button(question.yes) { question.answer(true) }
+                Button(question.no) { question.answer(false) }
+            }
+            Hairline().padding(.top, 6)
+        }
+        .accessibilityElement(children: .contain)
+    }
+
     private var footer: some View {
         HStack(spacing: 10) {
-            Text(remembersVoices ? "I'll remember this voice for next time." : "Remember voices is off, so I'll ask again next time.")
-                .font(.meta).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            // While it's still being asked, there's nothing to say yet.
+            if question == nil, onIsVoice == nil {
+                Text(footnote ?? (remembersVoices ? "I'll remember this voice for next time." : "Remember voices is off, so I'll ask again next time."))
+                    .font(.meta).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             Spacer(minLength: 8)
+            if let onIsVoice { Button("This Is a Voice", action: onIsVoice) }
+            if renaming, let onRemoveName { Button("Remove Name", action: onRemoveName) }
             if let onSkip, let position, position.count > 1 {
                 Button("Skip", action: onSkip)
             }
-            Button(position.map { $0.count > 1 } == true ? "Done" : "Not Now", action: onClose).keyboardShortcut(.cancelAction)
+            Button(onIsVoice != nil || position.map { $0.count > 1 } == true ? "Done" : "Not Now", action: onClose).keyboardShortcut(.cancelAction)
         }
     }
 }

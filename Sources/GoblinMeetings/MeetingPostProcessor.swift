@@ -205,7 +205,20 @@ public struct MeetingPostProcessOptions: Sendable {
             let diarizer = Nemotron3Diarizer(config: config, models: models)
             let start = Date()
             log("telling voices apart in \(Int(Double(samples.count) / MeetingAudio.sampleRate)) s of audio")
-            let (probabilities, frames) = try diarizer.processComplete(samples)
+            // A minute at a time: `processComplete` gives the same spans, but holds the whole track's features, a third
+            // of a gigabyte per recorded hour.
+            var probabilities: [Float] = [], frames = 0
+            func take(_ results: [Nemotron3ChunkResult]) {
+                for result in results {
+                    probabilities += result.probabilities
+                    frames += result.frameCount
+                }
+            }
+            for start in stride(from: 0, to: samples.count, by: 960_000) {
+                diarizer.appendAudio(Array(samples[start..<min(start + 960_000, samples.count)]))
+                take(try diarizer.processBufferedAudio())
+            }
+            take(try diarizer.finishStream())
             let spans = Nemotron3Diarizer.segments(probabilities: probabilities, frameCount: frames)
                 .map { DiarizedSpan(speaker: $0.speakerIndex, start: Double($0.startSeconds), end: Double($0.endSeconds)) }
             return DiarizationResult(spans: spans, modelLoadSeconds: loadSeconds, diarizeSeconds: Date().timeIntervalSince(start))
@@ -339,7 +352,7 @@ public enum MeetingPostProcessor {
             if let voiceOptions, let heard = microphoneHeard, let microphoneSamples {
                 // You without this meeting's own earlier sample, which would only match itself.
                 let id = directory.lastPathComponent
-                let samples = voiceOptions.people.people().first(where: \.isMe)?.samples.filter { $0.meetingID != id }.map(\.embedding) ?? []
+                let samples = voiceOptions.people.people().first(where: \.isMe)?.meetingSamples.filter { $0.meetingID != id }.map(\.embedding) ?? []
                 do {
                     let split = try await microphoneTurns(microphone, spans: heard, system: remote, systemSpans: spans,
                                                           audio: microphoneSamples, excluded: muted + dictations, yourSamples: samples,
@@ -391,7 +404,8 @@ public enum MeetingPostProcessor {
         let names = speakerNames(directory)
         if !names.isEmpty, let data = try? Data(contentsOf: attributedURL),
            let previous = try? JSONDecoder.meeting.decode([TranscriptTurn].self, from: data) {
-            let carried = carryNames(names, from: previous, to: turns, others: others)
+            // A label naming itself (a guess taken off) says nothing about the voices of this run.
+            let carried = carryNames(names.filter { $0.key != $0.value }, from: previous, to: turns, others: others)
             namesCleared = carried.cleared
             try JSONEncoder.pretty.encode(Relabel(turns: turns, names: carried.names))
                 .write(to: directory.appendingPathComponent(MeetingStorage.relabelFile), options: .atomic)
@@ -607,7 +621,14 @@ public enum MeetingPostProcessor {
 
     /// speakers.json: diarized label → name. Labels are only stable for one diarization run; a re-run
     /// with another preset may number voices differently.
+    /// Those someone gave or processing did, and beside them the ones only filled in from another meeting's.
     public static func speakerNames(_ directory: URL) -> [String: String] {
+        let given = givenNames(directory)
+        return (MeetingVoices.read(directory)?.guesses(beside: given) ?? [:]).merging(given) { _, given in given }
+    }
+
+    /// speakers.json alone: what to change and save, sync and learn from.
+    static func givenNames(_ directory: URL) -> [String: String] {
         guard let data = try? Data(contentsOf: directory.appendingPathComponent(MeetingStorage.speakersFile)),
               let names = try? JSONDecoder().decode([String: String].self, from: data) else { return [:] }
         return names.filter { !$0.value.trimmingCharacters(in: .whitespaces).isEmpty }

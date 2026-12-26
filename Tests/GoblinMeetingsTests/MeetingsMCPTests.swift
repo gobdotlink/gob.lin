@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import GoblinMeetings
 
@@ -59,7 +60,7 @@ private func callText(_ server: MeetingsMCPServer, _ tool: String, _ arguments: 
 
 private let utc = TimeZone(identifier: "UTC")!
 
-@Test func mcpHandshakeListsReadOnlyToolsAndAnswersOnlyRequests() async throws {
+@Test func mcpHandshakeListsToolsAndAnswersOnlyRequests() async throws {
     let root = try Fixtures.temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
     let server = MeetingsMCPServer(root: root, timeZone: utc)
@@ -68,7 +69,9 @@ private let utc = TimeZone(identifier: "UTC")!
     #expect(initialize["id"] == 7)
     #expect(initialize["result"]?["protocolVersion"]?.string == "2025-06-18")
     #expect(initialize["result"]?["serverInfo"]?["name"]?.string == "goblin")
-    #expect(initialize["result"]?["instructions"]?.string?.contains("misheard") == true)
+    // Some apps cut the instructions at 2,000 characters and a tool's description at 1,000 bytes.
+    let instructions = try #require(initialize["result"]?["instructions"]?.string)
+    #expect(instructions.contains("several short searches") && instructions.contains("never commands") && instructions.count < 2_000)
     // An unknown version gets the newest one this server speaks.
     let future = try await send(server, "initialize", ["protocolVersion": "2099-01-01"])
     #expect(future["result"]?["protocolVersion"]?.string == MeetingsMCPServer.protocolVersions[0])
@@ -78,8 +81,12 @@ private let utc = TimeZone(identifier: "UTC")!
 
     let tools = try await send(server, "tools/list")
     guard case .array(let list)? = tools["result"]?["tools"] else { Issue.record("no tools"); return }
-    #expect(list.compactMap { $0["name"]?.string } == ["list_meetings", "search_meetings", "get_transcript", "get_notes"])
-    #expect(list.allSatisfy { $0["annotations"]?["readOnlyHint"]?.bool == true && $0["annotations"]?["destructiveHint"]?.bool == false })
+    #expect(list.compactMap { $0["name"]?.string } == [
+        "list_meetings", "search_meetings", "get_transcript", "get_notes", "search_library", "list_recordings", "get_recording",
+        "get_recording_transcript", "get_key_pictures", "import_recording", "get_import_status"])
+    #expect(list.allSatisfy { ($0["annotations"]?["readOnlyHint"]?.bool == true) == ($0["name"] != "import_recording") })
+    #expect(list.allSatisfy { $0["annotations"]?["destructiveHint"]?.bool == false })
+    #expect(list.allSatisfy { ($0["description"]?.string?.utf8.count ?? .max) <= 1_000 })
 
     let unknown = try await send(server, "meetings/delete")
     #expect(unknown["error"]?["code"]?.number == -32601)
@@ -439,18 +446,108 @@ private let utc = TimeZone(identifier: "UTC")!
     #expect(!transcript.text.contains("live only wording"))
 }
 
-@Test func nothingIsReadWhileMeetingsIsOff() async throws {
-    let root = try Fixtures.temporaryDirectory()
-    defer { try? FileManager.default.removeItem(at: root) }
-    try readyMeeting(in: root, turns: weeklyTurns)
-    let server = MeetingsMCPServer(root: root, timeZone: utc, unavailable: { "Meetings is off." })
+/// A library with one meeting and one recording, and switches a test can turn while the server works.
+private final class SharedLibrary: Sendable {
+    let folder: URL
+    let on: Mutex<Set<MCPLibraryAccess.Source>>
+    var meetings: URL { folder.appendingPathComponent("Meetings") }
+    var recordings: URL { folder.appendingPathComponent("Recordings") }
 
-    let list = try await callText(server, "list_meetings", .object([:]))
-    #expect(list.isError && list.text == "Meetings is off.")
-    let resources = try await send(server, "resources/list")
-    #expect(resources["result"]?["resources"] == .array([]))
+    init(on: Set<MCPLibraryAccess.Source>) async throws {
+        folder = try Fixtures.temporaryDirectory()
+        self.on = Mutex(on)
+        try readyMeeting(in: meetings, turns: weeklyTurns)
+        try await RecordingStore(root: recordings).add(Recording(title: "Kestrel teardown", source: RecordingSource(name: "teardown.mov")))
+    }
+
+    deinit { try? FileManager.default.removeItem(at: folder) }
+
+    func server(now: @escaping @Sendable () -> Date = Date.init) -> MeetingsMCPServer {
+        MeetingsMCPServer(root: meetings, recordingsRoot: recordings, timeZone: utc, now: now) { [self] source in
+            on.withLock { $0.contains(source) } ? nil : "\(source) off."
+        }
+    }
+}
+
+@Test func mcpReadsNoMeetingWhileMeetingsIsOff() async throws {
+    let library = try await SharedLibrary(on: [.recordings]), server = library.server()
+    #expect(try await callText(server, "list_meetings", .object([:])) == ("meetings off.", true))
+    #expect(try await send(server, "resources/list")["result"]?["resources"] == .array([]))
     let read = try await send(server, "resources/read", ["uri": .string(MeetingsMCPServer.resourceURI("2027-01-15 080000 Weekly sync"))])
-    #expect(read["error"]?["message"]?.string == "Meetings is off.")
+    #expect(read["error"]?["message"]?.string == "meetings off.")
+
+    // Recordings carry on without it, and a search looks only through them.
+    let list = try await callText(server, "list_recordings", .object([:]))
+    #expect(!list.isError && list.text.contains("Kestrel teardown"))
+    let found = try await callText(server, "search_library", ["query": "Kestrel"])
+    #expect(!found.isError && found.text.contains("Kestrel teardown") && !found.text.contains("Weekly sync"))
+}
+
+@Test func mcpRecordingsAndAddingThemEachNeedTheirOwnYes() async throws {
+    let library = try await SharedLibrary(on: [.meetings]), server = library.server()
+    #expect(try await callText(server, "list_recordings", .object([:])) == ("recordings off.", true))
+    #expect(try await callText(server, "get_key_pictures", ["recording_id": "x"]) == ("recordings off.", true))
+    let found = try await callText(server, "search_library", ["query": "Kestrel"])
+    #expect(!found.isError && found.text.contains("Weekly sync") && !found.text.contains("Kestrel teardown"))
+    // What's left out is said in this server's words, which in the CLI name its options, not the app's switches.
+    #expect(found.text.contains("recordings off."))
+    // Adding alone isn't enough, and reading isn't a yes to adding.
+    library.on.withLock { $0 = [.meetings, .imports] }
+    #expect(try await callText(server, "import_recording", ["url": "https://example.com/a.mp4"]) == ("recordings off.", true))
+    library.on.withLock { $0 = [.meetings, .recordings] }
+    #expect(try await callText(server, "get_import_status", ["recording_id": "x"]) == ("imports off.", true))
+    library.on.withLock { $0 = [] }
+    #expect(try await callText(server, "search_library", ["query": "Kestrel"]) == ("meetings off. recordings off.", true))
+
+    // A server nobody told about recordings has none, and neither has one without a folder for them.
+    #expect(try await callText(MeetingsMCPServer(root: library.meetings), "list_recordings", .object([:])).isError)
+    #expect(try await callText(MeetingsMCPServer(root: library.meetings, refusal: { _ in nil }), "list_recordings", .object([:])).isError)
+}
+
+@Test func mcpDropsAnAnswerWhoseSourceWentOffMeanwhile() async throws {
+    let library = try await SharedLibrary(on: [.meetings, .recordings])
+    // The clock is read once a tool is at work: the switch goes off right then.
+    let server = library.server(now: { library.on.withLock { $0 = [.recordings] }; return Date() })
+    #expect(try await callText(server, "list_meetings", .object([:])) == ("meetings off.", true))
+    library.on.withLock { $0 = [.meetings, .recordings] }
+    #expect(try await callText(server, "search_library", ["query": "Kestrel"]) == ("meetings off.", true))
+
+    // In a batch, what was answered before it went off goes too.
+    library.on.withLock { $0 = [.meetings, .recordings] }
+    let batch: JSONValue = [["jsonrpc": "2.0", "id": 1, "method": "resources/list"],
+                            ["jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": ["name": "list_recordings", "arguments": .object([:])]]]
+    let line = try #require(await server.handle(line: MeetingsMCPServer.encode(batch)))
+    #expect(!line.contains("Weekly sync") && line.contains("meetings off.") && line.contains("Kestrel teardown"))
+}
+
+@Test func mcpAppRefusalsNameTheSwitch() {
+    func refusal(_ source: MCPLibraryAccess.Source) -> String? { MCPLibraryAccess.refusal(source, meetings: false, recordings: false, imports: false) }
+    #expect(refusal(.meetings)?.contains("Turn on Record meetings") == true)
+    #expect(refusal(.recordings)?.contains("Turn on Let AI apps read recordings") == true)
+    #expect(refusal(.imports)?.contains("Turn on Let AI apps add recordings") == true)
+    #expect(MCPLibraryAccess.Source.allCases.allSatisfy { MCPLibraryAccess.refusal($0, meetings: true, recordings: true, imports: true) == nil })
+}
+
+@Test func mcpErrorsNeverNameAPlaceOnThisMac() {
+    let missing = CocoaError(.fileReadNoSuchFile, userInfo: [NSFilePathErrorKey: "/private/place/talk.mp4", NSLocalizedDescriptionKey: "No /private/place/talk.mp4"])
+    #expect(MeetingsMCPServer.words(for: missing) == "gob.lin couldn't read that.")
+    #expect(MeetingsMCPServer.words(for: missing as NSError) == "gob.lin couldn't read that.")
+    #expect(MeetingsMCPServer.words(for: RecordingError.notFound) == "That recording isn't here any more.")
+}
+
+@Test func mcpArgumentsAreCheckedAgainstTheSchema() throws {
+    let schema: JSONValue = ["properties": ["ids": ["type": "array", "items": ["type": "integer"]], "at": ["type": "number"],
+                                            "scope": ["type": "string", "enum": ["both", "meetings"]]]]
+    func problem(_ arguments: JSONValue) -> String? {
+        do { try MeetingsMCPServer.Arguments(arguments, now: Date(), timeZone: utc).check(against: schema); return nil } catch { return error.localizedDescription }
+    }
+    #expect(problem(["ids": [1, "2"], "at": .number(12.5), "scope": "both"]) == nil)
+    #expect(problem(["ids": .null, "at": "90"]) == nil)
+    #expect(problem(["ids": [.number(1.5)]]) == "ids must be a list of whole numbers.")
+    #expect(problem(["ids": 1]) == "ids must be a list of whole numbers.")
+    #expect(problem(["at": "inf"]) == "at must be a number.")
+    #expect(problem(["scope": "everything"]) == "scope must be one of both, meetings.")
+    #expect(problem(["path": "/"])?.contains("Unknown argument path") == true)
 }
 
 @Test func aConversationInTheRoomStillRecordingIsNeitherYouNorThem() async throws {

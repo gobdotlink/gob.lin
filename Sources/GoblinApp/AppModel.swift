@@ -33,6 +33,8 @@ final class AppModel: ObservableObject {
     /// Dictation first: meeting chunks wait while a take runs from key-down to insertion.
     let speechPriority = SpeechPriorityGate()
     let meetings: MeetingsController
+    /// Files and links brought in to read, search and play. Works with Meetings off.
+    let recordings: RecordingsController
     /// Treasures found by using gob.lin, and the one a day the overlay celebrates.
     let hoard: HoardModel
     /// The meeting's overlay questions, the Sidekick and ⌃⌥M.
@@ -40,6 +42,10 @@ final class AppModel: ObservableObject {
     let updates = UpdateChecker()
     @Published var mascotState: MascotState = .idle
     @Published var settingsSelection: SettingsSection? = .general
+    /// Where the Meetings or Recordings page should open, once it's there; see `openLibrary`.
+    @Published var libraryMoment: LibraryMoment?
+    private(set) lazy var librarySearch = LibrarySearchModel(library: LibrarySearch(meetings: meetings.library.store, recordings: recordings.store),
+                                                             notes: meetings.notes, servicesEnabled: servicesEnabled) { [weak self] in self?.showsMeetings ?? false }
     /// The profile the Cleanup page opens on; see `openProfile`.
     @Published var cleanupProfileFocus: String?
     /// New for each request, so asking for the same profile again reopens it on that profile.
@@ -94,6 +100,11 @@ final class AppModel: ObservableObject {
         meetings = MeetingsController(defaults: defaults, servicesEnabled: servicesEnabled, speechModels: speechModels,
                                       gate: speechPriority,
                                       root: dataDirectory?.appendingPathComponent("Meetings", isDirectory: true) ?? MeetingStorage.root)
+        let remembersRecordings = DefaultsFlag(defaults, key: RecordingsController.rememberVoicesKey)
+        recordings = RecordingsController(defaults: defaults, servicesEnabled: servicesEnabled,
+                                          store: RecordingStore(root: dataDirectory?.appendingPathComponent("Recordings", isDirectory: true) ?? RecordingStore.defaultRoot,
+                                                                voices: meetings.library.voices, remembersVoices: { remembersRecordings.value }),
+                                          notes: meetings.notes, speechModels: speechModels, gate: speechPriority)
         diagnostics = DiagnosticsModel(environment: diagnosticEnvironment, logDirectory: dataDirectory?.appendingPathComponent("logs", isDirectory: true))
         history = HistoryModel(directory: dataDirectory, defaults: defaults)
         historySync = HistorySyncModel(history: history, enabled: servicesEnabled)
@@ -107,6 +118,15 @@ final class AppModel: ObservableObject {
         // Meeting transcripts read the same words when they're shown, from disk, so an edit applies to the next render.
         MeetingVocabulary.dictionary = { (try? dictionaryRepository.load()) ?? [] }
         meetings.vocabulary = { [dictionary] in dictionary.entries.map(\.spelling) }
+        recordings.vocabulary = meetings.vocabulary
+        recordings.meetingIsRecording = { [meetings] in meetings.isRecording }
+        recordings.peopleChanged = { [meetings] in
+            let before = meetings.people
+            meetings.refreshPeople()
+            if meetings.people != before { meetings.recheckVoices() }
+        }
+        meetings.$people.dropFirst().sink { [recordings] _ in recordings.lookAgainAtVoices() }.store(in: &subscriptions)
+        meetings.forgetRecordingVoices = { [recordings] in try await recordings.forgetVoices() }
         permissions = PermissionModel(snapshot: servicesEnabled ? nil : .init(microphone: .notDetermined, accessibility: false, inputMonitoring: false), monitorSystem: servicesEnabled, diagnostics: diagnostics)
         pasteboard = servicesEnabled ? .general : .withUniqueName()
         insertion = TextInsertionService(pasteboard: pasteboard, defaults: defaults, registerShortcuts: servicesEnabled)
@@ -260,8 +280,24 @@ final class AppModel: ObservableObject {
             case .recordMeeting, .dismissMeetingOffer, .systemAudioSettings, .openMeeting, .recordRest, .dismissInterruption,
                  .keepGoing, .stopMeeting:
                 self.meetingSurfaces?.perform(action)
+            case .openRecording(let id):
+                self.overlay.hide()
+                self.recordings.focusedID = id
+                self.openSettings(.recordings)
             }
         }
+        recordings.onReady = { [weak self] recording in
+            guard let self, !self.shuttingDown else { return }
+            // The page shows it already, unless another is selected, the filter just let it go, or its window is closed,
+            // minimized or behind another.
+            if NSApp.isActive, self.settingsSelection == .recordings, self.recordings.isShowing(recording.id),
+               NSApp.mainWindow?.identifier?.rawValue.hasPrefix("settings") == true { return }
+            let part = recording.transcript.canRetry ? "pictures only" : recording.pictures.canRetry ? "transcript only" : nil
+            let ready = MeetingReady(meetingID: "", recordingID: recording.id, title: recording.title,
+                                     detail: part ?? MeetingTimeline.length(recording.media?.duration ?? 0))
+            self.overlay.showCompletion(.meetingReady(ready), session: UUID())
+        }
+        recordings.start()
         // Screenshots set meeting states by hand; with no surfaces, none of them reach the real overlay.
         meetingSurfaces = servicesEnabled ? MeetingSurfaces(meetings: meetings, overlay: overlay, defaults: defaults) { [weak self] id in
             self?.openMeeting(id)
@@ -1359,6 +1395,8 @@ final class AppModel: ObservableObject {
         unsavedCommand = nil
         pastePanel?.dismiss()
         updates.stop()
+        // First, since a fetch from a link can take a couple of seconds to stop its tools. Its work uses the speech model too.
+        let recordingsShutdown = Task { [recordings] in await recordings.shutdown() }
         diagnostics.developmentLog.record(.shutdownRequested, area: .application)
         hotkeys.shutdown()
         permissions.stop()
@@ -1369,6 +1407,7 @@ final class AppModel: ObservableObject {
         // The meeting's last chunks use the speech model, so it closes before the model shuts down.
         meetingSurfaces?.shutdown()
         await meetings.shutdown()
+        await recordingsShutdown.value
         let modelShutdown = Task { [speechModels] in await speechModels.shutdown() }
         await processingQueue.shutdown()
         await captureDrainTask?.value

@@ -141,6 +141,7 @@ struct MeetingNotesSection: View {
             if !notes.summary.isEmpty {
                 Text(linked(notes.resolve(notes.summary, names: shown))).font(.transcript).lineSpacing(3)
                     .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                    .askWords(notes.summary).askLine(notes.summary)
             }
             if !notes.actionItems.isEmpty {
                 heading("Action items")
@@ -152,7 +153,7 @@ struct MeetingNotesSection: View {
                 heading("Decisions")
                 ForEach(Array(notes.decisions.enumerated()), id: \.offset) { _, decision in
                     let decided = decision.status == .decided
-                    line(at: decision.at) {
+                    line(decision.text, at: decision.at) {
                         Image(systemName: decided ? "checkmark.circle" : "questionmark.circle")
                             .foregroundStyle(decided ? AnyShapeStyle(GoblinBrand.mossText) : AnyShapeStyle(GoblinBrand.candleText))
                     } text: {
@@ -165,14 +166,14 @@ struct MeetingNotesSection: View {
             ForEach(Array(notes.sections.enumerated()), id: \.offset) { _, section in
                 Text(notes.resolve(section.heading, names: shown)).font(.cardTitle).padding(.top, 20).padding(.bottom, 4)
                 ForEach(Array(section.items.enumerated()), id: \.offset) { _, item in
-                    line(at: item.at) { Text("•").foregroundStyle(.secondary) } text: { Text(linked(notes.resolve(item.text, names: shown))) }
+                    line(item.text, at: item.at) { Text("•").foregroundStyle(.secondary) } text: { Text(linked(notes.resolve(item.text, names: shown))) }
                 }
                 if let ids = section.screens, let screens { ScreenFigures(ids: ids, context: screens) }
             }
             if !notes.marks.isEmpty {
                 heading("Your marks")
                 ForEach(Array(notes.marks.enumerated()), id: \.offset) { _, mark in
-                    line(at: mark.t) {
+                    line(mark.note, at: mark.t) {
                         Image(systemName: "flag.fill").foregroundStyle(GoblinBrand.candle)
                     } text: {
                         let label = mark.label.map { Text($0 + ": ").fontWeight(.semibold) } ?? Text("")
@@ -207,31 +208,24 @@ struct MeetingNotesSection: View {
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityHint(done ? "Done. Untick if it's still to do." : "Tick when it's done.")
+            .askWords(item.task, item.at)
             if let at = item.at { timeButton(at) }
         }
-        .padding(.vertical, 3)
+        .padding(.vertical, 3).askLine(item.task, item.at)
     }
 
-    /// One item: a glyph, the text, and the moment it came from.
-    private func line<Glyph: View, Words: View>(at: Double?, @ViewBuilder glyph: () -> Glyph, @ViewBuilder text: () -> Words) -> some View {
+    /// One item, `stored` as the notes have it: a glyph, the text, and the moment it came from.
+    private func line<Glyph: View, Words: View>(_ stored: String, at: Double?, @ViewBuilder glyph: () -> Glyph, @ViewBuilder text: () -> Words) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             glyph().font(.status.weight(.medium)).frame(width: 16).accessibilityHidden(true)
             text().font(.transcript).lineSpacing(2).frame(maxWidth: .infinity, alignment: .leading)
-                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled).askWords(stored, at)
             if let at { timeButton(at) }
         }
-        .padding(.vertical, 3)
+        .padding(.vertical, 3).askLine(stored, at)
     }
 
-    private func timeButton(_ at: Double) -> some View {
-        Button { onMoment(at) } label: {
-            Text(MeetingTimeline.clock(at)).font(.meta).monospacedDigit().foregroundStyle(GoblinBrand.mossText)
-                .padding(.horizontal, 5).padding(.vertical, 2).contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help("Play from here and show it in the transcript")
-        .accessibilityLabel("Play from \(MeetingTimeline.clock(at))")
-    }
+    private func timeButton(_ at: Double) -> some View { MeetingTimeButton(at: at) { onMoment(at) } }
 
     /// What the person typed during the call, as typed, marked as theirs with a moss edge.
     private func yourNotes(_ text: String) -> some View {
@@ -309,6 +303,22 @@ struct MeetingNotesSection: View {
     }
 }
 
+/// A time in a meeting that plays from there and shows it in the transcript.
+struct MeetingTimeButton: View {
+    let at: Double
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(MeetingTimeline.clock(at)).font(.meta).monospacedDigit().foregroundStyle(GoblinBrand.mossText)
+                .padding(.horizontal, 5).padding(.vertical, 2).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Play from here and show it in the transcript")
+        .accessibilityLabel("Play from \(MeetingTimeline.clock(at))")
+    }
+}
+
 /// The goblin writing: look down with the quill, and one line on what it's doing.
 struct MeetingWritingLine: View {
     let text: String
@@ -357,7 +367,8 @@ struct MeetingPlaceholderLines: View {
 
 // MARK: - The bar under the page
 
-/// Under a meeting's page: the player strip, then the template the notes follow and a field to say what to change.
+/// Under a meeting's page: the player strip, then the template the notes follow and a field to say what to change, or,
+/// while Ask is open, the field to ask in instead: one field at a time.
 /// Picking a template rewrites the notes with it; an ask rewrites them with those words on top of the template.
 /// Every rewrite can be undone from the page.
 struct MeetingAskBar<Strip: View>: View {
@@ -365,6 +376,10 @@ struct MeetingAskBar<Strip: View>: View {
     let notes: MeetingNotes?
     @ObservedObject var model: MeetingNotesModel
     let strip: Strip
+    let source: AskSource
+    let thread: AskThread
+    /// The transcript lies over the bar. Half a field to ask in would stick out from under it, so it waits; its draft stays.
+    let isCovered: Bool
     let onWrite: (_ template: NotesTemplate?, _ ask: String?) -> Void
     let onEditTemplates: () -> Void
 
@@ -380,6 +395,21 @@ struct MeetingAskBar<Strip: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             strip
+            if thread.isOpen {
+                // Gone, but for its room: the page would move as the transcript comes and goes.
+                AskComposer(source: source, thread: thread, notes: model)
+                    .opacity(isCovered ? 0 : 1).disabled(isCovered).accessibilityHidden(isCovered)
+            } else { changes }
+        }
+        .animation(.easeOut(duration: 0.14), value: focused)
+        .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 12)
+        .frame(maxWidth: .infinity)
+        .background(.bar)
+        .overlay(alignment: .top) { Hairline() }
+    }
+
+    private var changes: some View {
+        VStack(alignment: .leading, spacing: 8) {
             if focused, ask.isEmpty, canWrite {
                 HStack(spacing: 6) {
                     ForEach(Self.suggestions, id: \.self) { suggestion in
@@ -397,11 +427,6 @@ struct MeetingAskBar<Strip: View>: View {
                 Text(MeetingNotesModel.sharingDescription(to: settings.tool.company)).font(.meta).foregroundStyle(.secondary)
             }
         }
-        .animation(.easeOut(duration: 0.14), value: focused)
-        .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 12)
-        .frame(maxWidth: .infinity)
-        .background(.bar)
-        .overlay(alignment: .top) { Hairline() }
     }
 
     private var templateMenu: some View {

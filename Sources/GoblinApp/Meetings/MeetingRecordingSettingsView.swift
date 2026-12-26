@@ -74,7 +74,11 @@ struct MeetingRecordingSettingsView: View {
                 Text("Ask shows a prompt. Always records without asking. Choose Never to ignore calls in that app.")
             }
         }
-        if meetings.enabled { recordingOptions }
+        // Recordings use the notes model too, and AI apps can read them, with or without meetings.
+        if meetings.enabled { recordingOptions } else {
+            MeetingNotesSettingsSection(model: meetings.notes)
+            AIAppsSettingsSection(model: meetings.aiApps, meetingsOn: false)
+        }
     }
 
     @ViewBuilder private var recordingOptions: some View {
@@ -144,7 +148,7 @@ struct MeetingRecordingSettingsView: View {
             }
         } header: { CapsHeader("Speakers") }
         MeetingNotesSettingsSection(model: meetings.notes)
-        AIAppsSettingsSection(model: meetings.aiApps)
+        AIAppsSettingsSection(model: meetings.aiApps, meetingsOn: true)
         Section {
             LabeledContent {
                 Text("1 week").foregroundStyle(.secondary)

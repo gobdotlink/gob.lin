@@ -13,8 +13,8 @@ binary = binary_directory / "goblin"
 fixtures = root / "Tests/EvaluationSmoke/fixtures"
 
 
-def run(*arguments, status=0):
-    result = subprocess.run([str(binary), *map(str, arguments)], capture_output=True, text=True, timeout=20)
+def run(*arguments, status=0, input=None):
+    result = subprocess.run([str(binary), *map(str, arguments)], input=input, capture_output=True, text=True, timeout=20)
     assert result.returncode == status, (arguments, result.returncode, result.stderr)
     return result
 
@@ -111,6 +111,23 @@ with tempfile.TemporaryDirectory(prefix="goblin-cli-smoke-") as temporary:
     assert json.loads(run("meetings", "process", scratch, status=2).stderr)["error"]["code"] == "usage"
     assert json.loads(run("meetings", "simulate", "--system", scratch / "missing.wav", status=2).stderr)["error"]["code"] == "usage"
 
+    recordings = scratch / "recordings"
+    recordings.mkdir()
+    assert json.loads(run("recordings", "list", "--root", recordings).stdout) == []
+    assert json.loads(run("recordings", "show", "missing", "--root", recordings, status=1).stderr)["error"]["code"] == "operation_failed"
+    for command in ("import", "summarize"):
+        error = json.loads(run("recordings", command, "missing", status=2).stderr)["error"]
+        assert error["code"] == "usage" and f"{command} needs --root" in error["message"]
+    assert json.loads(run("recordings", "list", "--root", audio, status=1).stderr)["error"]["code"] == "operation_failed"
+    # Refused before anything is fetched, for what the link on stdin says.
+    assert "isn't secure" in run("recordings", "import", "-", "--root", recordings, status=1, input="http://example.com/a.mp4\n").stderr
+    # A stage that fails fails the command, and what was saved is still printed.
+    broken = scratch / "broken.mov"
+    broken.write_text("not a movie")
+    failed = run("recordings", "import", broken, "--root", recordings, "--one-voice", status=1)
+    assert json.loads(failed.stdout)["recording"]["transcript"]["status"] == "failed"
+    assert "broken.mov" in failed.stderr
+
     invalid = scratch / "invalid.jsonl"
     invalid.write_text("{not json}\n")
     failure = json.loads(run("eval", invalid, fixtures / "B.jsonl", status=1).stderr)
@@ -118,21 +135,49 @@ with tempfile.TemporaryDirectory(prefix="goblin-cli-smoke-") as temporary:
 
 assert json.loads(run("--unknown", status=2).stderr)["error"]["code"] == "usage"
 
-# The meetings MCP server: every stdout line is one JSON-RPC answer, and a notification gets none.
+# The MCP server: every stdout line is one JSON-RPC answer, and a notification gets none. It reads only the folders it's given.
 with tempfile.TemporaryDirectory(prefix="goblin-mcp-smoke-") as temporary:
     requests = [
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}}},
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
-        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_meetings", "arguments": {}}},
+        *({"jsonrpc": "2.0", "id": 3 + index, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
+          for index, (name, arguments) in enumerate([("list_meetings", {}), ("list_recordings", {}),
+                                                     ("import_recording", {"url": "https://example.com/talk.mp4"}),
+                                                     ("search_library", {"query": "kestrel"})])),
     ]
-    result = subprocess.run([str(binary), "mcp", "--root", temporary], input="".join(json.dumps(r) + "\n" for r in requests),
-                            capture_output=True, text=True, timeout=20)
-    assert result.returncode == 0, result.stderr
-    answers = [json.loads(line) for line in result.stdout.splitlines()]
-    assert [answer["id"] for answer in answers] == [1, 2, 3], result.stdout
+
+    def mcp(*folders):
+        lines = run("mcp", *folders, input="".join(json.dumps(r) + "\n" for r in requests)).stdout.splitlines()
+        answers = [json.loads(line) for line in lines]
+        assert [answer["id"] for answer in answers] == [1, 2, 3, 4, 5, 6], lines
+        return answers, [(answer["result"]["isError"], answer["result"]["content"][0]["text"]) for answer in answers[2:]]
+
+    # Apart, so each has to be read from the folder that was named for it.
+    root, library = Path(temporary, "meetings"), Path(temporary, "recordings")
+    root.mkdir()
+    broken = Path(temporary, "kestrel.mov")
+    broken.write_text("not a movie")
+    run("recordings", "import", broken, "--root", library, "--one-voice", status=1)
+
+    answers, (meetings, recordings, added, found) = mcp("--root", root)
     assert answers[0]["result"]["serverInfo"]["name"] == "goblin"
-    assert {tool["name"] for tool in answers[1]["result"]["tools"]} == {"list_meetings", "search_meetings", "get_transcript", "get_notes"}
-    assert answers[2]["result"]["content"][0]["text"] == "No meetings match."
+    assert [tool["name"] for tool in answers[1]["result"]["tools"]] == [
+        "list_meetings", "search_meetings", "get_transcript", "get_notes", "search_library", "list_recordings", "get_recording",
+        "get_recording_transcript", "get_key_pictures", "import_recording", "get_import_status"]
+    assert meetings == (False, "No meetings match.")
+    assert recordings[0] and "--recordings-root" in recordings[1]
+    assert added[0] and "--recordings-root" in added[1]
+    # A refusal here names an option, never a switch in the app's Settings.
+    assert not found[0] and "--recordings-root" in found[1] and "Settings" not in "".join(text for _, text in (recordings, added, found))
+
+    # A recordings folder alone never brings the person's own meetings, and nothing is ever added from here.
+    _, (meetings, recordings, added, found) = mcp("--recordings-root", library)
+    assert meetings[0] and "--root" in meetings[1]
+    assert not recordings[0] and "# kestrel\n" in recordings[1]
+    assert added == (True, "Only the gob.lin app can add recordings for an AI app.")
+    assert not found[0] and "--root" in found[1] and "Settings" not in found[1]
+    for flags in [("--root",), ("--root", "--recordings-root"), ("--root", temporary, "--root", temporary), ("--frob", temporary)]:
+        assert json.loads(run("mcp", *flags, status=2).stderr)["error"]["code"] == "usage"
 
 print("CLI smoke passed: JSON/JSONL, recorded replay, isolated history export, ID-aligned eval, structured failures, local-only missing-model result, MCP stdio.")
