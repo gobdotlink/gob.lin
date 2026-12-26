@@ -1,10 +1,12 @@
 import Foundation
 
-/// What Who's This? offers for a recording's voices.
+/// Who People says a recording's voices are, and what Who's This? offers for the rest.
 public struct RecordingVoiceHints: Sendable, Equatable {
     /// Who a voice still waiting for a name sounds like, by the name it's shown under.
     public var suggestions: [String: [SpeakerSuggestion]] = [:]
-    /// Voices close enough that a meeting would name them. A recording only asks.
+    /// Voice label → who it is for sure, for voices nobody decided about. Shown as their name, and never saved or learned.
+    public var recognized: [String: String] = [:]
+    /// Who a voice may well be, by the name it's shown under: close, but not enough to name it without asking.
     public var likely: [String: String] = [:]
     /// Names to pick from: everyone in People, then the ones given in other recordings.
     public var people: [String] = []
@@ -15,19 +17,32 @@ public struct RecordingVoiceHints: Sendable, Equatable {
 
     public init() {}
 
-    /// `people` without what this recording taught.
-    init(_ voices: [MeetingVoice], names: [String: String], people: [Person]) {
-        let open = voices.filter { VoiceMatching.waitsForName($0.label, names: names) }
+    /// `given` is what the person decided, and `people` is without what this recording taught.
+    init(_ voices: [MeetingVoice], given: [String: String], people: [Person]) {
+        // A voice whose name was taken away names itself, and so keeps guesses off any voice joined to it.
+        let open = voices.filter { voice in
+            let lane = given[voice.label] ?? voice.label
+            return given[lane] != lane && MeetingTimeline.isUnnamed(lane)
+        }
         // Everyone in People can be in a recording, you included, as in the room. Only what counts as sounding alike is
         // offered: a recording's voices are often strangers, who are all a little like somebody.
         let close = VoiceMatching.match(open, people: people, participants: MeetingParticipants(), inPerson: true, inRecording: true)
-        var matches = VoiceMatching.bestPerLane(close, names: names)
+        var matches = VoiceMatching.bestPerLane(close, names: given)
             .filter { $0.value.similarity >= VoiceMatching.suggestThreshold }
-        for (label, match) in matches where match.named {
-            likely[names[label] ?? label] = match.name
-            matches[label]?.named = false
+        for (label, match) in matches {
+            // The lane's own label can have been joined to another since.
+            let lane = given[label] ?? label, joined = ([lane] + given.keys).filter { (given[$0] ?? $0) == lane }
+            // Only the voice the others were joined to can name them all: joining can be how one of them lost that name.
+            guard match.named, joined.contains(lane), let own = close[lane], own.named, own.personID == match.personID else {
+                likely[lane] = match.name
+                matches[label]?.named = false
+                continue
+            }
+            // Every voice joined to it too, also one that said too little for a voiceprint.
+            for joined in joined { recognized[joined] = match.name }
         }
-        suggestions = VoiceSuggestions.suggestions(MeetingVoices(voices: voices, matches: matches), names: names, people: people, in: "recording")
+        suggestions = VoiceSuggestions.suggestions(MeetingVoices(voices: voices, matches: matches),
+                                                   names: given.merging(recognized) { $1 }, people: people, in: "recording")
     }
 }
 

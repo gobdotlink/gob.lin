@@ -254,6 +254,7 @@ import os
         case MeetingNotesError.failed(let tool, let message): "\(tool.title) couldn't answer: \(message)"
         case MeetingNotesError.unreadableAnswer: "The answer came back in a shape I couldn't read."
         case MeetingNotesError.noTranscript: "There's no transcript to ask about yet."
+        case RecordingError.nameChanged: "A speaker's name changed, so I stopped before sending anything else."
         default: error.localizedDescription
         }
     }

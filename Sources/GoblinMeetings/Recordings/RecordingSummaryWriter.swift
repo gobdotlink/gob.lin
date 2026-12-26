@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// Writes a recording's summary with the notes model the person chose. A short recording takes one request, or two when
 /// it has more pictures than are worth sending one by one. A long one is written up in parts and then put together.
@@ -42,9 +43,12 @@ public enum RecordingSummaryWriter {
         public var media: URL?
         /// `RecordingStore.evidenceRevision`.
         public var revision: String
+        /// Which of `names` nobody gave: they're sent only while they hold.
+        var guesses: [String: String] = [:]
 
         public init(recording: Recording, transcript: RecordingTranscript?, names: [String: String], moments: [RecordingMoment], frames: URL,
-                    media: URL?, revision: String) {
+                    media: URL?, revision: String, guesses: [String: String] = [:]) {
+            self.guesses = guesses
             self.recording = recording
             self.transcript = transcript
             self.names = names
@@ -74,7 +78,26 @@ public enum RecordingSummaryWriter {
         let scratch = store.summaryScratch(id).appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: scratch) }
-        let written = try await write(evidence, settings: settings, vocabulary: vocabulary, runner: runner, scratch: scratch, progress: progress, log: log)
+        // Asked before each request, as a long recording's go out over minutes.
+        let nameChanged = Mutex(false)
+        let checked: NotesModelRunner = { [guesses = evidence.guesses] request in
+            var request = request
+            let proceed = request.proceed
+            request.proceed = {
+                guard await store.stillNames(id, guesses) else {
+                    nameChanged.withLock { $0 = true }
+                    return false
+                }
+                return await proceed()
+            }
+            return try await runner(request)
+        }
+        let written: Written
+        do {
+            written = try await write(evidence, settings: settings, vocabulary: vocabulary, runner: checked, scratch: scratch, progress: progress, log: log)
+        } catch is CancellationError where nameChanged.withLock({ $0 }) && !Task.isCancelled {
+            throw RecordingError.nameChanged
+        }
         try Task.checkCancellation()
         // Evidence that changed meanwhile, such as a new transcript, leaves the summary marked out of date, not lost.
         let summary = try await store.publish(written, imagesIn: scratch, for: id)

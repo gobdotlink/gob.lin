@@ -61,6 +61,8 @@ import UniformTypeIdentifiers
     private(set) var hasVoices = false
     private var palette = VoiceColors([])
     private(set) var names: [String: String] = [:]
+    /// The names a person decided on, without the ones I gave: what an undo goes back to.
+    private var given: [String: String] = [:]
     /// Who the voices without a name sound like, and names to pick from.
     private(set) var hints = RecordingVoiceHints()
     /// What's still to be answered about remembering voices in recordings, while Remember voices is on.
@@ -71,6 +73,21 @@ import UniformTypeIdentifiers
         /// A yes from before I asked about these: whether it's for this many others, named and not learned from, too.
         case named(Int)
     }
+    /// The voice Who's This? is open for: the name it had then, and its labels.
+    struct Asking {
+        var voice: String
+        var labels: [String]
+    }
+    /// A name I give it or take off it meanwhile waits until that closes, instead of taking the popover away from what's
+    /// being typed.
+    @ObservationIgnored var asking: Asking? {
+        didSet {
+            guard asking == nil, heldBack else { return }
+            heldBack = false
+            reloads += 1
+        }
+    }
+    @ObservationIgnored private var heldBack = false
     /// Plays Who's This?'s clips, so listening to a voice leaves the page's playhead where it is.
     let clips = MeetingPlayer()
     @ObservationIgnored private var media: URL?
@@ -164,8 +181,9 @@ import UniformTypeIdentifiers
 
     func load(_ recording: Recording) async {
         self.recording = recording
-        let transcript = await store.transcript(id), names = await store.speakerNames(id), moments = await store.moments(id)
-        let hints = await store.voiceHints(id), notVoices = await store.notVoices(id)
+        var transcript = await store.transcript(id), names = await store.speakerNames(id)
+        let moments = await store.moments(id)
+        let given = await store.givenNames(id), hints = await store.voiceHints(id), notVoices = await store.notVoices(id)
         let left = controller.remembersVoices == true && controller.coversNamed == nil ? await store.unlearned().filter { $0 != id }.count : 0
         let summary = await store.summary(id), earlier = await store.earlierSummaries(id), evidence = await store.evidenceRevision(id)
         var original = Original.opening, media: URL?
@@ -178,6 +196,11 @@ import UniformTypeIdentifiers
             if let link = recording.source.link { original = .page(link) } else { original = .missing(error.localizedDescription, changed: changed) }
         }
         guard !Task.isCancelled else { return }
+        // Only the names wait. In another transcript the same label can be someone else.
+        heldBack = if let asking, let transcript, transcript.createdAt == self.transcript?.createdAt {
+            transcript.turns.contains { asking.labels.contains($0.label ?? $0.speaker) && $0.speaker != asking.voice }
+        } else { false }
+        if heldBack { (transcript, names) = (self.transcript, self.names) }
         // A new summary makes undoing an edit to the last one wrong.
         var replaced: RecordingStore.EarlierSummary?
         if summary?.written != self.summary?.written {
@@ -187,6 +210,7 @@ import UniformTypeIdentifiers
         let marked = { (moments: [RecordingMoment]) in moments.filter { $0.reason == .marked }.count }
         if loaded, marked(moments) > marked(self.moments) { flashKept() }
         self.names = names
+        self.given = given
         self.hints = hints
         voiceQuestion = !hints.canRemember ? nil : controller.remembersVoices == nil ? .recordings : left > 0 && controller.coversNamed == nil ? .named(left) : nil
         self.summary = summary
@@ -320,6 +344,34 @@ import UniformTypeIdentifiers
         }
     }
 
+    /// One of the voices shown under a name, told apart by where it's first heard.
+    struct Heard: Identifiable {
+        let labels: [String]
+        let first: TranscriptTurn
+        var id: String { labels[0] }
+    }
+
+    /// The voices shown under `name`. One I gave that name is changed by itself, so a wrong guess can go without the ones
+    /// that are right. What a person joined, or gave one name, stays one.
+    func heard(_ name: String) -> [Heard] {
+        var lanes: [[String]] = []
+        for label in labels(name) {
+            let lane = { [given] (label: String) in given[label] ?? label }
+            if let index = lanes.firstIndex(where: { lane($0[0]) == lane(label) }) { lanes[index].append(label) } else { lanes.append([label]) }
+        }
+        return lanes.compactMap { lane in turns.first { lane.contains($0.label ?? $0.speaker) }.map { Heard(labels: lane, first: $0) } }
+    }
+
+    /// Nobody has said that these are `voice`: the name is mine, and I'd still give it.
+    func isGuess(_ voice: String, _ labels: [String]) -> Bool { labels.contains { hints.recognized[$0] == voice } }
+
+    /// Why a voice has the name I gave it; nil once a person has said who it is. A name given to several voices has one only
+    /// while all of it is mine, unless it's asked for the `labels` of one.
+    func reason(_ voice: String, _ labels: [String]? = nil) -> String? {
+        guard labels.map({ isGuess(voice, $0) }) ?? (hints.recognized.values.contains(voice) && !given.values.contains(voice)) else { return nil }
+        return "I named this voice because it sounds like \(voice == MeetingPostProcessor.microphoneLabel ? "you" : "\(voice) in People")."
+    }
+
     /// Gets ready to play a voice's clips: one thing is heard at a time.
     func listen() {
         player.pause()
@@ -343,18 +395,23 @@ import UniformTypeIdentifiers
         reveal = .line(line.id)
     }
 
-    func rename(_ voice: String, to name: String) {
+    /// `heard` is the only one of the voices under that name to change; without it, all of them.
+    func rename(_ voice: String, _ heard: Heard? = nil, to name: String) {
         let typed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         // Names are matched exactly, so "sam" typed for another voice joins the one already here as "Sam".
         let name = voices.first { $0.name != voice && $0.name.caseInsensitiveCompare(typed) == .orderedSame }?.name ?? typed
-        let labels = labels(voice)
-        let before = Dictionary(uniqueKeysWithValues: labels.map { ($0, names[$0] ?? "") })
-        // An empty name takes the name away.
-        guard let first = labels.first, case let now = name.isEmpty ? first : name, now != voice else { return }
-        controller.nameSpeakers(id, before.mapValues { _ in name })
-        let message = name.isEmpty ? "Took the name \(voice) away."
-            : voices.contains { $0.name == now } ? "Merged \(voice) into \(now)."
-            : MeetingTimeline.isUnnamed(voice) ? "Named \(voice) \(now)." : "Renamed \(voice) to \(now)."
+        let all = labels(voice), labels = heard?.labels ?? all
+        let place = heard.flatMap { labels.count < all.count ? " at \(MeetingTimeline.clock($0.first.start))" : nil } ?? ""
+        let before = Dictionary(uniqueKeysWithValues: labels.map { ($0, given[$0] ?? "") })
+        // The name I gave, given again, says I was right.
+        let confirms = name == voice && isGuess(voice, labels)
+        guard let first = labels.first, case let now = name.isEmpty ? first : name, now != voice || confirms else { return }
+        // An empty name takes the name away: a voice named after its own label stays unnamed, however much it sounds like someone.
+        controller.nameSpeakers(id, Dictionary(uniqueKeysWithValues: labels.map { ($0, name.isEmpty ? $0 : name) }))
+        let message = name.isEmpty ? "Took the name \(voice) away\(place)."
+            : confirms ? "Confirmed \(voice)\(place)."
+            : voices.contains { $0.name == now } ? "Merged \(voice)\(place) into \(now)."
+            : MeetingTimeline.isUnnamed(voice) ? "Named \(voice) \(now)." : "Renamed \(voice)\(place) to \(now)."
         changed(message) { [weak self] in
             guard let self else { return }
             controller.nameSpeakers(id, before)

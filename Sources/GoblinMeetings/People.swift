@@ -413,7 +413,7 @@ public enum VoiceMatching {
     ///
     /// Media is mastered and mixed, so a meeting's voices are named by what meetings taught alone: samples from recordings
     /// neither name anyone there nor stand in the way of a name, they only add who to offer.
-    /// `inRecording` is for a recording's own voices, where nobody is named without being asked about anyway.
+    /// `inRecording` is for a recording's own voices, which samples from both can name: that name is only shown, never learned.
     public static func match(_ voices: [MeetingVoice], people: [Person], participants: MeetingParticipants,
                              inPerson: Bool, inRecording: Bool = false) -> [String: MeetingVoices.Match] {
         let others = Set(participants.others.map { $0.lowercased() })

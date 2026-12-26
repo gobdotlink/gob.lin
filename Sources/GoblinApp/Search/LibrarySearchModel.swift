@@ -181,7 +181,7 @@ struct LibraryMoment: Equatable {
                 meaning = left
             } catch {
                 guard !Task.isCancelled else { return }
-                meaning = .failed(!(error is CancellationError) ? Self.why(error) : sameModel() ? "Something I was about to send is gone, so I stopped."
+                meaning = .failed(!(error is CancellationError) ? Self.why(error) : sameModel() ? "Something I was about to send changed or is gone, so I stopped."
                                                                                                : "The notes model changed, so I stopped.")
                 // The tool's own message can hold anything it chose to say back, so it stays private in the log.
                 logger.error("search by meaning failed: \(error.localizedDescription, privacy: .private)")

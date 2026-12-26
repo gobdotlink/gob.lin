@@ -61,6 +61,10 @@ public actor LibrarySearch {
     private struct Entry: Sendable {
         var item: LibraryResult.Item
         var stamp: [MeetingQuery.Stamp]
+        /// A recording's voices, which People can name without any of its files changing.
+        var names: [String: String]
+        /// Which of those nobody gave.
+        var guesses: [String: String]
         /// The title, the source, people and categories: found by themselves, and with any line's words ("mira pricing").
         var facts: [(text: String, words: [Int32])]
         var lines: [Line]
@@ -85,6 +89,8 @@ public actor LibrarySearch {
     private struct Read: Sendable {
         var item: LibraryResult.Item
         var stamp: [MeetingQuery.Stamp]
+        var names: [String: String] = [:]
+        var guesses: [String: String] = [:]
         var passages: [MeetingQuery.Passage]
         var sights: [(moment: RecordingMoment, things: [String])] = []
     }
@@ -108,12 +114,18 @@ public actor LibrarySearch {
     public var isEmpty: Bool { entries.isEmpty }
 
     /// What of these is still there, as of the last read: a deleted screen takes its text with it. Told by where a place is,
-    /// not by its words, which a name or a spelling fix can change.
+    /// not by its words, which a name or a spelling fix can change. Who said it in a recording is as of now.
     public func remaining(_ results: [LibraryResult]) -> [LibraryResult] {
         results.compactMap { result in
             var result = result
             let lines = entries[result.id]?.lines ?? []
-            result.places.removeAll { place in !lines.contains { $0.source == place.source && $0.at == place.at && $0.picture == place.picture } }
+            result.places = result.places.compactMap { place in
+                guard let line = lines.first(where: { $0.source == place.source && $0.at == place.at && $0.picture == place.picture }) else { return nil }
+                var place = place
+                if case .recording = result.id { place.speaker = line.speaker }
+                return place
+            }
+            if case .recording = result.id, let entry = entries[result.id] { result.item.people = entry.item.people }
             result.placeCount = result.places.count
             return result.places.isEmpty ? nil : result
         }
@@ -141,15 +153,15 @@ public actor LibrarySearch {
         for recording in includesRecordings ? await recordings.list() : [] {
             let stamp = MeetingQuery.Stamp.of([RecordingStore.transcriptFile, RecordingStore.speakersFile, RecordingStore.notVoicesFile,
                                                RecordingStore.momentsFile, RecordingStore.summaryFile, RecordingSights.file], in: recordings.directory(recording.id))
-            let names = await recordings.speakerNames(recording.id), notVoices = await recordings.notVoices(recording.id)
+            let (names, guesses) = await recordings.namesAndGuesses(recording.id), notVoices = await recordings.notVoices(recording.id)
             // What isn't a voice can still have another voice's label, from when the two were joined.
             let item = Self.item(recording, title: forAIApps ? MCPBrowse.title(recording) : recording.title,
                                  names: names.filter { !notVoices.contains($0.key) })
-            if let known = known(item, stamp) { current[item.id] = known } else {
+            if let known = known(item, stamp, names) { current[item.id] = known } else {
                 changed.append { [recordings] in
                     let moments = await recordings.moments(recording.id)
                     let things = RecordingSights.load(moments, in: recordings.directory(recording.id))
-                    return Read(item: item, stamp: stamp, passages: await Self.passages(recording, moments, names: names, forAIApps: forAIApps, in: recordings),
+                    return Read(item: item, stamp: stamp, names: names, guesses: guesses, passages: await Self.passages(recording, moments, names: names, forAIApps: forAIApps, in: recordings),
                                 sights: moments.compactMap { moment in things[moment.id].map { (moment, $0) } })
                 }
             }
@@ -171,15 +183,15 @@ public actor LibrarySearch {
         (entries, words, numbers, speakers) = ([:], [], [:], [:])
     }
 
-    private func known(_ item: LibraryResult.Item, _ stamp: [MeetingQuery.Stamp]) -> Entry? {
+    private func known(_ item: LibraryResult.Item, _ stamp: [MeetingQuery.Stamp], _ names: [String: String] = [:]) -> Entry? {
         // Another title can change what is taken out of a summary.
-        guard var entry = entries[item.id], entry.stamp == stamp, entry.item.title == item.title else { return nil }
+        guard var entry = entries[item.id], entry.stamp == stamp, entry.names == names, entry.item.title == item.title else { return nil }
         if entry.item != item { (entry.item, entry.facts) = (item, facts(item)) }
         return entry
     }
 
     private func entry(_ read: Read) -> Entry {
-        Entry(item: read.item, stamp: read.stamp, facts: facts(read.item), lines: read.passages.map { passage in
+        Entry(item: read.item, stamp: read.stamp, names: read.names, guesses: read.guesses, facts: facts(read.item), lines: read.passages.map { passage in
             if let speaker = passage.speaker, speakers[speaker] == nil { speakers[speaker] = number(SearchScorer.words(speaker)) }
             return Line(source: passage.source, speaker: passage.speaker, at: passage.start, picture: passage.picture, text: passage.text,
                         words: number(passage.words))
@@ -192,7 +204,7 @@ public actor LibrarySearch {
         ([item.title, item.source] + item.people + item.labels).map { ($0, number(SearchScorer.words($0))) }
     }
 
-    /// shortcut: words of deleted meetings stay in the table until `clear`; they match nothing.
+    /// shortcut: words of deleted meetings and earlier names stay in the table until `clear`; they match nothing.
     private func number(_ found: [SearchScorer.Word]) -> [Int32] {
         found.map { word in
             if let number = numbers[word.normalized] { return number }
@@ -222,8 +234,10 @@ public actor LibrarySearch {
         let transcript = await store.transcript(recording.id), notVoices = await store.notVoices(recording.id)
         // One voice nobody named has nothing to say about who spoke.
         let named = !names.isEmpty || (transcript?.labels.count ?? 0) > 1
-        var found = (transcript?.turns ?? []).map {
-            MeetingQuery.Passage(source: .transcript, speaker: named && !notVoices.contains($0.label ?? "") ? $0.speaker : nil, start: $0.start, end: $0.end, text: $0.text)
+        // By `names`, which the entry is known by: the transcript's own can have changed since.
+        var found = (transcript?.turns ?? []).map { turn in
+            let label = turn.label ?? turn.speaker
+            return MeetingQuery.Passage(source: .transcript, speaker: named && !notVoices.contains(label) ? names[label] ?? label : nil, start: turn.start, end: turn.end, text: turn.text)
         }
         if var summary = await store.summary(recording.id) {
             if forAIApps { summary = MCPBrowse.shared(summary, of: recording, transcript, names: names) }
@@ -316,7 +330,18 @@ public actor LibrarySearch {
     struct Excerpt: Sendable, Equatable {
         var item: LibraryResult.Item
         var place: LibraryResult.Place
+        /// Names in its recording that nobody gave. All of them, as the title and a summary's text can have any.
+        var guesses: [String: String] = [:]
         var text: String { place.excerpt.map(\.text).joined() }
+    }
+
+    /// All of it is still there, and voices still go by the names they were recognized under.
+    func stillStands(_ excerpts: [Excerpt]) -> Bool {
+        excerpts.allSatisfy { excerpt in
+            guard let entry = entries[excerpt.item.id] else { return false }
+            return RecordingStore.hold(excerpt.guesses, in: entry.names)
+                && entry.lines.contains { $0.source == excerpt.place.source && $0.at == excerpt.place.at && $0.picture == excerpt.place.picture }
+        }
     }
 
     /// The lines closest to any of these wordings, at most a few of each meeting or recording.
@@ -332,7 +357,7 @@ public actor LibrarySearch {
                 if found[key] != nil { found[key]!.score += score; continue }
                 var shown = self.place(entry.lines[key.line], query, weights, limit: characters)
                 shown.excerpt = [ExcerptPart(text: shown.excerpt.map(\.text).joined(), isMatch: false)]
-                found[key] = (score, Excerpt(item: entry.item, place: shown))
+                found[key] = (score, Excerpt(item: entry.item, place: shown, guesses: entry.guesses))
             }
         }
         var taken: [LibraryItemID: Int] = [:]
@@ -353,11 +378,24 @@ public actor LibrarySearch {
                      excerpt: MeetingQuery.excerpt(text, hit: .init(document: 0, score: 0, matched: matched, phrases: query.phrases), limit: limit))
     }
 
+    /// Said, or in a title or a name. The table also has words of what was let go of, such as every meeting's once only
+    /// recordings are searched.
+    private func isSaid(_ word: Int32) -> Bool {
+        entries.values.contains { $0.lines.contains { $0.words.contains(word) } || $0.facts.contains { $0.words.contains(word) } }
+    }
+
     /// For each word in the library, how well it matches each term; empty for the many that match none.
     private func weights(_ query: SearchQuery, fuzzy: Bool, completing: Bool, long: Bool = false) -> [[Double]] {
         let scorer = SearchScorer(query: query, fuzzy: fuzzy)
+        // Or what a picture shows, or in what a voice goes by, such as "Speaker 1".
+        func isShown(_ word: Int32) -> Bool {
+            let named = Set(speakers.filter { $0.value.contains(word) }.keys)
+            return entries.values.contains { entry in
+                entry.sights.contains { $0.things.contains { $0.words.contains(word) } } || !named.isEmpty && entry.lines.contains { $0.speaker.map(named.contains) == true }
+            }
+        }
         let last = completing ? query.terms.last.flatMap { term in
-            term.count > 1 && !words.contains { scorer.weight(term, $0) == 1 } ? term : nil
+            term.count > 1 && !words.indices.contains { scorer.weight(term, words[$0]) == 1 && (isSaid(Int32($0)) || isShown(Int32($0))) } ? term : nil
         } : nil
         var rows = words.map { word in
             var row: [Double] = []
@@ -372,9 +410,7 @@ public actor LibrarySearch {
         }
         guard long else { return rows }
         // Someone says the word itself, so one a letter off is more likely another word than a misheard one. Still found,
-        // as it can be misheard elsewhere. "feature" for "features" is no near-miss. The table also has
-        // words of what was let go of, such as every meeting's once only recordings are searched.
-        func isSaid(_ word: Int32) -> Bool { entries.values.contains { $0.lines.contains { $0.words.contains(word) } || $0.facts.contains { $0.words.contains(word) } } }
+        // as it can be misheard elsewhere. "feature" for "features" is no near-miss.
         for (index, term) in query.terms.enumerated() where rows.indices.contains(where: { !rows[$0].isEmpty && rows[$0][index] == 1 && isSaid(Int32($0)) }) {
             for word in rows.indices where !rows[word].isEmpty && rows[word][index] < 0.8 && !term.hasPrefix(words[word].normalized) { rows[word][index] *= 0.25 }
         }

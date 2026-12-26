@@ -982,6 +982,102 @@ struct SettingsCapture {
             }
             try await recordings.store.delete(outro.id)
             await recordings.reload()
+            // Voices People knows well are named without a tap, one that's only close asks, and a stranger waits. Then a name
+            // that's wrong: corrected, removed for good, put back by Undo, and confirmed.
+            let (known, teacher) = try await SampleRecordings.recognized(samples.memo.source, in: recordings.store)
+            @MainActor func opened() async -> RecordingPage {
+                let page = RecordingPage(known, controller: recordings)
+                await page.load(known)
+                return page
+            }
+            @MainActor func decided(_ names: [String: String]) async throws {
+                for _ in 0..<200 where await recordings.store.givenNames(known.id) != names { try await Task.sleep(for: .milliseconds(10)) }
+                let now = await recordings.store.givenNames(known.id)
+                precondition(now == names, "What a person decided about a name I gave must be saved, and nothing else: \(now)")
+            }
+            let fresh = await opened()
+            precondition(Set(fresh.voices.map(\.name)) == ["Tom", "Leo", "Speaker 4", "Speaker 5"], "Clear matches must be named as it opens: \(fresh.voices.map(\.name))")
+            precondition(fresh.hints.likely == ["Speaker 4": "Priya"] && fresh.reason("Tom") != nil, "Only a close match asks, and a name I gave says why")
+            try await decided([:])
+            try await page("recognized", known, height: 700)
+            for (name, voice, height) in [("recognized", "Tom", 380.0), ("maybe", "Speaker 4", 460)] {
+                let page = await opened()
+                page.listen()
+                let who = RecordingWhoIsThis(voice: voice, page: page) {}.background(Color(nsColor: .windowBackgroundColor))
+                try await shoot("recordings-who-" + name + suffix, AnyView(who), NSSize(width: 400, height: height), dark)
+                page.player.close()
+            }
+            fresh.rename("Tom", to: "Ana")
+            try await decided(["Speaker 1": "Ana"])
+            fresh.undoChange()
+            try await decided([:])
+            fresh.rename("Tom", to: "Tom")
+            try await decided(["Speaker 1": "Tom"])
+            fresh.undoChange()
+            try await decided([:])
+            // Two voices I both called Leo read as one, and each is still changed by itself: first with both mine, then with one confirmed.
+            @MainActor func same(_ labels: [String]) -> Bool { fresh.heard("Leo").map(\.labels) == labels.map { [$0] } }
+            @MainActor func eachAlone(beside kept: [String: String]) async throws {
+                precondition(same(["Speaker 2", "Speaker 3"]), "Voices I gave one name must be told apart")
+                let wrong = fresh.heard("Leo")[1]
+                for (name, saved) in [("Ana", "Ana"), ("", "Speaker 3"), ("Leo", "Leo")] {
+                    fresh.rename("Leo", wrong, to: name)
+                    try await decided(kept.merging(["Speaker 3": saved]) { $1 })
+                    if name != "Leo" {
+                        let after = await opened()
+                        precondition(after.voices.contains { $0.name == "Leo" } && after.voices.contains { $0.name == saved } && after.heard("Leo").count == 1,
+                                     "Changing one Leo must leave the other")
+                        after.player.close()
+                    }
+                    fresh.undoChange()
+                    try await decided(kept)
+                }
+            }
+            try await eachAlone(beside: [:])
+            fresh.rename("Leo", fresh.heard("Leo")[0], to: "Leo")
+            try await decided(["Speaker 2": "Leo"])
+            await fresh.load(known)
+            try await eachAlone(beside: ["Speaker 2": "Leo"])
+            let shared = await opened()
+            shared.listen()
+            let which = RecordingWhoIsThis(voice: "Leo", page: shared) {}.background(Color(nsColor: .windowBackgroundColor))
+            try await shoot("recordings-who-shared" + suffix, AnyView(which), NSSize(width: 400, height: 440), dark)
+            shared.player.close()
+            // A name taken back while Who's This? is open waits for it to close, and can't be confirmed meanwhile.
+            let open = await opened(), tom = open.heard("Tom")[0]
+            open.asking = .init(voice: "Tom", labels: tom.labels)
+            try await recordings.store.nameSpeakers(known.id, ["Speaker 1": "Speaker 1"])
+            await open.load(known)
+            precondition(open.heard("Tom").map(\.labels) == [tom.labels] && !open.isGuess("Tom", tom.labels), "Who's This? must keep the voice it opened for")
+            open.rename("Tom", tom, to: "Tom")
+            try await decided(["Speaker 1": "Speaker 1", "Speaker 2": "Leo"])
+            open.asking = nil
+            await open.load(known)
+            precondition(open.heard("Tom").isEmpty && open.voices.contains { $0.name == "Speaker 1" }, "What waited must show once it closes")
+            open.player.close()
+            try await recordings.store.nameSpeakers(known.id, ["Speaker 1": ""])
+            try await decided(["Speaker 2": "Leo"])
+            // Names a person gave both are one again, as before.
+            fresh.rename("Leo", fresh.heard("Leo")[1], to: "Leo")
+            try await decided(["Speaker 2": "Leo", "Speaker 3": "Leo"])
+            await fresh.load(known)
+            precondition(fresh.heard("Leo").map(\.labels) == [["Speaker 2", "Speaker 3"]], "Voices a person gave one name are changed together")
+            recordings.nameSpeakers(known.id, ["Speaker 2": "", "Speaker 3": ""])
+            try await decided([:])
+            try await page("recognized-removed", known, height: 700) { page in
+                page.rename("Tom", to: "")
+                try? await decided(["Speaker 1": "Speaker 1"])
+                await page.load(known)
+            }
+            let reopened = await opened()
+            precondition(reopened.voices.contains { $0.name == "Speaker 1" && $0.needsName } && reopened.hints.likely["Speaker 1"] == nil, "A removed name must stay off")
+            reopened.markNotVoice("Speaker 1", true)
+            for _ in 0..<200 where await recordings.store.notVoices(known.id).isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+            let marked = await recordings.store.notVoices(known.id)
+            precondition(marked == ["Speaker 1"], "A voice whose name was removed can still be marked as not one")
+            for page in [fresh, reopened] { page.player.close() }
+            for recording in [known, teacher] { try await recordings.store.delete(recording.id) }
+            await recordings.reload()
             try await page("tutorial-wide", samples.tutorial, width: 1_000) { $0.player.seek(246) }
             try await page("find", samples.tutorial, width: 1_000) {
                 $0.query = "unavailable"
@@ -1829,15 +1925,10 @@ private enum SampleRecordings {
                                       RecordingSource(name: "YouTube", link: .init(identity: "youtube:northwind01", page: page, channel: "Northwind")), ago: 9 * day)
         try await store.save(summary(evidence: store.evidenceRevision(gone.id), style: .concise), for: gone.id)
 
-        // The same two people, without names here: one is known from the tutorial.
+        // The same two people, without names here: one is close to someone known from the tutorial, not close enough to name.
         let voices = try await tutorial("Northwind Sync, your questions", file, ago: 4 * day)
-        for (recording, levels) in [(full, [1, 2]), (voices, [1, 3])] {
-            let made = levels.enumerated().map { index, level in
-                var embedding = [Float](repeating: 0, count: VoiceprintModel.dimensions)
-                embedding[level] = 1
-                return MeetingVoice(label: "Speaker \(index + 1)", track: .system, seconds: 40, clipStart: 2, clipEnd: 14, embedding: embedding)
-            }
-            try JSONEncoder().encode(made).write(to: store.directory(recording.id).appendingPathComponent("voices.json"))
+        for (recording, heard) in [(full, [(1, 1), (2, 1)]), (voices, [(1, 0.74), (3, 1)])] as [(Recording, [(place: Int, likeness: Float)])] {
+            try writeVoices(heard, of: recording.id, in: store)
             try await store.nameSpeaker(recording.id, label: "Speaker 1", recording.id == full.id ? "Maya" : "")
         }
 
@@ -1945,6 +2036,45 @@ private enum SampleRecordings {
             let stop = min(next - 0.4, line.1 + Double(line.2.split(separator: " ").count) * 0.38)
             return TranscriptTurn(speaker: line.0, label: line.0, track: .system, start: line.1, end: stop, text: line.2, words: words(line.2, line.1, stop))
         }
+    }
+
+    /// Voiceprints for a recording's voices in order, each this much like the voice at a place and otherwise like nobody.
+    private static func writeVoices(_ heard: [(place: Int, likeness: Float)], of id: UUID, in store: RecordingStore) throws {
+        let made = heard.enumerated().map { index, voice in
+            var embedding = [Float](repeating: 0, count: VoiceprintModel.dimensions)
+            embedding[voice.place] = voice.likeness
+            embedding[100 + index] = (1 - voice.likeness * voice.likeness).squareRoot()
+            return MeetingVoice(label: "Speaker \(index + 1)", track: .system, seconds: 40, clipStart: 2, clipEnd: 14, embedding: embedding)
+        }
+        try JSONEncoder().encode(made).write(to: store.directory(id).appendingPathComponent("voices.json"))
+    }
+
+    /// Five voices nobody has named here: Tom, then Leo heard as two, are clearly people named in `teacher`, the fourth
+    /// may be Priya, and the last is a stranger.
+    static func recognized(_ source: RecordingSource, in store: RecordingStore) async throws -> (recording: Recording, teacher: Recording) {
+        func add(_ title: String, _ lines: [(String, Double, String)], _ heard: [(place: Int, likeness: Float)]) async throws -> Recording {
+            var recording = Recording(title: title, source: source)
+            recording.media = RecordingMediaFacts(duration: 120, hasAudio: true, hasVideo: false, width: 0, height: 0)
+            for stage in [RecordingStage.download, .transcript, .pictures] { recording[stage] = RecordingWork(.done) }
+            try await store.add(recording)
+            try await store.save(RecordingTranscript(turns: turns(lines, until: 120), engine: "parakeet", hasWordTimes: true), for: recording.id)
+            try writeVoices(heard, of: recording.id, in: store)
+            return recording
+        }
+        let teacher = try await add("Northwind road test, part one", [
+            ("Speaker 1", 2, "I'm Tom, and this is the long way round."), ("Speaker 2", 30, "Leo here, holding the map."),
+            ("Speaker 3", 60, "And Priya, in the back with the snacks."),
+        ], [(10, 1), (11, 1), (12, 1)])
+        try await store.nameSpeakers(teacher.id, ["Speaker 1": "Tom", "Speaker 2": "Leo", "Speaker 3": "Priya"])
+        let recording = try await add("Northwind road test, part two", [
+            ("Speaker 1", 2, "We left at six, and the first hour was nothing but rain."),
+            ("Speaker 2", 22, "The wipers gave up before I did. We stopped twice to clear the glass by hand."),
+            ("Speaker 3", 46, "Later, on the studio microphone: that was the moment we should have turned back."),
+            ("Speaker 4", 68, "I voted for turning back. It's on the recording."),
+            ("Speaker 5", 84, "You two still owe me for the parking."),
+            ("Speaker 1", 98, "We'll settle that in part three."),
+        ], [(10, 0.876), (11, 0.915), (11, 0.929), (12, 0.72), (13, 1)])
+        return (recording, teacher)
     }
 
     /// Two people with names, then music that was taken for a third voice.

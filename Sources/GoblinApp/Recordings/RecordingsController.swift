@@ -20,7 +20,7 @@ final class RecordingsController: ObservableObject {
     @Published private(set) var yielding: Set<UUID> = []
     /// Bumped whenever a recording's transcript, pictures, names or summary change on disk, so a page reads them again.
     @Published private(set) var revisions: [UUID: Int] = [:]
-    /// Bumped when People learned or forgot a voice from a recording, so the page on show looks again at who it hears.
+    /// Bumped when People changed, from a recording or anywhere else, so the page on show looks again at who it hears.
     @Published private(set) var voicesRevision = 0
     /// Bumped when I found out what's on some pictures. Only Search shows that, so no page reads anything again.
     @Published private(set) var sights = 0
@@ -529,8 +529,11 @@ final class RecordingsController: ObservableObject {
         }
     }
 
+    /// People changed: a voice can have another name now, or none.
+    func lookAgainAtVoices() { voicesRevision += 1 }
+
     private func voicesChanged() {
-        voicesRevision += 1
+        lookAgainAtVoices()
         peopleChanged()
     }
 
@@ -739,6 +742,7 @@ final class RecordingsController: ObservableObject {
             guard !quitting else { return nil }
             if Task.isCancelled { return RecordingWork(await store.summary(id) == nil ? .cancelled : .done) }
             if error is CancellationError { return changed }
+            if case RecordingError.nameChanged = error { return RecordingWork(.cancelled, message: error.localizedDescription) }
             // The tool's own message can hold anything it chose to say back, so it stays private in the log.
             logger.error("summary failed: \(error.localizedDescription, privacy: .private)")
             return RecordingWork(.failed, message: error.localizedDescription)
@@ -758,9 +762,9 @@ final class RecordingsController: ObservableObject {
         if runs {
             importDesk.open(root: store.root)
             // Turned off in Settings: what an AI app still wanted added goes at once.
-            watchingAccess = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification).sink { [weak self] _ in
-                Task { @MainActor in self?.importDesk.recheck() }
-            }
+            watchingAccess = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in self?.importDesk.recheck() }
         }
         adding = Task {
             if runs {

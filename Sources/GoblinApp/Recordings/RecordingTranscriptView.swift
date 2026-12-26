@@ -196,7 +196,7 @@ private struct RecordingLineRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             if showsName {
-                VoiceNameButton(voice: turn.speaker, page: page) {
+                VoiceNameButton(voice: turn.speaker, label: turn.label, page: page) {
                     Text(turn.speaker).font(.meta.weight(.semibold))
                         .foregroundStyle(page.colors(turn.speaker).map { AnyShapeStyle($0) } ?? AnyShapeStyle(GoblinBrand.plateDetail))
                         .underline(MeetingTimeline.isUnnamed(turn.speaker), pattern: .dash)
@@ -371,6 +371,8 @@ struct RecordingVoices: View {
 /// A voice's name; a click opens Who's This? for it.
 struct VoiceNameButton<Face: View>: View {
     let voice: String
+    /// The voice of the line it's on, when several share the name.
+    var label: String? = nil
     let page: RecordingPage
     @ViewBuilder let face: Face
 
@@ -382,36 +384,77 @@ struct VoiceNameButton<Face: View>: View {
             naming = true
         } label: { face.contentShape(Rectangle()) }
             .buttonStyle(.plain)
-            .help(notVoice ? "Change this back to a voice" : "Name this voice").accessibilityLabel(voice).accessibilityHint(hint)
-            .popover(isPresented: $naming, arrowEdge: .bottom) { RecordingWhoIsThis(voice: voice, page: page) { naming = false } }
+            .help(notVoice ? "Change this back to a voice" : reason ?? "Name this voice").accessibilityLabel(voice).accessibilityHint(hint)
+            .popover(isPresented: $naming, arrowEdge: .bottom) { RecordingWhoIsThis(voice: voice, label: label, page: page) { naming = false } }
     }
 
     private var notVoice: Bool { page.notVoices.contains(voice) }
+    private var reason: String? { page.reason(voice, label.map { [$0] }) }
     private var hint: String {
-        notVoice ? "Changes this back to a voice" : page.hints.likely[voice].map { "Sounds like \($0). Names this voice" } ?? "Names this voice"
+        notVoice ? "Changes this back to a voice" : page.hints.likely[voice].map { "Sounds like \($0). Names this voice" }
+            ?? reason.map { "\($0) Renames this voice" } ?? "Names this voice"
     }
 }
 
 /// Who's This? for a recording's voice.
 struct RecordingWhoIsThis: View {
     let voice: String
+    var label: String? = nil
     let page: RecordingPage
     let onClose: () -> Void
 
+    @State private var picked: String?
+
     var body: some View {
-        if let lane = page.voices.first(where: { $0.name == voice }) {
+        // The voice it opened for, until the person picks another: never a different one because names changed meanwhile.
+        let heard = page.heard(voice), chosen = picked ?? label
+        if let one = heard.first(where: { one in chosen.map { one.labels.contains($0) } ?? page.isGuess(voice, one.labels) }) ?? (chosen == nil ? heard.first : nil) {
+            VStack(alignment: .leading, spacing: 0) {
+                if heard.count > 1 { which(heard, one) }
+                // A view for each, so what was typed or playing for one isn't taken for another.
+                who(one, turns: page.turns.filter { $0.speaker != voice || one.labels.contains($0.label ?? $0.speaker) }).id(one.id)
+            }
+            .onChange(of: one.id, initial: true) {
+                picked = one.id
+                page.asking = .init(voice: voice, labels: one.labels)
+            }
+            .onDisappear { if page.asking?.labels == one.labels { page.asking = nil } }
+        } else {
+            Color.clear.frame(width: 1, height: 1).onAppear(perform: onClose)
+        }
+    }
+
+    /// Which of the voices I gave one name to, by when each is first heard and what it says there.
+    private func which(_ heard: [RecordingPage.Heard], _ one: RecordingPage.Heard) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("\(heard.count) voices here are named \(voice). Change one at a time:")
+                .font(.status).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Picker("Voice to Change", selection: Binding { one.id } set: { picked = $0 }) {
+                ForEach(heard) { one in
+                    let words = one.first.text.split(separator: " ")
+                    Text("\(MeetingTimeline.clock(one.first.start)) “\(words.prefix(6).joined(separator: " "))\(words.count > 6 ? "…" : "")”").tag(one.id)
+                }
+            }
+            .pickerStyle(.menu).labelsHidden()
+        }
+        .padding([.horizontal, .top], 18).frame(width: 400, alignment: .leading)
+    }
+
+    /// `turns` leaves out the lines of any other voice with the same name.
+    @ViewBuilder private func who(_ one: RecordingPage.Heard, turns: [TranscriptTurn]) -> some View {
+        if let lane = MeetingTimeline.lanes(turns).first(where: { $0.name == voice }) {
             let notVoice = page.notVoices.contains(voice)
             // What isn't a voice is nobody to be the same as.
-            WhoIsThisView(meeting: nil, lane: lane, lanes: page.voices.filter { !page.notVoices.contains($0.name) }, turns: page.turns,
+            WhoIsThisView(meeting: nil, lane: lane, lanes: page.voices.filter { !page.notVoices.contains($0.name) }, turns: turns,
                           participants: MeetingParticipants(),
                           voiceSuggestions: page.hints.suggestions[voice] ?? [], people: page.hints.people,
-                          remembersVoices: page.hints.remembered, footnote: footnote,
+                          remembersVoices: page.hints.remembered, footnote: footnote(one),
                           question: page.voiceQuestion.map(question),
                           onNotVoice: lane.needsName ? { onClose(); page.markNotVoice(voice, true) } : nil,
                           onIsVoice: notVoice ? { onClose(); page.markNotVoice(voice, false) } : nil,
-                          renaming: !lane.needsName && !notVoice, player: page.clips,
-                          onName: { onClose(); page.rename(voice, to: $0) },
-                          onRemoveName: { onClose(); page.rename(voice, to: "") },
+                          renaming: !lane.needsName && !notVoice, confirms: page.isGuess(voice, one.labels), player: page.clips,
+                          onName: { onClose(); page.rename(voice, one, to: $0) },
+                          onRemoveName: { onClose(); page.rename(voice, one, to: "") },
                           // The line can be where this came from, which would scroll away under it.
                           onShowInTranscript: { onClose(); page.show($0) },
                           onClose: onClose)
@@ -424,17 +467,18 @@ struct RecordingWhoIsThis: View {
         switch asked {
         case .recordings:
             .init(title: "Remember voices in recordings too?",
-                  detail: "I'd make voiceprints from this recording, from ones where you've already named voices, and from others as you add or open them, to suggest names. They stay on this Mac, even with Sync Meetings on.",
+                  detail: "I'd make voiceprints from this recording, from ones where you've already named voices, and from others as you add or open them, to name voices I know and ask when I'm not sure. They stay on this Mac, even with Sync Meetings on.",
                   yes: "Remember", no: "Only Meetings") { page.rememberVoices($0) }
         case .named(let count):
             .init(title: "Include voices you've already named?",
-                  detail: "\(count == 1 ? "Another recording has" : "\(count) other recordings have") names I haven't learned from. I'd make voiceprints from \(count == 1 ? "it" : "them") too, to suggest names here. They stay on this Mac, even with Sync Meetings on.",
+                  detail: "\(count == 1 ? "Another recording has" : "\(count) other recordings have") names I haven't learned from. I'd make voiceprints from \(count == 1 ? "it" : "them") too, to name those voices here and ask when I'm not sure. They stay on this Mac, even with Sync Meetings on.",
                   yes: "Include Them", no: "Leave Them Out") { page.rememberVoices($0) }
         }
     }
 
-    private var footnote: String {
-        page.hints.remembered ? (MeetingTimeline.isUnnamed(voice) ? "If you name this voice, I'll remember it for next time, on this Mac only."
+    private func footnote(_ one: RecordingPage.Heard) -> String {
+        if let reason = page.reason(voice, one.labels) { return reason }
+        return page.hints.remembered ? (MeetingTimeline.isUnnamed(voice) ? "If you name this voice, I'll remember it for next time, on this Mac only."
                                     : "I'll remember this voice for next time, on this Mac only.")
             : page.hints.canRemember ? "I only remember voices from meetings. You can change that in People."
             : "Remember voices is off. I won't recognize this voice in other recordings."

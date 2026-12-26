@@ -409,6 +409,8 @@ public enum RecordingError: Error, LocalizedError, Equatable {
     case damaged(String, at: Double?)
     case noSpace
     case noEvidence
+    /// A voice no longer goes by the name it was recognized under, while a summary with that name was being written.
+    case nameChanged
     case notALink
     case unsupportedLink(String)
     case freshLinkNeeded
@@ -430,6 +432,7 @@ public enum RecordingError: Error, LocalizedError, Equatable {
         case .damaged(let name, let at): "\(name) is damaged" + (at.map { " at \(WordAssembly.timestamp($0))." } ?? ".")
         case .noSpace: "There isn't enough free space on this Mac."
         case .noEvidence: "Nobody said anything I could make out, and there are no pictures, so there's nothing to summarize."
+        case .nameChanged: "A speaker's name changed, so I stopped the summary before sending anything else."
         case .notALink: "That isn't a link I can open. Paste a web address that starts with https."
         case .unsupportedLink(let reason): reason
         case .freshLinkNeeded: "I didn't keep that link, because it can hold a password. Paste it again to fetch the recording."

@@ -39,7 +39,7 @@ struct PeopleSettingsView: View {
                         .disabled(newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         Button("Cancel", role: .cancel) { renaming = nil }
                     } message: {
-                        Text("Meetings and recordings already named keep their names; I use the new one from now on.")
+                        Text("I'll use the new name from now on and update it where I recognized this voice automatically in recordings. Names you chose in meetings and recordings stay the same.")
                     }
                     .confirmationDialog(forgetting.map { $0.isMe ? "Forget your voice?" : "Forget \($0.name)?" } ?? "",
                                         isPresented: Binding(get: { forgetting != nil }, set: { if !$0 { forgetting = nil } })) {
@@ -55,7 +55,7 @@ struct PeopleSettingsView: View {
                         }
                         Button("Cancel", role: .cancel) { forgetting = nil }
                     } message: {
-                        Text("I'll delete every sample of this voice. Meetings and recordings keep the names they have.")
+                        Text("I'll delete all samples of this voice and remove the name where I added it automatically in recordings. Names you chose in meetings and recordings stay the same.")
                     }
                     .onAppear { meetings.refreshPeople() }
                     .onDisappear { player.stop() }
@@ -166,7 +166,7 @@ private struct RecordingVoicesRow: View {
         if recordings.remembersVoices != nil || !recordings.recordings.isEmpty {
             Toggle(isOn: Binding(get: { recordings.remembersVoices == true }, set: { recordings.setRemembersVoices($0) })) {
                 Text("Remember voices in recordings")
-                Text("I make voiceprints from recordings \(asOpened ? "" : "where you've already named voices, and from others ")as you add or open them, to suggest names. They stay on this Mac, even with Sync Meetings on.").rowDetail()
+                Text("I make voiceprints from recordings \(asOpened ? "" : "where you've already named voices, and from others ")as you add or open them, to name voices I know and ask when I'm not sure. They stay on this Mac, even with Sync Meetings on.").rowDetail()
                 Text("Deleting a recording forgets what it taught me. Turning this off deletes every recording's voiceprints. Names you gave stay.")
             }
             .task(id: [asOpened ? 1 : 0, recordings.voicesRevision, people]) { leftOut = asOpened ? await recordings.store.unlearned().count : 0 }

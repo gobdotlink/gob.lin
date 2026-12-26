@@ -120,7 +120,7 @@ private final class Bench: Sendable {
     #expect(bench.people.isEmpty)
 }
 
-@Test func aKnownVoiceIsOfferedInAnotherRecordingAndNeverNamedThere() async throws {
+@Test func aKnownVoiceIsNamedInAnotherRecordingAndNothingIsLearnedFromThat() async throws {
     let bench = try Bench()
     let first = try await bench.recording([(1, 10), (2, 6)]), second = try await bench.recording([(5, 6), (1, 6), (1, 6)])
     try await bench.makeVoiceprints(first)
@@ -129,19 +129,287 @@ private final class Bench: Sendable {
 
     var hints = await bench.store.voiceHints(second)
     #expect(hints.remembered && hints.people == ["Mira"])
-    #expect(hints.likely == ["Speaker 2": "Mira", "Speaker 3": "Mira"])
-    #expect(hints.suggestions["Speaker 1"] == nil)
-    #expect(hints.suggestions["Speaker 2"]?.map(\.name) == ["Mira", "Speaker 3"])
-    #expect(hints.suggestions["Speaker 2"]?.map(\.reason) == ["Sounds like Mira, from another recording.",
-                                                              "Sounds like the same voice as Speaker 3 in this recording."])
-    // Only offered: nothing is written down or learned until someone says so.
-    #expect(await bench.store.speakerNames(second).isEmpty)
+    // Both halves of one voice are Mira, everywhere names show.
+    #expect(hints.recognized == ["Speaker 2": "Mira", "Speaker 3": "Mira"])
+    #expect(hints.likely.isEmpty && hints.suggestions.isEmpty)
+    #expect(await bench.store.speakerNames(second) == hints.recognized)
+    #expect(await bench.store.transcript(second)?.turns.map(\.speaker) == ["Speaker 1", "Mira", "Mira"])
+    #expect(try await bench.store.askEvidence(second).names == hints.recognized)
+    #expect(try await bench.store.evidence(second).names == hints.recognized)
+    #expect(try await bench.store.markdown(second).contains("Mira"))
+    // Only shown: nothing is written down or learned until someone says so.
+    #expect(await bench.store.givenNames(second).isEmpty)
     #expect(bench.people.people().flatMap(\.samples).count == 1)
 
     try await bench.store.nameSpeakers(second, ["Speaker 2": "Mira"])
     hints = await bench.store.voiceHints(second)
-    #expect(hints.likely == ["Speaker 3": "Mira"])
+    #expect(hints.recognized == ["Speaker 3": "Mira"])
     #expect(bench.people.people().first?.recordingIDs == [first, second])
+    #expect(bench.people.people().flatMap(\.samples).count == 2)
+}
+
+/// Voices as alike as a real recording's were, with nobody's audio: Thomas and James clear, the rest less so.
+@Test func onlyAClearMatchIsNamedAndTheRestAskOrStayUnnamed() async throws {
+    let bench = try Bench()
+    let id = try await bench.recording([(1, 6), (2, 6), (3, 6), (4, 6), (5, 6), (6, 6)])
+    /// The rest of it is unlike anyone's, along an axis of its own.
+    func vector(_ parts: [Int: Float], rest: Int) -> [Float] {
+        var vector = Bench.print(0)
+        vector[0] = 0
+        for (level, part) in parts { vector[level] = part }
+        vector[rest] = (1 - parts.values.reduce(0) { $0 + $1 * $1 }).squareRoot()
+        return vector
+    }
+    func person(_ name: String, _ print: [Float]) -> Person {
+        Person(name: name, samples: [VoiceSample(meetingID: "earlier", meetingTitle: "Earlier", label: name, track: .system, heardAt: Date(timeIntervalSince1970: 1_700_000_000),
+                                                 seconds: 20, clipStart: 0, clipEnd: 5, inPerson: false, embedding: print)])
+    }
+    // Ana and Bea sound much alike.
+    try bench.people.update { $0 = [person("Thomas", Bench.print(1)), person("James", Bench.print(2)), person("Ana", Bench.print(3)), person("Bea", vector([3: 0.98], rest: 20))] }
+    let voices = [[1: 0.876], [2: 0.915], [2: 0.929], [3: 0.9], [2: 0.7], [1: 0.6]].enumerated().map { index, parts in
+        MeetingVoice(label: "Speaker \(index + 1)", track: .system, seconds: 6, clipStart: 0, clipEnd: 5, embedding: vector(parts.mapValues { Float($0) }, rest: 30 + index))
+    }
+    try JSONEncoder().encode(voices).write(to: bench.store.directory(id).appendingPathComponent(RecordingStore.voicesFile))
+
+    let hints = await bench.store.voiceHints(id)
+    #expect(hints.recognized == ["Speaker 1": "Thomas", "Speaker 2": "James", "Speaker 3": "James"])
+    // Sure it's one of two people is no surer than sounding a bit like one.
+    #expect(Set(hints.likely.keys) == ["Speaker 4", "Speaker 5"] && hints.likely["Speaker 5"] == "James")
+    #expect(hints.suggestions["Speaker 6"] == nil)
+    #expect(await bench.store.transcript(id)?.turns.map(\.speaker) == ["Thomas", "James", "James", "Speaker 4", "Speaker 5", "Speaker 6"])
+    // Forgetting someone, or the yes for recordings, takes their name off again.
+    try bench.people.remove(try #require(bench.people.people().first { $0.name == "Thomas" }).id)
+    #expect(await bench.store.speakerNames(id) == ["Speaker 2": "James", "Speaker 3": "James"])
+    bench.recordingsToo.withLock { $0 = false }
+    #expect(await bench.store.speakerNames(id).isEmpty)
+}
+
+@Test func whatThePersonSaysAboutARecognizedVoiceHolds() async throws {
+    let bench = try Bench()
+    let known = try await bench.recording([(1, 10)]), id = try await bench.recording([(1, 6), (2, 6), (3, 2)])
+    for recording in [known, id] { try await bench.makeVoiceprints(recording) }
+    try await bench.store.nameSpeakers(known, ["Speaker 1": "Mira"])
+    #expect(await bench.store.speakerNames(id) == ["Speaker 1": "Mira"])
+    func reopened() -> RecordingStore {
+        RecordingStore(root: bench.store.root, voices: MeetingVoiceOptions(enabled: { true }, embed: { _ in [] }, people: bench.people), remembersVoices: { true })
+    }
+
+    // Someone else, and then undone: undecided, so recognized again and still not learned.
+    try await bench.store.nameSpeakers(id, ["Speaker 1": "Sam"])
+    #expect(await reopened().speakerNames(id) == ["Speaker 1": "Sam"])
+    try await bench.store.nameSpeakers(id, ["Speaker 1": ""])
+    #expect(await reopened().speakerNames(id) == ["Speaker 1": "Mira"])
+    #expect(bench.people.people().flatMap(\.samples).count == 1)
+
+    // Taken away, it stays away: when reopened, when People changes, and for a voice joined to it.
+    try await bench.store.nameSpeakers(id, ["Speaker 1": "Speaker 1", "Speaker 3": "Speaker 1"])
+    try bench.people.rename(try #require(bench.people.people().first).id, to: "Mira Patel")
+    for store in [bench.store, reopened()] {
+        #expect(await store.voiceHints(id).recognized.isEmpty)
+        #expect(await store.voiceHints(id).likely.isEmpty)
+        #expect(await store.transcript(id)?.turns.map(\.speaker) == ["Speaker 1", "Speaker 2", "Speaker 1"])
+    }
+    #expect(await bench.store.speakerNames(id)["Speaker 1"] == nil)
+    #expect(bench.people.people().map(\.name) == ["Mira Patel"])
+    // It can still be no voice at all.
+    try await bench.store.markNotVoices(id, ["Speaker 1"], true)
+    #expect(await reopened().notVoices(id) == ["Speaker 1"])
+    try await bench.store.markNotVoices(id, ["Speaker 1"], false)
+
+    // Undecided again, a voice joined to the recognized one goes by its name too, though it said too little to compare.
+    try await bench.store.nameSpeakers(id, ["Speaker 1": ""])
+    #expect(await bench.store.transcript(id)?.turns.map(\.speaker) == ["Mira Patel", "Speaker 2", "Mira Patel"])
+}
+
+@Test func correctingOneOfTwoVoicesWithTheSameNameLeavesTheOtherAlone() async throws {
+    let bench = try Bench()
+    let known = try await bench.recording([(1, 10)]), id = try await bench.recording([(1, 6), (1, 6)])
+    for recording in [known, id] { try await bench.makeVoiceprints(recording) }
+    try await bench.store.nameSpeakers(known, ["Speaker 1": "James"])
+    func learned() -> [String] {
+        bench.people.people().flatMap { person in person.samples.filter { $0.recordingID == id }.map { "\(person.name): \($0.label)" } }.sorted()
+    }
+    #expect(await bench.store.speakerNames(id) == ["Speaker 1": "James", "Speaker 2": "James"])
+
+    // Both recognized: one is someone else, and one is confirmed. Each says and teaches nothing about the other.
+    try await bench.store.nameSpeakers(id, ["Speaker 1": "Sam"])
+    #expect(await bench.store.voiceHints(id).recognized == ["Speaker 2": "James"])
+    #expect(learned() == ["Sam: Speaker 1"])
+    try await bench.store.nameSpeakers(id, ["Speaker 1": ""])
+    #expect(await bench.store.voiceHints(id).recognized == ["Speaker 1": "James", "Speaker 2": "James"] && learned().isEmpty)
+
+    // One given and one recognized: taking the guess away, and undoing that, leaves the given one as it was.
+    try await bench.store.nameSpeakers(id, ["Speaker 1": "James"])
+    #expect(learned() == ["James: Speaker 1"])
+    try await bench.store.nameSpeakers(id, ["Speaker 2": "Speaker 2"])
+    #expect(await bench.store.speakerNames(id) == ["Speaker 1": "James"])
+    try await bench.store.nameSpeakers(id, ["Speaker 2": ""])
+    #expect(await bench.store.givenNames(id) == ["Speaker 1": "James"])
+    #expect(await bench.store.speakerNames(id) == ["Speaker 1": "James", "Speaker 2": "James"])
+    #expect(learned() == ["James: Speaker 1"])
+}
+
+@Test func joiningARecognizedVoiceToAnUnnamedOneOnlyAsks() async throws {
+    let bench = try Bench()
+    let known = try await bench.recording([(1, 10)]), id = try await bench.recording([(5, 6), (1, 6)])
+    for recording in [known, id] { try await bench.makeVoiceprints(recording) }
+    try await bench.store.nameSpeakers(known, ["Speaker 1": "Mira"])
+    #expect(await bench.store.speakerNames(id) == ["Speaker 2": "Mira"])
+
+    // It's the same voice as Speaker 1, who isn't clearly Mira: the name just corrected mustn't come back, for either.
+    try await bench.store.nameSpeakers(id, ["Speaker 2": "Speaker 1"])
+    #expect(await bench.store.transcript(id)?.turns.map(\.speaker) == ["Speaker 1", "Speaker 1"])
+    #expect(await bench.store.voiceHints(id).likely == ["Speaker 1": "Mira"])
+}
+
+@Test func aRecognizedNameReachesOnlyVoicesAPersonLeftWithoutOne() async throws {
+    let bench = try Bench()
+    let known = try await bench.recording([(1, 10)]), id = try await bench.recording([(1, 6), (5, 6), (1, 6)])
+    for recording in [known, id] { try await bench.makeVoiceprints(recording) }
+    try await bench.store.nameSpeakers(known, ["Speaker 1": "Mira"])
+    #expect(await bench.store.speakerNames(id) == ["Speaker 1": "Mira", "Speaker 3": "Mira"])
+
+    // Joined to one that has since gone elsewhere, and to one that isn't a voice: neither gets the name.
+    try await bench.store.nameSpeakers(id, ["Speaker 1": "Speaker 3", "Speaker 3": "Speaker 2"])
+    #expect(await bench.store.voiceHints(id).recognized.isEmpty)
+    try await bench.store.nameSpeakers(id, ["Speaker 1": "Speaker 2", "Speaker 3": ""])
+    try await bench.store.markNotVoices(id, ["Speaker 2"], true)
+    #expect(await bench.store.voiceHints(id).recognized == ["Speaker 3": "Mira"])
+
+    // "Them" is a name when a person types it.
+    try await bench.store.nameSpeakers(id, ["Speaker 1": "Them"])
+    #expect(await bench.store.speakerNames(id) == ["Speaker 1": "Them", "Speaker 3": "Mira"])
+}
+
+@Test func aRecognizedNameIsSentOnlyWhileItHolds() async throws {
+    let bench = try Bench(), settings = NotesSettings(tool: .codex)
+    let known = try await bench.recording([(1, 10)]), id = try await bench.recording([(1, 6), (2, 6)])
+    for recording in [known, id] { try await bench.makeVoiceprints(recording) }
+    try await bench.store.nameSpeakers(known, ["Speaker 1": "Mira"])
+    // Long enough to be summarized in parts.
+    let voices = try bench.saved(id), words = String(repeating: "we keep talking about plans ", count: 10)
+    let turns = (0..<900).map { index in
+        TranscriptTurn(speaker: "Speaker 1", label: "Speaker 1", track: .system, start: Double(index) * 10, end: Double(index) * 10 + 9, text: words)
+    }
+    try await bench.store.save(RecordingTranscript(turns: turns, engine: "scripted", hasWordTimes: false), for: id)
+    try JSONEncoder().encode(voices).write(to: bench.store.directory(id).appendingPathComponent(RecordingStore.voicesFile))
+    let library = LibrarySearch(meetings: MeetingStore(root: bench.folder.appendingPathComponent("Meetings")), recordings: bench.store)
+    let meanwhile = Mutex<@Sendable () async throws -> Void>({}), sent = Mutex(0)
+
+    /// What was sent once `change` happened right before request number `turn`.
+    func sending(_ change: @escaping @Sendable () async throws -> Void, before turn: Int, _ send: (@escaping NotesModelRunner) async throws -> Void) async throws -> Int {
+        meanwhile.withLock { $0 = change }
+        sent.withLock { $0 = 0 }
+        do {
+            try await send { request in
+                if sent.withLock({ $0 }) == turn - 1 { try await meanwhile.withLock { $0 }() }
+                guard await request.proceed() else { throw CancellationError() }
+                sent.withLock { $0 += 1 }
+                return Data(#"{"wordings":[],"matches":[],"answered":false,"points":[],"title":"","overview":"Part.","keyPoints":[],"chapters":[],"continues":[]}"#.utf8)
+            }
+        } catch is CancellationError {} catch RecordingError.nameChanged {}
+        return sent.withLock { $0 }
+    }
+    let ways: [(turn: Int, whole: Int?, send: (@escaping NotesModelRunner) async throws -> Void)] = [
+        (2, nil, { try await RecordingSummaryWriter.write(id, in: bench.store, settings: settings, vocabulary: [], runner: $0) }),
+        (1, 1, { _ = try await SourceAsk.answer("What plans?", from: try await bench.store.askEvidence(id), settings: settings, runner: $0) }),
+        (2, 2, { runner in
+            await library.refresh(meetings: false)
+            _ = try await LibraryMeaning.find("talking plans", in: library, settings: settings, runner: runner, reread: { await library.refresh(meetings: false) })
+        }),
+    ]
+    let person = try #require(bench.people.people().first).id
+    for (index, way) in ways.enumerated() {
+        // Confirmed meanwhile, or someone else's name changed: it's still true, so it goes.
+        for names in [["Speaker 1": "Mira"], ["Speaker 2": "Sam"]] {
+            let all = try await sending({ try await bench.store.nameSpeakers(id, names) }, before: way.turn, way.send)
+            #expect(way.whole.map { $0 == all } ?? (all > 2), "\(index)")
+            try await bench.store.nameSpeakers(id, names.mapValues { _ in "" })
+        }
+        // Taken away, renamed in People, or the yes taken back.
+        #expect(try await sending({ try await bench.store.nameSpeakers(id, ["Speaker 1": "Speaker 1"]) }, before: way.turn, way.send) == way.turn - 1, "\(index)")
+        try await bench.store.nameSpeakers(id, ["Speaker 1": ""])
+        #expect(try await sending({ try bench.people.rename(person, to: "Mira Patel") }, before: way.turn, way.send) == way.turn - 1, "\(index)")
+        try bench.people.rename(person, to: "Mira")
+        #expect(try await sending({ bench.recordingsToo.withLock { $0 = false } }, before: way.turn, way.send) == way.turn - 1, "\(index)")
+        bench.recordingsToo.withLock { $0 = true }
+    }
+
+    // An answer keeps only names a person gave: a later question can send it again, once the transcript was made anew.
+    try await bench.store.nameSpeakers(id, ["Speaker 2": "Sam"])
+    let evidence = try await bench.store.askEvidence(id)
+    let answer = try await SourceAsk.answer("What plans?", from: evidence, settings: settings) { _ in Data(#"{"answered":true,"points":[{"text":"[S1] said so.","lines":[1],"pictures":[]}]}"#.utf8) }
+    #expect(evidence.names == ["Speaker 1": "Mira", "Speaker 2": "Sam"] && answer.names == ["Speaker 2": "Sam"])
+    #expect(answer.resolve(answer.points[0].text, names: evidence.names, revision: evidence.revision) == "Mira said so.")
+
+    // A question or rewrite stopped for this says so.
+    let summary = try #require(await bench.store.summary(id))
+    let asks: [(@escaping NotesModelRunner) async throws -> Void] = [
+        { _ = try await SourceAsk.answer("What plans?", from: evidence, settings: settings, runner: $0) },
+        { _ = try await SourceAsk.rewrite(summary, with: answer, from: evidence, settings: settings, runner: $0) },
+    ]
+    for ask in asks {
+        await #expect(throws: CancellationError.self) { try await ask { _ in throw CancellationError() } }
+        try await bench.store.nameSpeakers(id, ["Speaker 1": "Speaker 1"])
+        await #expect(throws: RecordingError.nameChanged) {
+            try await ask { request in
+                guard await request.proceed() else { throw CancellationError() }
+                return Data()
+            }
+        }
+        try await bench.store.nameSpeakers(id, ["Speaker 1": ""])
+    }
+
+    // So does a summary, and one stopped for anything else doesn't.
+    await #expect(throws: RecordingError.nameChanged) {
+        try await RecordingSummaryWriter.write(id, in: bench.store, settings: settings, vocabulary: [], runner: { request in
+            try await bench.store.nameSpeakers(id, ["Speaker 1": "Sam"])
+            guard await request.proceed() else { throw CancellationError() }
+            return Data()
+        })
+    }
+    try await bench.store.nameSpeakers(id, ["Speaker 1": ""])
+    await #expect(throws: CancellationError.self) {
+        try await RecordingSummaryWriter.write(id, in: bench.store, settings: settings, vocabulary: [], runner: { _ in throw CancellationError() })
+    }
+
+    // The transcript is made again, and the earlier answer goes with the next question: without the name I gave.
+    try await bench.store.save(Bench.transcript([6, 6]), for: id)
+    let now = try await bench.store.askEvidence(id)
+    _ = try await SourceAsk.answer("Why?", from: now, after: [answer], settings: settings) { request in
+        #expect(request.input.contains("Speaker 1 said so.") && !request.input.contains("Mira"))
+        return Data(#"{"answered":false,"points":[]}"#.utf8)
+    }
+    #expect(now.revision != answer.evidence)
+}
+
+@Test func searchFollowsWhoAVoiceIsRecognizedAs() async throws {
+    let bench = try Bench()
+    let known = try await bench.recording([(1, 10)]), id = try await bench.recording([(1, 6), (2, 6)])
+    for recording in [known, id] { try await bench.makeVoiceprints(recording) }
+    let search = LibrarySearch(meetings: MeetingStore(root: bench.folder.appendingPathComponent("Meetings")), recordings: bench.store)
+    func found(_ name: String) async -> [LibraryItemID] {
+        await search.refresh(meetings: false)
+        return await search.search(name).map(\.id)
+    }
+    #expect(await found("Mira").isEmpty)
+    // None of the second recording's own files change.
+    try await bench.store.nameSpeakers(known, ["Speaker 1": "Mira"])
+    #expect(await found("Mira").contains(.recording(id)))
+    try bench.people.rename(try #require(bench.people.people().first).id, to: "Jonas")
+    #expect(await found("Jonas") == [.recording(id)])
+    let shown = await search.search("words said").filter { $0.id == .recording(id) }
+    #expect(shown.first?.places.isEmpty == false)
+
+    // A name is found by its start, also when that was somebody's whole name before.
+    try bench.people.rename(try #require(bench.people.people().first).id, to: "Jonasson")
+    #expect(await found("Jonas") == [.recording(id)])
+
+    // Results kept on the page follow it too.
+    try await bench.store.nameSpeakers(id, ["Speaker 1": "Sam"])
+    await search.refresh(meetings: false)
+    let kept = try #require(await search.remaining(shown).first)
+    #expect(kept.item.people == ["Sam"] && kept.places.contains { $0.speaker == "Sam" } && !kept.places.contains { $0.speaker?.hasPrefix("Jonas") == true })
 }
 
 @Test func whatIsntAVoiceStopsAskingInItsRecordingOnlyUntilTakenBack() async throws {
@@ -155,19 +423,19 @@ private final class Bench: Sendable {
     func file(_ name: String) throws -> Data { try Data(contentsOf: bench.store.directory(id).appendingPathComponent(name)) }
     let before = try [RecordingStore.transcriptFile, RecordingStore.speakersFile, RecordingStore.voicesFile].map(file)
     let people = bench.people.people(), revision = await bench.store.evidenceRevision(id), otherHints = await bench.store.voiceHints(other)
-    #expect(await bench.store.voiceHints(id).likely == ["Speaker 2": "Mira", "Speaker 3": "Mira"])
+    #expect(await bench.store.voiceHints(id).recognized == ["Speaker 2": "Mira", "Speaker 3": "Mira"])
 
     try await bench.store.markNotVoices(id, ["Speaker 2"], true)
     // Read again from disk, as after a relaunch.
     let reopened = RecordingStore(root: bench.store.root)
     let transcript = try #require(await reopened.transcript(id))
     #expect(transcript.turns.map(\.speaker) == ["Sam", "Speaker 2 (not a voice)", "Speaker 3"])
+    #expect(await bench.store.transcript(id)?.turns.map(\.speaker) == ["Sam", "Speaker 2 (not a voice)", "Mira"])
     #expect(transcript.turns.map(\.label) == ["Speaker 1", "Speaker 2", "Speaker 3"])
     #expect(MeetingTimeline.lanes(transcript.turns).filter(\.needsName).map(\.name) == ["Speaker 3"])
-    // Offered to nobody, nor as someone's other half; the voice beside it is still asked about.
+    // Never named, nor offered as someone's other half; the voice beside it still is.
     let hints = await bench.store.voiceHints(id)
-    #expect(hints.likely == ["Speaker 3": "Mira"])
-    #expect(hints.suggestions.mapValues { $0.map(\.name) } == ["Speaker 3": ["Mira"]])
+    #expect(hints.recognized == ["Speaker 3": "Mira"] && hints.likely.isEmpty && hints.suggestions.isEmpty)
     let markdown = try await bench.store.markdown(id)
     #expect(markdown.contains("Speaker 2 (not a voice)") && markdown.components(separatedBy: "Speaker 2").count == 2)
     // Nothing else moved: the words, the names, People and other recordings.
@@ -182,10 +450,10 @@ private final class Bench: Sendable {
     #expect(bench.people.people().flatMap(\.samples).filter { $0.recordingID == id }.map(\.label).sorted() == ["Speaker 1", "Speaker 3"])
     try await bench.store.nameSpeakers(id, ["Speaker 3": ""])
 
-    // Taken back, it's asked about as before.
+    // Taken back, it's recognized as before.
     try await bench.store.markNotVoices(id, ["Speaker 2"], false)
-    #expect(await bench.store.transcript(id)?.turns.map(\.speaker) == ["Sam", "Speaker 2", "Speaker 3"])
-    #expect(await bench.store.voiceHints(id).likely == ["Speaker 2": "Mira", "Speaker 3": "Mira"])
+    #expect(await bench.store.transcript(id)?.turns.map(\.speaker) == ["Sam", "Mira", "Mira"])
+    #expect(await bench.store.voiceHints(id).recognized == ["Speaker 2": "Mira", "Speaker 3": "Mira"])
 
     // A name wins over it, and voices told apart another way start over.
     try await bench.store.markNotVoices(id, ["Speaker 1", "Speaker 2"], true)
@@ -338,11 +606,11 @@ private final class Bench: Sendable {
     #expect(await bench.store.unlearned().isEmpty)
     bench.recordingsToo.withLock { $0 = true }
 
-    // Learned without being opened, it says who the newer one hears, and nobody is named there by that.
-    #expect(await bench.store.voiceHints(newer).likely.isEmpty)
-    try await bench.makeVoiceprints(named)
-    #expect(await bench.store.voiceHints(newer).likely == ["Speaker 1": "Mira"])
+    // Learned without being opened, it says who the newer one hears, and nothing is learned from that.
     #expect(await bench.store.speakerNames(newer).isEmpty)
+    try await bench.makeVoiceprints(named)
+    #expect(await bench.store.speakerNames(newer) == ["Speaker 1": "Mira"])
+    #expect(await bench.store.givenNames(newer).isEmpty)
     #expect(await bench.store.unlearned().isEmpty)
     #expect(bench.people.people().flatMap(\.samples).map(\.label) == ["Speaker 1"])
     // None of it is iCloud's.
@@ -446,7 +714,7 @@ private final class Bench: Sendable {
     // With one learned each way, a voice is still compared by its longest stretches.
     #expect(after.first { $0.name == "Ana" }?.samples.map(\.embedding) == [Bench.print(8)])
     #expect(try bench.saved(id).map(\.embedding) == file.map(\.embedding))
-    #expect(await bench.store.voiceHints(asking).likely == ["Speaker 1": "Ana", "Speaker 2": "Mira Patel"])
+    #expect(await bench.store.voiceHints(asking).recognized == ["Speaker 1": "Ana", "Speaker 2": "Mira Patel"])
 
     // Once.
     #expect(await bench.store.outdated().isEmpty)
@@ -507,7 +775,7 @@ private final class Bench: Sendable {
     try await bench.makeVoiceprints(id)
     #expect(bench.people.people().map(\.name) == ["Mira", "Sam"])
     hints = await bench.store.voiceHints(id)
-    #expect(hints.remembered && hints.likely == ["Speaker 1": "Mira"])
+    #expect(hints.remembered && hints.recognized == ["Speaker 1": "Mira"])
     try await bench.store.nameSpeakers(id, ["Speaker 1": "Mira"])
 
     // Taken back: only what recordings taught goes.

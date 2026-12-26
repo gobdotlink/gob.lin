@@ -27,6 +27,9 @@ public actor RecordingStore {
     private nonisolated let voices: MeetingVoiceOptions?
     /// Remembering voices was said yes to for recordings too. The yes for meetings covers no recording.
     private nonisolated let remembersVoices: @Sendable () -> Bool
+    /// People and who they are in each recording, as last read, since a search asks about every recording. Only in memory.
+    private var known: (stamp: [MeetingQuery.Stamp], people: [Person])?
+    private var heard: [UUID: (stamp: [MeetingQuery.Stamp], hints: RecordingVoiceHints)] = [:]
 
     public init(root: URL = RecordingStore.defaultRoot, voices: MeetingVoiceOptions? = nil,
                 remembersVoices: @escaping @Sendable () -> Bool = { false }) {
@@ -56,7 +59,7 @@ public actor RecordingStore {
     public nonisolated func framesDirectory(_ id: UUID) -> URL { directory(id).appendingPathComponent(Self.framesFolder, isDirectory: true) }
     public nonisolated func imageURL(_ moment: RecordingMoment, of id: UUID) -> URL { framesDirectory(id).appendingPathComponent(moment.file) }
 
-    /// The transcript with the names the person gave its voices, and what they said isn't one shown as that.
+    /// The transcript with its voices' names (`speakerNames`), and what the person said isn't one shown as that.
     public func transcript(_ id: UUID) -> RecordingTranscript? {
         guard var transcript = read(RecordingTranscript.self, Self.transcriptFile, id) else { return nil }
         let names = speakerNames(id), notVoices = notVoices(id)
@@ -68,12 +71,23 @@ public actor RecordingStore {
         return transcript
     }
 
-    /// Voice label → the name the person gave it.
-    public func speakerNames(_ id: UUID) -> [String: String] { read([String: String].self, Self.speakersFile, id) ?? [:] }
+    /// Voice label → the name it's shown by: the one the person gave it, or whose voice it is for sure.
+    public func speakerNames(_ id: UUID) -> [String: String] { namesAndGuesses(id).names }
+    /// `speakerNames`, and which of them nobody gave.
+    func namesAndGuesses(_ id: UUID) -> (names: [String: String], guesses: [String: String]) {
+        let guesses = voicesHeard(id).recognized
+        return (givenNames(id).filter { $0.key != $0.value }.merging(guesses) { $1 }, guesses)
+    }
+    /// Whether voices still go by the names they were recognized under. Asked right before those leave this Mac: someone can
+    /// have been forgotten, or the yes taken back, since. A name confirmed meanwhile holds.
+    func stillNames(_ id: UUID, _ guesses: [String: String]) -> Bool { Self.hold(guesses, in: speakerNames(id)) }
+    static func hold(_ guesses: [String: String], in names: [String: String]) -> Bool { guesses.allSatisfy { names[$0.key] == $0.value } }
+    /// Voice label → the name the person gave it. One that names itself had its name taken away, and gets no other by itself.
+    public func givenNames(_ id: UUID) -> [String: String] { read([String: String].self, Self.speakersFile, id) ?? [:] }
     /// Labels the person said aren't a voice, such as an outro's music. A name given since wins.
     public func notVoices(_ id: UUID) -> Set<String> {
-        let names = speakerNames(id)
-        return Set(read([String].self, Self.notVoicesFile, id) ?? []).filter { VoiceMatching.waitsForName($0, names: names) }
+        let names = givenNames(id)
+        return Set(read([String].self, Self.notVoicesFile, id) ?? []).filter { MeetingTimeline.isUnnamed(names[$0] ?? $0) }
     }
     public func moments(_ id: UUID) -> [RecordingMoment] { (read([RecordingMoment].self, Self.momentsFile, id) ?? []).sorted { ($0.at, $0.id) < ($1.at, $1.id) } }
     public func summary(_ id: UUID) -> RecordingSummary? { read(RecordingSummary.self, Self.summaryFile, id) }
@@ -89,8 +103,9 @@ public actor RecordingStore {
 
     /// What a summary is written from, with its revision, read in one go so nothing changes in between.
     func evidence(_ id: UUID) throws -> RecordingSummaryWriter.Evidence {
-        .init(recording: try recording(id), transcript: transcript(id), names: speakerNames(id), moments: moments(id), frames: framesDirectory(id),
-              media: try? mediaURL(id), revision: evidenceRevision(id))
+        let (names, guesses) = namesAndGuesses(id)
+        return .init(recording: try recording(id), transcript: transcript(id), names: names, moments: moments(id), frames: framesDirectory(id),
+                     media: try? mediaURL(id), revision: evidenceRevision(id), guesses: guesses)
     }
 
     /// Bytes gob.lin itself keeps for a recording.
@@ -241,17 +256,17 @@ public actor RecordingStore {
         }
     }
 
-    /// Names a voice; an empty name, or its own label, takes the name away.
+    /// Names a voice; its own label takes the name away for good, and an empty name leaves it undecided again.
     public func nameSpeaker(_ id: UUID, label: String, _ name: String) throws { try nameSpeakers(id, [label: name]) }
 
     /// Names several voices at once, label → name, as when two of them are the same person. People learns from it while
     /// voices in recordings are remembered.
     public func nameSpeakers(_ id: UUID, _ given: [String: String]) throws {
         _ = try recording(id)
-        var names = speakerNames(id)
+        var names = givenNames(id)
         for (label, name) in given {
             let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-            names[label] = name.isEmpty || name == label ? nil : name
+            names[label] = name.isEmpty ? nil : name
         }
         try write(names, Self.speakersFile, id)
         try learnVoices(id)
@@ -365,7 +380,7 @@ public actor RecordingStore {
         return list().filter { recording in
             let place = VoiceSample.meetingID(ofRecording: recording.id)
             return !recording.isUnfinished
-                && speakerNames(recording.id).contains { PeopleStore.isLearned($0.value) && !declined.contains(PeopleStore.key(place, $0.key)) }
+                && givenNames(recording.id).contains { PeopleStore.isLearned($0.value) && !declined.contains(PeopleStore.key(place, $0.key)) }
                 && !hasVoiceprints(recording.id) && needsVoiceprints(recording.id) && hasMediaHere(recording)
         }.map(\.id)
     }
@@ -377,7 +392,7 @@ public actor RecordingStore {
         let names = [person.name] + person.samples.compactMap(\.learnedAs) + (person.isMe ? [MeetingPostProcessor.microphoneLabel] : [])
         try voices.people.decline(list().flatMap { recording -> [String] in
             guard !hasVoiceprints(recording.id) else { return [] }
-            return speakerNames(recording.id).filter { given in names.contains { PeopleStore.sameName($0, given.value) } }
+            return givenNames(recording.id).filter { given in names.contains { PeopleStore.sameName($0, given.value) } }
                 .map { PeopleStore.key(VoiceSample.meetingID(ofRecording: recording.id), $0.key) }
         })
     }
@@ -395,26 +410,42 @@ public actor RecordingStore {
         guard let remembering, let made = read([MeetingVoice].self, Self.voicesFile, id) else { return }
         // Not its title, which can change: People shows the recording's own.
         try remembering.people.learn(meetingID: VoiceSample.meetingID(ofRecording: id), title: "Recording", startedAt: try recording(id).addedAt,
-                                     inPerson: false, voices: made, names: speakerNames(id), me: nil)
+                                     inPerson: false, voices: made, names: givenNames(id), me: nil)
     }
 
-    /// Who the voices still waiting for a name sound like, and names to pick from. Worked out from People as it is now
-    /// and never saved: only a name a person gives is. People's names are there to pick from whenever Remember voices is
-    /// on; comparing voices takes the yes for recordings.
-    public func voiceHints(_ id: UUID) -> RecordingVoiceHints {
-        var people: [Person] = [], hints = RecordingVoiceHints()
-        if let voices, voices.enabled() {
-            people = voices.people.people()
+    /// Who this recording's voices are, going by People as it is now and never saved: only a name a person gives is.
+    /// Nobody, without the yes for recordings.
+    private func voicesHeard(_ id: UUID) -> RecordingVoiceHints {
+        guard let store = remembering?.people else {
+            (known, heard) = (nil, [:])
+            return RecordingVoiceHints()
+        }
+        let saved = MeetingQuery.Stamp.of([store.url.lastPathComponent], in: store.url.deletingLastPathComponent())
+        if known?.stamp != saved { (known, heard) = ((saved, store.people()), [:]) }
+        let stamp = MeetingQuery.Stamp.of([Self.voicesFile, Self.speakersFile, Self.notVoicesFile], in: directory(id))
+        if let before = heard[id], before.stamp == stamp { return before.hints }
+        var hints = RecordingVoiceHints()
+        if var people = known?.people, let made = read([MeetingVoice].self, Self.voicesFile, id) {
             // This recording's own samples would only match themselves.
             for index in people.indices { people[index].samples.removeAll { $0.recordingID == id } }
-            if remembering != nil, let made = read([MeetingVoice].self, Self.voicesFile, id) {
-                let notVoices = notVoices(id)
-                hints = RecordingVoiceHints(made.filter { !notVoices.contains($0.label) }, names: speakerNames(id), people: people)
-            }
+            let notVoices = notVoices(id)
+            hints = RecordingVoiceHints(made.filter { !notVoices.contains($0.label) },
+                                        given: givenNames(id).filter { !notVoices.contains($0.key) }, people: people)
+        }
+        heard[id] = (stamp, hints)
+        return hints
+    }
+
+    /// Who the voices are or sound like, and names to pick from. People's names are there to pick from whenever Remember
+    /// voices is on; comparing voices takes the yes for recordings.
+    public func voiceHints(_ id: UUID) -> RecordingVoiceHints {
+        var people: [Person] = [], hints = voicesHeard(id)
+        if let voices, voices.enabled() {
+            people = voices.people.people()
             hints.canRemember = true
             hints.remembered = remembering != nil
         }
-        let given = list().filter { $0.id != id }.flatMap { speakerNames($0.id).values }.filter(PeopleStore.isPersonName).sorted()
+        let given = list().filter { $0.id != id }.flatMap { givenNames($0.id).values }.filter(PeopleStore.isPersonName).sorted()
         for name in people.map(\.name) + given where !hints.people.contains(where: { PeopleStore.sameName($0, name) }) { hints.people.append(name) }
         return hints
     }
@@ -512,6 +543,7 @@ public actor RecordingStore {
         // What it taught about voices goes first, as for a meeting: once the folder is gone nothing points back to it.
         try voices?.people.forget(meetingID: VoiceSample.meetingID(ofRecording: id))
         try FileManager.default.removeItem(at: folder)
+        heard[id] = nil
     }
 
     /// Deletes media fetched from a link, keeping everything made from it. Media that can't be deleted keeps its
