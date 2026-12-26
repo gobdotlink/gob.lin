@@ -39,11 +39,12 @@ public enum ToneFormatter {
                                  continuesSentence: Bool = false, continuesAfterCursor: Bool = false) -> (text: String, removedFullStop: Bool) {
         guard !input.isEmpty else { return (input, false) }
         var text = input
-        var protected = protectedRanges(in: text, terms: protectedTerms)
+        // Changing case below doesn't change which terms can be in the text, so both passes share these.
+        let matchers = termMatchers(for: protectedTerms, in: text)
+        var protected = protectedRanges(in: text, terms: matchers)
         // A sentence starts the text, follows its end, or starts a line, after any list marker. A lone line starting
         // with "-" is a dash, not a list.
-        let opening = text.contains(where: \.isNewline) ? #"^\s*(?:[-*•][ \t]+)?"# : #"^\s*"#
-        let regex = try! NSRegularExpression(pattern: #"(?:"# + opening + #"|[.!?]\s+|[\n\r\x{2028}\x{2029}][ \t]*(?:(?:[-*•]|\d+[.)])[ \t]+)?)["'“‘(\[{]?([\p{L}\p{M}][\p{L}\p{M}\p{N}'’]*)"#)
+        let regex = text.contains(where: \.isNewline) ? sentenceStartInLines : sentenceStart
         let matches = regex.matches(in: text, range: NSRange(text.startIndex..., in: text))
         let startsWithListItem = text.range(of: #"^\s*(?:[-*•]|\d+[.)])[ \t]"#, options: .regularExpression) != nil
         for match in matches.reversed() {
@@ -65,7 +66,7 @@ public enum ToneFormatter {
             }
             text.replaceSubrange(range, with: replacement)
         }
-        protected = protectedRanges(in: text, terms: protectedTerms)
+        protected = protectedRanges(in: text, terms: matchers)
         if tone != .formal {
             // Semicolons carry a formal cadence; code and URLs remain untouched.
             for index in text.indices.reversed() where text[index] == ";" {
@@ -79,7 +80,7 @@ public enum ToneFormatter {
         let endingRange = NSRange(ending...ending, in: text)
         let lineBreak = text[text.index(after: last)...].contains(where: \.isNewline)
         let needsFullStop = tone == .formal && (!continuesAfterCursor || lineBreak)
-        let endingProtection = needsFullStop ? protectedRanges(in: text, terms: [], technicalOnly: true) : protected
+        let endingProtection = needsFullStop ? ranges(of: technical, in: text) : protected
         let protectedEnd = endingProtection.contains { NSIntersectionRange($0, endingRange).length > 0 }
         if needsFullStop {
             // List items carry no full stop, so the last one gets none either.
@@ -125,18 +126,53 @@ public enum ToneFormatter {
         return String(first).uppercased() + text.dropFirst()
     }
 
-    private static func protectedRanges(in text: String, terms: [String], technicalOnly: Bool = false) -> [NSRange] {
-        // Keep fenced/inline code, URLs, emails, acronyms, camelCase, and supplied names verbatim.
-        var pattern = #"```[\s\S]*?(?:```|$)|`[^`\n]*(?:`|$)|(?i:https?://|www\.)[^\s]+|[\w.+-]+@[\w.-]+\.[\p{L}]{2,}"#
-        if !technicalOnly { pattern += #"|\b[\p{Lu}]{2,}[\p{L}\p{N}]*\b|\b[\p{Ll}]+[\p{Lu}][\p{L}\p{N}]*\b|\b(?:(?:\p{Lu}\p{Ll}|\p{L})\.){2,}"# }
-        let regex = try! NSRegularExpression(pattern: pattern)
-        var ranges = regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).map(\.range)
-        for term in terms where !technicalOnly && !term.isEmpty {
-            let escaped = NSRegularExpression.escapedPattern(for: term)
-            let matcher = try! NSRegularExpression(pattern: "(?<![\\p{L}\\p{N}])" + escaped + "(?![\\p{L}\\p{N}])", options: .caseInsensitive)
-            ranges += matcher.matches(in: text, range: NSRange(text.startIndex..., in: text)).map(\.range)
+    // Compiled once: this runs on every dictation, between the transcript and the paste.
+    private static let sentenceStart = sentenceStartPattern(opening: #"^\s*"#)
+    private static let sentenceStartInLines = sentenceStartPattern(opening: #"^\s*(?:[-*•][ \t]+)?"#)
+
+    private static func sentenceStartPattern(opening: String) -> NSRegularExpression {
+        try! NSRegularExpression(pattern: #"(?:"# + opening + #"|[.!?]\s+|[\n\r\x{2028}\x{2029}][ \t]*(?:(?:[-*•]|\d+[.)])[ \t]+)?)["'“‘(\[{]?([\p{L}\p{M}][\p{L}\p{M}\p{N}'’]*)"#)
+    }
+
+    // Keep fenced/inline code, URLs, emails, acronyms, camelCase, and supplied names verbatim. An email is tried only
+    // where its first part can start, or right after another match: trying it at every letter takes seconds on long
+    // text without spaces, such as Thai or Chinese.
+    private static let technicalPattern = #"```[\s\S]*?(?:```|$)|`[^`\n]*(?:`|$)|(?i:https?://|www\.)[^\s]+|(?:(?<![\w.+-])|\G)[\w.+-]+@[\w.-]+\.[\p{L}]{2,}"#
+    private static let technical = try! NSRegularExpression(pattern: technicalPattern)
+    private static let technicalOrName = try! NSRegularExpression(pattern: technicalPattern
+        + #"|\b[\p{Lu}]{2,}[\p{L}\p{N}]*\b|\b[\p{Ll}]+[\p{Lu}][\p{L}\p{N}]*\b|\b(?:(?:\p{Lu}\p{Ll}|\p{L})\.){2,}"#)
+
+    private static func protectedRanges(in text: String, terms: [NSRegularExpression]) -> [NSRange] {
+        ranges(of: technicalOrName, in: text) + terms.flatMap { ranges(of: $0, in: text) }
+    }
+
+    private static func ranges(of regex: NSRegularExpression, in text: String) -> [NSRange] {
+        regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).map(\.range)
+    }
+
+    /// Patterns for the terms `text` may contain. Compiling one costs far more than ruling its term out.
+    private static func termMatchers(for terms: [String], in text: String) -> [NSRegularExpression] {
+        guard !terms.isEmpty else { return [] }
+        let folded = caseFolded(text)
+        return terms.filter { !$0.isEmpty && contains(folded, caseFolded($0)) }.map {
+            try! NSRegularExpression(pattern: "(?<![\\p{L}\\p{N}])" + NSRegularExpression.escapedPattern(for: $0) + "(?![\\p{L}\\p{N}])", options: .caseInsensitive)
         }
-        return ranges
+    }
+
+    /// Equal for any two texts a case-insensitive pattern treats as equal, so a term whose folded bytes aren't in the
+    /// folded text can't match: "ẞ", "ß" and "ss" all give "SS". Scalar by scalar, unlike comparing strings, so accents
+    /// written as one character or two stay different, as they do to the pattern.
+    static func caseFolded(_ text: String) -> [UInt8] { Array(text.lowercased().uppercased().utf8) }
+
+    private static func contains(_ text: [UInt8], _ term: [UInt8]) -> Bool {
+        guard term.count <= text.count else { return false }
+        return text.withUnsafeBufferPointer { text in
+            term.withUnsafeBufferPointer { term in
+                (0...(text.count - term.count)).contains { start in
+                    text[start] == term[0] && (1..<term.count).allSatisfy { text[start + $0] == term[$0] }
+                }
+            }
+        }
     }
 
     private static let sentenceWords = Set("""
