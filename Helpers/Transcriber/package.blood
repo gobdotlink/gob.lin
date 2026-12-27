@@ -1,0 +1,8 @@
+/// The program that turns recordings into text for gob.lin. The speech engine is a dependency that scripts/build-transcriber.sh pins.
+Package {
+    name: "goblin_transcriber"
+    src: "."
+    entry: "goblin_transcriber.main"
+    ffi: Ffi {}
+    deps: [Dep { name: "vein", allow_ffi: true }]
+}

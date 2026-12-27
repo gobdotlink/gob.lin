@@ -839,7 +839,7 @@ enum ToolProcess {
     /// process group, whose number is the command's own until everything in it is gone. They're asked first, and
     /// ended after two seconds if any is still there. It stops looking once the group is empty, so a number used
     /// again by someone else's process is never signalled.
-    private static func stop(_ process: Process) {
+    static func stop(_ process: Process) {
         let group = process.processIdentifier
         guard process.isRunning, group > 1, getpgid(group) == group else { return }
         kill(-group, SIGTERM)

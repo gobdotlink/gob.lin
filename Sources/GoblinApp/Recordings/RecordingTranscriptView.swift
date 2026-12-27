@@ -131,7 +131,7 @@ struct RecordingTranscriptHeader: View {
             return "\(why.hasSuffix(".") ? String(why.dropLast()) : why), so this is the text I read on screen."
         }
         let untimed = "Times are approximate: each one marks where a passage starts."
-        let notes = [transcript.hasWordTimes ? nil : untimed, transcript.speakersNote]
+        let notes = [transcript.missingNote, transcript.hasWordTimes ? nil : untimed, transcript.speakersNote]
         return notes.contains { $0 != nil } ? notes.compactMap { $0 }.joined(separator: " ") : nil
     }
 

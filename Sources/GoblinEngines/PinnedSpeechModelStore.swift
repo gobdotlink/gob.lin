@@ -174,22 +174,27 @@ public actor PinnedModelFiles {
         self.init(manifestID: manifestID, directory: SpeechRuntimeFactory.modelRoot.appendingPathComponent(folder, isDirectory: true))
     }
 
-    public init(manifestID: String, directory: URL) {
+    public init(manifestID: String, directory: URL, configuration: URLSessionConfiguration = .ephemeral) {
         self.manifestID = manifestID
         self.directory = directory.standardizedFileURL
-        cache = SpeechArtifactCache(directory: directory, manifest: SpeechModelAssets.manifest(for: manifestID))
+        cache = SpeechArtifactCache(directory: directory, manifest: SpeechModelAssets.manifest(for: manifestID), configuration: configuration)
     }
 
     /// Hashes every file on first use, then rehashes changed files; downloads what's missing.
     public func ensureAvailable(progress: @escaping @Sendable (SpeechModelPreparationProgress) -> Void = { _ in })
         async throws -> SpeechModelCacheUse {
         if let running { return try await running.value }
+        // `stop` finds nothing to stop before this, so a caller cancelled by then doesn't begin.
+        try Task.checkCancellation()
         let cache = cache
         let task = Task { try await cache.ensureAvailable(progress: progress) }
         running = task
         defer { running = nil }
         return try await task.value
     }
+
+    /// Ends the acquisition for everyone waiting on it. A caller's own cancellation doesn't, since others may share it.
+    public func stop() { running?.cancel() }
 
     /// Every file present at its pinned size; no hashing, no network.
     public nonisolated var isDownloaded: Bool {
@@ -199,6 +204,9 @@ public actor PinnedModelFiles {
                 && (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) == Int($0.size)
         }
     }
+
+    /// The languages the model knows.
+    public nonisolated var languages: [String] { SpeechModelAssets.manifest(for: manifestID).languages }
 
     public nonisolated var downloadBytes: Int64 { SpeechModelAssets.manifest(for: manifestID).files.reduce(0) { $0 + $1.size } }
 }

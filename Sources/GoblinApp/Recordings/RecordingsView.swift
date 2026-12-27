@@ -71,6 +71,8 @@ struct RecordingsView: View {
                     Menu("Add", systemImage: "plus") {
                         Button("Choose Files…") { recordings.chooseFiles() }.keyboardShortcut("o")
                         Button("Paste Link…") { recordings.linkRequest = .new }.keyboardShortcut("l")
+                        Divider()
+                        TranscriptionModelItem(speechModel: recordings.speechModel, dictation: model.speechModels) { model.openRecordingModel() }
                     }
                     .help("Add audio or video from this Mac (⌘O), or from a link (⌘L)")
                 }
@@ -271,6 +273,20 @@ struct RecordingsView: View {
         case .media(let recording): "Delete the fetched media for \(recording.title)?"
         case .recording(let recording): "Delete \(recording.title)?"
         case nil: ""
+        }
+    }
+}
+
+/// The way from Add to the choice of model, with the one new recordings get now under it.
+private struct TranscriptionModelItem: View {
+    @ObservedObject var speechModel: RecordingSpeechModel
+    @ObservedObject var dictation: SpeechModelService
+    let open: () -> Void
+
+    var body: some View {
+        Button(action: open) {
+            Text("Transcription Model…")
+            Text(RecordingModelSection.name(of: speechModel.active, dictation: dictation.selectedModel))
         }
     }
 }

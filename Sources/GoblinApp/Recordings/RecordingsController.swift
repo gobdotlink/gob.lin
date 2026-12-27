@@ -68,6 +68,8 @@ final class RecordingsController: ObservableObject {
     let store: RecordingStore
     /// The notes model, tools and consent, shared with meetings.
     let notes: MeetingNotesModel
+    /// Which speech model writes the transcripts.
+    let speechModel: RecordingSpeechModel
     /// A meeting is being recorded, so background work waits. Set by the app model, like the two below.
     var meetingIsRecording: @MainActor () -> Bool = { false }
     /// The dictionary's spellings, for summaries.
@@ -124,7 +126,11 @@ final class RecordingsController: ObservableObject {
         self.notes = notes
         self.speechModels = speechModels
         self.gate = gate
+        speechModel = RecordingSpeechModel(defaults: defaults, servicesEnabled: servicesEnabled)
         saidYes = defaults.bool(forKey: Self.summarizesNewKey)
+        speechModel.whenQuiet = { [weak self] in
+            while self?.mustYield == true { try await Task.sleep(for: .milliseconds(500)) }
+        }
         // It tells before it changes, so this looks right after.
         watching = notes.objectWillChange.sink { [weak self] in
             Task { @MainActor in
@@ -331,6 +337,11 @@ final class RecordingsController: ObservableObject {
         guard mustYield else { return }
         yielding.insert(id)
         defer { yielding.remove(id) }
+        try await giveWay()
+    }
+
+    private func giveWay() async throws {
+        try Task.checkCancellation()
         // shortcut: looks twice a second while it waits; a signal from the gate and the meeting if that ever shows.
         while mustYield { try await Task.sleep(for: .milliseconds(500)) }
     }
@@ -347,9 +358,14 @@ final class RecordingsController: ObservableObject {
                                          shouldYield: { [weak self] in await self?.mustYield ?? false },
                                          onDownload: downloading("speech model"))
         let diarizer = MeetingPostProcessOptions.nemotron(preset: MeetingPostProcessOptions.defaultPreset,
-                                                          modelDownload: downloading("model that tells voices apart"))
-        let processor = RecordingProcessor(store: store, engine: engine, diarizer: diarizer) { [logger] line in logger.info("\(line, privacy: .private)") }
-        let queue = RecordingQueue(store: store) { [weak self] id, link, progress in
+                                                          modelDownload: downloading("model that tells voices apart"),
+                                                          pause: { [weak self] in try await self?.giveWay() })
+        var processor = RecordingProcessor(store: store, engine: engine, diarizer: diarizer) { [logger] line in logger.info("\(line, privacy: .private)") }
+        processor.cohere = { [speechModel] in try await speechModel.transcriber() }
+        speechModel.isTranscribing = { [weak self] in
+            self?.reported.values.contains { $0[.transcript].map { $0.state == .running } == true } == true
+        }
+        let queue = RecordingQueue(store: store) { [weak self, processor] id, link, progress in
             try await processor.run(id, link: link, pause: { [weak self] in
                 try Task.checkCancellation()
                 try await self?.yield(id)
@@ -794,11 +810,14 @@ final class RecordingsController: ObservableObject {
         importDesk.close()
         for summary in summaries.values { summary.cancel() }
         notes.ask.cancelAll()
+        // At once, not after the queue: a program that compiles for a minute would outlive the quit.
+        let models = Task { await speechModel.shutdown() }
         let closing = Task {
             await notes.ask.saved()
             await queue.quit()
             for summary in summaries.values { await summary.value }
             for removal in removals.values { await removal.value }
+            await models.value
         }
         // A fetch asks its tools to stop and ends them after 2 s, so this waits a little longer than that. Work that
         // still won't let go is left where it is: it says `running` on disk, which the next launch reads.

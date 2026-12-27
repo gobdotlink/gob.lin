@@ -7,8 +7,8 @@ case "$configuration" in
     debug|release) ;;
     --release-products)
         # CI already built this tag before loading the signing key. Never fall back to SwiftPM here.
-        if [[ $# != 2 || -z "$2" || ! -x "$2/GoblinApp" || ! -d "$2/Goblin_GoblinEngines.bundle" ]]; then
-            printf 'Expected the release executable and resources from the build step.\n' >&2
+        if [[ $# != 2 || -z "$2" || ! -x "$2/GoblinApp" || ! -d "$2/Goblin_GoblinEngines.bundle" || ! -x .build/transcriber/goblin-transcriber || ! -x .build/transcriber-nano/goblin-transcriber-nano ]]; then
+            printf 'Expected the release executable, resources and transcribers from the build step.\n' >&2
             exit 1
         fi
         ;;
@@ -62,6 +62,8 @@ if [ "$configuration" = --release-products ]; then
 elif [ "$configuration" = release ]; then
     binary_directory=$(scripts/compile-release.sh)
 else
+    # Brought up to date where there is one, which takes no time while it is.
+    if [ -x .build/transcriber/goblin-transcriber ]; then scripts/build-transcriber.sh; fi
     swift build -c "$configuration" --product GoblinApp --disable-build-manifest-caching
     binary_directory=$(swift build -c "$configuration" --show-bin-path)
 fi
@@ -78,6 +80,14 @@ for resource in "$binary_directory"/*.bundle; do
     [ -d "$resource" ] || continue
     cp -R "$resource" "$app/Contents/Resources/"
 done
+# The programs that transcribe recordings with Cohere Transcribe, and their shaders: codesign takes no data file in Helpers.
+# A release build has just made them. A debug build has them if they were made before, and the app offers the models only then.
+helpers="$app/Contents/Helpers"
+if [ -x .build/transcriber/goblin-transcriber ]; then
+    mkdir -p "$helpers"
+    cp .build/transcriber/goblin-transcriber .build/transcriber-nano/goblin-transcriber-nano "$helpers/"
+    cp -R .build/transcriber/goblin-transcriber.metallib .build/transcriber-nano/cohere-metal_CohereMetal.bundle "$app/Contents/Resources/"
+fi
 # Swift Build nests bundle resources. Native SwiftPM uses a flat bundle.
 core="$app/Contents/Resources/Goblin_GoblinCore.bundle"
 stamp="$core/Contents/Resources/GoblinBuildStamp.json"
@@ -151,6 +161,11 @@ else
     without_history_sync "the signing certificate isn't Developer ID"
     # A self-signed certificate has no Apple anchor: pin its public identity, not the executable hash.
     signing=(--timestamp=none --requirements "=designated => identifier \"app.goblin.dictation\" and certificate leaf = H\"$certificate\"")
+fi
+# Nested code is signed first, each under a name of its own and without the app's entitlements or requirement.
+if [ -d "$helpers" ]; then
+    codesign --force --options runtime "${signing[0]}" --identifier app.goblin.dictation.transcriber --sign "$certificate" "$helpers/goblin-transcriber"
+    codesign --force --options runtime "${signing[0]}" --identifier app.goblin.dictation.transcriber-nano --sign "$certificate" "$helpers/goblin-transcriber-nano"
 fi
 codesign --force --options runtime "${signing[@]}" \
     --entitlements "$entitlements" --sign "$certificate" "$app"

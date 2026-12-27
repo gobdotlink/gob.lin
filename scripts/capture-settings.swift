@@ -571,6 +571,11 @@ struct SettingsCapture {
                         try await shoot(name, view, size: size, dark: dark, settle: .milliseconds(1_200))
                     }
                 }
+                if wanted("recording-model") {
+                    try await captureRecordingModel(model, compactSize: compactSize) { name, view, size, dark in
+                        try await shoot(name, view, size: size, dark: dark)
+                    }
+                }
                 if wanted("search") {
                     try await captureSearch(model, files: directory, size: compactSize ?? NSSize(width: 1180, height: 860)) { name, view, size, dark in
                         try await shoot(name, view, size: size, dark: dark, settle: .milliseconds(1_200))
@@ -879,6 +884,59 @@ struct SettingsCapture {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(dark ? Color(white: 0.16) : Color(white: 0.93))
             try await shoot("menu-bar-headset\(dark ? "-dark" : "")", AnyView(icons), NSSize(width: 520, height: 140), dark)
+        }
+    }
+
+    /// The choice of model for new recordings in every state, opened the way Recordings › Add opens it.
+    @MainActor private static func captureRecordingModel(_ model: AppModel, compactSize: NSSize?,
+                                                         shoot: (String, AnyView, NSSize, Bool) async throws -> Void) async throws {
+        let size = compactSize ?? NSSize(width: 1040, height: 1080), small = NSSize(width: 970, height: 620)
+        let speech = model.recordings.speechModel
+        // Dictation on a model recordings can't share.
+        let suite = "app.goblin.settings-capture.whisper." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(SpeechModelCatalog.whisperTurbo.id, forKey: "speechModelID")
+        let whisper = SpeechModelService(defaults: defaults)
+        typealias States = [RecordingSpeechModel.Choice: RecordingSpeechModel.State]
+        typealias Kept = [RecordingSpeechModel.Choice: Int64]
+        @MainActor func page(_ name: String, _ states: States = [:], active: RecordingSpeechModel.Choice = .parakeet, pending: RecordingSpeechModel.Choice? = nil,
+                             kept: Kept = [:], dictation: SpeechModelService? = nil, size: NSSize, dark: Bool) async throws {
+            speech.usePreview(active: active, pending: pending, states: states, keptBytes: kept)
+            model.settingsSelection = .recordings
+            model.showsRecordingModel = true
+            model.settingsSelection = .advanced
+            try await shoot("recording-model-" + name + (dark ? "-dark" : ""), AnyView(SettingsView(model: model, speechModels: dictation ?? model.speechModels)), size, dark)
+            precondition(!model.showsRecordingModel, "Speech Models opened without going to the choice for recordings.")
+        }
+        let partly: Kept = [.nano: 380_000_000, .cohere: 1_240_000_000]
+        for dark in [false, true] {
+            try await page("default", size: size, dark: dark)
+            try await page("small-window", size: small, dark: dark)
+            try await page("dictation-differs", dictation: whisper, size: size, dark: dark)
+            try await page("downloading-nano", [.nano: .downloading(0.41)], pending: .nano, size: size, dark: dark)
+            // From one downloaded model to the other: the first goes on until the second is ready.
+            try await page("downloading-full", [.nano: .ready, .cohere: .downloading(0.41)], active: .nano, pending: .cohere, size: size, dark: dark)
+            try await page("partly-here", kept: partly, size: size, dark: dark)
+            // The longest lines under a name, where they have the least room.
+            try await page("small-window-partly-here", kept: partly, size: small, dark: dark)
+            try await page("checking-nano", [.nano: .preparing], pending: .nano, size: size, dark: dark)
+            try await page("checking-full", [.nano: .ready, .cohere: .preparing], active: .nano, pending: .cohere, size: size, dark: dark)
+            try await page("small-window-failed", [.nano: .failed("The download stopped. Check your connection and try again. What's here so far is kept."),
+                                                   .cohere: .failed("It didn't work on this Mac, so recordings use the model marked Current.")],
+                           kept: [.nano: 380_000_000, .cohere: speech[.cohere].downloadBytes], size: small, dark: dark)
+            // The full one worked before and stopped later.
+            try await page("failed-full", [.nano: .ready, .cohere: .failed("It didn't work on this Mac, so recordings use the model marked Current.")],
+                           kept: [.cohere: speech[.cohere].downloadBytes], size: size, dark: dark)
+            try await page("nano-in-use", [.nano: .ready, .cohere: .ready], active: .nano, size: size, dark: dark)
+            try await page("full-in-use", [.nano: .ready, .cohere: .ready], active: .cohere, size: size, dark: dark)
+            try await page("both-downloaded", [.nano: .ready, .cohere: .ready], size: size, dark: dark)
+            let missing = RecordingSpeechModel.State.unavailable("This build of gob.lin doesn't include it.")
+            try await page("unavailable", [.nano: missing, .cohere: missing], size: size, dark: dark)
+            for (name, choice) in [("languages-nano", RecordingSpeechModel.Choice.nano), ("languages-full", .cohere)] {
+                let languages = RecordingModelSection.languages(speech, choice, parakeet: SpeechModelCatalog.parakeet).background(Color(nsColor: .windowBackgroundColor))
+                try await shoot("recording-model-" + name + (dark ? "-dark" : ""), AnyView(languages), NSSize(width: 320, height: 420), dark)
+            }
         }
     }
 

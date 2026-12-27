@@ -43,6 +43,8 @@ jobs:
       - name: Build
         id: build
         run: |
+          # Not every Xcode on the runner brings the Metal compiler, which the larger transcriber's shaders need.
+          xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
           products=$(scripts/compile-release.sh)
           echo "products=$products" >> "$GITHUB_OUTPUT"
 

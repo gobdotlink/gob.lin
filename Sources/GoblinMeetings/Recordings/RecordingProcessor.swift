@@ -13,6 +13,10 @@ public struct RecordingProcessor: Sendable {
     let diarizer: MeetingDiarizer?
     let log: @Sendable (String) -> Void
     private let lanes = RecordingLanes()
+    #if os(macOS)
+    /// Asked before each transcript: the other speech model, while the person has it chosen, instead of `engine`.
+    public var cohere: @Sendable () async throws -> CohereTranscriber? = { nil }
+    #endif
 
     public init(store: RecordingStore, engine: any PCMSpeechEngine, options: RecognitionOptions = .init(), diarizer: MeetingDiarizer?,
                 log: @escaping @Sendable (String) -> Void = { _ in }) {
@@ -99,8 +103,7 @@ public struct RecordingProcessor: Sendable {
         case .transcript:
             let (url, facts) = try await open(id)
             guard facts.hasAudio else { return RecordingWork(.skipped, message: "It has no sound.") }
-            let transcript = try await RecordingTranscriber.transcribe(url, facts: facts, engine: engine, options: options, diarizer: diarizer,
-                                                                       pause: pause, progress: progress, log: log)
+            let transcript = try await transcribe(url, facts: facts, pause: pause, progress: progress)
             try Task.checkCancellation()
             try await store.save(transcript, for: id)
             return transcript.turns.isEmpty ? RecordingWork(.skipped, message: "Nobody said anything I could make out.") : RecordingWork(.done)
@@ -116,6 +119,17 @@ public struct RecordingProcessor: Sendable {
         case .summary:
             return RecordingWork(.none)
         }
+    }
+
+    private func transcribe(_ url: URL, facts: RecordingMediaFacts, pause: @escaping RecordingPause,
+                            progress: @escaping @Sendable (RecordingProgress) -> Void) async throws -> RecordingTranscript {
+        #if os(macOS)
+        if let cohere = try await cohere() {
+            return try await RecordingTranscriber.transcribe(url, facts: facts, cohere: cohere, diarizer: diarizer, pause: pause, progress: progress, log: log)
+        }
+        #endif
+        return try await RecordingTranscriber.transcribe(url, facts: facts, engine: engine, options: options, diarizer: diarizer,
+                                                         pause: pause, progress: progress, log: log)
     }
 
     /// Makes fetched media the recording's own. Everything that can refuse it comes first, and the stage is done in the

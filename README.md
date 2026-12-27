@@ -30,6 +30,8 @@ companion, Xcode project, stable local signing, and a macOS build workflow.
 
 Requires macOS 26+ and Xcode 26.3+ (Swift 6.2). FluidAudio 0.17.7 and WhisperKit 1.1.1 provide local speech recognition.
 The signing scripts use the tools included with macOS; Homebrew is not required.
+A release build also makes the programs that run Cohere Transcribe: it downloads a pinned compiler and engines once, and
+needs Xcode's Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`). A debug build does without.
 
 ```sh
 scripts/build.sh
@@ -194,6 +196,10 @@ video or a link on the Library window. gob.lin transcribes it on your Mac, tells
 apart, and keeps the pictures from a video that show something new, with their text
 searchable. **Write Summary** turns it into illustrated notes with your own Codex or
 Claude Code; points play from their place in the original. It works with Meetings off.
+
+Parakeet transcribes them unless you choose another model in Settings → Advanced → Speech Models.
+**Cohere Transcribe 2.0 Nano** is a 914 MB download, and **Cohere Transcribe 2.0** is 3.8 GB, slower and more
+accurate. Both know 14 languages and are used for recordings only.
 
 Direct links to media files work as they are. YouTube and other video pages need
 [yt-dlp](https://github.com/yt-dlp/yt-dlp), which gob.lin doesn't include:

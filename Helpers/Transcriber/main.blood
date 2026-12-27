@@ -1,0 +1,498 @@
+/// Turns a recording into timed words. The app sends the sound on standard input and reads a line of JSON for each thing that happened.
+/// Nothing is written to disk or sent anywhere, and standard error never has any of the text.
+namespace goblin_transcriber
+
+@derive(cli.Command)
+@cli.Command(name: "goblin-transcriber")
+priv enum Command {
+    /// Read mono 32-bit float samples at 16 kHz from standard input until it ends, and print the words.
+    Transcribe {
+        @cli.Command(value_name: "FOLDER", help: "The model")
+        model: str
+        @cli.Command(value_name: "FOLDER", help: "The encoder for the Neural Engine. Without it the GPU works alone")
+        neural: Option<str>
+        @cli.Command(default: "auto", help: "Language spoken, such as en, or auto")
+        language: str
+        @cli.Command(default: "clean", help: "Keep every word, or drop fillers and false starts")
+        words: model.Mode
+        @cli.Command(help: "What prepare gave on this Mac")
+        settings: Option<str>
+    }
+    /// Set the model up for this Mac, check that it writes what was said, and find its fastest settings.
+    Prepare {
+        @cli.Command(value_name: "FOLDER", help: "The model")
+        model: str
+        @cli.Command(value_name: "FOLDER", help: "The encoder for the Neural Engine")
+        neural: Option<str>
+    }
+    /// Have macOS compile the encoder for the Neural Engine again, after it has thrown its copy away.
+    Restore {
+        @cli.Command(value_name: "FOLDER", help: "The encoder for the Neural Engine")
+        neural: str
+        @cli.Command(help: "What prepare gave on this Mac")
+        settings: Option<str>
+    }
+}
+
+/// The lines that the app reads. Each names itself in `event`.
+@derive(std.Json) priv struct Loading { event: str = "loading" }
+@derive(std.Json) priv struct Ready { event: str = "ready", neural_layers: u64, note: str }
+@derive(std.Json) priv struct Progress { event: str = "progress", seconds: f64, neural_layers: u64 }
+/// `compiling`: the Neural Engine was wanted, and macOS had not finished compiling for it. What it had done of that is lost.
+@derive(std.Json) priv struct Done { event: str = "done", seconds: f64, missing: f64, compiling: bool }
+@derive(std.Json) priv struct Restored { event: str = "restored", neural_layers: u64 }
+@derive(std.Json) priv struct Prepared { event: str = "prepared", settings: str, gpu_speed: Option<f64>, both_speed: Option<f64> }
+@derive(std.Json) priv struct Problem { event: str = "error", code: str, message: str }
+
+/// Words said without a long silence between them. `missing`: some after them could not be written down.
+@derive(std.Json) priv struct Passage { event: str = "part", start: f64, end: f64, missing: bool, words: Vec<Spoken> }
+
+/// A word with the space before it, and from which second of the recording to which it is said.
+@derive(std.Json) priv struct Spoken { text: str, start: f64, end: f64 }
+
+priv fn say<T: std.Json>(line: T) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("${std.json.encode(line)}\n")? }
+
+/// The app sent something that is not sound, or settings that are none.
+priv struct BadInput { what: str }
+
+/// The kernels lie beside the program, and in the app among its resources.
+priv fn kernels() -> str needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno } {
+    let here = std.path.parent(std.os.self_path()?) ?? "."
+    let beside = std.path.join(here, "goblin-transcriber.metallib")
+    if std.sys.Fs.exists(beside) ?? false { beside } else { std.path.join(here, "../Resources/goblin-transcriber.metallib") }
+}
+
+/// The encoder for the Neural Engine as far as this Mac runs it. Where it doesn't, the GPU works alone, and the second value says why.
+priv fn open_neural(gpu: metal.Gpu, folder: Option<str>, layers: u64) -> (Option<neural.Encoder>, str)
+    needs { neural.Sys, metal.Sys, std.sys.Fs, std.Unsafe } fails { metal.Error }
+{
+    let .Some(sections) = folder else { return (.None, "no encoder for it") }
+    if !neural.allowed(gpu) { return (.None, "not used on ${gpu.name()}") }
+    if layers == 0 { return (.None, "the GPU alone is faster here") }
+    let encoder = neural.Encoder.open(gpu, sections, layers, { _ => {} }) catch { neural.Error { what } => return (.None, what), _ => ? }
+    let note = encoder.refused.clone() ?? ""
+    (.Some(encoder), note)
+}
+
+/// How much sound is worked on at a time: enough for both units to be busy, and little enough for any Mac and any length. While the app
+/// sends nothing, nothing runs, so this is also what dictation can have to wait for.
+priv const BLOCK: u64 = 300 * audio.RATE
+/// Where in the last of it a block may end.
+priv const SEARCH: u64 = 20 * audio.RATE
+/// A pause between two words, and more than one inside a word.
+priv const PAUSE: u64 = 3 * audio.RATE / 10
+
+/// Adds to `samples` until they are a block. False once there are no more.
+priv fn fill(mut samples: Vec<f32>, mut raw: std.bytes.Bytes) -> bool needs { std.sys.Stdio } fails { std.sys.IoError, BadInput } {
+    while true {
+        take(mut samples, mut raw)
+        if samples.len() >= BLOCK { return true }
+        if std.sys.Stdio.read_in(mut raw)? == 0 {
+            if raw.len() > 0 { fail BadInput { what: "the sound ends inside a sample" } }
+            return false
+        }
+    }
+    false
+}
+
+/// Moves whole samples over, up to a block and not one more: how much a pipe gives at a time differs from run to run, and a block that
+/// went by it would end elsewhere each time, and a few of its words with it.
+priv fn take(mut samples: Vec<f32>, mut raw: std.bytes.Bytes) {
+    let whole = std.num.min(raw.len() / 4, BLOCK - samples.len())
+    for i in 0..whole {
+        let sample = std.f32.from_bits(std.bytes.load_u32_le(raw, 4 * i))
+        // One broken number would spoil the features of its whole part.
+        samples.push(if sample.is_finite() { sample } else { 0.0 })
+    }
+    raw.consume(4 * whole)
+}
+
+/// The middle of the quietest pause near the end, where the next block can begin without cutting a word.
+priv fn quietest(samples: [f32]) -> u64 {
+    let step = PAUSE / 3
+    let best = samples.len()
+    let least = std.f32.INFINITY
+    let at = samples.len() - SEARCH
+    while at + PAUSE <= samples.len() {
+        let power: f32 = 0.0
+        for x in samples[at..at + PAUSE] { power += x * x }
+        if power < least { least = power; best = at + PAUSE / 2 }
+        at += step
+    }
+    best
+}
+
+/// The places of a block in which there is something to hear, one after the other without the silences between them: the model overlooks a
+/// short remark that stands in a long one.
+priv struct Heard { samples: Vec<f32>, places: Vec<Place> }
+
+/// Where a place begins in what the model hears, and where in the block.
+@derive(Copy) priv struct Place { at: u64, from: u64 }
+
+priv fn Heard.of(block: [f32]) -> Heard {
+    let heard = Heard { samples: [], places: [] }
+    for p in audio.occupied(block) {
+        heard.places.push(Place { at: heard.samples.len(), from: p.start })
+        heard.samples.append_copy(block[p.start..p.end].to_vec())
+    }
+    heard
+}
+
+/// The number of the place that has this sample.
+priv fn Heard.place(h: Heard, at: u64) -> u64 {
+    let i = h.places.len() - 1
+    while i > 0 && h.places[i].at > at { i -= 1 }
+    i
+}
+
+/// Where in the block that sample of place `i` lies. A word at a joint stays in its place.
+priv fn Heard.original(h: Heard, i: u64, at: u64) -> u64 {
+    let end = if i + 1 < h.places.len() { h.places[i + 1].at } else { h.samples.len() }
+    h.places[i].from + std.num.clamp(at, h.places[i].at, end) - h.places[i].at
+}
+
+/// The encoder for the Neural Engine, or why there is none.
+priv struct Opened { encoder: Option<neural.Encoder>, note: str }
+
+/// How long the start may wait for the Neural Engine. It opens in a second, but in a minute where macOS compiles it: the first time, and
+/// again whenever macOS has thrown the result away, as it does on a full disk. Then the GPU begins alone.
+priv const PATIENCE: u64 = 2_000_000_000
+
+/// Everything that stays loaded.
+priv linear struct Work {
+    engine: vein.Engine, settings: schedule.Settings, encoder: Option<neural.Encoder>, prompt: Vec<u32>
+    /// The last character printed, which decides whether a space comes next. None before the first word.
+    last: Option<std.text.Char>
+    /// Samples whose words are not all there.
+    missing: u64
+}
+
+/// The layers that the Neural Engine takes now.
+priv fn Work.layers(w: Work) -> u64 { if w.encoder is .Some(e) { std.num.min(e.layers(), w.settings.layers) } else { 0 } }
+
+priv fn Work.close(move w: Work) needs { metal.Sys } {
+    let Work { engine, .. } = w
+    engine.close()
+}
+
+/// Hears `parts`. If the Neural Engine stops working, the GPU goes on alone.
+priv fn Work.listen(mut w: Work, samples: [f32], parts: [audio.Part]) -> Vec<vein.Said>
+    needs { neural.Sys, metal.Sys, audio.Sys, std.sys.Stdio, std.Unsafe, std.tasks.Tasks } fails { neural.Error, metal.Error, vein.Stopped }
+{
+    // Nobody else holds the progress, so nobody stops it: the app ends the program instead.
+    let heard = w.engine.hear(w.settings, w.encoder, samples, parts, w.prompt, schedule.Progress.new()) catch {
+        neural.Error { what } => {
+            if w.encoder.is_none() { fail neural.Error { what } }
+            std.sys.Stdio.eprintln("the GPU goes on alone: $what")
+            w.encoder = .None
+            w.engine.hear(w.settings, .None, samples, parts, w.prompt, schedule.Progress.new())?
+        }
+        _ => ?
+    }
+    heard.said
+}
+
+/// A part shorter than this is not divided.
+priv const DIVISIBLE: u64 = 8 * audio.RATE
+/// Sound without words is heard again from this length on, and at most so many times.
+priv const GAP: u64 = 3 * audio.RATE
+priv const ROUNDS: u64 = 3
+
+/// Everything said in `samples`, in order. The model leaves speech out in two ways. It has room for so many letters a part: what was too much
+/// for it is heard again in halves. And of a part in two languages it can write down one only, without a sign of it: where there is sound
+/// but no word, it listens once more to that alone.
+priv fn Work.hear(mut w: Work, samples: [f32]) -> Vec<vein.Said>
+    needs { neural.Sys, metal.Sys, audio.Sys, std.sys.Stdio, std.Unsafe, std.tasks.Tasks } fails { neural.Error, metal.Error, vein.Stopped }
+{
+    let all: Vec<vein.Said> = []
+    let halves: Vec<audio.Part> = []
+    for s in w.listen(samples, audio.split(samples))? {
+        if !s.cut || s.part.end - s.part.start < DIVISIBLE { all.push(s.clone()); continue }
+        let middle = (s.part.start + s.part.end) / 2
+        halves.push(audio.Part { start: s.part.start, end: middle + audio.SHARED / 2 })
+        halves.push(audio.Part { start: middle - audio.SHARED / 2, end: s.part.end })
+    }
+    if !halves.is_empty() { all.append_move(w.listen(samples, halves)?) }
+    let tried: Vec<audio.Part> = []
+    for _ in 0..ROUNDS {
+        let silent = [g for g in gaps(all, samples) if !tried.contains(g)]
+        if silent.is_empty() { break }
+        // One that was cut is what the model makes of a noise.
+        for s in w.listen(samples, silent)? { if !s.cut && !s.words.is_empty() { all.push(s.clone()) } }
+        tried.append_copy(silent)
+    }
+    all.sort_by({ (a: vein.Said, b: vein.Said) -> Ordering => a.part.start.cmp(b.part.start) })
+    all
+}
+
+/// Where there is something to hear between two words, or before the first or after the last, in pieces that the model takes.
+priv fn gaps(said: [vein.Said], samples: [f32]) -> Vec<audio.Part> needs { audio.Sys } {
+    let words: Vec<audio.Part> = [audio.Part { start: samples.len(), end: samples.len() }]
+    for s in said { for w in s.words { words.push(audio.Part { start: w.start, end: w.end }) } }
+    words.sort_by({ (a: audio.Part, b: audio.Part) -> Ordering => a.start.cmp(b.start) })
+    let all: Vec<audio.Part> = []
+    let from: u64 = 0
+    for w in words {
+        if w.start >= from + GAP {
+            // Without the ends of the words around it, which are not quiet.
+            let inside = audio.Part { start: from + audio.RATE / 2, end: w.start - audio.RATE / 2 }
+            if !audio.is_quiet(samples, inside) {
+                for p in audio.split(samples[from..w.start]) { all.push(audio.Part { start: from + p.start, end: from + p.end }) }
+            }
+        }
+        from = std.num.max(from, w.end)
+    }
+    all
+}
+
+priv fn last_of(text: str) -> Option<std.text.Char> {
+    let last: Option<std.text.Char> = .None
+    for c in text.chars() { last = .Some(c) }
+    last
+}
+
+/// What stands between a text that ends with this character and the next one. Chinese and Japanese put no space there.
+priv fn space(last: Option<std.text.Char>) -> str {
+    let .Some(c) = last else { return "" }
+    if decoder.is_unspaced(c) || c >= 0x3000 && c <= 0x303F || c >= 0xFF00 && c <= 0xFF65 { "" } else { " " }
+}
+
+/// A word in what is heard. `begins` a text, which the engine gives without the space before it. `lost`: words after it are missing.
+priv struct Line { word: vein.Word, begins: bool, lost: bool }
+
+/// Prints the words of a block that begins `offset` samples into the recording.
+priv fn Work.write_down(mut w: Work, block: [f32], offset: u64)
+    needs { neural.Sys, metal.Sys, audio.Sys, std.sys.Stdio, std.Unsafe, std.tasks.Tasks }
+    fails { neural.Error, metal.Error, vein.Stopped, std.sys.IoError }
+{
+    let heard = Heard.of(block)
+    if audio.split(heard.samples).is_empty() { return }
+    let lines: Vec<Line> = []
+    for s in w.hear(heard.samples)? {
+        for i in 0..s.words.len() { lines.push(Line { word: s.words[i].clone(), begins: i == 0, lost: s.cut && i + 1 == s.words.len() }) }
+        if s.cut {
+            w.missing += s.part.end - s.part.start
+            if s.words.is_empty() { lines.push(Line { word: vein.Word { text: "", start: s.part.start, end: s.part.end }, begins: false, lost: true }) }
+        }
+    }
+    // What was heard again can lie between two words of a text.
+    lines.sort_by({ (a: Line, b: Line) -> Ordering => a.word.start.cmp(b.word.start) })
+    let passages: Vec<Passage> = []
+    let place = heard.places.len()
+    for l in lines {
+        let its = heard.place((l.word.start + l.word.end) / 2)
+        let (start, end) = (seconds(offset + heard.original(its, l.word.start)), seconds(offset + heard.original(its, l.word.end)))
+        if its != place || l.begins { passages.push(Passage { start, end, missing: false, words: [] }); place = its }
+        let i = passages.len() - 1
+        passages[i].end = std.f64.max(passages[i].end, end)
+        passages[i].missing = passages[i].missing || l.lost
+        if l.word.text.is_empty() { continue }
+        let text = if l.begins { "${space(w.last)}${l.word.text}" } else { l.word.text.clone() }
+        w.last = last_of(text)
+        passages[i].words.push(Spoken { text, start, end })
+    }
+    for p in passages { say(p)? }
+}
+
+priv fn seconds(samples: u64) -> f64 { samples.to_f64() / audio.RATE.to_f64() }
+
+/// What the person at the app asked for.
+priv struct Request { folder: str, neural: Option<str>, language: str, mode: model.Mode, settings: schedule.Settings }
+
+priv fn settings_of(text: Option<str>) -> schedule.Settings needs { std.sys.Process } fails { BadInput } {
+    let .Some(text) = text else { return chips.Chip.this().start() }
+    let settings = std.json.decode<schedule.Settings>(text) catch { std.json.Bad { .. } => fail BadInput { what: "the settings are malformed" } }
+    if settings.refusal(neural.LAYERS) is .Some(why) { fail BadInput { what: "the settings are impossible: $why" } }
+    settings
+}
+
+/// Ends the program with the work: a Neural Engine that is still being compiled then is not waited for.
+priv fn transcribe(r: Request)
+    needs { neural.Sys, metal.Sys, audio.Sys, std.sys.Host, std.os.Libc, std.Unsafe, std.tasks.Tasks }
+    fails { metal.Error, std.os.Errno, std.sys.IoError }
+{
+    say(Loading {})?
+    let pool = metal.Pool.open()
+    defer metal.Pool.close(move pool)
+    let gpu = metal.Gpu.open(kernels()?)?
+    // The Neural Engine is opened beside the work, once it is wanted.
+    let wanted = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move wanted)
+    let opened = std.sync.Channel.new<Opened>(1)
+    defer std.sync.Channel.release(move opened)
+    scope {
+        let opening = fork {
+            wanted.recv() ?? ()
+            let (encoder, note): (Option<neural.Encoder>, str) =
+                open_neural(gpu, r.neural, r.settings.layers) catch { metal.Error { what } => (.None, what) }
+            let _ = opened.try_send(Opened { encoder, note })
+        }
+        defer std.tasks.Task.join_ok(move opening)
+        std.sys.Process.exit(told(r, gpu, wanted, opened))
+    }
+}
+
+priv fn write_all(r: Request, gpu: metal.Gpu, wanted: std.sync.Channel<()>, opened: std.sync.Channel<Opened>)
+    needs { neural.Sys, metal.Sys, audio.Sys, std.sys.Host, std.os.Libc, std.Unsafe, std.tasks.Tasks }
+    fails { neural.Error, metal.Error, model.Error, audio.Error, vein.Stopped, std.os.Errno, std.sys.IoError, BadInput }
+{
+    let m = model.Model.open(r.folder)?
+    defer model.Model.close(move m)?
+    let prompt = m.prompt(r.language, r.mode)?
+    let work = Work { engine: vein.Engine.load(gpu, m, r.folder, r.settings.multiply)?, settings: r.settings, encoder: .None, prompt, last: .None, missing: 0 }
+    defer Work.close(move work)
+
+    let samples: Vec<f32> = []
+    let raw = std.bytes.Bytes.new()
+    let more = fill(mut samples, mut raw)?
+    // The GPU has written one block down before the Neural Engine would have saved the time that it takes to open.
+    let note = "short enough for the GPU alone"
+    let compiling = more
+    if more {
+        note = "still being compiled, so the GPU begins alone"
+        let _ = wanted.try_send(())
+        if opened.recv_timeout(PATIENCE) is .Ok(o) { work.encoder = o.encoder; note = o.note; compiling = false }
+    }
+    say(Ready { neural_layers: work.layers(), note })?
+
+    let offset: u64 = 0
+    while !samples.is_empty() {
+        let end = if more { quietest(samples) } else { samples.len() }
+        work.write_down(samples[0..end], offset)?
+        offset += end
+        samples = samples.slice(end, samples.len())
+        say(Progress { seconds: seconds(offset), neural_layers: work.layers() })?
+        if more { more = fill(mut samples, mut raw)? }
+        if opened.try_recv() is .Ok(o) { work.encoder = o.encoder; compiling = false }
+    }
+    say(Done { seconds: seconds(offset), missing: seconds(work.missing), compiling })?
+}
+
+priv fn prepare(folder: str, encoder: Option<str>)
+    needs { neural.Sys, metal.Sys, audio.Sys, std.sys.Host, std.os.Libc, std.Unsafe, std.tasks.Tasks }
+    fails { neural.Error, metal.Error, model.Error, audio.Error, vein.Stopped, std.os.Errno, std.sys.IoError }
+{
+    say(Loading {})?
+    let pool = metal.Pool.open()
+    defer metal.Pool.close(move pool)
+    let gpu = metal.Gpu.open(kernels()?)?
+    let m = model.Model.open(folder)?
+    defer model.Model.close(move m)?
+    let clip = vein.Clip.open(m, folder)?
+    let chip = chips.Chip.this()
+    // The most that the chip begins with: more sections would only be compiled for nothing.
+    let (opened, note) = open_neural(gpu, encoder, chip.start().layers)?
+    say(Ready { neural_layers: if opened is .Some(e) { e.layers() } else { 0 }, note })?
+    let progress = schedule.Progress.new()
+    let alone = vein.Alone.find(gpu, m, folder, chip.multiplies(), chip.start(), clip, progress, { _ => {} })?
+    // A Neural Engine that fails here is left out, as one that writes something wrong.
+    let tuning = vein.Tuning.find(gpu, m, folder, alone, chip.start(), opened, clip, progress, { _ => {} }) catch {
+        neural.Error { what } => {
+            std.sys.Stdio.eprintln("the GPU is used alone: $what")
+            vein.Tuning.find(gpu, m, folder, alone, chip.start(), .None, clip, progress, { _ => {} })?
+        }
+        _ => ?
+    }
+    // The GPU writes every text, so nothing is right without it.
+    if tuning.gpu.is_none() { fail metal.Error { what: "this Mac's GPU does not write what was said" } }
+    say(Prepared { settings: std.json.encode(tuning.settings), gpu_speed: tuning.gpu, both_speed: tuning.both })?
+}
+
+/// Opens what [[transcribe]] opens and nothing else, so that macOS has its copy the next time.
+priv fn restore(encoder: str, settings: schedule.Settings)
+    needs { neural.Sys, metal.Sys, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.Unsafe } fails { neural.Error, metal.Error, std.os.Errno, std.sys.IoError }
+{
+    say(Loading {})?
+    let pool = metal.Pool.open()
+    defer metal.Pool.close(move pool)
+    let (opened, note) = open_neural(metal.Gpu.open(kernels()?)?, .Some(encoder.clone()), settings.layers)?
+    let .Some(e) = opened else { fail neural.Error { what: note } }
+    if e.layers() < settings.layers { fail neural.Error { what: note } }
+    say(Restored { neural_layers: e.layers() })?
+}
+
+/// Tells the app why nothing more comes, and people who read the log.
+priv fn give_up(code: str, message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    // Without anybody who reads it, the exit status says it.
+    say(Problem { code: code.clone(), message: message.clone() }) catch { std.sys.IoError { .. } => return 1 }
+    1
+}
+
+/// Does all of it, and tells the app if it fails. Gives the exit status.
+priv fn told(r: Request, gpu: metal.Gpu, wanted: std.sync.Channel<()>, opened: std.sync.Channel<Opened>) -> u8
+    needs { neural.Sys, metal.Sys, audio.Sys, std.sys.Host, std.os.Libc, std.Unsafe, std.tasks.Tasks }
+{
+    try { write_all(r, gpu, wanted, opened)?; 0 } catch {
+        model.Error { what } => give_up("model", what)
+        audio.Error { what } | BadInput { what } => give_up("audio", what)
+        neural.Error { what } | metal.Error { what } => give_up("engine", what)
+        std.os.Errno { code } => give_up("engine", "system error $code")
+        std.sys.IoError { kind, .. } => give_up("engine", kind.message())
+        vein.Stopped {} => give_up("engine", "stopped")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { neural.Sys, metal.Sys, audio.Sys, std.sys.Host, std.os.Libc, std.Unsafe, std.tasks.PoolTasks } {
+        try {
+            match cli.parse<Command>(std.os.args())? {
+                .Transcribe { model, neural, language, words, settings } => {
+                    transcribe(Request { folder: model, neural, language, mode: words, settings: settings_of(settings)? })?
+                }
+                .Prepare { model, neural } => prepare(model, neural)?
+                .Restore { neural, settings } => restore(neural, settings_of(settings)?)?
+            }
+            0
+        } catch {
+            model.Error { what } => give_up("model", what)
+            audio.Error { what } | BadInput { what } => give_up("audio", what)
+            neural.Error { what } | metal.Error { what } => give_up("engine", what)
+            std.os.Errno { code } => give_up("engine", "system error $code")
+            std.sys.IoError { kind, .. } => give_up("engine", kind.message())
+            vein.Stopped {} => give_up("engine", "stopped")
+            usage => cli.report(usage)
+        }
+    }
+}
+
+test "a word is where it was said in the block, also after a silence that was left out" {
+    let h = Heard { samples: Vec.filled(100, 0.0f32), places: [Place { at: 0, from: 50 }, Place { at: 40, from: 900 }] }
+    assert h.place(39) == 0 && h.place(40) == 1 && h.place(99) == 1
+    assert h.original(0, 0) == 50 && h.original(1, 40) == 900 && h.original(1, 100) == 960
+    // One that reaches over the joint ends with its place.
+    assert h.original(0, 60) == 90 && h.original(1, 30) == 900
+}
+
+test "a text begins after a space, but not after Chinese or Japanese" {
+    assert space(.None) == "" && space(last_of("end.")) == " " && space(last_of("끝")) == " "
+    assert space(last_of("功能。")) == "" && space(last_of("です")) == "" && space(last_of("吗？")) == ""
+}
+
+test "a block ends in a pause, and never past its end" {
+    let samples = Vec.filled(BLOCK, 0.5f32)
+    let pause = BLOCK - 5 * audio.RATE
+    for i in pause..pause + 2 * PAUSE { samples[i] = 0.0 }
+    let end = quietest(samples)
+    assert end > pause && end < pause + 2 * PAUSE
+}
+
+test "a block takes no more than it holds, and leaves the rest for the next one" {
+    let samples = Vec.filled(BLOCK - 2, 0.5f32)
+    let raw = std.bytes.Bytes.new()
+    for _ in 0..14 { raw.push_byte(0) }
+    take(mut samples, mut raw)
+    assert samples.len() == BLOCK && raw.len() == 6
+    take(mut samples, mut raw)
+    assert samples.len() == BLOCK && raw.len() == 6
+}
+
+test "sound without words is heard again, and silence is not" {
+    provide { audio.Sys } {
+        let sound: Vec<f32> = []
+        for i in 0..20 * audio.RATE { sound.push(if i < 10 * audio.RATE { 0.0001 } else { 0.3 * (i.to_f32() * 0.2).sin() }) }
+        let word = vein.Word { text: "Yes.", start: 9 * audio.RATE, end: 10 * audio.RATE }
+        let said = [vein.Said { part: audio.Part { start: 0, end: sound.len() }, words: [word], cut: false }]
+        assert gaps(said, sound) == [audio.Part { start: 10 * audio.RATE, end: 20 * audio.RATE }]
+    }
+}

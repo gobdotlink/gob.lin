@@ -166,7 +166,7 @@ enum MCPBrowse {
         }
         guard !lines.isEmpty else { return "This recording has only \(turns.count) paragraphs." }
         let next = start + lines.count
-        return (["\(title(recording)): paragraphs \(start + 1)–\(next) of \(turns.count)" + (transcript.speakersNote.map { "\n\($0)" } ?? ""),
+        return (["\(title(recording)): paragraphs \(start + 1)–\(next) of \(turns.count)" + [transcript.speakersNote, transcript.missingNote].compactMap { $0.map { "\n\($0)" } }.joined(),
                  lines.joined(separator: "\n")] + more(next, of: turns.count, "get_recording_transcript")).joined(separator: "\n\n")
     }
 

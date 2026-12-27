@@ -2,6 +2,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# The programs that transcribe recordings. scripts/build.sh puts them into the app from .build.
+scripts/build-transcriber.sh
+
 # Build the Swift package executable. Per-file -O lets Swift schedule optimized batches
 # concurrently and start dependent modules before the previous one finishes code generation.
 derived=.build/release-xcode
