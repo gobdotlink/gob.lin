@@ -127,6 +127,8 @@ public struct RecordingSource: Codable, Sendable, Equatable {
         /// The address had a query, which can hold a secret, so it wasn't kept. Fetching again after a relaunch
         /// needs the link pasted again.
         public var needsFreshLink: Bool
+        /// Added by a signed job, so its picture is limited each time it's fetched, also after a quit.
+        public var automatic: Bool?
         /// Where the link asked playback to start, in seconds.
         public var startAt: Double?
         public var channel: String?

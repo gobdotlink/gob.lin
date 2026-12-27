@@ -137,6 +137,11 @@ public struct RecordingProcessor: Sendable {
     func keep(_ fetched: RecordingDownloader.Fetched, for id: UUID) async throws {
         // A page or a broken file never becomes a recording.
         let facts = try await RecordingMedia.inspect(fetched.file)
+        // A site can misstate both duration and resolution. Never keep a video over either limit.
+        if let cap = fetched.maximumShortSide, facts.hasVideo,
+           !(1...min(cap, RecordingDownloader.automaticShortSide(facts.duration, slack: 1))).contains(min(facts.height, facts.width)) {
+            throw RecordingError.download("That video is larger than I fetch for another app, so I didn't keep it. To add it yourself, paste its link in Recordings.")
+        }
         // Fetched again, it has to fit the times saved from it before. Another encoding of it can differ a little in length.
         let before = try await store.evidence(id), hasTimes = before.transcript?.turns.isEmpty == false || !before.moments.isEmpty
         if hasTimes, let known = before.recording.media,

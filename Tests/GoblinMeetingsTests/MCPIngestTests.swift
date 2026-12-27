@@ -33,7 +33,7 @@ private final class Bench {
             }
         }
         holder.bench = self
-        desk = MCPImportDesk(allowed: { [unowned self] in on.withLock { $0.recordings && $0.imports } },
+        desk = MCPImportDesk(automaticKey: folder.appendingPathComponent("key"), allowed: { [unowned self] in on.withLock { $0.recordings && $0.imports } },
                              enqueue: { [unowned self] work in if held != nil { held?.append(work) } else { Task { await work() } } }) { [unowned self] source, id, approved in
             brought.append(source)
             let made: RecordingSource, link: RecordingLink?
@@ -296,5 +296,69 @@ private func id(in answer: String) throws -> UUID {
         recording.summary = RecordingWork(summary)
         try await bench.store.add(recording)
         #expect(try await bench.status(recording.id).contains("\nstatus: \(status)\n"), "\(summary)")
+    }
+}
+
+@MainActor @Test func mcpImportChecksTheSignatureInTheAppAndNeverApprovesAnOrdinaryRequest() async throws {
+    let bench = try Bench()
+    let url = "https://x.com/demo/status/123", name = MCPIngest.automatic
+    let job = "aaaa0000-0000-4000-8000-000000000001"
+    let mac = "HyHC75HmDFWGgCkgm68dJ3tTJz8Ym9OLmraGoD5q0hw="
+    let args: JSONValue = ["job_id": .string(job), "url": .string(url), "signature": .string(mac)]
+    let list = #"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#
+    for enabled in [true, false] {
+        let server = MeetingsMCPServer(root: bench.folder, recordingsRoot: bench.store.root, automaticImports: enabled)
+        #expect(await server.handle(line: list)?.contains(name) == enabled)
+        let hello = try #require(await server.handle(line: #"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{}}"#))
+        let told = try #require(JSONDecoder().decode(JSONValue.self, from: Data(hello.utf8))["result"]?["instructions"]?.string)
+        // What it says about writing matches the tools it lists, and still fits where some apps cut it.
+        #expect(told.contains(name) == enabled && told.contains("except import_recording") && told.count < 2_000)
+    }
+    #expect(await bench.fails(name, args) != nil)
+    let file = bench.folder.appendingPathComponent("key")
+    try (String(repeating: "2a", count: 32) + "\n").write(to: file, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+    #expect(await bench.fails(name, args) != nil)
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+    let uuid = try #require(UUID(uuidString: job))
+    for other in [MCPImportRequest.automatic(UUID(), url, mac), .automatic(uuid, url + "/video/2", mac), .automatic(uuid, url, "")] {
+        #expect(bench.desk.answer(other).state == .refused(MCPImportDesk.unsigned))
+    }
+    bench.on.withLock { $0.recordings = false }
+    #expect(bench.desk.answer(.automatic(uuid, url, mac)).state == .refused(MCPImportDesk.off))
+    bench.on.withLock { $0.recordings = true }
+    #expect(bench.brought.isEmpty && bench.desk.asked.isEmpty)
+    let ordinary = try await bench.call("import_recording", ["url": .string(url)])
+    #expect(ordinary.contains("waiting for approval"))
+    let answer = try await bench.call(name, args)
+    #expect(!answer.contains("approval") && !answer.contains(mac))
+    let made = try id(in: answer)
+    try await bench.until { bench.queue.isEmpty }
+    #expect(try id(in: try await bench.call(name, args)) == made)
+    #expect(bench.fetched.withLock { $0 } == [url + "/video/1"])
+    #expect(bench.desk.asked.count == 1 && bench.approved.isEmpty)
+    let saved = try #require(try await bench.store.recording(made).source.link)
+    #expect(try RecordingLink(saved: saved)?.saved.automatic == true)
+    #expect(saved.page.absoluteString == url + "/video/1")
+
+    bench.held = []
+    let pending = bench.desk.answer(.automatic(uuid, url, mac))
+    try FileManager.default.removeItem(at: file)
+    for work in bench.held ?? [] { await work() }
+    #expect(bench.desk.answer(.status(pending.id)).state == .refused(MCPImportDesk.unsigned))
+}
+
+@Test func mcpImportOnlyAcceptsCanonicalAutomaticVideos() throws {
+    let youtube = "https://www.youtube.com/watch?v=aBc12345678", post = "https://x.com/i/web/status/123"
+    for url in [youtube, post + "/video/2"] {
+        let link = try RecordingLink(automatic: url)
+        #expect(link.url.absoluteString == url)
+        #expect(MCPBrowse.page(Recording(title: "Demo", source: .init(name: link.site, link: link.saved))) == url)
+    }
+    for bad in [post + "?x=1", post + "/video/0", post + "/video/01", post + "/video/1/extra", post + "\n",
+                "https://x.com@example.org/demo/status/123", "https://x.com.evil.org/test/status/123", "https://x.com/demo/../status/123",
+                "https://x.com/Name/status/123", "https://twitter.com/demo/status/123", "file:///tmp/video.mp4", "https://localhost/video.mp4",
+                youtube + "&list=123", youtube + "#secret", "https://www.youtube.com/watch?v=live_stream", "https://youtu.be/aBc12345678"] {
+        #expect(throws: RecordingError.self) { try RecordingLink(automatic: bad) }
     }
 }

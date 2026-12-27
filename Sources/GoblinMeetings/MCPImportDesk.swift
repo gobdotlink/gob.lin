@@ -6,6 +6,7 @@ import Observation
 public enum MCPImportRequest: Codable, Sendable, Equatable {
     case file(String)
     case link(String)
+    case automatic(UUID, String, String)
     case status(UUID)
 }
 
@@ -29,8 +30,32 @@ public struct MCPImportReply: Codable, Sendable, Equatable {
     }
 }
 
-/// Takes what AI apps want added. A YouTube link goes in on the standing yes in Settings. A file, and any other address,
-/// waits on the Recordings page until the person says yes to that one. Nothing comes up by itself.
+extension MCPImportRequest {
+    /// Whether a signed job's signature is right for its ID and address; true for any other request, which needs none. The app
+    /// checks it itself: neither the MCP server nor its client can say which key file counts.
+    func authorized(by file: URL) -> Bool {
+        guard case .automatic(let job, let url, let signature) = self else { return true }
+        #if os(macOS)
+        guard url.utf8.count <= 128, signature.utf8.count == 44, let mac = Data(base64Encoded: signature) else { return false }
+        let fd = Darwin.open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(), info.st_mode & 0o777 == 0o600,
+              (64...65).contains(info.st_size), let data = try? FileHandle(fileDescriptor: fd, closeOnDealloc: false).read(upToCount: 66),
+              let hex = String(data: data, encoding: .utf8), hex.wholeMatch(of: /[0-9a-f]{64}\n?/) != nil else { return false }
+        let bytes = hex.matches(of: /[0-9a-f]{2}/).compactMap { UInt8($0.output, radix: 16) }
+        let payload = Data("automatic-import-v1\n\(job.uuidString.lowercased())\n\(url)".utf8)
+        return HMAC<SHA256>.isValidAuthenticationCode(mac, authenticating: payload, using: SymmetricKey(data: bytes))
+        #else
+        return false
+        #endif
+    }
+}
+
+/// Takes what AI apps want added. A YouTube link, and a video job signed with the person's own key, go in on the standing
+/// yes in Settings. A file, and any other address, waits on the Recordings page until the person says yes to that one.
+/// Nothing comes up by itself.
 @MainActor @Observable
 public final class MCPImportDesk {
     public enum Source: Sendable, Equatable {
@@ -61,6 +86,7 @@ public final class MCPImportDesk {
     }
 
     nonisolated static let off = MCPLibraryAccess.refusal(.imports, meetings: false, recordings: false, imports: false) ?? "AI apps can't add recordings."
+    static let unsigned = "gob.lin couldn't confirm that this request was signed on this Mac, so nothing was added."
     static let unusable = "gob.lin couldn't add that. Check that it's there, and that it's audio or video macOS can play."
     /// Asked for and not in the library yet, at most.
     static let limit = 20
@@ -69,6 +95,7 @@ public final class MCPImportDesk {
     /// Since launch, by the ID the AI app was given. Only in memory, as a link can hold a secret.
     @ObservationIgnored private var imports: [UUID: Import] = [:]
     @ObservationIgnored private var port: MCPImportPort?
+    private let automaticKey: URL
     private let allowed: @MainActor () -> Bool
     private let enqueue: @MainActor (@escaping @MainActor () async -> Void) -> Void
     private let bring: @MainActor (_ source: Source, _ id: UUID, _ approved: Bool) async throws -> (id: UUID, isNew: Bool)
@@ -78,8 +105,10 @@ public final class MCPImportDesk {
     /// `allowed` is asked for every request and again right before anything is read or fetched. `enqueue` runs work after
     /// what's being added now, and `bring` adds one under an ID or finds it already here: both the app's own. `bring` is
     /// told whether the person said yes to this one.
-    public init(allowed: @escaping @MainActor () -> Bool, enqueue: @escaping @MainActor (@escaping @MainActor () async -> Void) -> Void,
+    public init(automaticKey: URL = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".config/goblin/automatic-import.key"),
+                allowed: @escaping @MainActor () -> Bool, enqueue: @escaping @MainActor (@escaping @MainActor () async -> Void) -> Void,
                 bring: @escaping @MainActor (_ source: Source, _ id: UUID, _ approved: Bool) async throws -> (id: UUID, isNew: Bool)) {
+        self.automaticKey = automaticKey
         self.allowed = allowed
         self.enqueue = enqueue
         self.bring = bring
@@ -101,6 +130,7 @@ public final class MCPImportDesk {
             recheck()
             return refuse(Self.off)
         }
+        guard request.authorized(by: automaticKey) else { return refuse(Self.unsigned) }
         if let same = imports.first(where: { $0.value.request == request && $0.value.state.isOpen }) { return .init(id: same.key, state: same.value.state) }
         guard imports.values.count(where: \.state.isOpen) < Self.limit else { return refuse("\(Self.limit) are already waiting to be added. Let the person look at those first.") }
         switch request {
@@ -115,6 +145,10 @@ public final class MCPImportDesk {
                 let file = await Self.real(URL(fileURLWithPath: path))
                 if imports[id]?.state == .asking { asked.append(Ask(id: id, source: .file(file))) }
             }
+        case .automatic(_, let text, _):
+            guard let link = try? RecordingLink(automatic: text) else { return refuse(Self.unusable) }
+            imports[id] = Import(request: request, state: .adding)
+            add(.link(link), id, approved: false)
         case .link(let text):
             let link: RecordingLink
             do { link = try RecordingLink(text) } catch { return refuse(error.localizedDescription) }
@@ -154,6 +188,11 @@ public final class MCPImportDesk {
             do {
                 if case .file(let file) = source, await Self.real(file).path != file.path {
                     throw MCPIngest.Failure("\(file.lastPathComponent) isn't the file it was when I asked about it.")
+                }
+                // The key was taken away while others were being added.
+                guard imports[id]?.request.authorized(by: automaticKey) == true else {
+                    imports[id]?.state = .refused(Self.unsigned)
+                    return
                 }
                 // Turned off while others were being added, or while a disk took its time.
                 guard allowed() else { throw MCPIngest.Failure(Self.off) }

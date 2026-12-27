@@ -62,6 +62,21 @@ public struct RecordingLink: Sendable, Equatable {
                   site: host.hasPrefix("www.") ? String(host.dropFirst(4)) : host)
     }
 
+    /// A signed job's address: exactly one YouTube video or X clip, in the one spelling that's signed.
+    init(automatic text: String) throws {
+        guard text.utf8.allSatisfy({ $0 < 128 }) else { throw RecordingError.notALink }
+        let link: RecordingLink
+        if text.wholeMatch(of: #/https://www\.youtube\.com/watch\?v=[a-zA-Z0-9_-]{11}/#) != nil {
+            link = try RecordingLink(text)
+        } else if let post = text.wholeMatch(of: #/https://x\.com/(?:[a-z0-9_]{1,15}|i/web)/status/[0-9]{1,20}(?:/video/([1-9][0-9]{0,5}))?/#), post.1 != "1" {
+            // Even the first attachment must be explicit: a bare post can resolve to a playlist or another page.
+            link = try RecordingLink(post.1 == nil ? text + "/video/1" : text)
+        } else { throw RecordingError.notALink }
+        var saved = link.saved
+        saved.automatic = true
+        self.init(kind: .page, url: link.url, saved: saved, site: link.site)
+    }
+
     /// The link again from what was saved, for a retry after a relaunch; nil when the full address wasn't kept.
     init?(saved: RecordingSource.Link) throws {
         guard !saved.needsFreshLink else { return nil }

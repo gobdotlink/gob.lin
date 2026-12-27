@@ -247,6 +247,26 @@ private func summary(citing moments: [Int]) -> RecordingSummary {
     #expect(try await store.mediaURL(id).lastPathComponent == "media.wav")
 }
 
+@Test func aSignedVideoIsHeldToItsLimitByWhatTheFileReallyIs() async throws {
+    let folder = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let store = RecordingStore(root: folder.appendingPathComponent("Recordings"))
+    let processor = RecordingProcessor(store: store, engine: ScriptedEngine(), diarizer: nil)
+    // Sites give whole seconds, so one listed at 1,800 can run a little over. Upright video counts by its width.
+    for (seconds, width, height, limit, fits) in [(1800.4, 1280, 720, 720, true), (1801.5, 1280, 720, 720, false), (1801.5, 854, 480, 480, true),
+                                                  (2, 720, 1280, 720, true), (2, 1280, 720, 480, false)] as [(Double, Int, Int, Int, Bool)] {
+        let file = folder.appendingPathComponent("fetched.mp4")
+        try? FileManager.default.removeItem(at: file)
+        try await DrawnVideo(width: width, height: height, onlyChanges: true, scenes: [.init(until: seconds, screen: "blank") { _, _ in }]).write(to: file)
+        #expect(abs(try await RecordingMedia.inspect(file).duration - seconds) < 0.05)
+        let link = RecordingSource.Link(identity: UUID().uuidString, page: URL(string: "https://x.example/talk")!), id = UUID()
+        try await store.add(Recording(id: id, title: "A talk", source: RecordingSource(name: "x.example", link: link)))
+        let fetched = RecordingDownloader.Fetched(file: file, maximumShortSide: limit)
+        if fits { try await processor.keep(fetched, for: id) } else { await #expect(throws: RecordingError.self) { try await processor.keep(fetched, for: id) } }
+        #expect(try await store.recording(id).source.link?.mediaFile == (fits ? "media.mp4" : nil), "\(seconds) s, \(width)×\(height), \(limit)")
+    }
+}
+
 @Test func anEarlierSummaryCanComeBack() async throws {
     let folder = try Fixtures.temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: folder) }

@@ -250,6 +250,23 @@ link waits for your yes in Recordings. Ask in your own words, such as “What di
 say about onboarding, in my meetings and in the talks I saved?”; the app breaks that into
 searches and can cite the title and time behind each point.
 
+A program of your own can add single YouTube videos and X clips without that yes, by
+signing each request. It's off until you set up both halves, and the last two switches
+above still have to be on:
+
+- Put 32 random bytes, as 64 lowercase hex digits, in `~/.config/goblin/automatic-import.key`,
+  a regular file you own with mode `600`. Anything that can read it can add videos this way.
+- Start the server with `GOBLIN_AUTOMATIC_IMPORTS=1` in its environment, which adds the
+  `import_automatic_recording` tool. It takes a `job_id` (a UUID), a `url` and a `signature`:
+  the Base64 HMAC-SHA256, under those 32 bytes, of `automatic-import-v1`, the lowercase
+  `job_id` and the `url`, joined by newlines with none at the end.
+
+The `url` has to be exactly `https://www.youtube.com/watch?v=<id>` or
+`https://x.com/<name>/status/<id>`, with the name in lowercase and `/video/<n>` after it for
+a post's second video or later. gob.lin checks the signature itself, and fetches these at
+720p at most, or 480p when they're over 30 minutes or don't say how long they are. Remove
+the key to turn it off.
+
 For development, `goblin mcp [--root <dir>] [--recordings-root <dir>]` serves a meetings
 folder and a recordings folder from the CLI, whatever the switches say. With neither, it
 serves your own meetings; recordings always need their folder named, and naming only that

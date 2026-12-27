@@ -7,9 +7,18 @@ public enum RecordingDownloader {
     public struct Fetched: Sendable {
         /// Inside the folder given.
         public var file: URL
+        /// How large its picture was allowed to be, for a signed job.
+        var maximumShortSide: Int?
         public var title: String?
         public var channel: String?
         public var chapters: [RecordingChapter]?
+    }
+
+    /// The most a signed job's picture may measure on its shorter side: 720 up to half an hour, 480 past that or when
+    /// the length isn't known. Sites round lengths to a second, so the file itself gets that much `slack`.
+    static func automaticShortSide(_ duration: Double?, slack: Double = 0) -> Int {
+        guard let duration, duration > 0, duration <= 1800 + slack else { return 480 }
+        return 720
     }
 
     /// yt-dlp with what it needs for YouTube: ffmpeg to join picture and sound, deno to run the page's player.
