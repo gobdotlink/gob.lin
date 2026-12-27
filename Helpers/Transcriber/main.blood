@@ -261,12 +261,12 @@ priv fn space(last: Option<std.text.Char>) -> str {
 priv struct Line { word: vein.Word, begins: bool, lost: bool }
 
 /// Prints the words of a block that begins `offset` samples into the recording.
-priv fn Work.write_down(mut w: Work, block: [f32], offset: u64)
+priv fn Work.write_down(mut w: Work, block: [f32], offset: u64) -> u64
     needs { neural.Sys, metal.Sys, audio.Sys, std.sys.Stdio, std.Unsafe, std.tasks.Tasks }
     fails { neural.Error, metal.Error, vein.Stopped, std.sys.IoError }
 {
     let heard = Heard.of(block)
-    if audio.split(heard.samples).is_empty() { return }
+    if audio.split(heard.samples).is_empty() { return 0 }
     let lines: Vec<Line> = []
     for s in w.hear(heard.samples)? {
         for i in 0..s.words.len() { lines.push(Line { word: s.words[i].clone(), begins: i == 0, lost: s.cut && i + 1 == s.words.len() }) }
@@ -292,6 +292,7 @@ priv fn Work.write_down(mut w: Work, block: [f32], offset: u64)
         passages[i].words.push(Spoken { text, start, end })
     }
     for p in passages { say(p)? }
+    w.layers()
 }
 
 priv fn seconds(samples: u64) -> f64 { samples.to_f64() / audio.RATE.to_f64() }
@@ -358,10 +359,10 @@ priv fn write_all(r: Request, gpu: metal.Gpu, wanted: std.sync.Channel<()>, open
     let offset: u64 = 0
     while !samples.is_empty() {
         let end = if more { quietest(samples) } else { samples.len() }
-        work.write_down(samples[0..end], offset)?
+        let used = work.write_down(samples[0..end], offset)?
         offset += end
         samples = samples.slice(end, samples.len())
-        say(Progress { seconds: seconds(offset), neural_layers: work.layers() })?
+        say(Progress { seconds: seconds(offset), neural_layers: used })?
         if more { more = fill(mut samples, mut raw)? }
         if opened.try_recv() is .Ok(o) { work.encoder = o.encoder; compiling = false }
     }

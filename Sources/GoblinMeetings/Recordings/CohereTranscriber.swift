@@ -9,6 +9,7 @@ public struct CohereTranscriber: Sendable {
     let identifier: String
     let executable: URL
     let model: URL
+    private let caches: URL
     /// The part of the model for the Neural Engine; nil leaves all of it to the GPU.
     var neural: URL?
     /// What `prepare` found fastest on this Mac.
@@ -18,10 +19,11 @@ public struct CohereTranscriber: Sendable {
     /// Told once a recording is done: whether the Neural Engine took part, and whether macOS was still compiling for it.
     public var onEnd: (@Sendable (_ used: Bool, _ compiling: Bool) -> Void)?
 
-    public init(identifier: String, executable: URL, model: URL, neural: URL?, settings: String? = nil) {
+    public init(identifier: String, executable: URL, model: URL, neural: URL?, settings: String? = nil, caches: URL = .cachesDirectory) {
         self.identifier = identifier
         self.executable = executable
         self.model = model
+        self.caches = caches
         self.neural = neural
         self.settings = settings
     }
@@ -45,7 +47,7 @@ public struct CohereTranscriber: Sendable {
         defer { clearLeftovers() }
         var result: ToolProcess.Result?
         // One that hangs is stopped, and has then failed like one that crashed.
-        do { result = try await ToolProcess.run(executable, ["prepare"] + files, environment: Self.environment, timeout: 1_800) } catch ToolProcess.Failure.timedOut {}
+        do { result = try await ToolProcess.run(executable, ["prepare"] + files, environment: Self.environment, timeout: 1_800, waitOnTimeout: true) } catch ToolProcess.Failure.timedOut {}
         try Task.checkCancellation()
         let lines = (result?.stdout ?? Data()).split(separator: 0x0A).map { Data($0) }
         if result?.status == 0, let line = lines.last(where: { Self.kind($0) == "prepared" }), let prepared = Self.read(PreparedLine.self, line) {
@@ -68,7 +70,7 @@ public struct CohereTranscriber: Sendable {
     public func restore() async throws {
         guard let neural else { return }
         defer { clearLeftovers() }
-        let result = try await ToolProcess.run(executable, ["restore", "--neural", neural.path] + options, environment: Self.environment, timeout: 1_800)
+        let result = try await ToolProcess.run(executable, ["restore", "--neural", neural.path] + options, environment: Self.environment, timeout: 1_800, waitOnTimeout: true)
         try Task.checkCancellation()
         guard result.status == 0 else {
             throw Failure(reason: result.stdout.split(separator: 0x0A).compactMap { Self.read(ErrorLine.self, Data($0)) }.last?.message ?? "status \(result.status)")
@@ -80,14 +82,14 @@ public struct CohereTranscriber: Sendable {
     private static let environment = ["HOME": NSHomeDirectory(), "TMPDIR": NSTemporaryDirectory(), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
 
     /// Where macOS keeps notes for the program about what it compiled: a folder named after it, that nothing else uses.
-    public static func cache(of executable: URL) -> URL {
-        URL.cachesDirectory.appendingPathComponent(executable.lastPathComponent, isDirectory: true)
+    public static func cache(of executable: URL, in caches: URL = .cachesDirectory) -> URL {
+        caches.appendingPathComponent(executable.lastPathComponent, isDirectory: true)
     }
 
     /// A program that ends while macOS still compiles for it leaves the file being written, up to hundreds of megabytes,
     /// as `….tmp.<its process>_….bundle`. Nobody else removes those. One whose process still runs is left alone.
     private func clearLeftovers() {
-        let files = FileManager.default.enumerator(at: Self.cache(of: executable), includingPropertiesForKeys: nil)
+        let files = FileManager.default.enumerator(at: Self.cache(of: executable, in: caches), includingPropertiesForKeys: nil)
         while let file = files?.nextObject() as? URL {
             guard let found = file.lastPathComponent.firstMatch(of: /\.tmp\.(\d+)_/), let process = pid_t(found.1), process > 0 else { continue }
             files?.skipDescendants()
@@ -145,23 +147,29 @@ public struct CohereTranscriber: Sendable {
         let writer = input.fileHandleForWriting
         // Writing to a program that has gone is then an error here, not the end of gob.lin.
         _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
-        defer {
-            ToolProcess.stop(process)
-            try? writer.close()
+        var failure: Error?
+        do {
+            try await withTaskCancellationHandler {
+                while let samples = try audio.next() {
+                    try await pause()
+                    guard await write(samples, to: writer, of: process) else { break }
+                }
+                try? writer.close()
+                _ = try? await ended.next(timeout: patience)
+            } onCancel: { ToolProcess.stop(process) }
+        } catch { failure = error }
+        ToolProcess.stop(process)
+        try? writer.close()
+        let exited = await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
-                process.waitUntilExit()
+                let stopped = ToolProcess.waitForExit(process)
                 clearLeftovers()
+                continuation.resume(returning: stopped)
             }
         }
-        try await withTaskCancellationHandler {
-            while let samples = try audio.next() {
-                try await pause()
-                guard await write(samples, to: writer, of: process) else { break }
-            }
-            try? writer.close()
-            _ = try? await ended.next(timeout: patience)
-        } onCancel: { ToolProcess.stop(process) }
         try Task.checkCancellation()
+        if let failure { throw failure }
+        guard exited else { throw ToolProcess.Failure.stillRunning }
         let end = state.withLock { $0 }
         guard end.done, end.failure == nil else { throw Failure(reason: end.failure ?? "it ended without saying why") }
         onEnd?(end.usedNeuralEngine, end.compiling)

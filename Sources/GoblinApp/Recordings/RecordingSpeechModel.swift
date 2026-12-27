@@ -36,11 +36,12 @@ final class RecordingSpeechModel: ObservableObject {
         fileprivate(set) var state: State = .notInstalled
         /// What's on disk of it while it isn't ready, such as part of a download; 0 when nothing is.
         fileprivate(set) var keptBytes: Int64 = 0
+        fileprivate(set) var reusableBytes: Int64 = 0
         let downloadBytes: Int64
         let languages: [String]
         fileprivate let headroom: Int64
         /// Free space it needs to finish: what's left to download, and room for what macOS compiles.
-        var roomNeeded: Int64 { max(0, downloadBytes - keptBytes) + headroom }
+        var roomNeeded: Int64 { max(0, downloadBytes - reusableBytes) + headroom }
     }
 
     /// What the next transcript uses. It stays while another one is fetched and checked.
@@ -72,6 +73,7 @@ final class RecordingSpeechModel: ObservableObject {
         var record: URL { root.appendingPathComponent("prepared.json") }
     }
 
+    private let caches: URL
     private let defaults: UserDefaults
     private let places: [Choice: Place]
     private let logger = Logger(subsystem: "app.goblin.dictation", category: "recordings")
@@ -109,9 +111,10 @@ final class RecordingSpeechModel: ObservableObject {
 
     init(defaults: UserDefaults, servicesEnabled: Bool, root: URL = SpeechRuntimeFactory.modelRoot,
          helpers: URL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers", isDirectory: true), chip: String = RecordingSpeechModel.chip,
-         freeSpace: @escaping () -> Int64? = {
+         caches: URL = .cachesDirectory, freeSpace: @escaping () -> Int64? = {
              (try? URL.cachesDirectory.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity).map(Int64.init)
          }) {
+        self.caches = caches
         self.defaults = defaults
         self.freeSpace = freeSpace
         let encoder = Self.encoder(for: chip)
@@ -144,7 +147,9 @@ final class RecordingSpeechModel: ObservableObject {
 
     private func measure(_ choice: Choice) {
         guard let place = places[choice] else { return }
-        models[choice]?.keptBytes = self[choice].state == .ready ? 0 : Self.bytes(in: place.root)
+        let installed = self[choice].state == .ready
+        models[choice]?.keptBytes = installed ? 0 : Self.bytes(in: place.root)
+        models[choice]?.reusableBytes = installed ? 0 : place.parts.reduce(0) { $0 + $1.reusableBytes }
     }
 
     private static func bytes(in folder: URL) -> Int64 {
@@ -198,21 +203,23 @@ final class RecordingSpeechModel: ObservableObject {
     /// Deletes a model's files, those of an unfinished download too.
     func remove(_ choice: Choice) {
         guard !isPreview, let place = places[choice] else { return }
+        let couldBeInUse = self[choice].state == .ready
         if pending == choice { cancel() }
         if active == choice { active = .parakeet }
         if case .unavailable = self[choice].state {} else { models[choice]?.state = .notInstalled }
         records[choice] = nil
         // First, so a quit before the rest is gone doesn't bring it back.
         try? FileManager.default.removeItem(at: place.record)
+        let caches = caches
         let repair = place.neural == nil ? nil : repair
         repair?.cancel()
         start(choice) { [weak self] in
             await repair?.value
-            try await self?.transcriptEnds()
+            if couldBeInUse { try await self?.transcriptEnds() }
             guard FileManager.default.fileExists(atPath: place.root.path) else { return }
             try await Task.detached {
                 try FileManager.default.removeItem(at: place.root)
-                if let helper = place.helper { try? FileManager.default.removeItem(at: CohereTranscriber.cache(of: helper)) }
+                if let helper = place.helper { try? FileManager.default.removeItem(at: CohereTranscriber.cache(of: helper, in: caches)) }
             }.value
         }
     }
@@ -224,6 +231,7 @@ final class RecordingSpeechModel: ObservableObject {
         for choice in places.keys {
             models[choice]?.state = states[choice] ?? .notInstalled
             models[choice]?.keptBytes = keptBytes[choice] ?? 0
+            models[choice]?.reusableBytes = keptBytes[choice] ?? 0
         }
     }
 
@@ -280,7 +288,7 @@ final class RecordingSpeechModel: ObservableObject {
         measure(choice)
         try checkRoom(self[choice].roomNeeded)
         try await fetch(place) { [weak self] fraction in
-            guard let self, case .downloading(let before) = self[choice].state, fraction - before >= 0.005 || fraction == 1 else { return }
+            guard let self, case .downloading(let before) = self[choice].state, abs(fraction - before) >= 0.005 || fraction == 1 else { return }
             models[choice]?.state = .downloading(fraction)
         }
         try Task.checkCancellation()
@@ -315,7 +323,7 @@ final class RecordingSpeechModel: ObservableObject {
         repair?.cancel()
         await repair?.value
         try await whenQuiet()
-        let record = Record(system: Self.system, prepared: try await CohereTranscriber(identifier: place.identifier, executable: helper, model: place.model, neural: place.neural).prepare())
+        let record = Record(system: Self.system, prepared: try await CohereTranscriber(identifier: place.identifier, executable: helper, model: place.model, neural: place.neural, caches: caches).prepare())
         // Deleted meanwhile, it has nothing to remember.
         guard [.preparing, .ready].contains(self[choice].state) else { return }
         try JSONEncoder().encode(record).write(to: place.record, options: .atomic)
@@ -353,7 +361,7 @@ final class RecordingSpeechModel: ObservableObject {
             // Deleted meanwhile: this one is made with what's in use now.
             guard self[choice].state == .ready, let prepared = records[choice]?.prepared else { return try await transcriber() }
             var transcriber = CohereTranscriber(identifier: place.identifier, executable: helper, model: place.model,
-                                                neural: prepared.usesNeuralEngine ? place.neural : nil, settings: prepared.settings)
+                                                neural: prepared.usesNeuralEngine ? place.neural : nil, settings: prepared.settings, caches: caches)
             guard transcriber.usesNeuralEngine else { return transcriber }
             repairCopy(transcriber)
             guard offersNeuralEngine else { return transcriber.onGPUAlone }
@@ -391,8 +399,11 @@ final class RecordingSpeechModel: ObservableObject {
         repair = Task {
             defer { repair = nil }
             do {
-                try await transcriptEnds()
-                try await whenQuiet()
+                repeat {
+                    while isTranscribing() || asking > 0 { try await Task.sleep(for: .milliseconds(500)) }
+                    try await whenQuiet()
+                } while isTranscribing() || asking > 0
+                try Task.checkCancellation()
                 guard hasRoom() else { return }
                 compiledCopy = .madeAgain
                 try await transcriber.restore()

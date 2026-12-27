@@ -75,6 +75,16 @@ private func bench(_ body: String, neural: Bool = false, patience: TimeInterval 
     #expect(try await transcribe(url, with: cohere).missingNote?.contains(says) == true)
 }
 
+@Test func lossIsReportedEvenWhenNoWordsSurvive() async throws {
+    let (cohere, url, directory) = try bench("""
+    \(listen)
+    say '{"event":"done","seconds":60,"missing":2}'
+    """)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let result = try await transcribe(url, with: cohere)
+    #expect(result.turns.isEmpty && result.missingNote?.contains("14 languages") == true)
+}
+
 /// Part of a transcript must never pass for all of it.
 @Test(arguments: [
     "\(listen); \(hello)",
@@ -91,7 +101,8 @@ private func bench(_ body: String, neural: Bool = false, patience: TimeInterval 
 @Test func aNeuralEngineThatFailsLeavesItToTheGPU() async throws {
     let (cohere, url, directory) = try bench("""
     \(hello)
-    case "$*" in *--neural*) exit 1;; esac
+    case "$*" in *--neural*) touch "$0.tried"; exit 1;; esac
+    test -e "$0.tried" || exit 2
     \(listen)
     say '{"event":"done","seconds":60,"missing":0}'
     """, neural: true)
@@ -126,7 +137,6 @@ private func bench(_ body: String, neural: Bool = false, patience: TimeInterval 
     await #expect(throws: CancellationError.self) { try await work.value }
     #expect(started.duration(to: .now) < .seconds(10))
     let running = try #require(pid)
-    for _ in 0..<250 where kill(running, 0) == 0 { try await Task.sleep(for: .milliseconds(20)) }
     #expect(kill(running, 0) != 0)
 }
 
@@ -144,7 +154,6 @@ private func bench(_ body: String, neural: Bool = false, patience: TimeInterval 
     defer { for used in [directory, cache] { try? FileManager.default.removeItem(at: used) } }
     _ = try await transcribe(url, with: CohereTranscriber(identifier: "cohere-transcribe-2", executable: executable, model: directory, neural: nil))
     func left() -> Set<String> { Set((try? FileManager.default.contentsOfDirectory(atPath: cache.appendingPathComponent("25A1").path)) ?? []) }
-    for _ in 0..<500 where left().count > 2 { try await Task.sleep(for: .milliseconds(10)) }
     // Finished ones stay, and so do those of a program that still runs: here, this one.
     #expect(left() == ["x.bundle", "x.tmp.\(getpid())_7.bundle"])
 }

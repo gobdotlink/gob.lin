@@ -148,8 +148,9 @@ enum MCPBrowse {
         let limit = try reader.integer("limit", default: 100, range: 1...500), offset = try reader.integer("offset", default: 0, range: 0...Int.max)
         // Some clients send every default along, so an offset of 0 says nothing.
         guard at == nil || offset == 0 else { throw MeetingQuery.Failure.badArgument("Give either at or offset, not both.") }
-        guard let transcript = await store.transcript(recording.id), !transcript.turns.isEmpty else {
-            return "There's no transcript of this recording.\n\n" + describe(recording, people: [])
+        let saved = await store.transcript(recording.id)
+        guard let transcript = saved, !transcript.turns.isEmpty else {
+            return (saved?.missingNote ?? "There's no transcript of this recording.") + "\n\n" + describe(recording, people: [])
         }
         let turns = transcript.turns, named = transcript.showsSpeakers
         // A whole second stands for all of its second, as in `lastStart`, and for a start that search rounded up to it.

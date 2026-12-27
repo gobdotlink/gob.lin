@@ -145,7 +145,7 @@ private final class DownloadFixtureProtocol: URLProtocol, @unchecked Sendable {
         }
         var free: Int64 = 16_000_000_000
         func open(helpers: URL) -> RecordingSpeechModel {
-            RecordingSpeechModel(defaults: defaults, servicesEnabled: true, root: root, helpers: helpers, chip: "Apple M4 Pro", freeSpace: { free })
+            RecordingSpeechModel(defaults: defaults, servicesEnabled: true, root: root, helpers: helpers, chip: "Apple M4 Pro", caches: folder, freeSpace: { free })
         }
         /// Files at the right sizes with nothing in them, as if they had been checked before.
         func pretend(_ model: String, _ manifests: [String]) throws {
@@ -158,7 +158,7 @@ private final class DownloadFixtureProtocol: URLProtocol, @unchecked Sendable {
                 try handle.truncate(atOffset: UInt64(file.size))
                 try handle.close()
             }
-            try Data(#"{"system":"any","prepared":{"settings":"s","usesNeuralEngine":true}}"#.utf8).write(to: home.appendingPathComponent("prepared.json"))
+            try Data(#"{"system":"\#(ProcessInfo.processInfo.operatingSystemVersionString)","prepared":{"settings":"s","usesNeuralEngine":true}}"#.utf8).write(to: home.appendingPathComponent("prepared.json"))
         }
         defaults.set("cohere", forKey: RecordingSpeechModel.choiceKey)
         let without = open(helpers: root)
@@ -172,17 +172,21 @@ private final class DownloadFixtureProtocol: URLProtocol, @unchecked Sendable {
         try expect(try await empty.transcriber() == nil, "A recording didn't use Parakeet")
 
         try pretend("cohere-transcribe-2", ["cohere-transcribe-2", "cohere-transcribe-2-neural"])
+        let moved = RecordingSpeechModel(defaults: defaults, servicesEnabled: true, root: root, helpers: helpers, chip: "Apple M2", caches: folder)
+        let oldEncoder = SpeechModelAssets.manifest(for: "cohere-transcribe-2-neural-fp16").files.reduce(Int64(0)) { $0 + $1.size }
+        try expect(moved[.cohere].roomNeeded == oldEncoder + 4_000_000_000, "An incompatible encoder counted as downloaded")
         let full = open(helpers: helpers)
         try expect(full.active == .cohere && full[.nano].state == .notInstalled, "The choice made before there were two didn't keep its model")
         // What macOS compiled is gone: it's made again once, and then only after it was used.
         let program = folder.appendingPathComponent("restores"), fails = folder.appendingPathComponent("fails"), runs = folder.appendingPathComponent("runs")
         try "#!/bin/sh\necho $1 >> '\(runs.path)'\n[ ! -e '\(fails.path)' ]\n".write(to: program, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: program.path)
-        let transcriber = CohereTranscriber(identifier: "cohere-transcribe-2", executable: program, model: root, neural: root)
+        let transcriber = CohereTranscriber(identifier: "cohere-transcribe-2", executable: program, model: root, neural: root, caches: folder)
         func restored(used: Bool = false, compiling: Bool = true) async throws -> Int {
             full.ended(transcriber, used: used, compiling: compiling)
             try await Task.sleep(for: .milliseconds(20))
             for _ in 0..<500 where full.isRepairing { try await Task.sleep(for: .milliseconds(20)) }
+            try expect(!full.isRepairing, "Repair never finished")
             return ((try? String(contentsOf: runs, encoding: .utf8)) ?? "").split(separator: "\n").filter { $0 == "restore" }.count
         }
         try expect(try await restored(compiling: false) == 0 && full.offersNeuralEngine, "A copy that isn't missing was made again")
@@ -196,6 +200,7 @@ private final class DownloadFixtureProtocol: URLProtocol, @unchecked Sendable {
         let next = open(helpers: helpers)
         func tries() async throws -> Int {
             for _ in 0..<500 where next.isRepairing { try await Task.sleep(for: .milliseconds(20)) }
+            try expect(!next.isRepairing, "Repair never finished")
             return try String(contentsOf: runs, encoding: .utf8).split(separator: "\n").count
         }
         next.ended(transcriber, used: false, compiling: true)
@@ -203,7 +208,19 @@ private final class DownloadFixtureProtocol: URLProtocol, @unchecked Sendable {
         next.repairCopy(transcriber)
         try expect(try await tries() == 2 && !next.offersNeuralEngine, "Without room, the work wasn't left to the GPU")
         free += 1
+        var busy = false
+        next.isTranscribing = { busy }
+        next.whenQuiet = {
+            // Another recording started while waiting for dictation.
+            if !busy {
+                busy = true
+                next.whenQuiet = {}
+            }
+        }
         next.repairCopy(transcriber)
+        for _ in 0..<100 where !busy { try await Task.sleep(for: .milliseconds(10)) }
+        try expect(busy && (try String(contentsOf: runs, encoding: .utf8)).split(separator: "\n").count == 2, "Repair started during a recording")
+        busy = false
         try expect(next.isRepairing && !next.offersNeuralEngine, "Room that came back wasn't noticed, or a recording compiles beside the repair")
         try expect(try await tries() == 3 && next.offersNeuralEngine, "A copy made once there was room isn't used")
         next.ended(transcriber, used: true, compiling: false)
@@ -228,9 +245,7 @@ private final class DownloadFixtureProtocol: URLProtocol, @unchecked Sendable {
 
         // Deleted while a recording is about to use it: that one gets what's in use then, and nothing is left of the model.
         let deleted = open(helpers: helpers), nano = root.appendingPathComponent("cohere-transcribe-2-nano")
-        let asked = Task { try await deleted.transcriber() }
-        // It has asked, and its files are being checked.
-        await Task.yield()
+        let asked = Task.immediate { try await deleted.transcriber() }
         deleted.remove(.nano)
         try expect(try await asked.value == nil && deleted.active == .parakeet, "A recording failed because its model was deleted")
         for _ in 0..<200 where FileManager.default.fileExists(atPath: nano.path) { try await Task.sleep(for: .milliseconds(20)) }

@@ -18,6 +18,8 @@ private func counting(_ samples: [Float]) -> Reading {
 
 @Test(arguments: [
     ("Yes — I “know” it … well.", ["Yes", "I", "“know”", "it", "well."]),
+    ("Yes ( … ) no.", ["Yes", "no."]),
+    ("Yes ( … )", ["Yes"]),
     ("(Laughs) ¿Qué? 50 % of ﬁve", ["(Laughs)", "¿Qué?", "50", "of", "five"]),
     ("今日は、港の「灯台」です。", ["今日", "は", "港", "の", "灯台", "です"]),
     ("One lost word here", ["One", "word", "here"]),
@@ -44,6 +46,14 @@ func everyCharacterOfTheTextIsInAWord(text: String, timed: [String]) {
     #expect(listener.missing == 0)
 }
 
+@Test(arguments: ["今天我们去公园。明天一起去学校。", "今日は港に行きます。明日は学校に行きます。"])
+func untimedWordsFallOnBothSidesOfARemovedPause(text: String) throws {
+    var listener = listener { _ in Reading(text: text, timed: [], ranOn: false) }
+    let parts = try listener.hear(voice(2) + room(10) + voice(2), offset: 0, progress: { _ in })
+    #expect(parts.count == 2 && parts[0].end <= 3 && parts[1].start >= 11)
+    #expect(parts.flatMap(\.words).map(\.text).joined() == text)
+}
+
 @Test func silenceIsNotRead() throws {
     var listener = listener { _ in Issue.record("there was nothing to hear"); return counting([]) }
     #expect(try listener.hear([Float](repeating: 0, count: 60 * rate), offset: 0, progress: { _ in }).isEmpty)
@@ -60,6 +70,28 @@ func everyCharacterOfTheTextIsInAWord(text: String, timed: [String]) {
     let words = try listener.hear(voice(20), offset: 0, progress: { _ in }).flatMap(\.words)
     #expect(heard == [20, 10] && words.count == 20)
     #expect(zip(words, words.dropFirst()).allSatisfy { $0.start <= $1.start })
+}
+
+@Test(arguments: [
+    ("Again" + String(repeating: " the", count: 20), ["Again"], 4.0),
+    ("Untimed" + String(repeating: " the", count: 20), ["Untimed"], 5.0),
+    (String(repeating: "the ", count: 20), [], 0.0),
+    ("Unclear", [], 0.0),
+    ("", [], 0.0),
+])
+func gapRetryKeepsOnlySpeechBeforeAKnownLoop(retry: String, kept: [String], missing: Double) throws {
+    var calls = 0
+    var listener = listener { _ in
+        calls += 1
+        if calls == 1 { return Reading(text: "First", timed: [Spoken(text: "First", start: 0, end: 1)], ranOn: false) }
+        let timed = retry.hasPrefix("Again") ? [Spoken(text: "Again", start: 0, end: 1)] : []
+        return Reading(text: retry, timed: timed, ranOn: true)
+    }
+    let parts = try listener.hear(voice(6), offset: 0, progress: { _ in })
+    #expect(calls == 2)
+    #expect(parts.flatMap(\.words).map(\.text) == ["First"] + kept)
+    #expect(parts.map(\.missing) == (kept.isEmpty ? [false] : [false, true]))
+    #expect(listener.missing == missing)
 }
 
 @Test func whatStaysLostIsCountedAndWhatCameBeforeItIsKept() throws {
@@ -105,12 +137,16 @@ func everyCharacterOfTheTextIsInAWord(text: String, timed: [String]) {
     let sound = (0..<660 * rate).map { i in i % (7 * rate) < rate / 2 ? 0.001 * Float(1 + i / (7 * rate) % 5) : 0.3 * sin(Float(i) * 0.2) }
     let bytes = sound.withUnsafeBytes { Data($0) }
     func cut(by sizes: [Int]) throws -> [Int] {
-        var blocks = Blocks(), at = 0, turn = 0, all: [Int] = []
+        var blocks = Blocks(), at = 0, turn = 0, decoded = 0, all: [Int] = []
         while let block = try blocks.next(read: {
             let end = min(bytes.count, at + sizes[turn % sizes.count])
             defer { (at, turn) = (end, turn + 1) }
             return bytes[at..<end]
-        }) { all.append(block.count) }
+        }) {
+            #expect(block.elementsEqual(sound.dropFirst(decoded).prefix(block.count)))
+            decoded += block.count
+            all.append(block.count)
+        }
         return all
     }
     let whole = try cut(by: [bytes.count])

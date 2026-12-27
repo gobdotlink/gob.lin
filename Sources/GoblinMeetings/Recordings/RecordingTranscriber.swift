@@ -91,8 +91,8 @@ public enum RecordingTranscriber {
         }
         var transcript = transcript(heard.segments, voices: told, engine: cohere.identifier)
         if heard.missing > 0 {
-            transcript.missingNote = heard.missing > seconds / 10
-                ? "I missed a lot of this. Cohere Transcribe knows 14 languages; for others, switch to Parakeet in Settings › Advanced and add it again."
+            transcript.missingNote = heard.segments.isEmpty || heard.missing > seconds / 10
+                ? "I missed a lot of this. Cohere Transcribe supports 14 languages."
                 : "I may have missed a few words where there was a lot to write down at once."
         }
         return transcript
@@ -102,6 +102,7 @@ public enum RecordingTranscriber {
                                progress: @escaping @Sendable (RecordingProgress) -> Void,
                                log: @escaping @Sendable (String) -> Void) async throws -> (CohereTranscriber.Heard, Double) {
         var audio = try await RecordingAudioReader.open(url)
+        try await pause()
         let heard = try await cohere.transcribe(&audio, pause: pause, progress: { seconds in
             progress(RecordingProgress(stage: .transcript, fraction: facts.duration > 0 ? min(1, seconds / facts.duration) : nil))
         }, log: log)

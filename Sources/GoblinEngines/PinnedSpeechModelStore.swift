@@ -205,6 +205,16 @@ public actor PinnedModelFiles {
         }
     }
 
+    /// Only destinations for this variant and resumable parts count toward finishing the download.
+    public nonisolated var reusableBytes: Int64 {
+        SpeechModelAssets.manifest(for: manifestID).files.reduce(0) { total, file in
+            let url = directory.appendingPathComponent(file.destination)
+            if ModelAssetDownload.fileSize(url) == file.size { return total + file.size }
+            let partial = ModelAssetDownload.fileSize(url.appendingPathExtension("partial")) ?? 0
+            return partial <= file.size ? total + partial : total
+        }
+    }
+
     /// The languages the model knows.
     public nonisolated var languages: [String] { SpeechModelAssets.manifest(for: manifestID).languages }
 

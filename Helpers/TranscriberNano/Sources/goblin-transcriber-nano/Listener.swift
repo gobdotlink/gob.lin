@@ -24,7 +24,8 @@ struct Listener {
     private struct Said {
         var range: Range<Int>
         var words: [Spoken]
-        var lost = false
+        var lost: Bool
+        var cutLoop: Bool
     }
 
     /// The words of a block that begins `offset` seconds into the recording. `progress` hears the seconds of it that are done.
@@ -50,15 +51,25 @@ struct Listener {
             let end = Double(piece.upperBound) / Double(Sound.rate)
             try progress(original(place(end), end) - offset)
         }
-        missing += all.filter(\.lost).reduce(0) { $0 + Double($1.range.count) / Double(Sound.rate) }
         // Of a piece in two languages the model can write down one only. Where there is sound but no word, it listens once more
-        // to that alone. What it runs on over then is a noise.
+        // to that alone. A retry that runs on is useful only if we found where the loop began.
         var tried: Set<Range<Int>> = []
         for _ in 0..<Self.rounds {
             let silent = gaps(all, sound).filter { !tried.contains($0) }
             if silent.isEmpty { break }
-            for piece in silent { all += try hear(piece, of: sound).filter { !$0.lost && !$0.words.isEmpty } }
+            for piece in silent {
+                all += try hear(piece, of: sound).filter { !$0.words.isEmpty && (!$0.lost || $0.cutLoop) }
+            }
             tried.formUnion(silent)
+        }
+        for said in all where said.lost {
+            let end = seconds(said.range.upperBound)
+            // Estimated words can fill the whole piece. Without a known end to the prefix, count the piece as before.
+            if said.cutLoop, let last = said.words.last, thousandths(last.end) < thousandths(end) {
+                missing += end - last.end
+            } else {
+                missing += seconds(said.range.count)
+            }
         }
 
         var passages: [Passage] = [], current: (said: Int, place: Int)?
@@ -96,7 +107,7 @@ struct Listener {
         let timed = reading.timed.map { Spoken(text: $0.text, start: start + $0.start, end: start + $0.end) }
         let (words, guessed) = Spoken.words(of: text, timed: timed, in: start...seconds(range.upperBound))
         if guessed > 0 { note("\(guessed) of \(words.count) words have a time estimated from their neighbours") }
-        return [Said(range: range, words: words, lost: reading.ranOn)]
+        return [Said(range: range, words: words, lost: reading.ranOn, cutLoop: text != reading.text)]
     }
 
     /// Where there is something to hear between two words, or before the first or after the last, in pieces the model takes.

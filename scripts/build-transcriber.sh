@@ -73,13 +73,17 @@ compile build goblin_transcriber.main -o "$work/goblin-transcriber"
 make -C "$work/engine" --silent build/vein.metallib >&2
 
 # Without a model it has to say so in the way that the app reads.
-cp "$work/engine/build/vein.metallib" "$work/goblin-transcriber.metallib"
-said=$("$work/goblin-transcriber" transcribe --model "$work/none" </dev/null 2>/dev/null) && status=0 || status=$?
-if [ "$status" != 1 ] || [[ "$said" != *'"event":"error"'* ]]; then
+try="$work/try.app/Contents"
+mkdir -p "$try/Helpers" "$try/Resources"
+cp Resources/Info.plist "$try/"
+mv "$work/goblin-transcriber" "$try/Helpers/"
+cp "$work/engine/build/vein.metallib" "$try/Resources/goblin-transcriber.metallib"
+said=$("$try/Helpers/goblin-transcriber" transcribe --model "$work/none" </dev/null 2>/dev/null) && status=0 || status=$?
+if [ "$status" != 1 ] || [[ "$said" != *'"event":"error"'* || "$said" != *'"code":"model"'* ]]; then
     printf 'The recordings transcriber does not run: status %s, %s\n' "$status" "$said" >&2
     exit 1
 fi
 rm -rf "$output"
 mkdir -p "$output"
-mv "$work/goblin-transcriber" "$work/goblin-transcriber.metallib" "$output/"
+mv "$try/Helpers/goblin-transcriber" "$try/Resources/goblin-transcriber.metallib" "$output/"
 printf '%s\n' "$stamp" > "$output/stamp"

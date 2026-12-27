@@ -108,15 +108,14 @@ private final class SilentServer: URLProtocol, @unchecked Sendable {
     configuration.protocolClasses = [SilentServer.self]
     let files = PinnedModelFiles(manifestID: "nemotron-3-diarization-offline", directory: directory, configuration: configuration)
     for round in 1...2 {
-        let (first, second) = (Task { try await files.ensureAvailable() }, Task { try await files.ensureAvailable() })
+        let first = Task { try await files.ensureAvailable() }
         try await SilentServer.wait { $0.begun == round }
-        // One caller giving up leaves the download to the other.
+        // Cancelling a caller leaves the shared download running.
         first.cancel()
         try await Task.sleep(for: .milliseconds(100))
         #expect(SilentServer.requests.withLock { $0.ended } == round - 1)
         await files.stop()
-        await #expect(throws: CancellationError.self) { try await second.value }
-        _ = await first.result
+        await #expect(throws: CancellationError.self) { try await first.value }
         try await SilentServer.wait { $0.ended == round }
     }
     // A caller that had given up before doesn't begin one.

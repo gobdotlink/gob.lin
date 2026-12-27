@@ -932,7 +932,7 @@ struct SettingsCapture {
             try await page("full-in-use", [.nano: .ready, .cohere: .ready], active: .cohere, size: size, dark: dark)
             try await page("both-downloaded", [.nano: .ready, .cohere: .ready], size: size, dark: dark)
             let missing = RecordingSpeechModel.State.unavailable("This build of gob.lin doesn't include it.")
-            try await page("unavailable", [.nano: missing, .cohere: missing], size: size, dark: dark)
+            try await page("unavailable", [.nano: missing, .cohere: missing], kept: [.nano: 380_000_000], size: size, dark: dark)
             for (name, choice) in [("languages-nano", RecordingSpeechModel.Choice.nano), ("languages-full", .cohere)] {
                 let languages = RecordingModelSection.languages(speech, choice, parakeet: SpeechModelCatalog.parakeet).background(Color(nsColor: .windowBackgroundColor))
                 try await shoot("recording-model-" + name + (dark ? "-dark" : ""), AnyView(languages), NSSize(width: 320, height: 420), dark)

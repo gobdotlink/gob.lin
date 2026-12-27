@@ -25,9 +25,9 @@ extension Spoken {
                 out.append(Spoken(text: opening + piece.text, start: time.start, end: max(time.start, time.end)))
                 opening = ""
             } else if piece.text.contains(where: { $0.isLetter || $0.isNumber }) {
-                waiting.append(opening + piece.text)
+                waiting += untimedWords(in: opening + piece.text)
                 opening = ""
-            } else if piece.opens || (waiting.isEmpty && out.isEmpty) {
+            } else if !opening.isEmpty || piece.opens || (waiting.isEmpty && out.isEmpty) {
                 opening += piece.text
             } else if waiting.isEmpty {
                 out[out.count - 1].text += piece.text
@@ -38,6 +38,18 @@ extension Spoken {
         place(before: range.upperBound)
         if !opening.isEmpty, !out.isEmpty { out[out.count - 1].text += opening }
         return (out, guessed)
+    }
+
+    /// An untimed stretch can have many words without spaces. Cut at word starts so nothing between them disappears.
+    private static func untimedWords(in text: String) -> [String] {
+        var words: [String] = [], start = text.startIndex, first = true
+        text.enumerateSubstrings(in: start..<text.endIndex, options: [.byWords, .substringNotRequired]) { _, range, _, _ in
+            if first { first = false; return }
+            words.append(String(text[start..<range.lowerBound]))
+            start = range.lowerBound
+        }
+        words.append(String(text[start...]))
+        return words
     }
 
     private struct Piece {

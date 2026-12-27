@@ -127,6 +127,7 @@ struct RecordingTranscriptHeader: View {
     /// What the times and names can't tell, said once above them.
     private var note: String? {
         guard let transcript = page.transcript, !transcript.turns.isEmpty else {
+            if let warning = page.transcript?.missingNote { return warning + " This is the text I read on screen." }
             guard page.recording.transcript.status == .skipped, let why = page.recording.transcript.message else { return nil }
             return "\(why.hasSuffix(".") ? String(why.dropLast()) : why), so this is the text I read on screen."
         }

@@ -424,7 +424,7 @@ struct RecordingModelSection: View {
                 HStack(spacing: 4) {
                     CapsHeader("New Recordings").accessibilityAddTraits(.isHeader)
                     InfoButton {
-                        Text("The model for audio and video you add to Recordings from now on. Transcripts you already have don't change, and dictation and meetings don't use this choice.")
+                        Text("Each recording uses the current model when transcription starts, including recordings already waiting. This choice leaves existing transcripts, dictation and meetings unchanged.")
                         Text("Every model here runs on this Mac, so the audio never leaves it. The Cohere models detect the language by themselves.")
                     }
                 }
@@ -457,7 +457,7 @@ struct RecordingModelSection: View {
         } action: {
             if current {
                 currentLabel
-                status(here ? .ready : .off, here ? "Ready offline" : "\(modelSize(parakeet)) on first use")
+                status(here ? .ready : .off, here ? "Downloaded" : "\(modelSize(parakeet)) on first use")
             } else {
                 wideButton("Use Model") { model.choose(.parakeet) }.disabled(model.pending != nil)
                     .accessibilityLabel("Use \(parakeet.name) for new recordings")
@@ -480,12 +480,12 @@ private struct OptionalModelRow: View {
     private var mine: RecordingSpeechModel.Model { model[choice] }
     private var size: String { modelSize(mine.downloadBytes) }
     /// All of it is here, from a check that was cancelled or failed.
-    private var isWhole: Bool { mine.keptBytes >= mine.downloadBytes }
+    private var isWhole: Bool { mine.reusableBytes >= mine.downloadBytes }
     /// The size, with how much of it an earlier try left here.
     private var download: String {
         switch mine.state {
         case .notInstalled where mine.keptBytes > 0, .failed where mine.keptBytes > 0:
-            isWhole ? "\(size) downloaded" : "\(modelSize(mine.keptBytes)) of \(size) downloaded"
+            isWhole ? "\(size) downloaded" : "\(modelSize(mine.reusableBytes)) of \(size) downloaded"
         default: size
         }
     }
@@ -520,7 +520,9 @@ private struct OptionalModelRow: View {
 
     @ViewBuilder private var action: some View {
         switch mine.state {
-        case .unavailable: status(.off, "Not available")
+        case .unavailable:
+            status(.off, "Not available")
+            if mine.keptBytes > 0 { delete }
         case .notInstalled:
             choose(isWhole ? "Use Model" : "Download & Use", label: "\(isWhole ? "Use" : "Download and use") \(name) for new recordings, \(download)")
             if mine.keptBytes > 0 { delete } else { Text("Download required").font(.meta).foregroundStyle(.secondary) }

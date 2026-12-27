@@ -106,7 +106,7 @@ public struct RecordingProcessor: Sendable {
             let transcript = try await transcribe(url, facts: facts, pause: pause, progress: progress)
             try Task.checkCancellation()
             try await store.save(transcript, for: id)
-            return transcript.turns.isEmpty ? RecordingWork(.skipped, message: "Nobody said anything I could make out.") : RecordingWork(.done)
+            return transcript.turns.isEmpty ? RecordingWork(.skipped, message: transcript.missingNote ?? "Nobody said anything I could make out.") : RecordingWork(.done)
 
         case .pictures:
             let (url, facts) = try await open(id)

@@ -44,7 +44,7 @@ private let twoVoices = DiarizationResult(spans: [DiarizedSpan(speaker: 0, start
     defer { try? FileManager.default.removeItem(at: bench.directory) }
     let transcript = try await bench.transcribe(together: together) { samples, _ in
         #expect(samples.count == 960_000)
-        if together { bench.leave("voices") } else { try await bench.wait(for: "words") }
+        if together { bench.leave("voices") } else { #expect(bench.has("words")) }
         return twoVoices
     }
     #expect(transcript.turns.map(\.text) == ["Hello.", "Goodbye."])
@@ -96,11 +96,11 @@ func withoutWordsTheVoicesStop(ending: String) async throws {
     await #expect(throws: CancellationError.self) { try await work.value }
     let text = try String(contentsOf: bench.directory.appendingPathComponent("pid"), encoding: .utf8)
     let pid = try #require(pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)))
-    while kill(pid, 0) == 0 { try await Task.sleep(for: .milliseconds(20)) }
+    #expect(kill(pid, 0) != 0)
 }
 
 @Test func aSecondTryAtTheWordsHearsTheVoicesOnce() async throws {
-    let bench = try Bench("case \"$*\" in *--neural*) exit 1;; esac\n\(words)", neural: true)
+    let bench = try Bench("case \"$*\" in *--neural*) touch \"$here/tried\"; exit 1;; esac\ntest -e \"$here/tried\" || exit 2\n\(words)", neural: true)
     defer { try? FileManager.default.removeItem(at: bench.directory) }
     let heard = Mutex(0)
     let transcript = try await bench.transcribe { _, _ in heard.withLock { $0 += 1 }; return twoVoices }
