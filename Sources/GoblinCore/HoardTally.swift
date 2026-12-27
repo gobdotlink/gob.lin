@@ -3,6 +3,7 @@ import Foundation
 /// Every number the Hoard reads, gathered from History, Meetings, People and the dictionary.
 public struct HoardStats: Sendable, Equatable {
     public var dictations = HoardTally()
+    public var recordings = HoardRecordingTally()
     public var meetings = HoardMeetingTally()
     /// The most people ever named at once, and the most dictionary words.
     public var people = 0
@@ -11,7 +12,8 @@ public struct HoardStats: Sendable, Equatable {
     public var noticed: Set<HoardSecret> = []
 
     public init(dictations: HoardTally = HoardTally(), meetings: HoardMeetingTally = HoardMeetingTally(), people: Int = 0,
-                dictionaryWords: Int = 0, noticed: Set<HoardSecret> = []) {
+                dictionaryWords: Int = 0, recordings: HoardRecordingTally = HoardRecordingTally(), noticed: Set<HoardSecret> = []) {
+        self.recordings = recordings
         self.dictations = dictations
         self.meetings = meetings
         self.people = people
@@ -26,6 +28,7 @@ public struct HoardStats: Sendable, Equatable {
         case .dictations: dictations.dictations
         case .talk: Int(dictations.audioSeconds / 60)
         case .saved: Int(dictations.typingSecondsSaved / 3600)
+        case .recordings: recordings.count
         case .meetings: meetings.count
         case .meetingTime: Int(meetings.seconds / 3600)
         case .streak: dictations.longestStreak(calendar: calendar)
@@ -40,7 +43,7 @@ public struct HoardStats: Sendable, Equatable {
     }
 
     public func secrets(now: Date = Date(), calendar: Calendar = .current) -> Set<HoardSecret> {
-        var found = dictations.found.union(meetings.found).union(noticed)
+        var found = dictations.found.union(meetings.found).union(recordings.found).union(noticed)
         if dictations.hasWeekend(calendar: calendar) { found.insert(.weekend) }
         if dictations.hasFullWeek(calendar: calendar) { found.insert(.fullWeek) }
         if let first = dictations.firstDate, let year = HoardTally.civil(calendar).date(byAdding: .year, value: 1, to: first), now >= year {
@@ -304,6 +307,7 @@ public struct HoardLedger: Codable, Sendable, Equatable {
     /// Found but not yet celebrated in the overlay.
     public var pending: Set<String> = []
     public var lastCelebration: Date?
+    public var recordings = HoardRecordingTally()
     public var meetings = HoardMeetingTally()
     public var people = 0
     public var dictionaryWords = 0
@@ -324,6 +328,7 @@ public struct HoardLedger: Codable, Sendable, Equatable {
         unseen = try values.decodeIfPresent(Set<String>.self, forKey: .unseen) ?? []
         pending = try values.decodeIfPresent(Set<String>.self, forKey: .pending) ?? []
         lastCelebration = try values.decodeIfPresent(Date.self, forKey: .lastCelebration)
+        recordings = try values.decodeIfPresent(HoardRecordingTally.self, forKey: .recordings) ?? HoardRecordingTally()
         meetings = try values.decodeIfPresent(HoardMeetingTally.self, forKey: .meetings) ?? HoardMeetingTally()
         people = try values.decodeIfPresent(Int.self, forKey: .people) ?? 0
         dictionaryWords = try values.decodeIfPresent(Int.self, forKey: .dictionaryWords) ?? 0

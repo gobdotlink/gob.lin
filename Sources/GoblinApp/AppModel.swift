@@ -116,7 +116,7 @@ final class AppModel: ObservableObject {
         meetings.notes.meetingsEnabled = { [weak meetings, weak meetingsSync] in meetings?.enabled == true || meetingsSync?.isOn == true }
         let dictionaryRepository = dataDirectory.map { DictionaryRepository(url: $0.appendingPathComponent("dictionary.json")) } ?? .applicationDefault
         dictionary = DictionaryModel(repository: dictionaryRepository, defaults: defaults)
-        hoard = HoardModel(defaults: defaults, history: history, meetings: meetings, dictionary: dictionary)
+        hoard = HoardModel(defaults: defaults, history: history, meetings: meetings, dictionary: dictionary, recordings: recordings)
         // Meeting transcripts read the same words when they're shown, from disk, so an edit applies to the next render.
         MeetingVocabulary.dictionary = { (try? dictionaryRepository.load()) ?? [] }
         meetings.vocabulary = { [dictionary] in dictionary.entries.map(\.spelling) }
@@ -299,6 +299,8 @@ final class AppModel: ObservableObject {
                                      detail: part ?? MeetingTimeline.length(recording.media?.duration ?? 0))
             self.overlay.showCompletion(.meetingReady(ready), session: UUID())
         }
+        recordings.onHoardChange = { [weak hoard] id in hoard?.recordingChanged(id) }
+        recordings.onOpenedSearchPicture = { [weak hoard] in hoard?.notice(.iSpy) }
         recordings.start()
         // Screenshots set meeting states by hand; with no surfaces, none of them reach the real overlay.
         meetingSurfaces = servicesEnabled ? MeetingSurfaces(meetings: meetings, overlay: overlay, defaults: defaults) { [weak self] id in

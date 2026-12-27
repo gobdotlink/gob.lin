@@ -1,4 +1,5 @@
 import Combine
+import CryptoKit
 import Foundation
 import GoblinCore
 import GoblinMeetings
@@ -24,6 +25,7 @@ final class HoardModel: ObservableObject {
     private let defaults: UserDefaults
     private let history: HistoryModel
     private let meetings: MeetingsController
+    private let recordings: RecordingsController
     private let dictionary: DictionaryModel
     private var counting: Task<[Treasure], Never>?
     /// The last tally History gave, so other shelves keep counting while it can't be read.
@@ -33,11 +35,12 @@ final class HoardModel: ObservableObject {
     /// before screenshots set `canSync` to show the switch.
     private let cloud: NSUbiquitousKeyValueStore?
 
-    init(defaults: UserDefaults, history: HistoryModel, meetings: MeetingsController, dictionary: DictionaryModel) {
+    init(defaults: UserDefaults, history: HistoryModel, meetings: MeetingsController, dictionary: DictionaryModel, recordings: RecordingsController) {
         self.defaults = defaults
         self.history = history
         self.meetings = meetings
         self.dictionary = dictionary
+        self.recordings = recordings
         cloud = dictionary.canSync ? .default : nil
         var ledger = defaults.data(forKey: Self.ledgerKey).flatMap { try? JSONDecoder().decode(HoardLedger.self, from: $0) } ?? HoardLedger()
         // Words the old milestones counted stay counted, even if History has since been cleared or trimmed.
@@ -51,7 +54,20 @@ final class HoardModel: ObservableObject {
     /// what changes during it is counted next.
     func start() {
         guard counting == nil else { return }
-        counting = Task { @MainActor in await self.count(includeMeetings: true) }
+        counting = Task { @MainActor in
+            let quiet = !self.ledger.recordings.started
+            for recording in await self.recordings.store.list() where !recording.isUnfinished {
+                await self.countRecording(recording.id)
+            }
+            if quiet {
+                let stats = HoardStats(recordings: self.ledger.recordings)
+                let started = self.ledger.started
+                self.ledger.record(Hoard.earned(stats), quietly: true)
+                self.ledger.started = started
+            }
+            self.ledger.recordings.started = true
+            return await self.count(includeMeetings: true)
+        }
         history.$revision.dropFirst().sink { [weak self] _ in self?.recount() }.store(in: &subscriptions)
         // Every count published is a peak, even one undone a moment later by a merge from another device.
         dictionary.$entries.map(\.count).removeDuplicates().dropFirst().sink { [weak self] count in
@@ -109,6 +125,60 @@ final class HoardModel: ObservableObject {
         recount()
     }
 
+    /// Only this recording changed; serialize with the initial migration and other counts.
+    func recordingChanged(_ id: UUID) {
+        let previous = counting
+        counting = Task { @MainActor in
+            _ = await previous?.value
+            let before = self.ledger.recordings
+            await self.countRecording(id)
+            guard before != self.ledger.recordings else { return [] }
+            var stats = self.stats ?? HoardStats()
+            stats.recordings = self.ledger.recordings
+            let found = self.ledger.record(Hoard.earned(stats))
+            self.stats = stats
+            self.save()
+            self.syncWithICloud()
+            return found
+        }
+    }
+
+    private func countRecording(_ id: UUID) async {
+        let store = recordings.store
+        guard let recording = try? await store.recording(id), !recording.isUnfinished,
+              recording.download.status == .done else { return }
+        func opaque(_ identity: String) -> String {
+            SHA256.hash(data: Data((ledger.recordings.salt + identity).utf8)).map { String(format: "%02x", $0) }.joined()
+        }
+        let identity: String
+        var legacyKey: String?
+        if let link = recording.source.link {
+            identity = "link:" + link.identity
+        } else if let file = recording.source.file {
+            // shortcut: sampled digests can collide, use full content digests if imports ever require exact identity.
+            let legacy = "file:\(file.bytes):\(file.modified.timeIntervalSince1970):\(file.path)"
+            legacyKey = opaque(legacy)
+            identity = file.sampleDigest.map { "file:\(file.bytes):" + $0.base64EncodedString() } ?? legacy
+        } else { return }
+        let key = legacyKey.flatMap { ledger.recordings.counted.contains($0) ? $0 : nil } ?? opaque(identity)
+        let stamp = await store.hoardEvidenceStamp(id) + ":" + recording.transcript.status.rawValue
+        if ledger.recordings.checked[key] == stamp {
+            ledger.recordings.add(key: key, usable: ledger.recordings.counted.contains(key), link: recording.source.link != nil,
+                                  format: recording.categories?.format?.rawValue, silentText: false, keptPicture: false)
+            return
+        }
+        let speech = if !ledger.recordings.counted.contains(key), recording.transcript.status == .done {
+            await store.hoardHasWords(id)
+        } else { false }
+        let pictures = await store.moments(id)
+        let usable = ledger.recordings.counted.contains(key) || speech || !pictures.isEmpty
+        ledger.recordings.checked[key] = stamp
+        ledger.recordings.add(key: key, usable: usable, link: recording.source.link != nil,
+                              format: recording.categories?.format?.rawValue,
+                              silentText: recording.media?.hasVideo == true && recording.transcript.status == .skipped && pictures.contains { !($0.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty },
+                              keptPicture: pictures.contains { $0.reason == .marked })
+    }
+
     /// Whether the overlay celebrates new treasures.
     var celebrates: Bool { defaults.object(forKey: Self.celebrateKey) as? Bool ?? true }
 
@@ -149,7 +219,7 @@ final class HoardModel: ObservableObject {
         tally.words = ledger.legacyOffset.map { tally.words + $0 } ?? max(tally.words, ledger.legacyWords)
         let now = Date()
         let stats = HoardStats(dictations: tally, meetings: ledger.meetings, people: ledger.people,
-                               dictionaryWords: ledger.dictionaryWords, noticed: ledger.noticed)
+                               dictionaryWords: ledger.dictionaryWords, recordings: ledger.recordings, noticed: ledger.noticed)
         let found = ledger.record(Hoard.earned(stats, now: now), now: now, quietly: first)
         self.stats = stats
         save()

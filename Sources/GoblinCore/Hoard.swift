@@ -2,7 +2,7 @@ import Foundation
 
 /// What a treasure counts. Every shelf but Secrets is a ladder of thresholds on one number.
 public enum HoardShelf: String, CaseIterable, Sendable, Codable {
-    case words, dictations, talk, saved, meetings, meetingTime, streak, bigDay, apps, phone, dictionary, people, marks, secrets
+    case words, dictations, talk, saved, meetings, meetingTime, recordings, streak, bigDay, apps, phone, dictionary, people, marks, secrets
 
     public var title: String {
         switch self {
@@ -12,6 +12,7 @@ public enum HoardShelf: String, CaseIterable, Sendable, Codable {
         case .saved: "Typing Saved"
         case .meetings: "Meetings"
         case .meetingTime: "Meeting Time"
+        case .recordings: "Recordings"
         case .streak: "Longest Streak"
         case .bigDay: "Biggest Day"
         case .apps: "Apps Typed Into"
@@ -43,6 +44,7 @@ public enum HoardShelf: String, CaseIterable, Sendable, Codable {
             return minutes == 0 ? hours : "\(hours) \(HoardShelf.talk.phrase(minutes))"
         case .saved, .meetingTime: return plural("hour", "hours")
         case .meetings: return plural("meeting", "meetings")
+        case .recordings: return plural("recording", "recordings")
         case .streak: return amount == 1 ? "1 day" : "\(number) days in a row"
         case .bigDay: return "\(plural("word", "words")) in a day"
         case .apps: return plural("app", "apps")
@@ -72,8 +74,15 @@ public enum HoardSecret: String, CaseIterable, Sendable, Codable {
     case anniversary, halloween, split, cackle, lurker, swarm
     case tagTeam = "tagteam", thumbsFree = "thumbsfree", pillowTalk = "pillowtalk", horde, offGrid = "offgrid"
 
+    case tapeWire = "tapewire", silentFilm = "silentfilm", freezeFrame = "freezeframe", iSpy = "ispy", cabinet
+
     public var requirement: String {
         switch self {
+        case .tapeWire: "Process a file and a link"
+        case .silentFilm: "Read text from a video without a transcript"
+        case .freezeFrame: "Keep a picture from a recording"
+        case .iSpy: "Open a recording at a picture you found in Search"
+        case .cabinet: "Collect recordings in four different formats"
         case .night: "A dictation between 2 and 4 am"
         case .early: "A dictation between 4 and 6 am"
         case .monologue: "500 words in one take"
@@ -227,6 +236,14 @@ public enum Hoard {
         Treasure(.meetingTime, 100, "Potion Rack", "A hundred hours. I’ve started labelling them."),
         Treasure(.meetingTime, 250, "Alembic", "Two hundred and fifty hours, boiled down to the good bits."),
         Treasure(.meetingTime, 500, "Goblin Formula", "Five hundred hours in meetings. One sip and you’d never stop talking."),
+        // Recordings
+        Treasure(.recordings, 1, "Wax Cylinder", "I trapped a voice in this."),
+        Treasure(.recordings, 5, "Cassette", "Please rewind."),
+        Treasure(.recordings, 10, "Mixtape", "I made you something."),
+        Treasure(.recordings, 25, "Tape Deck", "Two slots. Twice the trouble."),
+        Treasure(.recordings, 50, "Boombox", "The neighbours know my name."),
+        Treasure(.recordings, 100, "Pirate Radio", "Broadcasting from somewhere underground."),
+        Treasure(.recordings, 250, "Goblin FM", "All goblin. All day. No requests."),
         // Longest Streak
         Treasure(.streak, 3, "Sprout", "Three days in a row. Something’s growing."),
         Treasure(.streak, 7, "Toadstool", "A week straight. It sprouted overnight."),
@@ -294,5 +311,10 @@ public enum Hoard {
         Treasure(secret: .pillowTalk, "Pillow Talk", "Under the blanket. I can still hear you."),
         Treasure(secret: .horde, "Goblin Horde", "Three of us. We’re a horde now."),
         Treasure(secret: .offGrid, "Off the Grid", "Airplane Mode? No signal? Didn’t need one."),
+        Treasure(secret: .tapeWire, "Tape & Wire", "One from the drawer. One from the ether."),
+        Treasure(secret: .silentFilm, "Silent Film", "I heard that with my eyes."),
+        Treasure(secret: .freezeFrame, "Freeze Frame", "I paused it so hard it came off."),
+        Treasure(secret: .iSpy, "I Spy", "There it is. I knew I saw it."),
+        Treasure(secret: .cabinet, "Cabinet of Curiosities", "I need a bigger cabinet."),
     ]
 }

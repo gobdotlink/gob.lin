@@ -42,7 +42,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     }
 
     /// Pages that draw their own toolbar title.
-    var ownsToolbar: Bool { [.search, .history, .meetings, .recordings].contains(self) }
+    var ownsToolbar: Bool { [.search, .history, .meetings, .recordings, .hoard].contains(self) }
     var symbol: String {
         switch self {
         case .search: "magnifyingglass"

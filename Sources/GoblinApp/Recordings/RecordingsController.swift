@@ -74,6 +74,8 @@ final class RecordingsController: ObservableObject {
     var meetingIsRecording: @MainActor () -> Bool = { false }
     /// The dictionary's spellings, for summaries.
     var vocabulary: @MainActor () -> [String] = { [] }
+    var onHoardChange: @MainActor (UUID) -> Void = { _ in }
+    var onOpenedSearchPicture: @MainActor () -> Void = {}
     /// A recording's transcript or pictures are ready.
     var onReady: @MainActor (Recording) -> Void = { _ in }
     /// People learned or forgot a voice from a recording, so meetings look again.
@@ -842,6 +844,7 @@ final class RecordingsController: ObservableObject {
         // This one first: the read of the whole list below can be overtaken by a newer one.
         if let recording = try? await store.recording(id), let index = recordings.firstIndex(where: { $0.id == id }) { recordings[index] = recording }
         revisions[id, default: 0] += 1
+        onHoardChange(id)
         // Every way a picture is kept ends here: a scan, one the person kept, one a summary looked up.
         look(at: [id])
         await reload()

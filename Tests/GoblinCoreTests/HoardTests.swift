@@ -23,7 +23,7 @@ struct HoardTests {
     @Test func catalogueIDsAreUniqueAndShelvesAreOrdered() {
         let ids = Hoard.treasures.map(\.id)
         #expect(Set(ids).count == ids.count)
-        #expect(Hoard.treasures.count == 117)
+        #expect(Hoard.treasures.count == 129)
         for shelf in HoardShelf.allCases where shelf != .secrets {
             let rungs = Hoard.shelf(shelf)
             #expect(!rungs.isEmpty)
