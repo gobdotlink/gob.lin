@@ -66,7 +66,8 @@ final class RecordingSpeechModel: ObservableObject {
     private struct Place {
         let identifier: String
         let root: URL
-        let helper: URL?
+        let helperURL: URL
+        var helper: URL? { FileManager.default.isExecutableFile(atPath: helperURL.path) ? helperURL : nil }
         let parts: [PinnedModelFiles]
         let neural: URL?
         var model: URL { root.appendingPathComponent("model", isDirectory: true) }
@@ -120,7 +121,7 @@ final class RecordingSpeechModel: ObservableObject {
         let encoder = Self.encoder(for: chip)
         func place(_ identifier: String, helper: String, encoder: (folder: String, manifest: String)? = nil) -> Place {
             let root = root.appendingPathComponent(identifier, isDirectory: true), helper = helpers.appendingPathComponent(helper)
-            return Place(identifier: identifier, root: root, helper: FileManager.default.isExecutableFile(atPath: helper.path) ? helper : nil,
+            return Place(identifier: identifier, root: root, helperURL: helper,
                          parts: [identifier, encoder?.manifest].compactMap { $0 }.map { PinnedModelFiles(manifestID: $0, directory: root) },
                          neural: encoder.map { root.appendingPathComponent($0.folder, isDirectory: true) })
         }
@@ -216,10 +217,9 @@ final class RecordingSpeechModel: ObservableObject {
         start(choice) { [weak self] in
             await repair?.value
             if couldBeInUse { try await self?.transcriptEnds() }
-            guard FileManager.default.fileExists(atPath: place.root.path) else { return }
             try await Task.detached {
-                try FileManager.default.removeItem(at: place.root)
-                if let helper = place.helper { try? FileManager.default.removeItem(at: CohereTranscriber.cache(of: helper, in: caches)) }
+                if FileManager.default.fileExists(atPath: place.root.path) { try FileManager.default.removeItem(at: place.root) }
+                try? FileManager.default.removeItem(at: CohereTranscriber.cache(of: place.helperURL, in: caches))
             }.value
         }
     }

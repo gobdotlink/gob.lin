@@ -122,6 +122,19 @@ private func bench(_ body: String, neural: Bool = false, patience: TimeInterval 
     }
 }
 
+@Test func helperTimeoutWaitsForExitBeforeRetry() async throws {
+    let directory = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let file = directory.appendingPathComponent("pid")
+    let helper = try program(in: directory, #"trap '' TERM; echo $$ > "$1"; exec /bin/sleep 60"#)
+    do {
+        _ = try await ToolProcess.run(helper, [file.path], environment: [:], timeout: 1, waitOnTimeout: true)
+        Issue.record("The helper should time out")
+    } catch ToolProcess.Failure.timedOut {}
+    let pid = try #require(pid_t(String(contentsOf: file, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
+    #expect(kill(pid, 0) != 0)
+}
+
 @Test func stoppingEndsTheProgramAtOnce() async throws {
     let (cohere, url, directory) = try bench("echo $$ > \"$(dirname \"$0\")/pid\"; sleep 60")
     defer { try? FileManager.default.removeItem(at: directory) }

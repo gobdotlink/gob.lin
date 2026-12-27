@@ -260,6 +260,15 @@ private final class DownloadFixtureProtocol: URLProtocol, @unchecked Sendable {
         try expect(used == nil, "A damaged model was used")
         guard case .failed = damaged[.nano].state else { throw CheckFailure(message: "A model that can't start stayed ready") }
         try expect(damaged.active == .parakeet && open(helpers: helpers).active == .parakeet, "A model that can't start was used again")
+        let cache = folder.appendingPathComponent("goblin-transcriber")
+        let files = root.appendingPathComponent("cohere-transcribe-2")
+        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: files, withIntermediateDirectories: true)
+        let unavailable = open(helpers: root)
+        unavailable.remove(.cohere)
+        for _ in 0..<200 where FileManager.default.fileExists(atPath: cache.path) { try await Task.sleep(for: .milliseconds(20)) }
+        try expect(!FileManager.default.fileExists(atPath: cache.path) && !FileManager.default.fileExists(atPath: files.path),
+                   "A build without the helper left its files or compiled cache behind")
         let folders = ["Apple M1", "Apple M3 Max", "Apple M4 Pro", "Apple M5", "Apple M6", ""].map { RecordingSpeechModel.encoder(for: $0)?.folder }
         try expect(folders == ["encoder-fp16", "encoder-fp16", "encoder", "encoder", nil, nil], "A chip got another chip's Neural Engine files")
         print("PASS recordings start with Parakeet, go on with the model in use until another is ready, and fail where someone sees it")
