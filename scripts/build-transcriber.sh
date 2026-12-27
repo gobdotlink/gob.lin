@@ -12,11 +12,15 @@ nano=.build/transcriber-nano
 stamp=$(cat scripts/build-transcriber.sh Helpers/TranscriberNano/Package.* Helpers/TranscriberNano/Sources/*/* | shasum -a 256 | cut -d' ' -f1)
 if [ "$(cat "$nano/stamp" 2>/dev/null)" != "$stamp" ]; then
     printf 'Building the recordings transcriber for the Nano model\n' >&2
-    build=(swift build -c release --build-system swiftbuild --package-path Helpers/TranscriberNano --scratch-path "$work/nano" --force-resolved-versions)
-    "${build[@]}" >&2
-    products=$("${build[@]}" --show-bin-path)
-    # As in the app: the engine finds its kernels among the resources. The build folder goes first, because the older build
-    # system has it look there, which no other Mac has. Without a model it has to say so in the way that the app reads.
+    # Xcode 26 tries to compile the copied Metal 4 sources for macOS 15. The engine compiles them at runtime.
+    (cd Helpers/TranscriberNano && xcodebuild -quiet -scheme goblin-transcriber-nano -configuration Release \
+        -destination generic/platform=macOS ARCHS=arm64 -derivedDataPath "$work/nano" -onlyUsePackageVersionsFromResolvedFile \
+        'EXCLUDED_SOURCE_FILE_NAMES=*.metal' CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO build) >&2
+    products="$work/nano/Build/Products/Release"
+    kernels="$products/cohere-metal_CohereMetal.bundle/Contents/Resources"
+    mkdir -p "$kernels"
+    cp "$work/nano/SourcePackages/checkouts/cohere-metal/Sources/CohereMetal/"{Kernels,Alignment,Compact,Draft}.metal "$kernels/"
+    # Check resource lookup in the app layout after removing the build folder.
     try="$work/try.app/Contents"
     mkdir -p "$try/Helpers" "$try/Resources"
     cp Resources/Info.plist "$try/"

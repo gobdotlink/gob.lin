@@ -62,7 +62,8 @@ jobs:
           xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
           scripts/build-transcriber.sh
       - name: Check what the Nano transcriber does with sound and text
-        run: swift test --package-path Helpers/TranscriberNano --scratch-path "$RUNNER_TEMP/transcriber-nano" --force-resolved-versions
+        # Native SwiftPM copies the Metal sources without compiling them on Xcode 26.
+        run: swift test --build-system native --package-path Helpers/TranscriberNano --scratch-path "$RUNNER_TEMP/transcriber-nano" --force-resolved-versions
       - name: Check credentials, updater, live delivery, capture, meeting levels and media ownership
         env:
           GOBLIN_PREBUILT: '1'
