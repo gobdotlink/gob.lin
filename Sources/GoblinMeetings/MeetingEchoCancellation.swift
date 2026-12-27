@@ -127,7 +127,8 @@ extension MeetingPostProcessor {
     /// Takes the call's sound (the system track) out of the microphone track and transcribes what's left, cut by the
     /// same chunker as the live transcript, into microphone-echo-cancelled.jsonl. On loudspeakers the live microphone
     /// lines hold the other side too, wherever the recogniser heard it differently from the system track; and where the
-    /// person spoke over someone, only cancelling the sound gets their words back.
+    /// person spoke over someone, only cancelling the sound gets their words back. Cancelling takes most of the time
+    /// after a call, so what the live canceller already made of these same tracks is used when it's whole.
     ///
     /// Only the live lines are used when it's off, or has no canceller or speech model, or the meeting was in person,
     /// or it fails (which is logged; cancellation still throws). With either track's audio deleted after an earlier run,
@@ -170,17 +171,23 @@ extension MeetingPostProcessor {
             return .transcribed(try loadSegments(url), cancelSeconds: nil, transcribeSeconds: nil)
         }
         guard let cancel = options.echoCanceller, let transcribe = options.transcribeLater else { return .notRun }
-        // Both tracks are on the session's timeline from its start; the system track may end a little earlier or later.
-        var reference = system
-        if reference.count < microphone.count {
-            reference += [Float](repeating: 0, count: microphone.count - reference.count)
-        } else if reference.count > microphone.count {
-            reference.removeLast(reference.count - microphone.count)
-        }
         do {
-            log("cancelling echo in \(Int(Double(microphone.count) / MeetingAudio.sampleRate)) s of microphone audio")
             let started = Date()
-            var cleaned = try await cancel(microphone, reference, log)
+            var cleaned: [Float]
+            if let kept = CleanedMicrophone.load(from: directory, microphone: microphone, system: system, log: log) {
+                log("using the microphone echo-cancelled during the call")
+                cleaned = kept
+            } else {
+                // Both tracks are on the session's timeline from its start; the system track may end a little earlier or later.
+                var reference = system
+                if reference.count < microphone.count {
+                    reference += [Float](repeating: 0, count: microphone.count - reference.count)
+                } else if reference.count > microphone.count {
+                    reference.removeLast(reference.count - microphone.count)
+                }
+                log("cancelling echo in \(Int(Double(microphone.count) / MeetingAudio.sampleRate)) s of microphone audio")
+                cleaned = try await cancel(microphone, reference, log)
+            }
             guard cleaned.count == microphone.count else { throw EchoCancellationError(samples: cleaned.count, expected: microphone.count) }
             let cancelSeconds = Date().timeIntervalSince(started)
             // Clamped as the recorder clamps what it writes: the speech model rejects samples past ±1. In place, since
@@ -222,8 +229,8 @@ struct LiveEchoStream: Sendable {
 /// Takes the call's sound out of the microphone while a call records, so the live transcript doesn't give the person
 /// the other side's words when the call plays on loudspeakers. It pairs each microphone sample with the call's sound
 /// at the same moment (both tracks are on the session's timeline), runs the pair through the echo canceller, and cuts
-/// the cleaned microphone into chunks for the live transcript. The microphone's WAV stays as it was heard, for the
-/// pass after the call.
+/// the cleaned microphone into chunks for the live transcript. The microphone's WAV stays as it was heard, and the
+/// cleaned microphone is kept beside it for the pass after the call (`CleanedMicrophone`).
 ///
 /// The microphone waits for the call's sound, but only while the call's track keeps arriving: once nothing has come from
 /// it for `stallSeconds` and none of it is still queued (the tap stopped, or the call app went quiet) the microphone
@@ -240,8 +247,10 @@ final class LiveEchoCanceller: @unchecked Sendable {
     private let system = OSAllocatedUnfairLock(initialState: (arrived: ContinuousClock.now, queued: 0))
 
     /// `onSamples` hears the microphone as the live transcript gets it, in order from the session's first sample: with
-    /// the call's sound taken out, or as heard when it can't be.
-    init(load: @escaping @Sendable () async throws -> LiveEchoStream?, log: @escaping @Sendable (String) -> Void,
+    /// the call's sound taken out, or as heard when it can't be. `keepingIn` is the meeting's folder, for the cleaned
+    /// microphone the pass after the call can use.
+    init(load: @escaping @Sendable () async throws -> LiveEchoStream?, keepingIn directory: URL? = nil,
+         log: @escaping @Sendable (String) -> Void,
          onSamples: (@Sendable ([Float]) -> Void)? = nil, onChunk: @escaping @Sendable (SpeechChunk) -> Void) {
         let (stream, inputs) = AsyncStream.makeStream(of: Input.self)
         self.inputs = inputs
@@ -250,6 +259,7 @@ final class LiveEchoCanceller: @unchecked Sendable {
             var work = Work(log: log, onChunk: onChunk, onSamples: onSamples)
             do {
                 work.stream = try await load()
+                if work.stream != nil, let directory { work.kept = CleanedMicrophone.Writer(directory: directory, log: log) }
                 log(work.stream == nil ? "live echo cancellation off: the echo canceller isn't downloaded yet" : "live echo cancellation on")
             } catch {
                 log("live echo cancellation off: \(error.localizedDescription)")
@@ -296,12 +306,17 @@ final class LiveEchoCanceller: @unchecked Sendable {
         var chunker = SpeechChunker(track: .microphone)
         /// Microphone samples given to the canceller and not back yet: what goes on as heard if it fails.
         var held: [Float] = []
+        /// The cleaned microphone's file, while everything so far went through the canceller.
+        var kept: CleanedMicrophone.Writer?
 
         mutating func cancel(_ microphone: [Float], _ reference: [Float]) async {
             guard let stream else { return emit(microphone) }
             held += microphone
+            // The values the recording holds, so what comes back is what cancelling the recording after the call gives.
+            let recorded = microphone.map { WAVFile.sample(WAVFile.stored($0)) }, call = reference.map { WAVFile.sample(WAVFile.stored($0)) }
+            kept?.heard(recorded, reference: call)
             do {
-                let cleaned = try await stream.enhance(microphone, reference)
+                let cleaned = try await stream.enhance(recorded, call)
                 held.removeFirst(min(cleaned.count, held.count))
                 emit(cleaned)
             } catch { giveUp(error) }
@@ -314,6 +329,7 @@ final class LiveEchoCanceller: @unchecked Sendable {
                     let tail = try await stream.flush()
                     held.removeFirst(min(tail.count, held.count))
                     emit(tail)
+                    kept?.finish()
                 } catch { giveUp(error) }
             }
             for chunk in chunker.finish() { onChunk(chunk) }
@@ -323,6 +339,8 @@ final class LiveEchoCanceller: @unchecked Sendable {
         mutating func giveUp(_ error: any Error) {
             log("live echo cancellation stopped: \(error.localizedDescription)")
             stream = nil
+            kept?.drop("cancelling stopped partway")
+            kept = nil
             emit(held)
             held = []
         }
@@ -330,6 +348,7 @@ final class LiveEchoCanceller: @unchecked Sendable {
         /// Clamped as the recorder clamps what it writes: the speech model rejects samples past ±1.
         mutating func emit(_ samples: [Float]) {
             let clamped = samples.map { $0.isFinite ? max(-1, min(1, $0)) : 0 }
+            kept?.append(clamped)
             onSamples?(clamped)
             for chunk in chunker.feed(clamped) { onChunk(chunk) }
         }

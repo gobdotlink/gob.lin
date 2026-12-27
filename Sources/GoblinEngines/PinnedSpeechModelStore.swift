@@ -220,4 +220,9 @@ public actor PinnedModelFiles {
     public nonisolated var languages: [String] { SpeechModelAssets.manifest(for: manifestID).languages }
 
     public nonisolated var downloadBytes: Int64 { SpeechModelAssets.manifest(for: manifestID).files.reduce(0) { $0 + $1.size } }
+
+    /// The model exactly as pinned: its ID and every file's SHA-256, so what one version made isn't taken for another's.
+    public nonisolated var identity: String {
+        ([manifestID] + SpeechModelAssets.manifest(for: manifestID).files.map(\.sha256).sorted()).joined(separator: " ")
+    }
 }

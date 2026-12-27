@@ -46,6 +46,9 @@ public enum MeetingStorage {
     /// in for the live microphone lines of segments.jsonl; one line per segment, like it. postprocess.json says
     /// whether the transcript used them.
     public static let echoCancelledSegmentsFile = "microphone-echo-cancelled.jsonl"
+    /// A call's microphone samples with the call's sound taken out, kept by the live canceller until the meeting is
+    /// processed (see `CleanedMicrophone`).
+    static let cleanedMicrophoneFile = "microphone-cleaned.f32"
     public static let eventsFile = "events.log"
     /// The call window's raw text, written only with `debugLogging` on.
     public static let accessibilityFile = "accessibility.jsonl"

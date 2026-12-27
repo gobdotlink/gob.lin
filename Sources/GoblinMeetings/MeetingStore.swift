@@ -643,10 +643,12 @@ public actor MeetingStore {
         if !failures.isEmpty { throw MeetingStoreError.voicesNotForgotten(failures) }
     }
 
-    /// Bytes of audio kept across every meeting, for the storage line in Settings.
+    /// Bytes of audio kept across every meeting, for the storage line in Settings. The echo-cancelled microphone a
+    /// meeting keeps until it's processed is audio too.
     public func audioBytes() -> Int {
         list().reduce(0) { total, meeting in
-            total + MeetingTrack.allCases.reduce(0) { $0 + Self.audioBytes(meeting.directory.appendingPathComponent(MeetingStorage.audioFile($1))) }
+            total + Self.audioBytes(CleanedMicrophone.url(in: meeting.directory))
+                + MeetingTrack.allCases.reduce(0) { $0 + Self.audioBytes(meeting.directory.appendingPathComponent(MeetingStorage.audioFile($1))) }
         }
     }
 
@@ -718,14 +720,30 @@ public actor MeetingStore {
     /// Returns the IDs whose audio went.
     @discardableResult
     public func applyRetention(now: Date = Date(), keepAudio: Bool = MeetingStorage.keepAudioFlag) -> [String] {
+        let meetings = list()
+        removeSpentCleanedMicrophones(of: meetings, now: now)
         guard !keepAudio else { return [] }
         var deleted: [String] = []
-        for meeting in list() where meeting.hasAudio && !meeting.starred
+        for meeting in meetings where meeting.hasAudio && !meeting.starred
             && [.ready, .failed].contains(meeting.state)
             && now.timeIntervalSince(meeting.endedAt ?? meeting.startedAt) > Self.audioRetention {
             if (try? deleteAudio(at: meeting.directory)) != nil { deleted.append(meeting.id) }
         }
         return deleted
+    }
+
+    /// The echo-cancelled microphone is only there to save processing a wait, so it never stays longer than that takes:
+    /// it goes from a finished meeting (a crash can come between the transcript and its deletion), from one whose
+    /// microphone track is gone, and from any older than the retention window, starred or not.
+    private func removeSpentCleanedMicrophones(of meetings: [MeetingSummary], now: Date) {
+        for meeting in meetings where FileManager.default.fileExists(atPath: CleanedMicrophone.url(in: meeting.directory).path) {
+            guard !processing.contains(meeting.id), meeting.state != .recording else { continue }
+            let microphone = meeting.directory.appendingPathComponent(MeetingStorage.audioFile(.microphone))
+            if [.ready, .interrupted].contains(meeting.state) || !FileManager.default.fileExists(atPath: microphone.path)
+                || now.timeIntervalSince(meeting.endedAt ?? meeting.startedAt) > Self.audioRetention {
+                try? CleanedMicrophone.remove(from: meeting.directory)
+            }
+        }
     }
 
     // MARK: Processing and repair
@@ -773,6 +791,8 @@ public actor MeetingStore {
             metadata.pending = false
             try metadata.write(directory)
             exportLedger?.noteMeetingChanged(id, directory: directory)
+            // It has done its work; one that won't go is tried again with the retention at launch.
+            try? CleanedMicrophone.remove(from: directory)
             logged(String(format: "done in %.1f s", Date().timeIntervalSince(began)))
             return turns
         } catch {
@@ -821,6 +841,8 @@ public actor MeetingStore {
     func finishInterrupted(_ directory: URL) throws {
         let sessionURL = directory.appendingPathComponent(MeetingStorage.sessionFile)
         let name = directory.lastPathComponent
+        // Never finished either, so of no use; one that won't go fails its check, and mustn't hold up the recording.
+        try? CleanedMicrophone.remove(from: directory)
         var info = (try? JSONDecoder.meeting.decode(MeetingSessionInfo.self, from: Data(contentsOf: sessionURL)))
             ?? MeetingSessionInfo(title: MeetingStorage.title(fromFolderName: name), source: "", target: "",
                                   startedAt: MeetingStorage.date(fromFolderName: name) ?? Self.creationDate(directory))
@@ -907,6 +929,8 @@ public actor MeetingStore {
     }
 
     private func deleteAudio(at directory: URL) throws {
+        // First, so it never outlives the tracks it was made from.
+        try CleanedMicrophone.remove(from: directory)
         for track in MeetingTrack.allCases {
             let url = directory.appendingPathComponent(MeetingStorage.audioFile(track))
             if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }

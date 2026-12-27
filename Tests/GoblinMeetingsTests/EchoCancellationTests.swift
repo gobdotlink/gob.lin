@@ -318,10 +318,11 @@ private final class Heard<Item>: @unchecked Sendable {
     func add(_ item: Item) { lock.withLock { items.append(item) } }
 }
 
+/// To within what the recording's 16 bits round off: the live canceller hears the values the recording holds.
 private func sameChunks(_ got: [SpeechChunk], _ expected: [SpeechChunk]) -> Bool {
     got.count == expected.count && zip(got, expected).allSatisfy { got, expected in
         got.startSample == expected.startSample && got.samples.count == expected.samples.count
-            && zip(got.samples, expected.samples).allSatisfy { abs($0 - $1) < 1e-5 }
+            && zip(got.samples, expected.samples).allSatisfy { abs($0 - $1) < 1e-4 }
     }
 }
 
@@ -361,7 +362,7 @@ private func sameChunks(_ got: [SpeechChunk], _ expected: [SpeechChunk]) -> Bool
     await canceller.finish()
     let samples = cleaned.value.flatMap { $0 }
     #expect(samples.count == own.count)
-    #expect(zip(samples, own).allSatisfy { abs($0 - $1) < 1e-5 })
+    #expect(zip(samples, own).allSatisfy { abs($0 - $1) < 1e-4 })
 
     // As heard when the canceller isn't there, still every sample once.
     let raw = Heard<[Float]>()
@@ -400,4 +401,282 @@ private func sameChunks(_ got: [SpeechChunk], _ expected: [SpeechChunk]) -> Bool
     without.microphone(heard)
     await without.finish()
     #expect(sameChunks(unloaded.value, SpeechChunker.chunks(of: heard, track: .microphone)))
+}
+
+// MARK: The cleaned microphone kept from the call
+
+/// A finished 6 s call recorded through the real recorders and live canceller, whose cleaned microphone is kept when
+/// the canceller held up. The other side stops a second before the end, and the microphone clips once.
+private func recordedCall(in root: URL, name: String = "call", breaksAt: Int? = nil, loads: Bool = true, keeping: Bool = true,
+                          log: Heard<String> = Heard()) async throws -> URL {
+    let directory = try Fixtures.meeting(in: root, name: name, seconds: 6, segments: [Fixtures.segment(.system, "hello there everyone", at: 2.5)])
+    let call = tone([2.5...3.5], seconds: 5)
+    var heard = tone([1.0...2.0, 4.0...5.0], seconds: 6, frequency: 330)
+    for index in call.indices { heard[index] += call[index] }
+    heard[20_000] = 1.4
+    let echo = LiveEchoCanceller(load: { loads ? DelayedSubtraction(breaksAt: breaksAt).stream : nil }, keepingIn: keeping ? directory : nil,
+                                 log: log.add, onChunk: { _ in })
+    let microphone = try TrackRecorder(track: .microphone, directory: directory, sessionStart: 0, onChunk: nil,
+                                       onSamples: { echo.microphone($0) }, onEvent: { _ in })
+    let system = try TrackRecorder(track: .system, directory: directory, sessionStart: 0, onChunk: nil,
+                                   onSamples: { echo.system($0) }, onEvent: { _ in })
+    for start in stride(from: 0, to: heard.count, by: 1_600) {
+        // The microphone dropped out for 0.4 s, which the recorder fills with silence.
+        guard !(8_000..<14_400).contains(start) else { continue }
+        let host = Double(start) / MeetingAudio.sampleRate
+        microphone.append(CapturedBuffer(samples: Array(heard[start..<start + 1_600]), sampleRate: 16_000, hostSeconds: host))
+    }
+    for start in stride(from: 0, to: call.count, by: 1_600) {
+        system.append(CapturedBuffer(samples: Array(call[start..<start + 1_600]), sampleRate: 16_000,
+                                     hostSeconds: Double(start) / MeetingAudio.sampleRate))
+    }
+    _ = microphone.finish()
+    _ = system.finish()
+    await echo.finish()
+    return directory
+}
+
+private func track(_ track: MeetingTrack, _ directory: URL) throws -> [Float] {
+    try WAVFile.readSamples(directory.appendingPathComponent(MeetingStorage.audioFile(track)))
+}
+
+private func hasCleaned(_ directory: URL) -> Bool { FileManager.default.fileExists(atPath: CleanedMicrophone.url(in: directory).path) }
+
+/// What the canceller gives for the two tracks after the call, as the live one is tested.
+private let subtracting: MeetingEchoCanceller = { microphone, reference, _ in zip(microphone, reference).map { $0 - $1 } }
+
+private func load(_ directory: URL) throws -> [Float]? {
+    CleanedMicrophone.load(from: directory, microphone: try track(.microphone, directory), system: try track(.system, directory), log: { _ in })
+}
+
+@Test func theMicrophoneCancelledDuringTheCallIsUsedInsteadOfCancellingItAgain() async throws {
+    let root = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let directory = try await recordedCall(in: root)
+    // The very samples the pass after the call makes from the two WAVs, in a file no more open than they are.
+    let expected = try await subtracting(track(.microphone, directory), track(.system, directory) + [Float](repeating: 0, count: 16_000), { _ in })
+    #expect(try load(directory) == expected)
+    func permissions(_ url: URL) throws -> Int? { try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int }
+    #expect(try permissions(CleanedMicrophone.url(in: directory)) == permissions(directory.appendingPathComponent(MeetingStorage.audioFile(.microphone))))
+
+    let runs = Counter(), transcribed = Collected()
+    let turns = try await MeetingStore(root: root, options: cancelling({ runs.increment(); return try await subtracting($0, $1, $2) },
+                                                                       transcribed: transcribed)).process("call")
+    #expect(runs.value == 0)
+    // Gone once it has done its work, and the recording is still there.
+    #expect(!hasCleaned(directory))
+    #expect(try track(.microphone, directory).count == 96_000)
+    #expect(try report(directory).echoCancelled == true)
+
+    // Without it: cancelled after the call, with the same transcript from the same speech.
+    let plain = try await recordedCall(in: root, name: "plain", keeping: false)
+    let again = Collected()
+    let slow = try await MeetingStore(root: root, options: cancelling({ runs.increment(); return try await subtracting($0, $1, $2) },
+                                                                      transcribed: again)).process("plain")
+    #expect(runs.value == 1)
+    #expect(shown(turns) == shown(slow))
+    #expect(transcribed.value.map(\.startSample) == again.value.map(\.startSample))
+    #expect(transcribed.value.map(\.samples) == again.value.map(\.samples))
+}
+
+@Test func aCleanedMicrophoneThatIsntExactlyThisRecordingsIsNeverUsed() async throws {
+    let root = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let directory = try await recordedCall(in: root)
+    let microphone = try track(.microphone, directory), system = try track(.system, directory)
+    let url = CleanedMicrophone.url(in: directory), whole = try Data(contentsOf: url)
+    func loads(_ data: Data, microphone heard: [Float]? = nil, system call: [Float]? = nil, model: String = MeetingEchoModel.files.identity) throws -> Bool {
+        try data.write(to: url)
+        let used = CleanedMicrophone.load(from: directory, microphone: heard ?? microphone, system: call ?? system, model: model, log: { _ in }) != nil
+        // One that can't be used goes at once.
+        #expect(hasCleaned(directory) == used)
+        return used
+    }
+    #expect(try loads(whole))
+    // The app went before the seal was written, whether or not every sample was.
+    #expect(try !loads(Data(count: CleanedMicrophone.sealBytes) + whole.dropFirst(CleanedMicrophone.sealBytes)))
+    #expect(try !loads(whole.prefix(10_000)))
+    #expect(try !loads(Data()))
+    #expect(try !loads(whole.dropLast(4)))
+    #expect(try !loads(whole + Data(count: 4)))
+    // One bit of the file, or the smallest step in one sample of either track, is another recording.
+    var damaged = whole
+    damaged[whole.count / 2] ^= 1
+    #expect(try !loads(damaged))
+    var other = microphone
+    other[50_000] += 1 / 32_768
+    #expect(try !loads(whole, microphone: other))
+    other = system
+    other[50_000] += 1 / 32_768
+    #expect(try !loads(whole, system: other))
+    #expect(try !loads(whole, microphone: Array(microphone.dropLast())))
+    #expect(try !loads(whole, system: []))
+    #expect(try !loads(whole, model: "another model"))
+    // Call audio the microphone's end cuts off was never cancelled either way.
+    #expect(try loads(whole, system: system + [Float](repeating: 0, count: 16_000) + [0.5]))
+}
+
+@Test func aCancellerThatWasNeverOnOrStoppedPartwayKeepsNoCleanedMicrophone() async throws {
+    let root = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let log = Heard<String>()
+    for directory in [try await recordedCall(in: root, name: "off", loads: false), try await recordedCall(in: root, name: "stopped", breaksAt: 2, log: log)] {
+        #expect(!hasCleaned(directory))
+        let runs = Counter()
+        _ = try await MeetingStore(root: root, options: cancelling { runs.increment(); return try await subtracting($0, $1, $2) })
+            .process(directory.lastPathComponent)
+        #expect(runs.value == 1)
+    }
+    #expect(log.value.contains { $0.contains("not kept") })
+}
+
+@Test func callAudioTheCancellerDidntPairKeepsTheCleanedMicrophoneFromBeingUsed() async throws {
+    let root = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let microphone = tone([0.2...1.8], seconds: 2, frequency: 330)
+    func recorded(_ samples: [Float]) -> [Float] { samples.map { WAVFile.sample(WAVFile.stored($0)) } }
+    /// The call's track goes quiet for longer than the canceller waits, then its second half turns up.
+    func used(late: [Float]) async throws -> Bool {
+        let directory = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let cleaned = Heard<[Float]>()
+        let echo = LiveEchoCanceller(load: { DelayedSubtraction().stream }, keepingIn: directory, log: { _ in }, onSamples: cleaned.add,
+                                     onChunk: { _ in })
+        echo.system([Float](repeating: 0.1, count: 16_000))
+        echo.microphone(Array(microphone.prefix(16_000)))
+        try await Task.sleep(for: .seconds(LiveEchoCanceller.stallSeconds + 0.2))
+        echo.microphone(Array(microphone.dropFirst(16_000)))
+        // The microphone must have gone on against silence before the rest comes.
+        for _ in 0..<500 where cleaned.value.reduce(0, { $0 + $1.count }) < 31_000 { try await Task.sleep(for: .milliseconds(20)) }
+        echo.system(late)
+        await echo.finish()
+        return CleanedMicrophone.load(from: directory, microphone: recorded(microphone),
+                                      system: recorded([Float](repeating: 0.1, count: 16_000) + late), log: { _ in }) != nil
+    }
+    #expect(try await !used(late: [Float](repeating: 0.1, count: 16_000)))
+    // Late silence is what stood in for it: nothing was missed.
+    #expect(try await used(late: [Float](repeating: 0, count: 16_000)))
+
+    // The microphone was gone for longer than the call's sound is held, so some of it was let go unpaired.
+    let directory = root.appendingPathComponent("gone", isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let echo = LiveEchoCanceller(load: { DelayedSubtraction().stream }, keepingIn: directory, log: { _ in }, onChunk: { _ in })
+    let call = [Float](repeating: 0.1, count: EchoPairing.maximumReference + EchoPairing.trimStep + 16_000)
+    let silence = [Float](repeating: 0, count: call.count)
+    echo.system(call)
+    echo.microphone(silence)
+    await echo.finish()
+    #expect(CleanedMicrophone.load(from: directory, microphone: silence, system: recorded(call), log: { _ in }) == nil)
+}
+
+@Test func theCleanedMicrophoneGivesWayWhenTheDiskFillsUp() throws {
+    let root = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    var free: Int64 = CleanedMicrophone.minimumFreeBytes
+    var log: [String] = []
+    let writer = try #require(CleanedMicrophone.Writer(directory: root, free: { _ in free }, log: { log.append($0) }))
+    let second = [Float](repeating: 0.1, count: 16_000)
+    writer.heard(second, reference: second)
+    writer.append(second)
+    #expect(hasCleaned(root))
+    free -= 1
+    writer.heard(second, reference: second)
+    writer.append(second)
+    #expect(!hasCleaned(root))
+    // It doesn't come back, whole-looking, when there's space again.
+    free += 1
+    writer.heard(second, reference: second)
+    writer.append(second)
+    writer.finish()
+    #expect(!hasCleaned(root))
+    #expect(log.count == 1)
+    // Nowhere to write it: no writer, and nothing thrown at the recording.
+    #expect(CleanedMicrophone.Writer(directory: root.appendingPathComponent("missing"), log: { _ in }) == nil)
+}
+
+@Test func theCleanedMicrophoneStaysForTryAgainAndGoesWithTheAudio() async throws {
+    let root = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    // Processing fails: it's kept, counted as audio and used when it's tried again.
+    let retried = try await recordedCall(in: root, name: "retried")
+    var failing = cancelling { _, _, _ in throw CancellerBroke() }
+    failing.diarizer = { _, _ in throw CancellerBroke() }
+    await #expect(throws: CancellerBroke.self) { try await MeetingStore(root: root, options: failing).process("retried") }
+    #expect(hasCleaned(retried))
+    let runs = Counter()
+    let store = MeetingStore(root: root, options: cancelling { runs.increment(); return try await subtracting($0, $1, $2) })
+    let tracks = (96_000 + 80_000) * 2 + 2 * 44
+    #expect(await store.audioBytes() == tracks + 96_000 * 4 + CleanedMicrophone.sealBytes)
+    // A fixture to replay doesn't carry it: it's made from the tracks that are there.
+    let fixture = root.deletingLastPathComponent().appendingPathComponent(root.lastPathComponent + "-fixture", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: fixture) }
+    #expect(try await !store.exportFixture("retried", to: fixture).contains(MeetingStorage.cleanedMicrophoneFile))
+    _ = try await store.process("retried")
+    #expect(runs.value == 0)
+    #expect(!hasCleaned(retried))
+    #expect(await store.audioBytes() == tracks)
+    // Processed again later: cancelled from the recording.
+    _ = try await store.process("retried")
+    #expect(runs.value == 1)
+
+    let deleted = try await recordedCall(in: root, name: "deleted")
+    try await store.deleteAudio("deleted")
+    #expect(!hasCleaned(deleted))
+}
+
+@Test func aCleanedMicrophoneLeftBehindGoesAtLaunch() async throws {
+    let root = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = MeetingStore(root: root, options: cancelling())
+    func left(_ name: String, daysAgo: Double, _ change: (URL) throws -> Void = { _ in }) throws -> URL {
+        let directory = try Fixtures.meeting(in: root, name: name, startedAt: Date().addingTimeInterval(-daysAgo * 86_400))
+        try Data(count: 1_000).write(to: CleanedMicrophone.url(in: directory))
+        try change(directory)
+        return directory
+    }
+    func failed(_ directory: URL, starred: Bool = false) throws {
+        var metadata = MeetingMetadata()
+        metadata.failure = "it broke"
+        metadata.starred = starred
+        try metadata.write(directory)
+    }
+    // Finished, but the app went before it was deleted.
+    let finished = try left("finished", daysAgo: 1) { try Data("[]".utf8).write(to: $0.appendingPathComponent(MeetingStorage.transcriptFile)) }
+    let failedToday = try left("failed today", daysAgo: 1) { try failed($0) }
+    let failedStarred = try left("failed and starred", daysAgo: 8) { try failed($0, starred: true) }
+    let withoutTrack = try left("track gone", daysAgo: 1) {
+        try failed($0)
+        try FileManager.default.removeItem(at: $0.appendingPathComponent(MeetingStorage.audioFile(.microphone)))
+    }
+    let waiting = try left("still to process", daysAgo: 1)
+    let recording = try left("recording", daysAgo: 0)
+    await store.setRecording("recording", true)
+    // Even with the developer flag that keeps the recordings themselves.
+    #expect(await store.applyRetention(keepAudio: true).isEmpty)
+    #expect([finished, failedToday, failedStarred, withoutTrack, waiting, recording].map(hasCleaned) == [false, true, false, false, true, true])
+    #expect(FileManager.default.fileExists(atPath: failedStarred.appendingPathComponent(MeetingStorage.audioFile(.microphone)).path))
+}
+
+@Test func aRecordingTheAppDidntFinishIsCancelledFromItsTracks() async throws {
+    let root = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    // Killed while recording: no end in session.json, and a cleaned microphone without its seal.
+    let killed = try await recordedCall(in: root, name: "killed")
+    var info = try #require(MeetingStore.session(killed))
+    info.endedAt = nil
+    try JSONEncoder.pretty.encode(info).write(to: killed.appendingPathComponent(MeetingStorage.sessionFile))
+    // Killed while Stop drained the canceller: the recording ended, but the cleaned microphone never got its seal.
+    let draining = try await recordedCall(in: root, name: "draining")
+    for directory in [killed, draining] {
+        let file = try FileHandle(forWritingTo: CleanedMicrophone.url(in: directory))
+        try file.write(contentsOf: Data(count: CleanedMicrophone.sealBytes))
+        try file.close()
+        try Fixtures.age(directory)
+    }
+    let runs = Counter()
+    let store = MeetingStore(root: root, options: cancelling { runs.increment(); return try await subtracting($0, $1, $2) })
+    #expect(Set(await store.repairUnfinished()) == ["killed", "draining"])
+    #expect(runs.value == 2)
+    #expect(!hasCleaned(killed) && !hasCleaned(draining))
+    #expect(try report(killed).echoCancelled == true && report(draining).echoCancelled == true)
 }

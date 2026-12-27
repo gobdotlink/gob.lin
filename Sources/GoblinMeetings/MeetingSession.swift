@@ -278,7 +278,7 @@ public final class MeetingSession: @unchecked Sendable {
         var toSpeakers: (@Sendable ([Float]) -> Void)?
         if let microphoneSpeakers { toSpeakers = { samples in microphoneSpeakers.append(samples) } }
         let echo = cancelsEchoLive && !inPerson
-            ? LiveEchoCanceller(load: LiveEchoCanceller.localVQE, log: event, onSamples: toSpeakers, onChunk: submit) : nil
+            ? LiveEchoCanceller(load: LiveEchoCanceller.localVQE, keepingIn: directory, log: event, onSamples: toSpeakers, onChunk: submit) : nil
         let microphoneSamples: @Sendable ([Float]) -> Void = { [toSpeakers] samples in
             if let echo { echo.microphone(samples) } else { toSpeakers?(samples) }
         }

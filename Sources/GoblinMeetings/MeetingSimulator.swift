@@ -38,7 +38,7 @@ public enum MeetingSimulator {
             writeLock.withLock { failed.append((chunk.seconds, message)) }
         })
         let submit: @Sendable (SpeechChunk) -> Void = { transcriber.submit($0) }
-        let echo = cancelsEchoLive ? LiveEchoCanceller(load: LiveEchoCanceller.localVQE, log: log, onChunk: submit) : nil
+        let echo = cancelsEchoLive ? LiveEchoCanceller(load: LiveEchoCanceller.localVQE, keepingIn: directory, log: log, onChunk: submit) : nil
         let microphoneSamples: @Sendable ([Float]) -> Void = { echo?.microphone($0) }
         let systemSamples: @Sendable ([Float]) -> Void = { echo?.system($0) }
         let microphoneTrack = try TrackRecorder(track: .microphone, directory: directory, sessionStart: 0,

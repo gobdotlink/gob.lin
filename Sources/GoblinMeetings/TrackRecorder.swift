@@ -156,7 +156,7 @@ final class TrackRecorder: @unchecked Sendable {
     private func write(_ samples: [Float]) {
         // A clipping mic and resampler overshoot both exceed ±1; the speech engine rejects those.
         let clamped = samples.map { $0.isFinite ? max(-1, min(1, $0)) : 0 }
-        let pcm = clamped.map { Int16($0 * 32_767) }
+        let pcm = clamped.map(WAVFile.stored)
         guard pcm.withUnsafeBytes({ append(Data($0), to: file) }) else { return }
         for chunk in chunker?.feed(clamped) ?? [] { onChunk?(chunk) }
         onSamples?(clamped)
@@ -259,6 +259,12 @@ enum WAVFile {
         }
     }
 
+    /// A sample within ±1 as the value the recording stores.
+    static func stored(_ sample: Float) -> Int16 { Int16(sample * 32_767) }
+
+    /// A stored value as a sample.
+    static func sample(_ value: Int16) -> Float { Float(value) / 32_768 }
+
     private static func decode(_ data: Data) -> [Float] {
         let count = data.count / 2
         guard count > 0 else { return [] }
@@ -266,7 +272,7 @@ enum WAVFile {
         data.withUnsafeBytes { raw in
             for index in 0..<count {
                 let value = Int16(littleEndian: raw.loadUnaligned(fromByteOffset: index * 2, as: Int16.self))
-                samples[index] = Float(value) / 32_768
+                samples[index] = sample(value)
             }
         }
         return samples
