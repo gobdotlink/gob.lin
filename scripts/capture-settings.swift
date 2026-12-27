@@ -1408,7 +1408,8 @@ struct SettingsCapture {
         let before = ["words-100", "words-1000", "words-5000", "words-10000", "dictations-1", "dictations-10", "dictations-50",
                       "dictations-100", "dictations-250", "talk-10", "talk-30", "talk-60", "saved-1", "streak-3", "streak-7",
                       "bigDay-1000", "apps-3", "apps-5", "phone-100", "dictionary-1", "dictionary-10", "people-1", "people-5", "marks-1",
-                      "meetings-1", "meetings-5", "meetingTime-1", "meetingTime-5", "secret-night", "secret-early", "secret-weekend", "secret-pocket"]
+                      "meetings-1", "meetings-5", "meetingTime-1", "meetingTime-5", "secret-night", "secret-early", "secret-weekend",
+                      "secret-newyear", "secret-halloween", "secret-pocket"]
         ledger.record(Set(before), now: now.addingTimeInterval(-40 * 86_400))
         var found = Set(before)
         for (id, daysAgo) in [("words-25000", 20.0), ("dictations-500", 14), ("talk-180", 12), ("saved-4", 9), ("meetings-10", 6),
@@ -1435,17 +1436,16 @@ struct SettingsCapture {
     }
 
     @MainActor private static func checkHoardOrdering(_ ledger: HoardLedger) {
-        let unseen = ledger.unseen
         let ordered = HoardView.orderedFinds(in: ledger)
         let expected = ["secret-ispy", "secret-freezeframe", "words-100000"]
         precondition(Array(ordered.prefix(3).map(\.id)) == expected, "Seeded finds stay first with catalogue order for ties")
         precondition(HoardView.recentFinds(in: ledger).map(\.id) == expected, "Refresh preserves the three recent finds")
-        precondition(["secret-night", "secret-early", "secret-weekend"].allSatisfy { ledger.found[$0]?.before == true }, "Time-based finds stay historical")
+        precondition(["secret-night", "secret-early", "secret-weekend", "secret-newyear", "secret-halloween"].allSatisfy { ledger.found[$0]?.before == true }, "Time-based finds stay historical")
         precondition(HoardView.recentFinds(in: ledger).allSatisfy { ledger.found[$0.id]?.before == false })
         let days = HoardView.findDays(ordered, ledger: ledger)
         precondition(days.last! == nil && days.filter { $0 == nil }.count == 1, "Historical finds form the final group")
         precondition(HoardView.findDay(Hoard.treasure("words-100")!, ledger: ledger) == nil)
-        precondition(ledger.unseen == unseen, "Ordering must not mark finds seen")
+        precondition(ledger.unseen == ["secret-freezeframe", "words-100000"], "Refresh preserves the two seeded NEW finds")
     }
 
     @MainActor private static func overlayPhases() -> [(String, OverlayModel)] {
