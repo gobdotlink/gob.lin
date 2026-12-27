@@ -393,8 +393,9 @@ public struct RecordingSummary: Codable, Sendable, Equatable {
         public var style: NotesStyle
         public var ask: String?
         public var createdAt: Date
+        /// Of the run that wrote it, without an unfinished one before.
         public var seconds: Double
-        /// Requests made and pictures sent, contact sheets counted once each.
+        /// Requests made and pictures sent, contact sheets counted once each, with those of answers used again.
         public var requests: Int
         public var images: Int
         /// `RecordingStore.evidenceRevision` when it was written; a different one now means the summary is out of date.

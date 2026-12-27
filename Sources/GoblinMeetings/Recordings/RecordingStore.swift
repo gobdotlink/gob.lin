@@ -31,6 +31,8 @@ public actor RecordingStore {
     /// People and who they are in each recording, as last read, since a search asks about every recording. Only in memory.
     private var known: (stamp: [MeetingQuery.Stamp], people: [Person])?
     private var heard: [UUID: (stamp: [MeetingQuery.Stamp], hints: RecordingVoiceHints)] = [:]
+    /// What summaries that didn't finish got answered, for a few recordings. Only in memory.
+    private var unfinished: [UUID: RecordingSummaryKept] = [:]
 
     public init(root: URL = RecordingStore.defaultRoot, voices: MeetingVoiceOptions? = nil,
                 remembersVoices: @escaping @Sendable () -> Bool = { false }, exportLedger: LibraryExportLedger? = nil) {
@@ -520,6 +522,16 @@ public actor RecordingStore {
         return summary
     }
 
+    /// Taken out, so no two runs share it.
+    func takeUnfinished(_ id: UUID) -> RecordingSummaryKept? { unfinished.removeValue(forKey: id) }
+
+    /// Nothing is kept for a recording deleted meanwhile.
+    func keepUnfinished(_ kept: RecordingSummaryKept?, for id: UUID) {
+        guard let kept, !kept.answers.isEmpty, (try? recording(id)) != nil else { return }
+        unfinished[id] = kept
+        if unfinished.count > 3, let other = unfinished.keys.first(where: { $0 != id }) { unfinished[other] = nil }
+    }
+
     public struct EarlierSummary: Sendable, Identifiable, Equatable {
         public let id: String
         public let summary: RecordingSummary
@@ -547,6 +559,8 @@ public actor RecordingStore {
     public func restoreSummary(_ earlier: String, for id: UUID) throws {
         guard let found = earlierSummaries(id).first(where: { $0.id == earlier }) else { throw RecordingError.notFound }
         try save(found.summary, for: id)
+        // Writing again after going back starts over.
+        unfinished[id] = nil
         try? FileManager.default.removeItem(at: directory(id).appendingPathComponent("\(Self.earlierFolder)/\(earlier).json"))
     }
 
@@ -573,6 +587,7 @@ public actor RecordingStore {
         try FileManager.default.removeItem(at: folder)
         heard[id] = nil
         exportLedger?.noteRecordingDeleted(id)
+        unfinished[id] = nil
     }
 
     /// Deletes media fetched from a link, keeping everything made from it. Media that can't be deleted keeps its

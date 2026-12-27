@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Synchronization
 
@@ -59,21 +60,13 @@ public enum RecordingSummaryWriter {
         }
     }
 
-    /// `settings.template` isn't used; `style`, `ask`, tool, model and effort are. `scratch` holds contact sheets and
-    /// looked-up pictures while it runs. `vocabulary` is the dictionary's spellings.
-    public static func write(_ evidence: Evidence, settings: NotesSettings, vocabulary: [String], runner: @escaping NotesModelRunner, scratch: URL,
-                             progress: @escaping @Sendable (RecordingProgress) -> Void = { _ in },
-                             log: @escaping @Sendable (String) -> Void = { _ in }) async throws -> Written {
-        var job = RecordingSummaryJob(evidence, settings: settings, vocabulary: vocabulary, runner: runner, scratch: scratch, progress: progress, log: log)
-        return try await job.run()
-    }
-
     /// Writes and saves: what the app and the CLI call. A run that had to stop partway saves what it has, then throws why.
+    /// `settings.template` isn't used; `style`, `ask`, tool, model and effort are. `vocabulary` is the dictionary's spellings.
     @discardableResult
     public static func write(_ id: UUID, in store: RecordingStore, settings: NotesSettings, vocabulary: [String], runner: @escaping NotesModelRunner,
                              progress: @escaping @Sendable (RecordingProgress) -> Void = { _ in },
                              log: @escaping @Sendable (String) -> Void = { _ in }) async throws -> RecordingSummary {
-        let evidence = try await store.evidence(id)
+        var evidence = try await store.evidence(id)
         // A folder of its own: another run can be at the same recording, such as a second `summarize`.
         let scratch = store.summaryScratch(id).appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
@@ -92,24 +85,55 @@ public enum RecordingSummaryWriter {
             }
             return try await runner(request)
         }
-        let written: Written
+        let kept = await store.takeUnfinished(id) ?? RecordingSummaryKept()
+        if let title = kept.title, title.given == evidence.recording.title, !evidence.recording.titled { evidence.recording.title = title.asked }
+        var job = RecordingSummaryJob(evidence, settings: settings, vocabulary: vocabulary, runner: checked, scratch: scratch, progress: progress, log: log)
+        // Not without a model's name, as the tool can answer with another one next time.
+        job.kept = settings.model == nil || settings.api != nil ? nil : kept
+        let written: Written, summary: RecordingSummary
         do {
-            written = try await write(evidence, settings: settings, vocabulary: vocabulary, runner: checked, scratch: scratch, progress: progress, log: log)
-        } catch is CancellationError where nameChanged.withLock({ $0 }) && !Task.isCancelled {
-            throw RecordingError.nameChanged
+            written = try await job.run()
+            try Task.checkCancellation()
+            // Evidence that changed meanwhile, such as a new transcript, leaves the summary marked out of date, not lost.
+            summary = try await store.publish(written, imagesIn: scratch, for: id)
+        } catch {
+            await store.keepUnfinished(job.kept, for: id)
+            if error is CancellationError, nameChanged.withLock({ $0 }), !Task.isCancelled { throw RecordingError.nameChanged }
+            throw error
         }
-        try Task.checkCancellation()
-        // Evidence that changed meanwhile, such as a new transcript, leaves the summary marked out of date, not lost.
-        let summary = try await store.publish(written, imagesIn: scratch, for: id)
-        try await store.update(id) { recording in
+        let saved = try await store.update(id) { recording in
             if let title = summary.title, !recording.titled, recording.source.link == nil { recording.title = title }
             recording.categorize(format: written.format, topics: written.topics)
+        }
+        if !summary.written.gaps.isEmpty || written.stopped != nil {
+            // Only a title the summary gave: a new one from the link counts as a change.
+            if let title = summary.title, saved.source.link == nil, saved.title == title { job.kept?.title = (evidence.recording.title, title) }
+            await store.keepUnfinished(job.kept, for: id)
         }
         if let stopped = written.stopped {
             try await store.update(id) { $0.summary = RecordingWork(.failed, message: stopped.localizedDescription) }
             throw stopped
         }
         return summary
+    }
+}
+
+/// Answers of a summary that was stopped or has gaps, so the next try asks only for the rest.
+struct RecordingSummaryKept: Sendable {
+    /// By everything that shapes the answer, pictures by what's in them.
+    var answers: [[String]: Data] = [:]
+    /// The title the model was given, and the one the unfinished summary then gave the recording, which alone would make
+    /// every request a new one.
+    var title: (asked: String, given: String)?
+
+    /// Nil when a picture can't be read.
+    static func key(_ request: NotesModelRequest, tool: NotesTool) -> [String]? {
+        var key = [tool.rawValue, request.model ?? "", request.effort ?? "", request.instructions, request.input, String(decoding: request.schema, as: UTF8.self)]
+        for image in request.images {
+            guard let picture = try? Data(contentsOf: image.url) else { return nil }
+            key += [image.label, SHA256.hash(data: picture).description]
+        }
+        return key
     }
 }
 
@@ -141,6 +165,9 @@ struct RecordingSummaryJob: Sendable {
     var capture: @Sendable (URL, Double, URL) async throws -> RecordingMoment = {
         try await RecordingPictures.capture($0, at: $1, reason: .inspected, into: $2)
     }
+
+    /// What a run before this one got, and then this one too; nil keeps nothing.
+    var kept: RecordingSummaryKept?
 
     private var material: RecordingMaterial
     private var added: [RecordingMoment] = []
@@ -236,8 +263,10 @@ struct RecordingSummaryJob: Sendable {
             var request = request(RecordingSummaryPrompt.reviewInstructions(keep: limit), prompt.reviewInput(section, sheets: places),
                                   RecordingSummaryPrompt.reviewSchema)
             request.images = sheets
-            let data = try await ask(request)
-            guard let review = try? JSONDecoder().decode(RecordingSummaryPrompt.Review.self, from: data) else { throw MeetingNotesError.unreadableAnswer }
+            let review = try await ask(request) { data in
+                guard let review = try? JSONDecoder().decode(RecordingSummaryPrompt.Review.self, from: data) else { throw MeetingNotesError.unreadableAnswer }
+                return review
+            }
             let looked = try await look(review.inspect.filter { known.contains($0.first) && known.contains($0.last) }, among: candidates, section)
             let picks = candidates.filter { $0.reason == .marked }.map(\.id) + review.keep.map(\.picture)
             var kept = Set<Int>()
@@ -338,21 +367,36 @@ struct RecordingSummaryJob: Sendable {
     /// Asks, and once more when that fails or the answer can't be read.
     private mutating func answer(_ request: NotesModelRequest, read: (Data) throws -> RecordingSummaryDraft) async throws -> RecordingSummaryDraft {
         do {
-            return try read(try await ask(request))
+            return try await ask(request, read: read)
         } catch where !(error is CancellationError) && !Self.isFinal(error) {
             log("summary: asking again after \(type(of: error))")
-            return try read(try await ask(request))
+            return try await ask(request, read: read)
         }
     }
 
+    /// An answer kept for this very request, or else a new one. It's kept again once it could be read.
+    private mutating func ask<Answer>(_ request: NotesModelRequest, read: (Data) throws -> Answer) async throws -> Answer {
+        let key = kept == nil ? nil : RecordingSummaryKept.key(request, tool: settings.tool)
+        let data = try await ask(request, before: key.flatMap { kept?.answers[$0] })
+        if let key { kept?.answers[key] = nil }
+        let answer = try read(data)
+        if let key {
+            // Two runs' worth, so changes between tries don't add up.
+            if kept?.answers.count == 32 { kept?.answers = [:] }
+            kept?.answers[key] = data
+        }
+        return answer
+    }
+
     /// One request. Nothing goes out once the person cancelled, and an answer that arrives after that is dropped.
-    private mutating func ask(_ request: NotesModelRequest) async throws -> Data {
+    private mutating func ask(_ request: NotesModelRequest, before: Data?) async throws -> Data {
         try Task.checkCancellation()
         if let stopped { throw stopped }
         var request = request
         request.proceed = { !Task.isCancelled }
         requests += 1
         images += request.images.count
+        if let before { return before }
         do {
             let data = try await runner(request)
             try Task.checkCancellation()

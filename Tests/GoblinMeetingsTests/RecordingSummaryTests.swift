@@ -496,6 +496,287 @@ private func longTalk() throws -> Scene {
     #expect(log.all.count == 1)
 }
 
+// MARK: Trying again after a summary that didn't finish
+
+/// Answers are kept only when the model is named.
+private let named = NotesSettings(tool: .codex, model: "m", effort: "low")
+
+/// Which part a request is for; 0 is putting them together.
+private func part(_ request: NotesModelRequest) -> Int {
+    request.instructions.firstMatch(of: #/This is part (\d+) of/#).flatMap { Int($0.1) } ?? 0
+}
+
+private func talkAnswer(_ request: NotesModelRequest) -> Data {
+    if step(request) == .merge {
+        return json(["title": "Shipping and lemons", "overview": "Shipping, then lemons.", "keyPoints": [] as [Any], "continues": [] as [Int],
+                     "format": "talk", "topics": ["Business"]])
+    }
+    return written("Part \(part(request)).", chapters: [chapter("Part \(part(request))", line: lines(request)[0])])
+}
+
+private func stored(_ scene: Scene, _ name: String = "store") async throws -> RecordingStore {
+    let store = RecordingStore(root: scene.folder.appendingPathComponent(name, isDirectory: true))
+    try await store.add(scene.recording)
+    try await store.save(RecordingTranscript(turns: scene.turns, engine: "test", hasWordTimes: false), for: scene.recording.id)
+    return store
+}
+
+/// Writes one, with `before` run for each request that goes out.
+@discardableResult
+private func summarize(_ id: UUID, in store: RecordingStore, _ settings: NotesSettings = named, vocabulary: [String] = [], log: RequestLog = RequestLog(),
+                       before: @escaping @Sendable (Int) async throws -> Void = { _ in }) async throws -> RecordingSummary {
+    try await RecordingSummaryWriter.write(id, in: store, settings: settings, vocabulary: vocabulary, runner: { request in
+        log.add(request)
+        try await before(part(request))
+        return talkAnswer(request)
+    })
+}
+
+private func isSameText(_ one: RecordingSummary, _ other: RecordingSummary) -> Bool {
+    one.title == other.title && one.overview == other.overview && one.keyPoints == other.keyPoints && one.chapters == other.chapters
+        && one.written.gaps == other.written.gaps && one.written.requests == other.written.requests && one.written.images == other.written.images
+}
+
+@Test func aCancelledSummaryGoesOnFromThePartsItHad() async throws {
+    let scene = try longTalk(), id = scene.recording.id
+    defer { scene.remove() }
+    let every = RequestLog(), whole = try await summarize(id, in: stored(scene, "whole"), log: every)
+    let store = try await stored(scene)
+    let task = Task {
+        try await summarize(id, in: store) { part in
+            guard part == 3 else { return }
+            withUnsafeCurrentTask { $0?.cancel() }
+            throw MeetingNotesError.failed(.codex, "stopped")
+        }
+    }
+    await #expect(throws: CancellationError.self) { try await task.value }
+    #expect(await store.summary(id) == nil)
+
+    // A second one while the retry runs shares nothing with it, and asks for everything.
+    let retry = RequestLog(), second = RequestLog()
+    let summary = try await summarize(id, in: store, log: retry) { part in
+        if part == 3 { try await summarize(id, in: store, log: second) }
+    }
+    #expect(retry.all.map(\.input) == every.all.dropFirst(2).map(\.input) && second.all.map(\.input) == every.all.map(\.input))
+    // As if it had never been cancelled, what it took included.
+    #expect(isSameText(summary, whole) && summary.written.requests == every.all.count)
+
+    // It's finished, so nothing is kept and writing it again is all new.
+    #expect(await store.takeUnfinished(id) == nil)
+    let again = RequestLog()
+    try await summarize(id, in: store, log: again)
+    #expect(again.all.map(part) == every.all.map(part))
+}
+
+/// One part that failed, and a limit reached after the first. The unfinished summary gave the recording its title, which
+/// is in every request.
+@Test(arguments: [2...2, 2...99]) func aSummaryWithGapsIsFilledIn(failing: ClosedRange<Int>) async throws {
+    let scene = try longTalk(), id = scene.recording.id
+    defer { scene.remove() }
+    let every = RequestLog(), whole = try await summarize(id, in: stored(scene, "whole"), log: every)
+    let store = try await stored(scene)
+    let gapped = try await summarize(id, in: store) { if failing.contains($0) { throw MeetingNotesError.failed(.codex, "limit") } }
+    #expect(!gapped.written.gaps.isEmpty)
+    #expect(try await store.recording(id).title == gapped.title)
+
+    let retry = RequestLog(), filled = try await summarize(id, in: store, log: retry)
+    #expect(retry.all.map(part) == every.all.map(part).filter { $0 == 0 || failing.contains($0) })
+    #expect(isSameText(filled, whole) && filled.written.gaps.isEmpty)
+    #expect(await store.takeUnfinished(id) == nil)
+}
+
+/// Signed out before the parts were put together: all of them are there, and the run still failed.
+@Test func aSummaryStoppedAtTheLastStepOnlyPutsItTogether() async throws {
+    let scene = try longTalk(), id = scene.recording.id
+    defer { scene.remove() }
+    let store = try await stored(scene), retry = RequestLog()
+    await #expect(throws: MeetingNotesError.signedOut(.codex)) { try await summarize(id, in: store) { if $0 == 0 { throw MeetingNotesError.signedOut(.codex) } } }
+    try await summarize(id, in: store, log: retry)
+    #expect(retry.all.map(part) == [0])
+}
+
+@Test func answersStayWhenARetryIsCancelledOrCannotBeSaved() async throws {
+    let scene = try longTalk(), id = scene.recording.id
+    defer { scene.remove() }
+    let store = try await stored(scene), retry = RequestLog()
+    await #expect(throws: CancellationError.self) { try await summarize(id, in: store) { if $0 == 3 { throw CancellationError() } } }
+    // Cancelled before it got to use any.
+    let cancelled = Task {
+        withUnsafeCurrentTask { $0?.cancel() }
+        try await summarize(id, in: store)
+    }
+    await #expect(throws: CancellationError.self) { try await cancelled.value }
+
+    // Something in the way of the file, as a full disk would be.
+    let file = store.directory(id).appendingPathComponent("summary.json")
+    try FileManager.default.createDirectory(at: file.appendingPathComponent("in the way"), withIntermediateDirectories: true)
+    await #expect(throws: (any Error).self) { try await summarize(id, in: store, log: retry) }
+    #expect(retry.all.map(part).first == 3)
+    try FileManager.default.removeItem(at: file)
+    let last = RequestLog()
+    try await summarize(id, in: store, log: last)
+    #expect(last.all.isEmpty)
+}
+
+@Test func goingBackToAnEarlierSummaryDropsWhatWasKept() async throws {
+    let scene = try longTalk(), id = scene.recording.id
+    defer { scene.remove() }
+    let store = try await stored(scene)
+    try await summarize(id, in: store)
+    try await summarize(id, in: store) { if $0 == 2 { throw MeetingNotesError.failed(.codex, "limit") } }
+    let earlier = try #require(await store.earlierSummaries(id).first)
+    try await store.restoreSummary(earlier.id, for: id)
+    #expect(await store.takeUnfinished(id) == nil)
+}
+
+@Test func aTitleThatCameFromElsewhereIsAChange() async throws {
+    let scene = try longTalk(), id = scene.recording.id
+    defer { scene.remove() }
+    let store = try await stored(scene)
+    try await summarize(id, in: store) { part in
+        if part == 1 { try await store.update(id) { $0.title = "From the site" } }
+        if part == 2 { throw MeetingNotesError.failed(.codex, "limit") }
+    }
+    // The summary's own title came last here, so that's the one put back.
+    #expect(try #require(await store.takeUnfinished(id)?.title).given == "Shipping and lemons")
+
+    let link = try RecordingLink("https://example.com/talk.mp4").saved
+    try await store.update(id) { $0.source.link = link; $0.title = "Before" }
+    try await summarize(id, in: store) { part in
+        if part == 1 { try await store.update(id) { $0.title = "From the site" } }
+        if part == 2 { throw MeetingNotesError.failed(.codex, "limit") }
+    }
+    #expect(try #require(await store.takeUnfinished(id)).title == nil)
+}
+
+@Test func onlyAnAcceptedAnswerIsKept() async throws {
+    let scene = try longTalk(), id = scene.recording.id
+    defer { scene.remove() }
+    let store = try await stored(scene)
+    // Every part failing, or answering with something that can't be read.
+    await #expect(throws: MeetingNotesError.failed(.codex, "limit")) { try await summarize(id, in: store) { _ in throw MeetingNotesError.failed(.codex, "limit") } }
+    #expect(await store.takeUnfinished(id) == nil)
+    await #expect(throws: MeetingNotesError.unreadableAnswer) {
+        try await RecordingSummaryWriter.write(id, in: store, settings: named, vocabulary: [], runner: { _ in Data("Sorry".utf8) })
+    }
+    #expect(await store.takeUnfinished(id) == nil)
+    // The tool's own default model can be another one next time.
+    await #expect(throws: CancellationError.self) { try await summarize(id, in: store, NotesSettings(tool: .codex)) { if $0 == 2 { throw CancellationError() } } }
+    #expect(await store.takeUnfinished(id) == nil)
+}
+
+@Test func aChangeSinceAsksForEveryPartAgain() async throws {
+    let scene = try longTalk(), id = scene.recording.id
+    defer { scene.remove() }
+    func asked(_ name: String, _ settings: NotesSettings = named, vocabulary: [String] = [],
+               after change: (RecordingStore) async throws -> Void = { _ in }) async throws -> [Int] {
+        let store = try await stored(scene, name), log = RequestLog()
+        await #expect(throws: CancellationError.self) { try await summarize(id, in: store) { if $0 == 3 { throw CancellationError() } } }
+        try await change(store)
+        try await summarize(id, in: store, settings, vocabulary: vocabulary, log: log)
+        return Array(log.all.map(part).prefix(2))
+    }
+    #expect(try await asked("nothing").first == 3)
+    #expect(try await asked("tool", NotesSettings(tool: .claudeCode, model: "m", effort: "low")) == [1, 2])
+    #expect(try await asked("model", NotesSettings(tool: .codex, model: "n", effort: "low")) == [1, 2])
+    #expect(try await asked("effort", NotesSettings(tool: .codex, model: "m", effort: "high")) == [1, 2])
+    #expect(try await asked("style", NotesSettings(tool: .codex, model: "m", effort: "low", style: .detailed)) == [1, 2])
+    #expect(try await asked("ask", NotesSettings(tool: .codex, model: "m", effort: "low", ask: "Shorter")) == [1, 2])
+    #expect(try await asked("dictionary", vocabulary: ["Zyxel"]) == [1, 2])
+    #expect(try await asked("name") { try await $0.nameSpeaker(id, label: "Speaker 1", "Ada") } == [1, 2])
+    #expect(try await asked("title") { try await $0.rename(id, to: "Mine") } == [1, 2])
+    #expect(try await asked("transcript") { store in
+        var turns = scene.turns
+        for index in turns.indices { turns[index].text += " Changed." }
+        try await store.save(RecordingTranscript(turns: turns, engine: "test", hasWordTimes: false), for: id)
+    } == [1, 2])
+}
+
+@Test func anAnswerIsKeptForExactlyWhatWasAsked() throws {
+    let folder = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let picture = folder.appendingPathComponent("1.heic"), copy = folder.appendingPathComponent("2.heic")
+    for url in [picture, copy] { try Data("one".utf8).write(to: url) }
+    func key(label: String = "[F1]", at url: URL) -> [String]? {
+        var request = NotesModelRequest(instructions: "a", input: "b", model: "m")
+        request.images = [.init(label: label, url: url)]
+        return RecordingSummaryKept.key(request, tool: .codex)
+    }
+    let first = try #require(key(at: picture))
+    #expect(key(at: copy) == first && key(label: "[F2]", at: picture) != first)
+    // The same file with another picture in it, and one that's gone.
+    try Data("two".utf8).write(to: picture)
+    #expect(key(at: picture) != nil && key(at: picture) != first)
+    try FileManager.default.removeItem(at: picture)
+    #expect(key(at: picture) == nil)
+}
+
+@Test func chosenPicturesAreNotChosenAgainUnlessTheyChange() async throws {
+    var made = try longTalk()
+    for id in 1...30 { try made.show(id, [Double(id) * 20...Double(id) * 20 + 5]) }
+    let scene = made, first = scene.folder.appendingPathComponent(scene.moments[0].file)
+    defer { scene.remove() }
+    let frame = scene.folder.appendingPathComponent("frame.heic")
+    try Scene.draw((320, 200), gray: 0.35, to: frame)
+    func run(_ kept: RecordingSummaryKept, _ log: RequestLog, stops: Bool = false) async throws -> (summary: RecordingSummary?, kept: RecordingSummaryKept) {
+        // Each run has a folder of its own.
+        try FileManager.default.removeItem(at: scene.scratch)
+        try FileManager.default.createDirectory(at: scene.scratch, withIntermediateDirectories: true)
+        var job = scene.job(named, media: URL(fileURLWithPath: "/dev/null")) { request in
+            log.add(request)
+            if step(request) == .review {
+                return json(["keep": [["picture": 3, "reason": "r"]], "inspect": [["first": 10, "last": 11, "reason": "r"]]])
+            }
+            if stops, step(request) == .merge { throw CancellationError() }
+            return talkAnswer(request)
+        }
+        job.kept = kept
+        job.capture = { _, time, folder in
+            try FileManager.default.copyItem(at: frame, to: folder.appendingPathComponent("0001.heic"))
+            return RecordingMoment(id: 1, file: "0001.heic", at: time, spans: [], width: 320, height: 200, reason: .inspected, text: "")
+        }
+        let written = try? await job.run()
+        return (written?.summary, try #require(job.kept))
+    }
+    let every = RequestLog(), whole = try #require(try await run(.init(), every).summary)
+    #expect(every.all.map(step).prefix(2) == [.review, .write] && every.all[1].images.map(\.label) == ["[F3]", "[F31]", "[F32]", "[F33]"])
+
+    let stopped = try await run(.init(), RequestLog(), stops: true), retry = RequestLog()
+    let summary = try #require(try await run(stopped.kept, retry).summary)
+    #expect(stopped.summary == nil && retry.all.map(step) == [.merge] && isSameText(summary, whole))
+
+    try Scene.draw((320, 200), gray: 0.9, to: first)
+    let changed = RequestLog()
+    _ = try await run(stopped.kept, changed)
+    #expect(changed.all.first.map(step) == .review)
+}
+
+@Test func unfinishedAnswersAreFewAndGoWithTheRecording() async throws {
+    let scene = try Scene()
+    defer { scene.remove() }
+    let store = RecordingStore(root: scene.folder.appendingPathComponent("store", isDirectory: true))
+    let kept = RecordingSummaryKept(answers: [["a"]: Data()])
+    var ids: [UUID] = []
+    for _ in 0..<5 {
+        let recording = Recording(title: "One", source: RecordingSource(name: "one.mov"))
+        try await store.add(recording)
+        await store.keepUnfinished(kept, for: recording.id)
+        ids.append(recording.id)
+    }
+    let last = ids[4]
+    try await store.delete(last)
+    #expect(await store.takeUnfinished(last) == nil)
+    // Deleted while its summary was being written.
+    await store.keepUnfinished(kept, for: last)
+    var left = 0
+    for id in ids {
+        if await store.takeUnfinished(id) != nil { left += 1 }
+        // Only one run gets them.
+        #expect(await store.takeUnfinished(id) == nil)
+    }
+    #expect(left == 2)
+}
+
 private final class TimeLog: @unchecked Sendable {
     private let lock = NSLock()
     private var times: [Double] = []
