@@ -60,10 +60,13 @@ public struct Recording: Codable, Sendable, Identifiable, Equatable {
     public func fetchesAgain(askedByPerson: Bool) -> Bool { download.status == .failed || (askedByPerson && download.status == .cancelled) }
 
     /// Asks for `stages`, for one save. When a signed job is what fetches it again, its download limit is saved with that,
-    /// since the job's own link is gone after a quit.
+    /// and that `page` is all it takes, since the job's own link is gone after a quit.
     public mutating func wait(for stages: Set<RecordingStage>, link: RecordingLink? = nil) {
         for stage in stages { self[stage] = RecordingWork(.waiting) }
-        if stages.contains(.download), link?.saved.automatic == true { source.link?.automatic = true }
+        if stages.contains(.download), let signed = link?.saved, signed.automatic == true {
+            source.link?.automatic = true
+            source.link?.needsFreshLink = signed.needsFreshLink
+        }
     }
 }
 

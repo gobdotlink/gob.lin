@@ -277,8 +277,10 @@ gob.lin checks the signature itself. It fetches the video at no more than 720 pi
 shorter side, or 480 when the site says it's over 30 minutes or doesn't say how long it is.
 The finished file is checked too, with a second's allowance on the 30 minutes, since sites
 round. Sending a job again can retry a download that failed. If a download fails or you stop
-it, paste the same link in Recordings to try once without the limit. Try Again, Fetch Again and
-resuming after a restart use the saved limit.
+it, paste its link in Recordings to try once without the limit. For an X video, paste the clip's
+exact address, as you signed it but with `/video/1` for a first attachment. Pasting the bare
+post can add a separate recording. Try Again, Fetch Again and resuming after a restart use the
+saved limit.
 
 Remove the key to turn this off. That stops new signed requests, and any gob.lin hasn't
 handed to Recordings yet, as turning off either of those switches does. A signed video already

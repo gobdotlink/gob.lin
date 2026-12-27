@@ -349,15 +349,19 @@ private func id(in answer: String) throws -> UUID {
     #expect(bench.desk.answer(.status(pending.id)).state == .refused(MCPImportDesk.unsigned))
 }
 
-@MainActor @Test func mcpImportSavesTheLimitWhenASignedJobFetchesAnOrdinaryImportAgain() async throws {
+@MainActor @Test(arguments: [
+    ("https://www.youtube.com/watch?v=aBc12345678", "https://www.youtube.com/watch?v=aBc12345678&t=90", "https://www.youtube.com/watch?v=aBc12345678"),
+    ("https://x.com/demo/status/123", "https://x.com/demo/status/123/video/1?sig=abc", "https://x.com/demo/status/123/video/1"),
+]) func mcpImportSavesWhatARetryNeedsWhenASignedJobFetchesAnOrdinaryImportAgain(url: String, pasted: String, fetches: String) async throws {
     let bench = try Bench()
-    let url = "https://www.youtube.com/watch?v=aBc12345678", job = UUID(), key = bench.folder.appendingPathComponent("key")
+    let job = UUID(), key = bench.folder.appendingPathComponent("key")
     try Data(String(repeating: "2a", count: 32).utf8).write(to: key)
     try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: key.path)
     let mac = HMAC<SHA256>.authenticationCode(for: Data("automatic-import-v1\n\(job.uuidString.lowercased())\n\(url)".utf8),
                                               using: SymmetricKey(data: Data(repeating: 0x2a, count: 32)))
     let args: JSONValue = ["job_id": .string(job.uuidString), "url": .string(url), "signature": .string(Data(mac).base64EncodedString())]
-    var link = try RecordingLink(url + "&t=90").saved
+    let ordinary = try RecordingLink(pasted)
+    var link = ordinary.saved
     link.channel = "Studio Sessions"
     let known = UUID()
     try await bench.store.add(Recording(id: known, title: "A talk", source: .init(name: "YouTube", link: link)))
@@ -366,11 +370,18 @@ private func id(in answer: String) throws -> UUID {
         try await bench.store.update(known) { $0.download = RecordingWork(status) }
         #expect(try id(in: await bench.call(MCPIngest.automatic, args)) == known)
         try await bench.until { bench.queue.isEmpty }
-        if status == .failed { link.automatic = true }
+        if status == .failed { (link.automatic, link.needsFreshLink) = (true, false) }
         #expect(try await RecordingStore(root: bench.store.root).recording(known).source.link == link, "\(status)")
     }
-    #expect(bench.fetched.withLock { $0 } == [url])
-    #expect(try RecordingLink(saved: link)?.saved.automatic == true)
+    #expect(bench.fetched.withLock { $0 } == [fetches])
+    // After a quit there's only what's on disk, and that's enough to fetch it again within the limit.
+    let kept = try #require(await RecordingStore(root: bench.store.root).recording(known).source.link)
+    let again = try RecordingLink(saved: kept)
+    #expect(again?.url.absoluteString == fetches && again?.saved.automatic == true)
+    // A link that isn't signed changes neither: a query that was held back still is.
+    var asked = Recording(title: "A talk", source: .init(name: "Site", link: ordinary.saved))
+    asked.wait(for: [.download], link: ordinary)
+    #expect(asked.source.link == ordinary.saved)
 }
 
 @Test func mcpImportOnlyAcceptsCanonicalAutomaticVideos() throws {
