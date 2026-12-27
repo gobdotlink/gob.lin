@@ -122,7 +122,7 @@ private func bench(_ body: String, neural: Bool = false, patience: TimeInterval 
     }
 }
 
-@Test func helperTimeoutWaitsForExitBeforeRetry() async throws {
+@Test func helperHasExitedWhenTimeoutIsReported() async throws {
     let directory = try Fixtures.temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
     let file = directory.appendingPathComponent("pid")

@@ -34,7 +34,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: .build
-          key: spm-v2-${{ steps.xcode.outputs.build }}-${{ steps.xcode.outputs.image }}-${{ hashFiles('Package.resolved') }}
+          key: spm-v2-${{ steps.xcode.outputs.build }}-${{ steps.xcode.outputs.image }}-${{ hashFiles('Package.resolved', 'scripts/build-transcriber.sh', 'Helpers/Transcriber/*', 'Helpers/TranscriberNano/Package.*', 'Helpers/TranscriberNano/Sources/*/*') }}
           restore-keys: spm-v2-${{ steps.xcode.outputs.build }}-
       - name: Build package, smoke executables and tests together
         run: swift build --build-tests --disable-index-store --disable-build-manifest-caching

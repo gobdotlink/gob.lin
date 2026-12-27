@@ -15,7 +15,7 @@ if [ "$(cat "$nano/stamp" 2>/dev/null)" != "$stamp" ]; then
     # Xcode 26 tries to compile the copied Metal 4 sources for macOS 15. The engine compiles them at runtime.
     (cd Helpers/TranscriberNano && xcodebuild -quiet -scheme goblin-transcriber-nano -configuration Release \
         -destination generic/platform=macOS ARCHS=arm64 -derivedDataPath "$work/nano" -onlyUsePackageVersionsFromResolvedFile \
-        'EXCLUDED_SOURCE_FILE_NAMES=*.metal' CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO build) >&2
+        'EXCLUDED_SOURCE_FILE_NAMES=*.metal' CODE_SIGNING_ALLOWED=NO ENABLE_CODE_COVERAGE=NO COMPILER_INDEX_STORE_ENABLE=NO build) >&2
     products="$work/nano/Build/Products/Release"
     kernels="$products/cohere-metal_CohereMetal.bundle/Contents/Resources"
     mkdir -p "$kernels"
