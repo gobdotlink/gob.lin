@@ -43,6 +43,8 @@ struct HoardView: View {
     @State private var selectedID: String?
     @State private var filter: HoardShelf?
     @State private var shelfTarget: String?
+    // Recent Finds and Next Up reuse treasure IDs; scroll anchors must identify shelf tiles only.
+    private enum ShelfAnchor: Hashable { case treasure(String) }
     @FocusState private var focusedTreasure: String?
     @FocusState private var showAllFocused: Bool
 
@@ -58,7 +60,7 @@ struct HoardView: View {
             .onChange(of: shelfTarget) { _, target in
                 guard let target else { return }
                 DispatchQueue.main.async {
-                    proxy.scrollTo(target, anchor: .center)
+                    proxy.scrollTo(ShelfAnchor.treasure(target), anchor: .center)
                     focusedTreasure = target
                     shelfTarget = nil
                 }
@@ -365,7 +367,7 @@ struct HoardView: View {
             ForEach(shown) { treasure in
                 TreasureCell(treasure: treasure, find: hoard.ledger.found[treasure.id], isNew: fresh.contains(treasure.id),
                              progress: treasure.id == next?.id && measured(treasure) ? (fraction(treasure, stats), treasure.percent(stats)) : nil) { inspected = treasure }
-                    .id(treasure.id)
+                    .id(ShelfAnchor.treasure(treasure.id))
                     .focused($focusedTreasure, equals: treasure.id)
             }
         }
