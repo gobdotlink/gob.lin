@@ -127,6 +127,59 @@ function face(d,x,y,col) { d.box(x,y,5,5,col); d.p(x,y,null); d.p(x+4,y,null); d
 function imp(d,x,y,w=5) { d.h(x,y,w,e2); d.r(x+1,y+1,w-2,2,e2); d.p(x+1,y+1,g3); d.p(x+w-2,y+1,g3); } // the goblin on a small screen: ears, eyes
 function marble(d,cx,cy,r,c,hi,sh) { d.e(cx,cy,r+1,r+1,O); d.e(cx,cy,r,r,sh); d.e(cx-.5,cy-.5,r-.5,r-.5,c); d.p(Math.round(cx-r*.5),Math.round(cy-r*.5),hi); }
 
+function recordingTreasure(d, i) {
+function tape(x,y,label,base){
+ d.box(x,y,18,13,base); d.r(x+2,y+2,14,7,label);d.h(x+2,y+3,14,g2);d.h(x+2,y+4,14,r2);d.box(x+3,y+5,12,4,K2)
+ for(const cx of [x+5,x+12]){d.r(cx-1,y+6,3,2,WH);d.p(cx,y+7,K0)}
+ d.h(x+4,y+10,10,s1);d.h(x+3,y+11,12,s2);d.p(x+4,y+11,O);d.p(x+13,y+11,O)
+}
+if(i===0){
+ d.r(7,5,10,13,w2);d.e(11.5,17,4.5,2,w2);d.v(8,5,2,p2);d.r(8,5,3,13,p2);d.v(15,5,13,w1)
+ for(let j=7;j<=16;j+=2)d.h(7,j,9,w3)
+ d.e(11.5,5,4.5,2,p3);d.e(11.5,5,2.5,1,w0);d.spark(18,3)
+}
+if(i===1||i===2){tape(3,7,i===1?p2:p3,i===1?s1:b1)
+ if(i>=2){d.l(14,1,6,5,O);d.l(14,2,6,6,O);d.v(6,5,3,O);d.v(14,1,5,O);d.e(5,7,1,1,r2);d.e(13,5,1,1,g2);d.spark(19,3)}
+}
+if(i===3){
+ d.box(1,6,22,14,s3);d.h(2,7,20,s4);d.box(3,9,12,8,K2);for(const x of [6,11]){d.e(x,12,2,2,s2);d.e(x,12,1,1,K1);d.p(x,12,g3)}
+ d.box(15,9,6,5,K0); d.h(16,10,3,e3);d.h(16,12,2,ne);d.r(16,15,2,2,r2);d.r(19,15,2,2,s1);for(let x=3;x<15;x+=3)d.h(x,18,2,s1)
+ d.spark(19,3)
+}
+if(i===4){
+ d.box(5,3,14,8,K1);d.r(7,5,10,5,null);d.l(17,8,21,1,s2)
+ d.box(1,7,22,13,g2);d.h(2,8,20,g3)
+ for(const x of [6,17]){d.e(x,14,4,4,K0);d.e(x,14,3,3,K3);d.e(x,14,2,2,K1);d.e(x,14,1,1,g2)}
+ d.box(9,9,6,4,K2);d.h(10,10,4,r2);d.r(11,16,2,2,K1)
+}
+if(i===8){d.box(3,6,18,14,K2);d.r(5,9,14,9,p3);d.r(4,5,15,2,K1);for(let x=4;x<19;x+=4)d.l(x,6,x+2,4,s4);d.h(7,12,10,v1);d.h(7,14,6,v1);d.spark(20,3)}
+if(i===9){
+ d.box(2,7,20,13,v1);d.r(3,8,18,3,v3);d.r(3,12,18,6,K2);d.r(4,5,4,2,r2);d.box(12,4,7,5,v2);d.r(14,5,3,2,gl)
+ d.e(11,13,5,5,O);d.e(11,13,4,4,s3);d.e(11,13,3,3,b0);d.e(11,13,2,2,b1);d.e(10,12,1,1,ne);d.p(9,11,WH);d.p(13,15,b3);d.h(18,9,2,g4);d.spark(20,3);d.spark(4,2,g3)
+}
+if(i===10){d.e(10,9,7,7,v2);d.e(10,9,5,5,gl);d.l(15,14,20,19,v1);d.l(16,14,21,19,v2);d.e(10,9,2,4,e3);d.v(10,7,5,O);d.spark(4,3)}
+if(i===11){d.box(4,2,16,18,w2);for(let x of [6,13])for(let y of [4,11]){d.box(x,y,5,6,v1);d.p(x+2,y+3,g2)}d.spark(19,2)}
+if(i===5){
+ // A clandestine transmitter: mast, flag and a single tuning dial.
+ d.v(5,2,12,s2);d.r(6,2,8,5,K1);d.r(8,3,3,2,p3);d.p(9,5,p3);
+ d.box(3,13,18,7,e1);d.h(4,14,16,e3);d.box(5,15,7,3,K0);d.h(6,16,4,ne);
+ d.e(16,16,2,2,s3);d.p(16,16,O);d.f(2,4,ne);d.f(2,7,ne);d.f(18,3,ne);d.f(20,5,e4);
+}
+if(i===6){
+ // A goblin broadcasting tower, with ears and a glowing signal.
+ d.l(7,19,11,8,K2);d.l(17,19,13,8,K2);d.h(8,16,9,v2);d.h(10,12,5,v2);
+ d.r(9,4,6,5,e2);d.l(8,5,5,2,e2);d.l(15,5,18,2,e2);d.p(10,6,g3);d.p(13,6,g3);
+ d.v(12,1,3,ne);d.h(6,19,12,K2);d.h(9,18,6,ne);
+ d.l(4,7,2,5,ne,true);d.l(19,7,21,5,ne,true);d.f(2,2,e4);d.f(21,2,e4);
+}
+if(i===7){
+ // A tape reel with its loose wire ending in a plug.
+ d.e(9,9,6,6,v2);d.e(9,9,4,4,K1);d.e(9,9,1,1,s3);
+ for(const [x,y] of [[9,5],[5,10],[12,12]])d.e(x,y,1,1,p3);
+ d.l(14,12,17,15,v3);d.v(17,15,3,v3);d.h(11,18,7,v3);d.box(7,16,5,4,s2);d.h(4,17,3,s4);
+}
+}
+
 // ---------- the treasures, shelf by shelf, lowest first ----------
 
 const TRACKS = [
@@ -199,6 +252,15 @@ const TRACKS = [
   [100, d=>{ d.r(2,15,20,2,w2); d.h(2,15,20,w3); d.r(3,17,2,3,w1); d.r(19,17,2,3,w1); d.r(2,8,6,7,r2); d.v(3,9,4,r3); d.v(7,8,7,r1); d.r(4,5,2,3,gl); d.r(4,3,2,2,w3); d.e(11.5,11,2.5,3,b2); d.p(10,10,b3); d.r(11,5,2,3,gl); d.r(11,3,2,2,w3); for(let y=7;y<=14;y++) d.row(19,y,.5+(y-7)*.35,v2); d.p(18,11,v3); d.r(18,4,2,3,gl); d.r(18,2,2,2,w3); d.r(4,11,2,2,p2); }],
   [250, d=>{ bottleFill(d,6,12,4,4,gl,r2,13); d.r(5,4,2,4,gl); d.l(6,3,13,3,gl); d.l(13,3,17,9,gl); d.r(3,17,1,3,s1); d.r(9,17,1,3,s1); d.r(5,19,3,1,s1); d.f(6,17,b3); d.f(6,18,b2); d.f(5,18,b2); d.f(7,18,b2); bottleFill(d,18,15,4,4,gl,ne,16,e4); d.f(17,10,ne); d.p(4,10,glh); d.p(16,13,glh); }],
   [500, d=>{ d.v(6,3,13,s1); d.v(17,3,13,s1); d.r(7,4,10,12,gl); d.r(7,6,10,10,ne); d.h(7,6,10,e4); d.v(8,7,8,e4); [[12,9],[14,12],[10,13],[13,7],[11,11],[15,9]].forEach(([x,y])=>d.p(x,y,e4)); d.r(5,1,14,3,s2); d.h(5,1,14,s3); d.r(9,0,6,1,s1); d.r(5,16,14,4,s2); d.h(5,16,14,s3); for(let x=5;x<=18;x++) d.p(x,18,(x>>1)%2?g2:K1); d.f(3,6,ne); d.f(21,10,e4); d.f(2,12,ne); d.f(20,4,ne); }],
+ ]},
+ { key:'recordings', items:[
+  [1, d=>recordingTreasure(d,0)],
+  [5, d=>recordingTreasure(d,1)],
+  [10, d=>recordingTreasure(d,2)],
+  [25, d=>recordingTreasure(d,3)],
+  [50, d=>recordingTreasure(d,4)],
+  [100, d=>recordingTreasure(d,5)],
+  [250, d=>recordingTreasure(d,6)],
  ]},
  { key:'streak', items:[
   [3, d=>{ d.e(11.5,19,6,2,w1); d.h(8,17,8,w2); d.v(12,12,5,e2); d.h(8,11,4,e3); d.h(9,10,3,e3); d.p(11,12,e2); d.h(13,9,4,e3); d.h(13,10,5,e3); d.f(17,5,b3); d.f(17,6,b2); }],
@@ -274,6 +336,11 @@ const TRACKS = [
   ['pillowtalk', d=>{ d.r(4,2,16,9,p3); d.r(3,1,3,1,p3); d.r(18,1,3,1,p3); d.p(3,2,p3); d.p(20,2,p3); d.v(19,3,8,p2); d.l(6,3,7,4,p2); d.l(17,3,16,4,p2); d.h(4,10,15,p2); d.box(8,6,8,8,K1); d.r(9,7,6,4,e0); imp(d,9,8,6); d.h(1,11,22,O); d.r(1,12,22,2,s4); d.h(1,13,22,s3); d.r(1,14,22,6,v1); d.r(9,14,6,6,v2); [[4,16],[19,17]].forEach(([x,y])=>{ d.h(x-1,y,3,g2); d.v(x,y-1,3,g2); d.p(x,y,g3); }); [[7,18],[16,15],[12,17],[21,15]].forEach(([x,y])=>d.p(x,y,g3)); d.h(1,19,22,v0); d.p(1,19,null); d.p(22,19,null); }],
   ['horde', d=>{ d.box(2,7,7,13,v1); d.r(3,9,5,8,e0); imp(d,3,11); d.p(5,13,O); d.h(4,18,3,s2); d.box(15,5,7,15,v1); d.r(16,7,5,10,e0); imp(d,16,10); d.h(17,18,3,s2); d.box(8,1,8,19,K1); d.r(9,3,6,14,e0); d.r(11,2,2,1,O); imp(d,9,8,6); d.h(11,11,2,O); d.p(11,12,e4); d.h(10,18,4,s2); d.spark(21,2); d.twinkle(3,3); }],
   ['offgrid', d=>{ d.map(0,2,['.....................aa.','..................aaab..','...............aaaaacb..','............aaaaaaacbb..','.........aaaaaaaaccbb...','......aaaaaaaaaaccbbb...','...aaaaaaaaaaaaccbbbb...','..aaaaaaaaaaacccbbbb....','....aaaaaaaacccbbbbb....','......aaaaacccbbbbb.....','........aacccbbbbbb.....','.........cccbbbbbbb.....','.........cccbbbbbb......','.........ccc.bbbbb......','..........cc...bbb......','..........c.....b.......'],{a:p3,b:p2,c:p1}); [[1,13],[2,15],[4,17],[6,18]].forEach(([x,y])=>d.f(x,y,s3)); }],
+  ['tapewire', d=>recordingTreasure(d,7)],
+  ['silentfilm', d=>recordingTreasure(d,8)],
+  ['freezeframe', d=>recordingTreasure(d,9)],
+  ['ispy', d=>recordingTreasure(d,10)],
+  ['cabinet', d=>recordingTreasure(d,11)],
  ]},
 ];
 

@@ -288,14 +288,42 @@ struct SettingsCapture {
                     try await shoot("settings-hoard-badge", SettingsView(model: model, speechModels: model.speechModels), size: NSSize(width: 1040, height: 400))
                     model.settingsSelection = .hoard
                     for dark in [false, true] {
+                        try seedHoard(defaults)
+                        let overview = AppModel(dataDirectory: directory, defaults: defaults, servicesEnabled: false,
+                                                diagnosticEnvironment: diagnostics)
+                        overview.settingsSelection = .hoard
+                        await overview.hoard.refresh(meetings: true)
+                        try await shoot("hoard-overview\(dark ? "-dark" : "")",
+                                        SettingsView(model: overview, speechModels: overview.speechModels),
+                                        size: NSSize(width: 970, height: 620), dark: dark, settle: .seconds(1))
                         try await shoot("hoard-full\(dark ? "-dark" : "")", SettingsView(model: model, speechModels: model.speechModels),
                                         size: NSSize(width: 1100, height: 3600), dark: dark, settle: .seconds(1))
                         // A wide window, where the shelves should use the room.
                         try await shoot("hoard-wide\(dark ? "-dark" : "")", SettingsView(model: model, speechModels: model.speechModels),
                                         size: NSSize(width: 1600, height: 1400), dark: dark, settle: .seconds(1))
                     }
+                    for dark in [false, true] {
+                        let suffix = dark ? "-dark" : ""
+                        let previews: [(String, Bool, String?, HoardShelf?)] = [
+                            ("finds", true, "secret-freezeframe", nil),
+                            ("finds-compact", true, "secret-freezeframe", nil),
+                            ("recordings", false, nil, .recordings),
+                        ]
+                        for (name, finds, treasure, shelf) in previews {
+                            try seedHoard(defaults)
+                            let hoard = HoardModel(defaults: defaults, history: model.history, meetings: model.meetings,
+                                                   dictionary: model.dictionary, recordings: model.recordings)
+                            await hoard.refresh(meetings: true)
+                            try await shoot("hoard-\(name)\(suffix)",
+                                HoardView(hoard: hoard, meetings: model.meetings, eyes: GoblinEyes(),
+                                          initialFinds: finds, initialTreasureID: treasure, initialShelf: shelf)
+                                    .caseBackground().toolbar(removing: .title),
+                                size: NSSize(width: name == "finds-compact" ? 640 : 900, height: 780), dark: dark, settle: .seconds(1))
+                            precondition(hoard.ledger.unseen.contains("secret-freezeframe"), "Opening the page preserves NEW")
+                        }
+                    }
                     // One treasure up close: found, next on its shelf, and a secret not found yet.
-                    for (name, id) in [("found", "words-100000"), ("next", "words-250000"), ("secret", "secret-lurker")] {
+                    for (name, id) in [("found", "words-100000"), ("next", "words-250000"), ("secret", "secret-lurker"), ("recording-secret", "secret-freezeframe")] {
                         for dark in [false, true] {
                             try await shoot("hoard-treasure-\(name)\(dark ? "-dark" : "")",
                                             TreasureSheet(treasure: Hoard.treasure(id)!, hoard: model.hoard).background(GoblinBrand.caseBackground),
@@ -1373,21 +1401,41 @@ struct SettingsCapture {
     }
 
     /// A Hoard some weeks in: most of it found before the Hoard, the rest found lately, two of them still new.
-    private static func seedHoard(_ defaults: UserDefaults) throws {
+    @MainActor private static func seedHoard(_ defaults: UserDefaults) throws {
         var ledger = HoardLedger()
+        let now = Date()
         let before = ["words-100", "words-1000", "words-5000", "words-10000", "dictations-1", "dictations-10", "dictations-50",
                       "dictations-100", "dictations-250", "talk-10", "talk-30", "talk-60", "saved-1", "streak-3", "streak-7",
                       "bigDay-1000", "apps-3", "apps-5", "phone-100", "dictionary-1", "dictionary-10", "people-1", "people-5", "marks-1",
                       "meetings-1", "meetings-5", "meetingTime-1", "meetingTime-5", "secret-night", "secret-pocket"]
-        ledger.record(Set(before), now: Date().addingTimeInterval(-40 * 86_400))
+        ledger.record(Set(before), now: now.addingTimeInterval(-40 * 86_400))
         var found = Set(before)
         for (id, daysAgo) in [("words-25000", 20.0), ("dictations-500", 14), ("talk-180", 12), ("saved-4", 9), ("meetings-10", 6),
                               ("streak-14", 5), ("bigDay-2500", 3), ("words-50000", 2), ("secret-cackle", 1), ("words-100000", 0.2)] {
             found.insert(id)
-            ledger.record(found, now: Date().addingTimeInterval(-daysAgo * 86_400))
+            ledger.record(found, now: now.addingTimeInterval(-daysAgo * 86_400))
         }
-        ledger.unseen = ["secret-cackle", "words-100000"]
+        for index in 0..<48 {
+            ledger.recordings.add(key: "preview-recording-\(index)", usable: true, link: index.isMultiple(of: 2),
+                                  format: "podcast", silentText: index == 0, keptPicture: index == 1)
+        }
+        ledger.recordings.started = true
+        for (id, daysAgo) in [("recordings-1", 35.0), ("recordings-5", 28), ("recordings-10", 20),
+                              ("secret-tapewire", 18), ("secret-silentfilm", 14), ("recordings-25", 2),
+                              ("secret-freezeframe", 0), ("secret-ispy", 0)] {
+            found.insert(id)
+            ledger.record(found, now: now.addingTimeInterval(-daysAgo * 86_400))
+        }
+        precondition(ledger.recordings.count == 48 && ledger.found["recordings-50"] == nil)
+        ledger.unseen = ["secret-freezeframe", "words-100000"]
         ledger.pending = []
+        let ordered = HoardView.orderedFinds(in: ledger)
+        precondition(Array(ordered.prefix(2).map(\.id)) == ["secret-ispy", "secret-freezeframe"], "Tied dates use catalogue order")
+        precondition(HoardView.recentFinds(in: ledger).allSatisfy { ledger.found[$0.id]?.before == false })
+        let days = HoardView.findDays(ordered, ledger: ledger)
+        precondition(days.last! == nil && days.filter { $0 == nil }.count == 1, "Historical finds form the final group")
+        precondition(HoardView.findDay(Hoard.treasure("words-100")!, ledger: ledger) == nil)
+        precondition(ledger.unseen == ["secret-freezeframe", "words-100000"], "Ordering must not mark finds seen")
         defaults.set(try JSONEncoder().encode(ledger), forKey: HoardModel.ledgerKey)
     }
 

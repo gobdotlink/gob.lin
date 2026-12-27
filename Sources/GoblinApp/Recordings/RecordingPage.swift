@@ -526,6 +526,7 @@ import UniformTypeIdentifiers
     func show(at: Double?, picture: Int?, source: PassageSource?) {
         let moment = picture.flatMap(moment)
         guard let at = at ?? moment?.at else { return }
+        if moment != nil, source == .screen || source == .sight { controller.onOpenedSearchPicture() }
         following = false
         if original == .here {
             // Words on screen are where find shows them; anything else is at its own time.

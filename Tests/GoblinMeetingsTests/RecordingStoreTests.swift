@@ -317,3 +317,19 @@ private func summary(citing moments: [Int]) -> RecordingSummary {
     let plain = RecordingPlainText.export(recording, summary: nil, transcript: nil, moments: await store.moments(recording.id), names: [:])
     #expect(plain.hasSuffix("ON SCREEN\n\n[0:04] Folder unavailable\n"))
 }
+
+@Test func hoardEvidenceStampIgnoresNamesAndTracksSavedEvidence() async throws {
+    let folder = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let store = RecordingStore(root: folder.appendingPathComponent("Recordings"))
+    let (recording, _) = try await imported(store, in: folder)
+    let empty = await store.hoardEvidenceStamp(recording.id)
+    try await store.rename(recording.id, to: "A different title")
+    #expect(await store.hoardEvidenceStamp(recording.id) == empty)
+    try await store.save(transcript([turn("Speaker 1", "Words kept", at: 0)]), for: recording.id)
+    let spoken = await store.hoardEvidenceStamp(recording.id)
+    #expect(spoken != empty)
+    let (moments, images) = try scanned([1], in: folder, reason: .marked)
+    try await store.addMoments(moments, imagesIn: images, for: recording.id)
+    #expect(await store.hoardEvidenceStamp(recording.id) != spoken)
+}

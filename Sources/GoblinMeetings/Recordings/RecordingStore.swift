@@ -92,6 +92,14 @@ public actor RecordingStore {
     public func moments(_ id: UUID) -> [RecordingMoment] { (read([RecordingMoment].self, Self.momentsFile, id) ?? []).sorted { ($0.at, $0.id) < ($1.at, $1.id) } }
     public func summary(_ id: UUID) -> RecordingSummary? { read(RecordingSummary.self, Self.summaryFile, id) }
 
+    /// Cheap local stamp for achievement evidence; no transcript, image or recognized text is read.
+    public func hoardEvidenceStamp(_ id: UUID) -> String {
+        [Self.transcriptFile, Self.momentsFile].map { file in
+            let values = try? directory(id).appendingPathComponent(file).resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+            return "\(values?.contentModificationDate?.timeIntervalSince1970 ?? 0):\(values?.fileSize ?? 0)"
+        }.joined(separator: ":")
+    }
+
     /// Changes when the transcript's words or the pictures change; naming a voice doesn't count.
     public func evidenceRevision(_ id: UUID) -> String {
         var hash = SHA256()
