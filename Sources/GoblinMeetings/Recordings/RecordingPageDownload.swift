@@ -89,10 +89,10 @@ extension RecordingDownloader {
         // it plays as twice as long. One plain file doesn't.
         let whole = "[protocol~='^https?$'][container!*=?dash]"
         // "res" sorts by the shorter side but can exceed it. Filter portrait first so a smaller
-        // portrait that fits the landscape filter can't win over a full-size one.
+        // portrait that fits the landscape filter can't win over a full-size one. Last, one that only gives its width.
         func bounded(_ selector: String, _ suffix: String) -> String {
             guard let cap else { return selector + suffix }
-            return "\(selector)[width<=\(cap)][aspect_ratio<1]\(suffix)/\(selector)[height<=\(cap)]\(suffix)"
+            return ["[width<=\(cap)][aspect_ratio<1]", "[height<=\(cap)]", "[width<=\(cap)]"].map { selector + $0 + suffix }.joined(separator: "/")
         }
         let combined = bounded("b", picture + aac + (joins ? "" : whole))
         let other = bounded("b", "[ext~='^(m4a|mp3|aac|wav|flac)$']" + (joins ? "" : whole))

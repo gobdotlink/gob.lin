@@ -285,7 +285,9 @@ struct RecordingDownloadTests {
                 #expect(args.contains("res:\(limit)") && args.contains("--no-cookies") && args.contains("--no-playlist"))
                 let format = args[try #require(args.firstIndex(of: "--format")) + 1]
                 let video = format.split(separator: "/").filter { !$0.hasPrefix("ba[") }
-                #expect(video.contains { $0.contains("[width<=\(limit)]") })
+                #expect(video.contains { $0.contains("[width<=\(limit)][aspect_ratio<1]") })
+                // An upright video can come without its height.
+                #expect(video.contains { $0.contains("[width<=\(limit)]") && !$0.contains("aspect_ratio") })
                 #expect(video.allSatisfy { $0.contains("[width<=\(limit)]") || $0.contains("[height<=\(limit)]") })
             }
         }
@@ -305,7 +307,8 @@ struct RecordingDownloadTests {
         let asked = root.appendingPathComponent("asked"), address = root.appendingPathComponent("arguments")
         try FileManager.default.removeItem(at: asked)
         let stopped = Task { try await fetchPage(video, automatic: true, length: "sleep 30", root: root) }
-        while !FileManager.default.fileExists(atPath: asked.path) { try await Task.sleep(for: .milliseconds(20)) }
+        defer { stopped.cancel() }
+        try await waitUntil { FileManager.default.fileExists(atPath: asked.path) }
         stopped.cancel()
         await #expect(throws: CancellationError.self) { try await stopped.value }
         // It never went on to fetch.

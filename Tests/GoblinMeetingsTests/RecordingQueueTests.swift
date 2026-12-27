@@ -202,3 +202,34 @@ private final class Bench {
     try await bench.idle()
     #expect(finishes == 1)
 }
+
+@MainActor @Test func aLinkPastedForASignedVideoIsForOneFetch() async throws {
+    let folder = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let store = RecordingStore(root: folder), given = Mutex<[RecordingLink?]>([])
+    let queue = RecordingQueue(store: store) { id, link, _ in
+        given.withLock { $0.append(link) }
+        try await store.update(id) { $0.download = RecordingWork(.failed) }
+    }
+    let video = "https://www.youtube.com/watch?v=aBc12345678", post = "https://x.com/demo/status/123", file = "https://media.example/talk.mp4"
+    // What was saved decides, whether or not the pasted address has a query that isn't saved.
+    for (saved, pasted) in [(try RecordingLink(automatic: video), try RecordingLink(video)),
+                            (try RecordingLink(automatic: post), try RecordingLink(post + "/video/1?sig=abc")),
+                            (try RecordingLink(video), try RecordingLink(video)),
+                            (try RecordingLink(file + "?token=1"), try RecordingLink(file + "?token=1")),
+                            (try RecordingLink(file + "?sig=abc"), try RecordingLink(file))] {
+        #expect(saved.saved.identity == pasted.saved.identity)
+        let id = UUID(), signed = saved.saved.automatic == true
+        try await store.add(Recording(id: id, title: "A talk", source: .init(name: saved.site, link: saved.saved)))
+        queue.add(id, link: pasted, once: signed)
+        await queue.finished(id)
+        #expect(queue.hasLink(id) == !signed)
+        // Try Again in the same session.
+        queue.add(id)
+        await queue.finished(id)
+        #expect(given.withLock { links in defer { links = [] }; return links } == [pasted, signed ? nil : pasted])
+        // Without one it's fetched from what's saved, as after a relaunch: a signed video within its limit.
+        let link = try #require(try await RecordingStore(root: folder).recording(id).source.link)
+        #expect(try RecordingLink(saved: link)?.saved.automatic == (signed ? true : nil))
+    }
+}

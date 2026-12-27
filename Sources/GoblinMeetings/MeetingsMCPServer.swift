@@ -40,14 +40,14 @@ public actor MeetingsMCPServer {
     // MARK: Standard IO
 
     /// Serves on stdin and stdout until stdin closes, then exits. Anything else that writes to stdout (a stray print, a
-    /// framework's log) is sent to stderr instead, since one stray line would break the protocol.
-    public static func serveStandardIO(root: URL = MeetingStorage.root, recordingsRoot: URL?, refusal: @escaping MCPLibraryAccess.Refusal) -> Never {
+    /// framework's log) is sent to stderr instead, since one stray line would break the protocol. `automaticImports` adds
+    /// the tool for signed videos, which only the app can take.
+    public static func serveStandardIO(root: URL = MeetingStorage.root, recordingsRoot: URL?, automaticImports: Bool = false, refusal: @escaping MCPLibraryAccess.Refusal) -> Never {
         let protocolOutput = dup(STDOUT_FILENO)
         dup2(STDERR_FILENO, STDOUT_FILENO)
         signal(SIGPIPE, SIG_IGN)
         let output = FileHandle(fileDescriptor: protocolOutput, closeOnDealloc: false)
-        let server = MeetingsMCPServer(root: root, recordingsRoot: recordingsRoot,
-                                       automaticImports: ProcessInfo.processInfo.environment["GOBLIN_AUTOMATIC_IMPORTS"] == "1", refusal: refusal)
+        let server = MeetingsMCPServer(root: root, recordingsRoot: recordingsRoot, automaticImports: automaticImports, refusal: refusal)
         Task.detached {
             do {
                 for try await line in FileHandle.standardInput.bytes.lines {

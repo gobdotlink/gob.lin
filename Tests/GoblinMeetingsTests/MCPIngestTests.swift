@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Synchronization
 import Testing
@@ -43,7 +44,7 @@ private final class Bench {
             }
             if let here = await self.store.existing(made) {
                 if link != nil, here.fetchesAgain(askedByPerson: approved) {
-                    try await self.store.update(here.id) { $0.download = RecordingWork(.waiting) }
+                    try await self.store.update(here.id) { $0.wait(for: [.download], link: link) }
                     queue.add(here.id, link: link)
                 }
                 return (here.id, false)
@@ -346,6 +347,30 @@ private func id(in answer: String) throws -> UUID {
     try FileManager.default.removeItem(at: file)
     for work in bench.held ?? [] { await work() }
     #expect(bench.desk.answer(.status(pending.id)).state == .refused(MCPImportDesk.unsigned))
+}
+
+@MainActor @Test func mcpImportSavesTheLimitWhenASignedJobFetchesAnOrdinaryImportAgain() async throws {
+    let bench = try Bench()
+    let url = "https://www.youtube.com/watch?v=aBc12345678", job = UUID(), key = bench.folder.appendingPathComponent("key")
+    try Data(String(repeating: "2a", count: 32).utf8).write(to: key)
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: key.path)
+    let mac = HMAC<SHA256>.authenticationCode(for: Data("automatic-import-v1\n\(job.uuidString.lowercased())\n\(url)".utf8),
+                                              using: SymmetricKey(data: Data(repeating: 0x2a, count: 32)))
+    let args: JSONValue = ["job_id": .string(job.uuidString), "url": .string(url), "signature": .string(Data(mac).base64EncodedString())]
+    var link = try RecordingLink(url + "&t=90").saved
+    link.channel = "Studio Sessions"
+    let known = UUID()
+    try await bench.store.add(Recording(id: known, title: "A talk", source: .init(name: "YouTube", link: link)))
+    // One that's ready or that someone stopped is left as it is; only a failed one is fetched again, and says so on disk.
+    for status in [RecordingWork.Status.done, .cancelled, .failed] {
+        try await bench.store.update(known) { $0.download = RecordingWork(status) }
+        #expect(try id(in: await bench.call(MCPIngest.automatic, args)) == known)
+        try await bench.until { bench.queue.isEmpty }
+        if status == .failed { link.automatic = true }
+        #expect(try await RecordingStore(root: bench.store.root).recording(known).source.link == link, "\(status)")
+    }
+    #expect(bench.fetched.withLock { $0 } == [url])
+    #expect(try RecordingLink(saved: link)?.saved.automatic == true)
 }
 
 @Test func mcpImportOnlyAcceptsCanonicalAutomaticVideos() throws {

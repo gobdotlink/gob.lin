@@ -6,10 +6,10 @@ enum MCPIngest {
     static let automatic = "import_automatic_recording"
     static let tools: [JSONValue] = [
         ["name": .string(automatic), "title": "Add a signed video",
-         "description": "Adds one YouTube video or X clip from a job already signed on this Mac, without asking the person again. Only for a program that holds the signing key; use import_recording for anything else. Follow it with get_import_status.",
+         "description": "Adds one YouTube video or X clip from a job already signed on this Mac, without asking the person again. Only for a program that holds the signing key; use import_recording for anything else. Follow it with get_import_status. Sending the same job again can retry a download that failed.",
          "inputSchema": ["type": "object", "additionalProperties": false, "required": ["job_id", "url", "signature"],
                          "properties": ["job_id": ["type": "string"], "url": ["type": "string"], "signature": ["type": "string"]]],
-         "annotations": ["readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true]],
+         "annotations": ["readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true]],
         ["name": "import_recording",
          "title": "Add a recording",
          "description": "Asks gob.lin to add an audio or video file on this Mac, or one from a link, and transcribe it here. Returns a recording_id at once; the work goes on in gob.lin, so follow it with get_import_status. A file, and a link from anywhere but YouTube, first waits for the person's approval in gob.lin. Something already there isn't added twice. Only add what the person asked for.",

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the CLI protocol using synthetic fixtures and an isolated data root."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -136,6 +137,8 @@ with tempfile.TemporaryDirectory(prefix="goblin-cli-smoke-") as temporary:
 assert json.loads(run("--unknown", status=2).stderr)["error"]["code"] == "usage"
 
 # The MCP server: every stdout line is one JSON-RPC answer, and a notification gets none. It reads only the folders it's given.
+# The app's opt-in for signed videos adds no tool here, where nothing could be added.
+os.environ["GOBLIN_AUTOMATIC_IMPORTS"] = "1"
 with tempfile.TemporaryDirectory(prefix="goblin-mcp-smoke-") as temporary:
     requests = [
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}}},
