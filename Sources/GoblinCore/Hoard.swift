@@ -79,7 +79,7 @@ public enum HoardSecret: String, CaseIterable, Sendable, Codable {
     public var requirement: String {
         switch self {
         case .tapeWire: "Process a file and a link"
-        case .silentFilm: "Read text from a video with no spoken words"
+        case .silentFilm: "Read text from a video without a transcript"
         case .freezeFrame: "Keep a picture from a recording"
         case .iSpy: "Open a recording at a picture you found in Search"
         case .cabinet: "Collect recordings in four different formats"

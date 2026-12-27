@@ -92,6 +92,13 @@ public actor RecordingStore {
     public func moments(_ id: UUID) -> [RecordingMoment] { (read([RecordingMoment].self, Self.momentsFile, id) ?? []).sorted { ($0.at, $0.id) < ($1.at, $1.id) } }
     public func summary(_ id: UUID) -> RecordingSummary? { read(RecordingSummary.self, Self.summaryFile, id) }
 
+    /// Whether saved words can count for the Hoard, without loading or matching any voices.
+    public func hoardHasWords(_ id: UUID) -> Bool {
+        read(RecordingTranscript.self, Self.transcriptFile, id)?.turns.contains {
+            !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        } == true
+    }
+
     /// Cheap local stamp for achievement evidence; no transcript, image or recognized text is read.
     public func hoardEvidenceStamp(_ id: UUID) -> String {
         [Self.transcriptFile, Self.momentsFile].map { file in

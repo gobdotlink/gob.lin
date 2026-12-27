@@ -56,7 +56,7 @@ final class HoardModel: ObservableObject {
         guard counting == nil else { return }
         counting = Task { @MainActor in
             let quiet = !self.ledger.recordings.started
-            for recording in await self.recordings.store.list() {
+            for recording in await self.recordings.store.list() where !recording.isUnfinished {
                 await self.countRecording(recording.id)
             }
             if quiet {
@@ -146,8 +146,7 @@ final class HoardModel: ObservableObject {
     private func countRecording(_ id: UUID) async {
         let store = recordings.store
         guard let recording = try? await store.recording(id), !recording.isUnfinished,
-              recording.download.status == .done,
-              ![recording.transcript, recording.pictures].contains(where: { $0.status == .cancelled }) else { return }
+              recording.download.status == .done else { return }
         func opaque(_ identity: String) -> String {
             SHA256.hash(data: Data((ledger.recordings.salt + identity).utf8)).map { String(format: "%02x", $0) }.joined()
         }
@@ -168,9 +167,10 @@ final class HoardModel: ObservableObject {
                                   format: recording.categories?.format?.rawValue, silentText: false, keptPicture: false)
             return
         }
-        let transcript = ledger.recordings.counted.contains(key) ? nil : await store.transcript(id)
+        let speech = if !ledger.recordings.counted.contains(key), recording.transcript.status == .done {
+            await store.hoardHasWords(id)
+        } else { false }
         let pictures = await store.moments(id)
-        let speech = recording.transcript.status == .done && transcript?.turns.contains { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } == true
         let usable = ledger.recordings.counted.contains(key) || speech || !pictures.isEmpty
         ledger.recordings.checked[key] = stamp
         ledger.recordings.add(key: key, usable: usable, link: recording.source.link != nil,

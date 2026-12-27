@@ -74,9 +74,9 @@ final class RecordingsController: ObservableObject {
     var meetingIsRecording: @MainActor () -> Bool = { false }
     /// The dictionary's spellings, for summaries.
     var vocabulary: @MainActor () -> [String] = { [] }
-    /// A recording's transcript or pictures are ready.
     var onHoardChange: @MainActor (UUID) -> Void = { _ in }
     var onOpenedSearchPicture: @MainActor () -> Void = {}
+    /// A recording's transcript or pictures are ready.
     var onReady: @MainActor (Recording) -> Void = { _ in }
     /// People learned or forgot a voice from a recording, so meetings look again.
     var peopleChanged: @MainActor () -> Void = {}
@@ -412,7 +412,6 @@ final class RecordingsController: ObservableObject {
                 if found {
                     looked += 1
                     self?.sights += 1
-                    self?.onHoardChange(id)
                 }
             }
         }

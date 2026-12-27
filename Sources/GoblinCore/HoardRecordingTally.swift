@@ -32,8 +32,10 @@ public struct HoardRecordingTally: Codable, Sendable, Equatable {
         if sources.count == 2 { found.insert(.tapeWire) }
         if silentText { found.insert(.silentFilm) }
         if keptPicture { found.insert(.freezeFrame) }
-        // One recording can represent only one format, even after repeated edits.
-        if let format, format != "other", !format.isEmpty { formats[key] = format } else { formats[key] = nil }
-        if Set(formats.values).count >= 4 { found.insert(.cabinet) }
+        // Each source keeps its last qualifying format; an untagged duplicate cannot erase it.
+        if let format, format != "other", !format.isEmpty, formats[key] != format {
+            formats[key] = format
+            if !found.contains(.cabinet), Set(formats.values).count >= 4 { found.insert(.cabinet) }
+        }
     }
 }

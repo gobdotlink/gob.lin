@@ -42,11 +42,14 @@ struct HoardView: View {
     @State private var showsFinds = false
     @State private var selectedID: String?
     @State private var filter: HoardShelf?
+    @State private var today = Date()
     @State private var shelfTarget: String?
     // Recent Finds and Next Up reuse treasure IDs; scroll anchors must identify shelf tiles only.
     private enum ShelfAnchor: Hashable { case treasure(String) }
     @FocusState private var focusedTreasure: String?
     @FocusState private var showAllFocused: Bool
+
+    private var shelvesReady: Bool { hoard.stats != nil || !hoard.ledger.found.isEmpty }
 
     var body: some View {
         let finds = orderedFinds
@@ -72,11 +75,13 @@ struct HoardView: View {
                             Image(systemName: "chevron.left").frame(minWidth: 20, minHeight: 20)
                         }
                         .help("Back to Hoard").accessibilityLabel("Back to Hoard")
+                        .keyboardShortcut(.cancelAction)
                     }
                     ToolbarTitle(title: "All Finds", subtitle: "\(filtered.count) \(filtered.count == 1 ? "treasure" : "treasures")", leading: 6)
                 } else {
                     ToolbarTitle(title: "Hoard")
                 }
+                ToolbarSpacer(.flexible)
                 ToolbarItem(placement: .primaryAction) {
                     if showsFinds {
                         Picker("Filter by Shelf", selection: $filter) {
@@ -93,6 +98,7 @@ struct HoardView: View {
                                 }
                             }
                         }
+                        .disabled(!shelvesReady)
                     }
                 }
             }
@@ -101,26 +107,25 @@ struct HoardView: View {
         .onAppear {
             showsFinds = initialFinds
             selectedID = initialTreasureID ?? finds.first?.id
-            if !initialFinds {
-                if let id = initialTreasureID { inspected = Hoard.treasure(id) }
-                if let shelf = initialShelf { shelfTarget = Hoard.shelf(shelf).first?.id }
-            }
+            if !initialFinds, let shelf = initialShelf { shelfTarget = Hoard.shelf(shelf).first?.id }
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in today = Date() }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in today = Date() }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in today = Date() }
         .onChange(of: hoard.ledger.unseen, initial: true) { _, unseen in fresh.formUnion(unseen) }
         .onChange(of: filtered.map(\.id)) { _, ids in
             if !ids.contains(selectedID ?? "") { selectedID = ids.first }
         }
         .onDisappear { hoard.markSeen(fresh) }
-        .onExitCommand { if showsFinds { back() } }
         .sheet(item: $inspected) { treasure in
-            TreasureSheet(treasure: treasure, hoard: hoard, showOnShelf: showsFinds ? { locate(treasure) } : nil)
+            TreasureSheet(treasure: treasure, hoard: hoard)
         }
     }
 
     private var gallery: some View {
         Form {
             // Finds show from the ledger at once; progress joins them when the first count lands.
-            if hoard.stats != nil || !hoard.ledger.found.isEmpty {
+            if shelvesReady {
                 let stats = hoard.stats ?? HoardStats()
                 let closest = closest(stats)
                 Section {
@@ -183,7 +188,7 @@ struct HoardView: View {
 
     private var orderedFinds: [Treasure] { Self.orderedFinds(in: hoard.ledger) }
 
-    // Catalogue order breaks timestamp ties without changing the original unlock date.
+    // Later catalogue entries come first on timestamp ties; original unlock dates stay unchanged.
     static func orderedFinds(in ledger: HoardLedger) -> [Treasure] {
         Hoard.treasures.enumerated().filter { ledger.found[$0.element.id] != nil }.sorted { lhs, rhs in
             let a = ledger.found[lhs.element.id]!, b = ledger.found[rhs.element.id]!
@@ -202,22 +207,24 @@ struct HoardView: View {
             HStack {
                 CapsHeader("Recent Finds")
                 Spacer()
-                Button {
-                    filter = nil
-                    selectedID = orderedFinds.first?.id
-                    showsFinds = true
-                } label: {
-                    HStack(spacing: 4) {
-                        Text("Show All")
-                        Image(systemName: "chevron.right").accessibilityHidden(true)
-                    }.frame(minHeight: 20).contentShape(.rect)
-                }.buttonStyle(.borderless).foregroundStyle(GoblinBrand.mossText).focused($showAllFocused)
+                if !hoard.ledger.found.isEmpty {
+                    Button {
+                        filter = nil
+                        selectedID = orderedFinds.first?.id
+                        showsFinds = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text("Show All")
+                            Image(systemName: "chevron.right").accessibilityHidden(true)
+                        }.frame(minHeight: 20).contentShape(.rect)
+                    }.buttonStyle(.borderless).foregroundStyle(GoblinBrand.mossText).focused($showAllFocused)
+                }
             }
             let recent = Self.recentFinds(in: hoard.ledger)
             if recent.isEmpty {
                 Text("New finds will appear here.").font(.row).foregroundStyle(.secondary)
             } else {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 190), spacing: 8)], alignment: .leading) {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8, alignment: .top), count: 3), alignment: .leading) {
                     ForEach(recent) { treasure in
                         Button { inspected = treasure } label: { findLabel(treasure, recent: true) }
                             .buttonStyle(HoverTileStyle())
@@ -252,50 +259,44 @@ struct HoardView: View {
     private func allFinds(_ filtered: [Treasure]) -> some View {
         let groups = Dictionary(grouping: filtered) { Self.findDay($0, ledger: hoard.ledger) }
         let days = Self.findDays(filtered, ledger: hoard.ledger)
-        return GeometryReader { geometry in
-            let wide = geometry.size.width >= 700
-            HStack(alignment: .top, spacing: 18) {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 18) {
-                        if filtered.isEmpty {
-                            Text("No finds on this shelf yet.").font(.row).foregroundStyle(.secondary)
-                        }
-                        ForEach(days, id: \.self) { day in
-                            VStack(alignment: .leading, spacing: 6) {
-                                CapsHeader(dayTitle(day))
-                                Plate(padding: 4) {
-                                    VStack(spacing: 0) {
-                                        ForEach(groups[day] ?? []) { treasure in
-                                            Button {
-                                                selectedID = treasure.id
-                                                if !wide { inspected = treasure }
-                                            } label: { findLabel(treasure).padding(6) }
-                                                .buttonStyle(HoverTileStyle())
-                                                .background(selectedID == treasure.id ? GoblinBrand.selection : .clear,
-                                                            in: RoundedRectangle(cornerRadius: Radius.row))
-                                                .accessibilityAddTraits(selectedID == treasure.id ? .isSelected : [])
-                                        }
+        return HStack(alignment: .top, spacing: 18) {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 18) {
+                    ForEach(days, id: \.self) { day in
+                        VStack(alignment: .leading, spacing: 6) {
+                            CapsHeader(dayTitle(day))
+                            Plate(padding: 4) {
+                                VStack(spacing: 0) {
+                                    ForEach(groups[day] ?? []) { treasure in
+                                        Button {
+                                            selectedID = treasure.id
+                                        } label: { findLabel(treasure).padding(6) }
+                                            .buttonStyle(HoverTileStyle())
+                                            .background(selectedID == treasure.id ? GoblinBrand.selection : .clear,
+                                                        in: RoundedRectangle(cornerRadius: Radius.row))
+                                            .accessibilityAddTraits(selectedID == treasure.id ? .isSelected : [])
                                     }
                                 }
                             }
                         }
-                    }.padding(.bottom, 28)
-                }.frame(maxWidth: .infinity)
-                if wide, let id = selectedID, let treasure = Hoard.treasure(id), filtered.contains(where: { $0.id == id }) {
-                    ScrollView {
-                        Plate(padding: 0) {
-                            TreasureSheet(treasure: treasure, hoard: hoard, embedded: true, showOnShelf: { locate(treasure) }, back: back)
-                        }
-                    }.frame(width: 340)
-                }
-            }.padding(.horizontal, 28).padding(.top, 2)
-        }
+                    }
+                }.padding(.bottom, 28)
+            }.frame(maxWidth: .infinity)
+            if let id = selectedID, let treasure = Hoard.treasure(id), filtered.contains(where: { $0.id == id }) {
+                ScrollView {
+                    Plate(padding: 0) {
+                        TreasureSheet(treasure: treasure, hoard: hoard, embedded: true, showOnShelf: { locate(treasure) })
+                    }
+                }.frame(width: 340)
+            }
+        }.padding(.horizontal, 28).padding(.top, 2)
     }
 
     private func dayTitle(_ day: Date?) -> String {
         guard let day else { return "Found Before the Hoard" }
-        if Calendar.current.isDateInToday(day) { return "Today" }
-        if Calendar.current.isDateInYesterday(day) { return "Yesterday" }
+        let calendar = Calendar.current
+        if calendar.isDate(day, inSameDayAs: today) { return "Today" }
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: today), calendar.isDate(day, inSameDayAs: yesterday) { return "Yesterday" }
         return day.formatted(date: .long, time: .omitted)
     }
 
@@ -319,20 +320,20 @@ struct HoardView: View {
     }
 
     private func locate(_ treasure: Treasure) {
-        inspected = nil
         showsFinds = false
         shelfTarget = treasure.id
     }
 
     private func closestRow(_ closest: [Rung], stats: HoardStats) -> some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 190), spacing: 8)], alignment: .leading) {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8, alignment: .top), count: 3), alignment: .leading) {
             ForEach(closest, id: \.treasure.id) { rung in
                 Button { inspected = rung.treasure } label: {
                     HStack(spacing: 10) {
                         TreasureSprite(treasure: rung.treasure, scale: 2, silhouette: true)
                         VStack(alignment: .leading, spacing: 1) {
                             Text(rung.treasure.name).font(.row.weight(.semibold)).lineLimit(1)
-                            Text("\(remaining(rung.treasure, stats)) to go").font(.meta).foregroundStyle(.secondary).lineLimit(1)
+                            Text("\(remaining(rung.treasure, stats)) to go").font(.meta).foregroundStyle(.secondary)
+                                .lineLimit(2).fixedSize(horizontal: false, vertical: true)
                             CandleMeter(fraction: rung.fraction, height: 3).padding(.top, 4)
                         }
                     }
@@ -468,13 +469,12 @@ struct TreasureSheet: View {
     @ObservedObject var hoard: HoardModel
     var embedded = false
     var showOnShelf: (() -> Void)? = nil
-    var back: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         let find = hoard.ledger.found[treasure.id]
         let hiddenSecret = treasure.secret != nil && find == nil
-        VStack(spacing: 0) {
+        let content = VStack(spacing: 0) {
             if embedded { CapsHeader(treasure.shelf.title).padding(.bottom, 12) }
             TreasureSprite(treasure: treasure, scale: 8, silhouette: find == nil)
                 .frame(height: 224)
@@ -508,7 +508,8 @@ struct TreasureSheet: View {
         }
         .padding(GoblinBrand.pagePadding)
         .frame(width: embedded ? nil : 380)
-        .onExitCommand { if embedded { back?() } else { dismiss() } }
+        if embedded { content }
+        else { content.onExitCommand { dismiss() } }
     }
 
     private func status(_ find: HoardLedger.Find?) -> String {

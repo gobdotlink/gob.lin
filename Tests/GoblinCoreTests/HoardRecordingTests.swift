@@ -38,6 +38,24 @@ struct HoardRecordingTests {
         #expect(tally.count == 4)
     }
 
+    @Test func untaggedDuplicatesKeepTheLastQualifyingFormat() {
+        var tally = HoardRecordingTally()
+        tally.add(key: "same", usable: true, link: false, format: "podcast", silentText: false, keptPicture: false)
+        for format in [nil, "other", ""] as [String?] {
+            tally.add(key: "same", usable: true, link: false, format: format, silentText: false, keptPicture: false)
+            #expect(tally.formats["same"] == "podcast")
+        }
+        tally.add(key: "same", usable: true, link: false, format: "interview", silentText: false, keptPicture: false)
+        #expect(tally.formats == ["same": "interview"])
+        for format in ["talk", "news"] {
+            tally.add(key: format, usable: true, link: false, format: format, silentText: false, keptPicture: false)
+        }
+        #expect(!tally.found.contains(.cabinet))
+        tally.add(key: "fourth", usable: true, link: false, format: "podcast", silentText: false, keptPicture: false)
+        #expect(tally.found.contains(.cabinet))
+        #expect(tally.count == 4)
+    }
+
     @Test func migrationIsQuietAndOnlyCountsAndFindsSync() throws {
         var ledger = try JSONDecoder().decode(HoardLedger.self, from: Data("{\"started\":true}".utf8))
         #expect(!ledger.recordings.started)
