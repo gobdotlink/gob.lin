@@ -28,7 +28,7 @@ public final class RecordingQueue {
     private let worker: Worker
     private var jobs: [UUID: Job] = [:]
     /// Links as pasted, which can hold a secret, so they live only here.
-    private var links: [UUID: RecordingLink] = [:]
+    private var links: [UUID: (link: RecordingLink, once: Bool)] = [:]
     /// Counts the runs, so progress from one that ended is dropped.
     private var runs = 0
     /// The speech model on its way out. Nothing new starts until it's gone.
@@ -57,10 +57,11 @@ public final class RecordingQueue {
     public func finished(_ id: UUID) async { await jobs[id]?.done?.value }
     public func hasLink(_ id: UUID) -> Bool { links[id] != nil }
 
-    /// Starts on a recording whose stages already say `waiting`.
-    public func add(_ id: UUID, link: RecordingLink? = nil) {
+    /// Starts on a recording whose stages already say `waiting`. A link given for `once` is for a single run: after that the
+    /// saved one counts, as it would after a relaunch.
+    public func add(_ id: UUID, link: RecordingLink? = nil, once: Bool = false) {
         guard !quitting else { return }
-        if let link { links[id] = link }
+        if let link { links[id] = (link, once) }
         if let job = jobs[id] { job.again = true } else { start(id) }
     }
 
@@ -100,7 +101,8 @@ public final class RecordingQueue {
 
     private func start(_ id: UUID) {
         runs += 1
-        let run = runs, link = links[id], worker = worker, emptying = emptying
+        let run = runs, link = links[id]?.link, worker = worker, emptying = emptying
+        if links[id]?.once == true { links[id] = nil }
         let report: @Sendable (RecordingProgress) -> Void = { [weak self] progress in
             Task { @MainActor in
                 guard let self, self.jobs[id]?.run == run else { return }

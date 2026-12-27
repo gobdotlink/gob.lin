@@ -1,9 +1,15 @@
 import Foundation
 
-/// The MCP server's two import tools. Only the app has the queue, and the server is a process of its own, so these ask
+/// The MCP server's import tools. Only the app has the queue, and the server is a process of its own, so these ask
 /// the app and add nothing themselves.
 enum MCPIngest {
+    static let automatic = "import_automatic_recording"
     static let tools: [JSONValue] = [
+        ["name": .string(automatic), "title": "Add a signed video",
+         "description": "Adds one YouTube video or X clip from a job already signed on this Mac, without asking the person again. Only for a program that holds the signing key; use import_recording for anything else. Follow it with get_import_status. Sending the same job again can retry a download that failed.",
+         "inputSchema": ["type": "object", "additionalProperties": false, "required": ["job_id", "url", "signature"],
+                         "properties": ["job_id": ["type": "string"], "url": ["type": "string"], "signature": ["type": "string"]]],
+         "annotations": ["readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true]],
         ["name": "import_recording",
          "title": "Add a recording",
          "description": "Asks gob.lin to add an audio or video file on this Mac, or one from a link, and transcribe it here. Returns a recording_id at once; the work goes on in gob.lin, so follow it with get_import_status. A file, and a link from anywhere but YouTube, first waits for the person's approval in gob.lin. Something already there isn't added twice. Only add what the person asked for.",
@@ -31,8 +37,14 @@ enum MCPIngest {
         guard context.recordingsEnabled(), context.importsEnabled() else { throw Failure(MCPImportDesk.off) }
         let library = context.recordings
         switch name {
-        case "import_recording":
-            var reply = try MCPImportPort.send(try request(args), to: library.root)
+        case "import_recording", automatic:
+            let submission: MCPImportRequest
+            if name == automatic {
+                guard let job = args["job_id"]?.string.flatMap(UUID.init(uuidString:)),
+                      let url = args["url"]?.string, let signature = args["signature"]?.string else { throw Failure("\(automatic) needs a job_id, a url and a signature.") }
+                submission = .automatic(job, url, signature)
+            } else { submission = try request(args) }
+            var reply = try MCPImportPort.send(submission, to: library.root)
             // Usually over in a moment, and then the ID is the one it really has. A person's yes isn't waited for.
             for _ in 0..<15 where reply.state == .adding {
                 try await Task.sleep(for: .milliseconds(100))

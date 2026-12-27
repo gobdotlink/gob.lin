@@ -250,6 +250,42 @@ link waits for your yes in Recordings. Ask in your own words, such as “What di
 say about onboarding, in my meetings and in the talks I saved?”; the app breaks that into
 searches and can cite the title and time behind each point.
 
+A program of your own can add single YouTube videos and X clips without that yes, by
+signing each request. It's off until you set up both halves, and the last two switches
+above still have to be on:
+
+- Put 32 random bytes, as 64 lowercase hex digits, in `~/.config/goblin/automatic-import.key`,
+  a regular file you own with mode `600`. Anything that can read it can add videos this way.
+- Start the app's server, as above, with `GOBLIN_AUTOMATIC_IMPORTS=1` in its environment,
+  which adds the `import_automatic_recording` tool. It takes a `job_id`, a `url` and a
+  `signature`.
+
+The `job_id` is a UUID with hyphens. The `url` is exactly
+`https://www.youtube.com/watch?v=<id>`, or `https://x.com/<name>/status/<id>` with the name in
+lowercase. For a post's first attachment, sign and send that bare address. For any other, add
+`/video/<n>`, counting photos too. The `signature` is the HMAC-SHA256, under those 32 bytes,
+of the three lines below in UTF-8, as standard Base64 with its padding. A single line feed (LF)
+joins them, with none at the end. The last line is the same `url` you send.
+
+```text
+automatic-import-v1
+<job_id in lowercase>
+<url>
+```
+
+gob.lin checks the signature itself. It fetches the video at no more than 720 pixels on the
+shorter side, or 480 when the site says it's over 30 minutes or doesn't say how long it is.
+The finished file is checked too, with a second's allowance on the 30 minutes, since sites
+round. Sending a job again can retry a download that failed. If a download fails or you stop
+it, paste its link in Recordings to try once without the limit. For an X video, paste the clip's
+exact address, as you signed it but with `/video/1` for a first attachment. Pasting the bare
+post can add a separate recording. Try Again, Fetch Again and resuming after a restart use the
+saved limit.
+
+Remove the key to turn this off. That stops new signed requests, and any gob.lin hasn't
+handed to Recordings yet, as turning off either of those switches does. A signed video already
+in Recordings can still start, and you can stop it there.
+
 For development, `goblin mcp [--root <dir>] [--recordings-root <dir>]` serves a meetings
 folder and a recordings folder from the CLI, whatever the switches say. With neither, it
 serves your own meetings; recordings always need their folder named, and naming only that

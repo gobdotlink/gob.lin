@@ -234,18 +234,20 @@ struct RecordingDownloadTests {
     #if os(macOS)
     /// Fetches a video with a script standing in for yt-dlp. It gets the media folder in `$media` and writes its
     /// arguments to a file beside it.
-    private func fetchPage(_ script: String, limits: RecordingDownloader.Limits = .init(), root: URL) async throws -> RecordingDownloader.Fetched {
+    private func fetchPage(_ script: String, automatic: Bool = false, length: String = "echo 1800", limits: RecordingDownloader.Limits = .init(), root: URL) async throws -> RecordingDownloader.Fetched {
         let tool = root.appendingPathComponent("yt-dlp"), folder = root.appendingPathComponent("work", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try """
         #!/bin/bash
         printf '%s\\n' "$@" > '\(root.path)/arguments'
         cat > '\(root.path)/address'
+        if [[ " $* " == *" --simulate "* ]]; then echo > '\(root.path)/asked'; \(length); exit 0; fi
         while [ $# -gt 1 ]; do [ "$1" = --paths ] && media=$2; shift; done
         \(script)
         """.write(to: tool, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
-        return try await RecordingDownloader.fetchPage(RecordingLink("https://youtu.be/SkVqJ1SGeL0?list=PL1"), into: folder, tool: tool, path: "/usr/bin:/bin",
+        let link = try automatic ? RecordingLink(automatic: "https://www.youtube.com/watch?v=SkVqJ1SGeL0") : RecordingLink("https://youtu.be/SkVqJ1SGeL0?list=PL1")
+        return try await RecordingDownloader.fetchPage(link, into: folder, tool: tool, path: "/usr/bin:/bin",
                                                        joins: true, limits: limits, progress: { _ in })
     }
 
@@ -266,6 +268,51 @@ struct RecordingDownloadTests {
         }
         #expect(seen.values.map(\.fraction) == [0.375, 0.75, 0.875, nil])
         #expect(seen.values.last?.detail != nil)
+    }
+
+    @Test func automaticVideoLimitsEveryDownloadChoice() async throws {
+        let root = try Fixtures.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fetched = try await fetchPage(#"""
+        echo video > "$media/media.mp4"
+        echo "goblin-file \"$media/media.mp4\""
+        """#, automatic: true, root: root)
+        #expect(fetched.maximumShortSide == 720)
+        for (seconds, limit) in [(20.933, 720), (1800, 720), (1800.001, 480), (0, 480), (nil, 480)] as [(Double?, Int)] {
+            #expect(RecordingDownloader.automaticShortSide(seconds) == limit)
+            for joins in [true, false] {
+                let args = RecordingDownloader.pageArguments(into: root, joins: joins, cap: limit)
+                #expect(args.contains("res:\(limit)") && args.contains("--no-cookies") && args.contains("--no-playlist"))
+                let format = args[try #require(args.firstIndex(of: "--format")) + 1]
+                let video = format.split(separator: "/").filter { !$0.hasPrefix("ba[") }
+                #expect(video.contains { $0.contains("[width<=\(limit)][aspect_ratio<1]") })
+                // An upright video can come without its height.
+                #expect(video.contains { $0.contains("[width<=\(limit)]") && !$0.contains("aspect_ratio") })
+                #expect(video.allSatisfy { $0.contains("[width<=\(limit)]") || $0.contains("[height<=\(limit)]") })
+            }
+        }
+    }
+
+    @Test func anAutomaticVideoOfUnknownLengthIsKeptSmallAndCanStillBeStopped() async throws {
+        let root = try Fixtures.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let video = #"""
+        echo video > "$media/media.mp4"
+        echo "goblin-file \"$media/media.mp4\""
+        """#
+        for length in ["echo null", "exit 1", "sleep 30"] {
+            let limits = RecordingDownloader.Limits(stall: length == "sleep 30" ? 1 : 120)
+            #expect(try await fetchPage(video, automatic: true, length: length, limits: limits, root: root).maximumShortSide == 480, "\(length)")
+        }
+        let asked = root.appendingPathComponent("asked"), address = root.appendingPathComponent("arguments")
+        try FileManager.default.removeItem(at: asked)
+        let stopped = Task { try await fetchPage(video, automatic: true, length: "sleep 30", root: root) }
+        defer { stopped.cancel() }
+        try await waitUntil { FileManager.default.fileExists(atPath: asked.path) }
+        stopped.cancel()
+        await #expect(throws: CancellationError.self) { try await stopped.value }
+        // It never went on to fetch.
+        #expect(try String(contentsOf: address, encoding: .utf8).contains("--simulate"))
     }
 
     @Test func readsWhatTheToolSaysAboutAVideo() async throws {

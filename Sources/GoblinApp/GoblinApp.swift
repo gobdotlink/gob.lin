@@ -18,7 +18,8 @@ enum GoblinEntryPoint {
             // meetings only while Meetings is on, as the app records only then, and recordings only once they're shared;
             // asked again on every call.
             let meetingsKey = MeetingsController.enabledKey
-            MeetingsMCPServer.serveStandardIO(recordingsRoot: RecordingStore.defaultRoot) { source in
+            MeetingsMCPServer.serveStandardIO(recordingsRoot: RecordingStore.defaultRoot,
+                                              automaticImports: ProcessInfo.processInfo.environment["GOBLIN_AUTOMATIC_IMPORTS"] == "1") { source in
                 let defaults = UserDefaults.standard
                 return MCPLibraryAccess.refusal(source, meetings: defaults.bool(forKey: meetingsKey),
                                                 recordings: defaults.bool(forKey: MCPLibraryAccess.recordingsKey),

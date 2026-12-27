@@ -304,9 +304,10 @@ final class RecordingsController: ObservableObject {
             }
             if stages.contains(.download) { stages.formUnion([.transcript, .pictures].filter { recording[$0].canRetry }) }
             do {
-                try await store.update(id) { [stages] recording in for stage in stages { recording[stage] = RecordingWork(.waiting) } }
+                try await store.update(id) { [stages] in $0.wait(for: stages, link: link) }
                 onlyVoiceprints.remove(id)
-                queue.add(id, link: link)
+                // Pasting a signed video's link fetches it once without its limit.
+                queue.add(id, link: link, once: recording.source.link?.automatic == true)
             } catch { problem = error.localizedDescription }
             await changed(id)
         }

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Synchronization
 import Testing
@@ -33,7 +34,7 @@ private final class Bench {
             }
         }
         holder.bench = self
-        desk = MCPImportDesk(allowed: { [unowned self] in on.withLock { $0.recordings && $0.imports } },
+        desk = MCPImportDesk(automaticKey: folder.appendingPathComponent("key"), allowed: { [unowned self] in on.withLock { $0.recordings && $0.imports } },
                              enqueue: { [unowned self] work in if held != nil { held?.append(work) } else { Task { await work() } } }) { [unowned self] source, id, approved in
             brought.append(source)
             let made: RecordingSource, link: RecordingLink?
@@ -43,7 +44,7 @@ private final class Bench {
             }
             if let here = await self.store.existing(made) {
                 if link != nil, here.fetchesAgain(askedByPerson: approved) {
-                    try await self.store.update(here.id) { $0.download = RecordingWork(.waiting) }
+                    try await self.store.update(here.id) { $0.wait(for: [.download], link: link) }
                     queue.add(here.id, link: link)
                 }
                 return (here.id, false)
@@ -296,5 +297,104 @@ private func id(in answer: String) throws -> UUID {
         recording.summary = RecordingWork(summary)
         try await bench.store.add(recording)
         #expect(try await bench.status(recording.id).contains("\nstatus: \(status)\n"), "\(summary)")
+    }
+}
+
+@MainActor @Test func mcpImportChecksTheSignatureInTheAppAndNeverApprovesAnOrdinaryRequest() async throws {
+    let bench = try Bench()
+    let url = "https://x.com/demo/status/123", name = MCPIngest.automatic
+    let job = "aaaa0000-0000-4000-8000-000000000001"
+    let mac = "HyHC75HmDFWGgCkgm68dJ3tTJz8Ym9OLmraGoD5q0hw="
+    let args: JSONValue = ["job_id": .string(job), "url": .string(url), "signature": .string(mac)]
+    let list = #"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#
+    for enabled in [true, false] {
+        let server = MeetingsMCPServer(root: bench.folder, recordingsRoot: bench.store.root, automaticImports: enabled)
+        #expect(await server.handle(line: list)?.contains(name) == enabled)
+        let hello = try #require(await server.handle(line: #"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{}}"#))
+        let told = try #require(JSONDecoder().decode(JSONValue.self, from: Data(hello.utf8))["result"]?["instructions"]?.string)
+        // What it says about writing matches the tools it lists, and still fits where some apps cut it.
+        #expect(told.contains(name) == enabled && told.contains("except import_recording") && told.count < 2_000)
+    }
+    #expect(await bench.fails(name, args) != nil)
+    let file = bench.folder.appendingPathComponent("key")
+    try (String(repeating: "2a", count: 32) + "\n").write(to: file, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+    #expect(await bench.fails(name, args) != nil)
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+    let uuid = try #require(UUID(uuidString: job))
+    for other in [MCPImportRequest.automatic(UUID(), url, mac), .automatic(uuid, url + "/video/2", mac), .automatic(uuid, url, "")] {
+        #expect(bench.desk.answer(other).state == .refused(MCPImportDesk.unsigned))
+    }
+    bench.on.withLock { $0.recordings = false }
+    #expect(bench.desk.answer(.automatic(uuid, url, mac)).state == .refused(MCPImportDesk.off))
+    bench.on.withLock { $0.recordings = true }
+    #expect(bench.brought.isEmpty && bench.desk.asked.isEmpty)
+    let ordinary = try await bench.call("import_recording", ["url": .string(url)])
+    #expect(ordinary.contains("waiting for approval"))
+    let answer = try await bench.call(name, args)
+    #expect(!answer.contains("approval") && !answer.contains(mac))
+    let made = try id(in: answer)
+    try await bench.until { bench.queue.isEmpty }
+    #expect(try id(in: try await bench.call(name, args)) == made)
+    #expect(bench.fetched.withLock { $0 } == [url + "/video/1"])
+    #expect(bench.desk.asked.count == 1 && bench.approved.isEmpty)
+    let saved = try #require(try await bench.store.recording(made).source.link)
+    #expect(try RecordingLink(saved: saved)?.saved.automatic == true)
+    #expect(saved.page.absoluteString == url + "/video/1")
+
+    bench.held = []
+    let pending = bench.desk.answer(.automatic(uuid, url, mac))
+    try FileManager.default.removeItem(at: file)
+    for work in bench.held ?? [] { await work() }
+    #expect(bench.desk.answer(.status(pending.id)).state == .refused(MCPImportDesk.unsigned))
+}
+
+@MainActor @Test(arguments: [
+    ("https://www.youtube.com/watch?v=aBc12345678", "https://www.youtube.com/watch?v=aBc12345678&t=90", "https://www.youtube.com/watch?v=aBc12345678"),
+    ("https://x.com/demo/status/123", "https://x.com/demo/status/123/video/1?sig=abc", "https://x.com/demo/status/123/video/1"),
+]) func mcpImportSavesWhatARetryNeedsWhenASignedJobFetchesAnOrdinaryImportAgain(url: String, pasted: String, fetches: String) async throws {
+    let bench = try Bench()
+    let job = UUID(), key = bench.folder.appendingPathComponent("key")
+    try Data(String(repeating: "2a", count: 32).utf8).write(to: key)
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: key.path)
+    let mac = HMAC<SHA256>.authenticationCode(for: Data("automatic-import-v1\n\(job.uuidString.lowercased())\n\(url)".utf8),
+                                              using: SymmetricKey(data: Data(repeating: 0x2a, count: 32)))
+    let args: JSONValue = ["job_id": .string(job.uuidString), "url": .string(url), "signature": .string(Data(mac).base64EncodedString())]
+    let ordinary = try RecordingLink(pasted)
+    var link = ordinary.saved
+    link.channel = "Studio Sessions"
+    let known = UUID()
+    try await bench.store.add(Recording(id: known, title: "A talk", source: .init(name: "YouTube", link: link)))
+    // One that's ready or that someone stopped is left as it is; only a failed one is fetched again, and says so on disk.
+    for status in [RecordingWork.Status.done, .cancelled, .failed] {
+        try await bench.store.update(known) { $0.download = RecordingWork(status) }
+        #expect(try id(in: await bench.call(MCPIngest.automatic, args)) == known)
+        try await bench.until { bench.queue.isEmpty }
+        if status == .failed { (link.automatic, link.needsFreshLink) = (true, false) }
+        #expect(try await RecordingStore(root: bench.store.root).recording(known).source.link == link, "\(status)")
+    }
+    #expect(bench.fetched.withLock { $0 } == [fetches])
+    // After a quit there's only what's on disk, and that's enough to fetch it again within the limit.
+    let kept = try #require(await RecordingStore(root: bench.store.root).recording(known).source.link)
+    let again = try RecordingLink(saved: kept)
+    #expect(again?.url.absoluteString == fetches && again?.saved.automatic == true)
+    // A link that isn't signed changes neither: a query that was held back still is.
+    var asked = Recording(title: "A talk", source: .init(name: "Site", link: ordinary.saved))
+    asked.wait(for: [.download], link: ordinary)
+    #expect(asked.source.link == ordinary.saved)
+}
+
+@Test func mcpImportOnlyAcceptsCanonicalAutomaticVideos() throws {
+    let youtube = "https://www.youtube.com/watch?v=aBc12345678", post = "https://x.com/i/web/status/123"
+    for url in [youtube, post + "/video/2"] {
+        let link = try RecordingLink(automatic: url)
+        #expect(link.url.absoluteString == url)
+        #expect(MCPBrowse.page(Recording(title: "Demo", source: .init(name: link.site, link: link.saved))) == url)
+    }
+    for bad in [post + "?x=1", post + "/video/0", post + "/video/01", post + "/video/1/extra", post + "\n",
+                "https://x.com@example.org/demo/status/123", "https://x.com.evil.org/test/status/123", "https://x.com/demo/../status/123",
+                "https://x.com/Name/status/123", "https://twitter.com/demo/status/123", "file:///tmp/video.mp4", "https://localhost/video.mp4",
+                youtube + "&list=123", youtube + "#secret", "https://www.youtube.com/watch?v=live_stream", "https://youtu.be/aBc12345678"] {
+        #expect(throws: RecordingError.self) { try RecordingLink(automatic: bad) }
     }
 }

@@ -98,14 +98,18 @@ enum MCPBrowse {
         return Set(await store.speakerNames(id).filter { !notVoices.contains($0.key) }.values).sorted()
     }
 
-    /// The link to a YouTube video or a post on X, built again from its ID; nil for any other, since anywhere else the path
-    /// itself can be what lets someone in ("/share/…").
+    /// The link to a YouTube video or a post on X, built again from its ID, with which of a post's videos it is after the first;
+    /// nil for any other, since anywhere else the path itself can be what lets someone in ("/share/…").
     static func page(_ recording: Recording) -> String? {
         guard let link = recording.source.link.flatMap({ try? RecordingLink($0.page.absoluteString) }) else { return nil }
         if link.saved.identity.hasPrefix("youtube:") { return link.saved.page.absoluteString }
         guard ["x.com", "mobile.x.com", "twitter.com", "mobile.twitter.com"].contains(link.site),
               let post = link.saved.page.path().prefixMatch(of: #//([A-Za-z0-9_]{1,15}|i/web)/status/([0-9]{1,20})(?:/|$)/#) else { return nil }
-        return "https://x.com/\(post.1)/status/\(post.2)"
+        let page = "https://x.com/\(post.1)/status/\(post.2)"
+        if let clip = link.saved.page.path().dropFirst(post.0.count).wholeMatch(of: #/video/([1-9][0-9]{0,5})/#), clip.1 != "1" {
+            return page + "/video/" + clip.1
+        }
+        return page
     }
 
     /// A media link is called by its file name until someone renames it, and that name is part of the address too.

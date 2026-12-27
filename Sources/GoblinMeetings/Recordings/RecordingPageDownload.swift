@@ -33,9 +33,18 @@ extension RecordingDownloader {
             environment["TMPDIR"] = temporary.path
             let run = PageRun(site: link.site, joins: joins, limits: limits, progress: progress)
             progress(RecordingProgress(stage: .download, detail: "Looking up the video"))
+            let input = Data((link.url.absoluteString + "\n").utf8)
+            let cap: Int?
+            if link.saved.automatic == true {
+                // A format can't be picked by the video's length, so that's asked first. No answer in time is an unknown length.
+                let probe = try? await ToolProcess.run(tool, pageOptions(automatic: true) + [
+                    "--simulate", "--no-check-formats", "--print", "pre_process:%(duration)j", "--batch-file", "-"], stdin: input, environment: environment, directory: own, timeout: limits.stall)
+                try Task.checkCancellation()
+                cap = automaticShortSide(probe.flatMap { $0.status == 0 ? try? JSONDecoder().decode(Double.self, from: $0.stdout) : nil })
+            } else { cap = nil }
             let result = try await withThrowingTaskGroup(of: ToolProcess.Result?.self) { group in
                 group.addTask { [environment] in
-                    try await ToolProcess.run(tool, pageArguments(into: media, joins: joins), stdin: Data((link.url.absoluteString + "\n").utf8),
+                    try await ToolProcess.run(tool, pageArguments(into: media, joins: joins, cap: cap), stdin: input,
                                               environment: environment, directory: own, timeout: limits.overall + 60, onOutput: run.hear)
                 }
                 group.addTask {
@@ -48,14 +57,28 @@ extension RecordingDownloader {
             }
             try Task.checkCancellation()
             guard let result else { throw RecordingError.download(PageRun.unexplained) }
-            return try run.fetched(result, in: media)
+            var fetched = try run.fetched(result, in: media)
+            fetched.maximumShortSide = cap
+            return fetched
         }
     }
 
     /// Every option is spelled out, so nothing in the person's own set-up changes what happens: no config, plugins,
     /// cache, cookies or commands to run, and no solver code fetched from the internet. The address goes in on stdin:
     /// it can hold a secret, and every process on the Mac can read another's arguments.
-    static func pageArguments(into folder: URL, joins: Bool) -> [String] {
+    private static func pageOptions(automatic: Bool) -> [String] {
+        ["--ignore-config", "--no-plugin-dirs", "--no-remote-components", "--no-cache-dir", "--no-cookies", "--no-cookies-from-browser", "--no-exec",
+         // Only sites it knows by name. Its guesswork for any other page would fetch whatever address the page
+         // gives, one on the person's own network included.
+         "--ies", automatic ? "youtube,twitter" : "default,-generic",
+         // A region block is the site's to decide.
+         "--xff", "never",
+         // One video, not a stream that's still running. A page of several says how many instead.
+         "--no-playlist", "--playlist-items", "1:2", "--match-filters", "live_status!=?is_live & live_status!=?post_live & n_entries<?2",
+         "--socket-timeout", "30", "--retries", "3", "--fragment-retries", "3", "--abort-on-unavailable-fragments", "--concurrent-fragments", "4"]
+    }
+
+    static func pageArguments(into folder: URL, joins: Bool, cap: Int? = nil) -> [String] {
         // What macOS plays without converting: H.264 or HEVC (not tagged "hev1", which it refuses) with AAC, in an
         // MP4 or MOV. "?" lets through a site that doesn't name its codecs. "res~720" is 720p, or else the size nearest
         // to it, where "res:720" would take 240p over 1080p. It's the short side, so it holds for an upright video too.
@@ -65,18 +88,19 @@ extension RecordingDownloader {
         // A stream in pieces needs ffmpeg to become a file macOS opens, and so does sound packed for one: unrepaired,
         // it plays as twice as long. One plain file doesn't.
         let whole = "[protocol~='^https?$'][container!*=?dash]"
-        let format = joins ? "bv*\(picture)+ba\(aac)[ext~='^(m4a|mp4)$']/b\(picture)\(aac)/\(sound)/b[ext~='^(m4a|mp3|aac|wav|flac)$']/bv*\(picture)+ba/bv*\(picture)"
-            : "b\(picture)\(aac)\(whole)/\(sound)\(whole)/b[ext~='^(m4a|mp3|aac|wav|flac)$']\(whole)"
-        return ["--ignore-config", "--no-plugin-dirs", "--no-remote-components", "--no-cache-dir", "--no-cookies", "--no-cookies-from-browser", "--no-exec",
-                // Only sites it knows by name. Its guesswork for any other page would fetch whatever address the page
-                // gives, one on the person's own network included.
-                "--ies", "default,-generic",
-                // A region block is the site's to decide.
-                "--xff", "never",
-                // One video, not a stream that's still running. A page of several says how many instead.
-                "--no-playlist", "--playlist-items", "1:2", "--match-filters", "live_status!=?is_live & live_status!=?post_live & n_entries<?2",
-                "--socket-timeout", "30", "--retries", "3", "--fragment-retries", "3", "--abort-on-unavailable-fragments", "--concurrent-fragments", "4",
-                "--format", format, "--format-sort", "res~720", "--merge-output-format", "mp4",
+        // "res" sorts by the shorter side but can exceed it. Filter portrait first so a smaller
+        // portrait that fits the landscape filter can't win over a full-size one. Last, one that only gives its width.
+        func bounded(_ selector: String, _ suffix: String) -> String {
+            guard let cap else { return selector + suffix }
+            return ["[width<=\(cap)][aspect_ratio<1]", "[height<=\(cap)]", "[width<=\(cap)]"].map { selector + $0 + suffix }.joined(separator: "/")
+        }
+        let combined = bounded("b", picture + aac + (joins ? "" : whole))
+        let other = bounded("b", "[ext~='^(m4a|mp3|aac|wav|flac)$']" + (joins ? "" : whole))
+        let format = joins ? [bounded("bv*", picture + "+ba" + aac + "[ext~='^(m4a|mp4)$']"), combined, sound, other,
+                              bounded("bv*", picture + "+ba"), bounded("bv*", picture)].joined(separator: "/")
+            : [combined, sound + whole, other].joined(separator: "/")
+        return pageOptions(automatic: cap != nil) + [
+                "--format", format, "--format-sort", cap.map { "res:\($0)" } ?? "res~720", "--merge-output-format", "mp4",
                 "--paths", folder.path, "--output", "media.%(ext)s",
                 "--color", "never", "--newline", "--progress", "--progress-delta", "0.5",
                 "--print", "pre_process:\(PageRun.Line.about.rawValue)%(.{title,channel,uploader,chapters,live_status})j",

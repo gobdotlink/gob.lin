@@ -58,6 +58,16 @@ public struct Recording: Codable, Sendable, Identifiable, Equatable {
     /// Adding its link again fetches it again when that failed. When someone stopped it, only a person's asking does. The
     /// later stages don't say who stopped them: a failed fetch cancels them too.
     public func fetchesAgain(askedByPerson: Bool) -> Bool { download.status == .failed || (askedByPerson && download.status == .cancelled) }
+
+    /// Asks for `stages`, for one save. When a signed job is what fetches it again, its download limit is saved with that,
+    /// and that `page` is all it takes, since the job's own link is gone after a quit.
+    public mutating func wait(for stages: Set<RecordingStage>, link: RecordingLink? = nil) {
+        for stage in stages { self[stage] = RecordingWork(.waiting) }
+        if stages.contains(.download), let signed = link?.saved, signed.automatic == true {
+            source.link?.automatic = true
+            source.link?.needsFreshLink = signed.needsFreshLink
+        }
+    }
 }
 
 /// The work done on a recording, in the order it runs.
@@ -127,6 +137,8 @@ public struct RecordingSource: Codable, Sendable, Equatable {
         /// The address had a query, which can hold a secret, so it wasn't kept. Fetching again after a relaunch
         /// needs the link pasted again.
         public var needsFreshLink: Bool
+        /// Added by a signed job, so its picture is limited each time it's fetched, also after a quit.
+        public var automatic: Bool?
         /// Where the link asked playback to start, in seconds.
         public var startAt: Double?
         public var channel: String?

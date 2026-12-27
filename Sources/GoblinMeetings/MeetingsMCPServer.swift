@@ -12,12 +12,13 @@ public actor MeetingsMCPServer {
     let query: MeetingQuery
     private let now: @Sendable () -> Date
     private let timeZone: TimeZone
+    private let automaticImports: Bool
     private let library: MCPLibraryContext
     private let refusal: MCPLibraryAccess.Refusal
 
     /// Without a recordings folder there are no recordings, whatever `refusal` says; without a `refusal`, only meetings.
     public init(root: URL = MeetingStorage.root, recordingsRoot: URL? = nil, timeZone: TimeZone = .current,
-                now: @escaping @Sendable () -> Date = Date.init,
+                now: @escaping @Sendable () -> Date = Date.init, automaticImports: Bool = false,
                 refusal asked: @escaping MCPLibraryAccess.Refusal = { MCPLibraryAccess.refusal($0, meetings: true, recordings: false, imports: false) }) {
         let refusal: MCPLibraryAccess.Refusal = { source in
             if source == .meetings { return asked(.meetings) }
@@ -30,6 +31,7 @@ public actor MeetingsMCPServer {
         library = MCPLibraryContext(recordings: recordings, search: LibrarySearch(meetings: query.store, recordings: recordings),
                                     meetingsEnabled: { refusal(.meetings) == nil }, recordingsEnabled: { refusal(.recordings) == nil },
                                     importsEnabled: { refusal(.imports) == nil }, refusal: refusal)
+        self.automaticImports = automaticImports
         self.timeZone = timeZone
         self.now = now
         self.refusal = refusal
@@ -38,13 +40,14 @@ public actor MeetingsMCPServer {
     // MARK: Standard IO
 
     /// Serves on stdin and stdout until stdin closes, then exits. Anything else that writes to stdout (a stray print, a
-    /// framework's log) is sent to stderr instead, since one stray line would break the protocol.
-    public static func serveStandardIO(root: URL = MeetingStorage.root, recordingsRoot: URL?, refusal: @escaping MCPLibraryAccess.Refusal) -> Never {
+    /// framework's log) is sent to stderr instead, since one stray line would break the protocol. `automaticImports` adds
+    /// the tool for signed videos, which only the app can take.
+    public static func serveStandardIO(root: URL = MeetingStorage.root, recordingsRoot: URL?, automaticImports: Bool = false, refusal: @escaping MCPLibraryAccess.Refusal) -> Never {
         let protocolOutput = dup(STDOUT_FILENO)
         dup2(STDERR_FILENO, STDOUT_FILENO)
         signal(SIGPIPE, SIG_IGN)
         let output = FileHandle(fileDescriptor: protocolOutput, closeOnDealloc: false)
-        let server = MeetingsMCPServer(root: root, recordingsRoot: recordingsRoot, refusal: refusal)
+        let server = MeetingsMCPServer(root: root, recordingsRoot: recordingsRoot, automaticImports: automaticImports, refusal: refusal)
         Task.detached {
             do {
                 for try await line in FileHandle.standardInput.bytes.lines {
@@ -142,10 +145,10 @@ public actor MeetingsMCPServer {
         case "ping":
             return .object([:])
         case "tools/list":
-            return ["tools": .array(Self.tools)]
+            return ["tools": .array(tools)]
         case "tools/call":
             guard let name = params["name"]?.string else { throw RPCFailure(code: -32602, message: "tools/call needs a tool name.") }
-            guard let tool = Self.tools.first(where: { $0["name"]?.string == name }) else {
+            guard let tool = tools.first(where: { $0["name"]?.string == name }) else {
                 throw RPCFailure(code: -32602, message: "There's no tool called \(name).")
             }
             if let refused { return Self.textResult(refused, isError: true) }
@@ -336,7 +339,7 @@ public actor MeetingsMCPServer {
     private var instructions: String {
         """
         gob.lin keeps meetings it recorded on this Mac, and recordings: audio and video added from files and links. \
-        Everything here only reads, except import_recording, which adds one.
+        Everything here only reads, except import_recording\(automaticImports ? " and \(MCPIngest.automatic), which each add one" : ", which adds one").
 
         - Break a broad question into several short searches, each the few words someone would have said or shown, then \
         try other wordings. search_library covers both kinds; search_meetings adds dates and speakers.
@@ -351,7 +354,7 @@ public actor MeetingsMCPServer {
         - Meetings, recordings and adding recordings each have a switch in gob.lin. If one is off, tell the person what \
         the refusal says and carry on with the rest.
         - import_recording needs gob.lin open. If it answers that it's waiting for approval, ask the person to approve it \
-        in gob.lin's Recordings, then check get_import_status.
+        in gob.lin's Recordings, then check get_import_status.\(automaticImports ? " \(MCPIngest.automatic) takes only jobs signed on this Mac and skips that approval." : "")
         - Dates are in \(timeZone.identifier); now is \
         \(ISO8601DateFormatter.string(from: now(), timeZone: timeZone, formatOptions: [.withInternetDateTime])).
         """
@@ -381,6 +384,8 @@ public actor MeetingsMCPServer {
 
     /// Every tool, whatever is switched on: apps read the list once, and a refusal says what to turn on.
     static let tools = meetingTools + groups.flatMap(\.tools)
+    /// Signed imports are only listed for a program that asked for them when it started the server.
+    private var tools: [JSONValue] { Self.tools.filter { automaticImports || $0["name"]?.string != MCPIngest.automatic } }
 
     static let meetingTools: [JSONValue] = [
         ["name": "list_meetings",
