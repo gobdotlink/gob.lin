@@ -50,6 +50,8 @@ final class AppModel: ObservableObject {
     @Published var cleanupProfileFocus: String?
     /// New for each request, so asking for the same profile again reopens it on that profile.
     @Published var cleanupProfileRequest = UUID()
+    /// Speech Models should open at the choice for recordings; see `openRecordingModel`.
+    @Published var showsRecordingModel = false
     @Published var lastTranscript: String?
     /// Keep the output out of Paste Last, menu snapshots and the overlay's notice queue.
     @Published private var unsavedCommand: CommandResult?

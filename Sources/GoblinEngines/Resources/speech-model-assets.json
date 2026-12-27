@@ -4141,5 +4141,501 @@
         "sha256": "fc5f290cbfb497718d9d9568ee965c352bfe4663bab49b30a10e91f8fcfff826"
       }
     ]
+  },
+  "cohere-transcribe-2": {
+    "languages": [
+      "ar",
+      "zh",
+      "nl",
+      "en",
+      "fr",
+      "de",
+      "el",
+      "it",
+      "ja",
+      "ko",
+      "pl",
+      "pt",
+      "es",
+      "vi"
+    ],
+    "files": [
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "model/alignment.bin",
+        "destination": "model/alignment.bin",
+        "size": 38340330,
+        "sha256": "9648d325b000f9913e762dd5bde16ecacb088242402aabf5e3848c4dfb2eabfa"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "model/alignment.json",
+        "destination": "model/alignment.json",
+        "size": 344505,
+        "sha256": "fa154a322b8fef5a6b002b751b38b14245ab86582eca941a8639dd50b9b967c5"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "model/clip.flac",
+        "destination": "model/clip.flac",
+        "size": 5521010,
+        "sha256": "3fd5d878c0e218cabc7bb441d6aa31a5eb94cb10161e0baf7db804945bf99768"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "model/clip.json",
+        "destination": "model/clip.json",
+        "size": 8248,
+        "sha256": "993d169b5369c6fbdf5034d3d296130d58bab2d31f3a062a72143d2944eb0d4b"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "model/index.json",
+        "destination": "model/index.json",
+        "size": 164403,
+        "sha256": "ed89cba559065ef1d7321622113045343d6cc9a76d9c06b55c4eaaedbe7c2255"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "model/vocab.json",
+        "destination": "model/vocab.json",
+        "size": 170589,
+        "sha256": "71fdbd5e26b07d5310d59ab46e3dda6e2bc9f143e9ed21a4c47b14ab1604517e"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "model/weights.bin",
+        "destination": "model/weights.bin",
+        "size": 2233479296,
+        "sha256": "0df955b7d5485337ca1c791115d08a260d694b90cdeea884f910b2aac6afbc30"
+      }
+    ]
+  },
+  "cohere-transcribe-2-neural": {
+    "languages": [
+      "ar",
+      "zh",
+      "nl",
+      "en",
+      "fr",
+      "de",
+      "el",
+      "it",
+      "ja",
+      "ko",
+      "pl",
+      "pt",
+      "es",
+      "vi"
+    ],
+    "files": [
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder/model0/analytics/coremldata.bin",
+        "destination": "encoder/model0/analytics/coremldata.bin",
+        "size": 243,
+        "sha256": "72ee4c2fdc59d4dc0f5c8ea6b60583cffdf08194093761d691f993f4561ce806"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder/model0/coremldata.bin",
+        "destination": "encoder/model0/coremldata.bin",
+        "size": 173,
+        "sha256": "00520c32d9c3baa951c42a64236c24290314776098fc3df31053eda00548df2e"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder/model0/metadata.json",
+        "destination": "encoder/model0/metadata.json",
+        "size": 2350,
+        "sha256": "34eb799d495d03ea547b6d4e717cb5674c27170f29d3b81a42be23da0744a604"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder/model0/model.mil",
+        "destination": "encoder/model0/model.mil",
+        "size": 689678,
+        "sha256": "b1a85dba4c8b2351bda3c0569e5c2634da717a91bf8f50f9df852dd6aafefc85"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder/model0/weights/weight.bin",
+        "destination": "encoder/model0/weights/weight.bin",
+        "size": 380492160,
+        "sha256": "85b23fa8f68565b7bc6a6de9dda0e603405e8aa0b8b97e0fbffba4516de6f3d4"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder/model1/analytics/coremldata.bin",
+        "destination": "encoder/model1/analytics/coremldata.bin",
+        "size": 243,
+        "sha256": "0793e71fcec527927cb9f4042122d928b574494036e709788ed53a548339477d"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder/model1/coremldata.bin",
+        "destination": "encoder/model1/coremldata.bin",
+        "size": 179,
+        "sha256": "a58f8ba8f557c1a9e3cf8b4fa88993820915fe4456cf6ec6eb3f676e76ecc18a"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder/model1/metadata.json",
+        "destination": "encoder/model1/metadata.json",
+        "size": 2332,
+        "sha256": "88c79fb426c6495ed7743a6cec7bde82583d5df805bdea31bad7969512fd24db"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder/model1/model.mil",
+        "destination": "encoder/model1/model.mil",
+        "size": 677246,
+        "sha256": "3d089a7353b7b17a43422fce1ef371f3ac2897ec67b04ae2721ed1edc6bb992f"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder/model1/weights/weight.bin",
+        "destination": "encoder/model1/weights/weight.bin",
+        "size": 374952256,
+        "sha256": "b64a8662a571a4dd87df152a9bbef9521dd5e6e24224b730aea67ea9befc5235"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder/model2/analytics/coremldata.bin",
+        "destination": "encoder/model2/analytics/coremldata.bin",
+        "size": 243,
+        "sha256": "38f9f914ab1418a2c78a20a6b6f7b0ba7c9d0cde6093dc33e916fd6f5057b6b3"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder/model2/coremldata.bin",
+        "destination": "encoder/model2/coremldata.bin",
+        "size": 180,
+        "sha256": "767b67ecf3f2dd1e6886aa06bf57b681203ae8c85ffe35a3bc5528ed74b40bdb"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder/model2/metadata.json",
+        "destination": "encoder/model2/metadata.json",
+        "size": 2333,
+        "sha256": "16651533dbb38c3956e7ade53657d606294e5cf2554fa6ab8de26dcdad8af89d"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder/model2/model.mil",
+        "destination": "encoder/model2/model.mil",
+        "size": 677242,
+        "sha256": "ac438b3d28e3deb4fd3e25eb68c84dd23156fa5056e8329c02702da60552c544"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder/model2/weights/weight.bin",
+        "destination": "encoder/model2/weights/weight.bin",
+        "size": 374952256,
+        "sha256": "d10ccd7d11c7fe08fe39ab8c59e2c2e7ad0b1c13da1f441f753aa15c875ce50f"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder/model3/analytics/coremldata.bin",
+        "destination": "encoder/model3/analytics/coremldata.bin",
+        "size": 243,
+        "sha256": "c5fc7277182cab53d44fcab15f4f7c910a223f3835ec6cd491d82d914ed77a7e"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder/model3/coremldata.bin",
+        "destination": "encoder/model3/coremldata.bin",
+        "size": 180,
+        "sha256": "2ac5d2ec8443f362ebc77f6c6fd0d9882cf5b9f06cb7e380c8186b30450a2ea5"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder/model3/metadata.json",
+        "destination": "encoder/model3/metadata.json",
+        "size": 2333,
+        "sha256": "98b92c857790466368c29c61b767b3d0bbb67d673cef18c6713ce048a7141d89"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder/model3/model.mil",
+        "destination": "encoder/model3/model.mil",
+        "size": 677236,
+        "sha256": "23b5c1a7c209f12df0f18ea2cff87724c4087a46bf0570a7079db14a6df1897b"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder/model3/weights/weight.bin",
+        "destination": "encoder/model3/weights/weight.bin",
+        "size": 374952256,
+        "sha256": "818d454f21358280934fda52439259a06f7fcab80965c348dc18902b07530e30"
+      }
+    ]
+  },
+  "cohere-transcribe-2-neural-fp16": {
+    "languages": [
+      "ar",
+      "zh",
+      "nl",
+      "en",
+      "fr",
+      "de",
+      "el",
+      "it",
+      "ja",
+      "ko",
+      "pl",
+      "pt",
+      "es",
+      "vi"
+    ],
+    "files": [
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder-fp16/model0/analytics/coremldata.bin",
+        "destination": "encoder-fp16/model0/analytics/coremldata.bin",
+        "size": 243,
+        "sha256": "34445ec618dba0fb43ca69fc6c3fda00eb1cbb54e029a07d8712a8371287170f"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder-fp16/model0/coremldata.bin",
+        "destination": "encoder-fp16/model0/coremldata.bin",
+        "size": 173,
+        "sha256": "00520c32d9c3baa951c42a64236c24290314776098fc3df31053eda00548df2e"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder-fp16/model0/metadata.json",
+        "destination": "encoder-fp16/model0/metadata.json",
+        "size": 2284,
+        "sha256": "f8f00560d0566b63958cb5ebaaa980e1e600ce074b1bd6d38d8745b10b55adce"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder-fp16/model0/model.mil",
+        "destination": "encoder-fp16/model0/model.mil",
+        "size": 664752,
+        "sha256": "bc709b4777b3841c4fe5532f75d2bff41c242f94de11e3b46c5fc9786668995b"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder-fp16/model0/weights/weight.bin",
+        "destination": "encoder-fp16/model0/weights/weight.bin",
+        "size": 380492160,
+        "sha256": "85b23fa8f68565b7bc6a6de9dda0e603405e8aa0b8b97e0fbffba4516de6f3d4"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder-fp16/model1/analytics/coremldata.bin",
+        "destination": "encoder-fp16/model1/analytics/coremldata.bin",
+        "size": 243,
+        "sha256": "5b75761a0c7f4c563b58c996b9c993867e064ff6b43fc77b242f7d5d4aa0b089"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder-fp16/model1/coremldata.bin",
+        "destination": "encoder-fp16/model1/coremldata.bin",
+        "size": 179,
+        "sha256": "a58f8ba8f557c1a9e3cf8b4fa88993820915fe4456cf6ec6eb3f676e76ecc18a"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder-fp16/model1/metadata.json",
+        "destination": "encoder-fp16/model1/metadata.json",
+        "size": 2266,
+        "sha256": "0cdb72fa25cff8ac62b9f216dd4205b33e2412013e036c466fe312d3826d3496"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder-fp16/model1/model.mil",
+        "destination": "encoder-fp16/model1/model.mil",
+        "size": 652320,
+        "sha256": "e9a23650ea373e0e338699790b433de80ff7470f546f744418da08e28ce506cc"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder-fp16/model1/weights/weight.bin",
+        "destination": "encoder-fp16/model1/weights/weight.bin",
+        "size": 374952256,
+        "sha256": "b64a8662a571a4dd87df152a9bbef9521dd5e6e24224b730aea67ea9befc5235"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder-fp16/model2/analytics/coremldata.bin",
+        "destination": "encoder-fp16/model2/analytics/coremldata.bin",
+        "size": 243,
+        "sha256": "b74a935fdc43463da78d2cdbc7d122ab6686410dd811660bc0c69c800c3fb0d0"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder-fp16/model2/coremldata.bin",
+        "destination": "encoder-fp16/model2/coremldata.bin",
+        "size": 180,
+        "sha256": "767b67ecf3f2dd1e6886aa06bf57b681203ae8c85ffe35a3bc5528ed74b40bdb"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder-fp16/model2/metadata.json",
+        "destination": "encoder-fp16/model2/metadata.json",
+        "size": 2267,
+        "sha256": "c04dbedbe3915cc875d0527e784f2e1b5bae7cf8ab4df36f31e9ad685b3818e1"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder-fp16/model2/model.mil",
+        "destination": "encoder-fp16/model2/model.mil",
+        "size": 652324,
+        "sha256": "fd17ca3589844e0994f53f11009c2381a317f94c3fb77cb3bb7651b7ee98658d"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder-fp16/model2/weights/weight.bin",
+        "destination": "encoder-fp16/model2/weights/weight.bin",
+        "size": 374952256,
+        "sha256": "d10ccd7d11c7fe08fe39ab8c59e2c2e7ad0b1c13da1f441f753aa15c875ce50f"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder-fp16/model3/analytics/coremldata.bin",
+        "destination": "encoder-fp16/model3/analytics/coremldata.bin",
+        "size": 243,
+        "sha256": "3ba31301230fee82c98484dcd108854c324904fe112ab98aef7b4efb45eb9198"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder-fp16/model3/coremldata.bin",
+        "destination": "encoder-fp16/model3/coremldata.bin",
+        "size": 180,
+        "sha256": "2ac5d2ec8443f362ebc77f6c6fd0d9882cf5b9f06cb7e380c8186b30450a2ea5"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder-fp16/model3/metadata.json",
+        "destination": "encoder-fp16/model3/metadata.json",
+        "size": 2267,
+        "sha256": "e4eabe0e53c9f4c4b8a6f6f2c9c07a921f99bd7401752880595610f85907dcb2"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder-fp16/model3/model.mil",
+        "destination": "encoder-fp16/model3/model.mil",
+        "size": 652324,
+        "sha256": "99557f92444df3828ad1fd8c4fc8e663a42db30e5997b5706db55055d77c681b"
+      },
+      {
+        "repository": "AidenGG/vein",
+        "revision": "119f34306ed770bd95402cb10d7dd70036ac74bf",
+        "path": "encoder-fp16/model3/weights/weight.bin",
+        "destination": "encoder-fp16/model3/weights/weight.bin",
+        "size": 374952256,
+        "sha256": "818d454f21358280934fda52439259a06f7fcab80965c348dc18902b07530e30"
+      }
+    ]
+  },
+  "cohere-transcribe-2-nano": {
+    "languages": [
+      "ar",
+      "zh",
+      "nl",
+      "en",
+      "fr",
+      "de",
+      "el",
+      "it",
+      "ja",
+      "ko",
+      "pl",
+      "pt",
+      "es",
+      "vi"
+    ],
+    "files": [
+      {
+        "repository": "CohereLabs/cohere-transcribe-2.0-nano",
+        "revision": "d99838e261282b5198596c33d7a106ca66230ff0",
+        "path": "tests/audio/en_us-1671__row_000110.wav",
+        "destination": "model/check.wav",
+        "size": 320684,
+        "sha256": "5463a41f2bee3e2283d053153f07f411d9c81f6c80528781a53027400e180afb"
+      },
+      {
+        "repository": "GivAlz/cohere-transcribe-2.0-nano-cohere-metal",
+        "revision": "f8c3072b4758567437b01254c68c96f7e96e936f",
+        "path": "alignment.json",
+        "destination": "model/alignment.json",
+        "size": 599106,
+        "sha256": "8d9588869cf05c4244e33fd797fafb38677d30ff9fc18f27f50a805d228551f3"
+      },
+      {
+        "repository": "GivAlz/cohere-transcribe-2.0-nano-cohere-metal",
+        "revision": "f8c3072b4758567437b01254c68c96f7e96e936f",
+        "path": "index.json",
+        "destination": "model/index.json",
+        "size": 71574,
+        "sha256": "b58d7a2a7fec38ff8ba7d2f36ed9bd26c53b8e674d95b1ed7e3988ced25cef21"
+      },
+      {
+        "repository": "GivAlz/cohere-transcribe-2.0-nano-cohere-metal",
+        "revision": "f8c3072b4758567437b01254c68c96f7e96e936f",
+        "path": "vocab.json",
+        "destination": "model/vocab.json",
+        "size": 170589,
+        "sha256": "71fdbd5e26b07d5310d59ab46e3dda6e2bc9f143e9ed21a4c47b14ab1604517e"
+      },
+      {
+        "repository": "GivAlz/cohere-transcribe-2.0-nano-cohere-metal",
+        "revision": "f8c3072b4758567437b01254c68c96f7e96e936f",
+        "path": "weights.bin",
+        "destination": "model/weights.bin",
+        "size": 913063936,
+        "sha256": "ead755f7718898bfd6a6388af70f7735ef488d49cb5c84e52cf73eab29169e7c"
+      }
+    ]
   }
 }

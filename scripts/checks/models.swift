@@ -7,6 +7,7 @@ import Foundation
 import GoblinCore
 @testable import GoblinEngines
 @testable import GoblinApp
+import GoblinMeetings
 import SwiftUI
 import Synchronization
 
@@ -128,7 +129,149 @@ private final class DownloadFixtureProtocol: URLProtocol, @unchecked Sendable {
         try dictionaryCapacity()
         try await dictionaryRouting()
         try await expandedCatalog()
+        try await recordingModel()
         print("PASS catalog, language, switching, leases, idle, cancellation, retry, acquisition and integrity checks")
+    }
+
+    /// Recordings stay with the model in use until the one chosen for them is here and has shown that it works.
+    @MainActor private static func recordingModel() async throws {
+        let name = "model-checks-\(UUID().uuidString)", defaults = UserDefaults(suiteName: name)!
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(name, isDirectory: true)
+        defer { defaults.removePersistentDomain(forName: name); try? FileManager.default.removeItem(at: folder) }
+        let root = folder.appendingPathComponent("app/models", isDirectory: true), helpers = folder.appendingPathComponent("helpers", isDirectory: true)
+        try FileManager.default.createDirectory(at: helpers, withIntermediateDirectories: true)
+        for program in ["goblin-transcriber", "goblin-transcriber-nano"] {
+            try FileManager.default.createSymbolicLink(at: helpers.appendingPathComponent(program), withDestinationURL: URL(fileURLWithPath: "/usr/bin/true"))
+        }
+        var free: Int64 = 16_000_000_000
+        func open(helpers: URL) -> RecordingSpeechModel {
+            RecordingSpeechModel(defaults: defaults, servicesEnabled: true, root: root, helpers: helpers, chip: "Apple M4 Pro", caches: folder, freeSpace: { free })
+        }
+        /// Files at the right sizes with nothing in them, as if they had been checked before.
+        func pretend(_ model: String, _ manifests: [String]) throws {
+            let home = root.appendingPathComponent(model, isDirectory: true)
+            for file in manifests.flatMap({ SpeechModelAssets.manifest(for: $0).files }) {
+                let url = home.appendingPathComponent(file.destination)
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                FileManager.default.createFile(atPath: url.path, contents: nil)
+                let handle = try FileHandle(forWritingTo: url)
+                try handle.truncate(atOffset: UInt64(file.size))
+                try handle.close()
+            }
+            try Data(#"{"system":"\#(ProcessInfo.processInfo.operatingSystemVersionString)","prepared":{"settings":"s","usesNeuralEngine":true}}"#.utf8).write(to: home.appendingPathComponent("prepared.json"))
+        }
+        defaults.set("cohere", forKey: RecordingSpeechModel.choiceKey)
+        let without = open(helpers: root)
+        for choice in [RecordingSpeechModel.Choice.nano, .cohere] {
+            guard case .unavailable = without[choice].state else { throw CheckFailure(message: "A build without the transcriber offered it") }
+            without.choose(choice)
+        }
+        try expect(without.active == .parakeet && without.pending == nil, "A model that can't run here was used")
+        let empty = open(helpers: helpers)
+        try expect(empty[.cohere].state == .notInstalled && empty.active == .parakeet, "A choice whose files are gone was kept")
+        try expect(try await empty.transcriber() == nil, "A recording didn't use Parakeet")
+
+        try pretend("cohere-transcribe-2", ["cohere-transcribe-2", "cohere-transcribe-2-neural"])
+        let moved = RecordingSpeechModel(defaults: defaults, servicesEnabled: true, root: root, helpers: helpers, chip: "Apple M2", caches: folder)
+        let oldEncoder = SpeechModelAssets.manifest(for: "cohere-transcribe-2-neural-fp16").files.reduce(Int64(0)) { $0 + $1.size }
+        try expect(moved[.cohere].roomNeeded == oldEncoder + 4_000_000_000, "An incompatible encoder counted as downloaded")
+        let full = open(helpers: helpers)
+        try expect(full.active == .cohere && full[.nano].state == .notInstalled, "The choice made before there were two didn't keep its model")
+        // What macOS compiled is gone: it's made again once, and then only after it was used.
+        let program = folder.appendingPathComponent("restores"), fails = folder.appendingPathComponent("fails"), runs = folder.appendingPathComponent("runs")
+        try "#!/bin/sh\necho $1 >> '\(runs.path)'\n[ ! -e '\(fails.path)' ]\n".write(to: program, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: program.path)
+        let transcriber = CohereTranscriber(identifier: "cohere-transcribe-2", executable: program, model: root, neural: root, caches: folder)
+        func restored(used: Bool = false, compiling: Bool = true) async throws -> Int {
+            full.ended(transcriber, used: used, compiling: compiling)
+            try await Task.sleep(for: .milliseconds(20))
+            for _ in 0..<500 where full.isRepairing { try await Task.sleep(for: .milliseconds(20)) }
+            try expect(!full.isRepairing, "Repair never finished")
+            return ((try? String(contentsOf: runs, encoding: .utf8)) ?? "").split(separator: "\n").filter { $0 == "restore" }.count
+        }
+        try expect(try await restored(compiling: false) == 0 && full.offersNeuralEngine, "A copy that isn't missing was made again")
+        try expect(try await restored() == 1 && full.offersNeuralEngine, "A missing copy wasn't made again")
+        try expect(try await restored(used: true, compiling: false) == 1 && full.offersNeuralEngine, "A copy that works was made again")
+        try expect(try await restored() == 2 && full.offersNeuralEngine, "A copy lost after it was used wasn't made again")
+        try expect(try await restored() == 2 && !full.offersNeuralEngine, "A copy that never lasts is made again and again")
+        // With a byte too little it isn't tried, and no recording compiles either, until there's room. A try that fails is
+        // the last one.
+        free -= 1
+        let next = open(helpers: helpers)
+        func tries() async throws -> Int {
+            for _ in 0..<500 where next.isRepairing { try await Task.sleep(for: .milliseconds(20)) }
+            try expect(!next.isRepairing, "Repair never finished")
+            return try String(contentsOf: runs, encoding: .utf8).split(separator: "\n").count
+        }
+        next.ended(transcriber, used: false, compiling: true)
+        try expect(!next.isRepairing && !next.offersNeuralEngine, "A copy was made again without room for it")
+        next.repairCopy(transcriber)
+        try expect(try await tries() == 2 && !next.offersNeuralEngine, "Without room, the work wasn't left to the GPU")
+        free += 1
+        var busy = false
+        next.isTranscribing = { busy }
+        next.whenQuiet = {
+            // Another recording started while waiting for dictation.
+            if !busy {
+                busy = true
+                next.whenQuiet = {}
+            }
+        }
+        next.repairCopy(transcriber)
+        for _ in 0..<100 where !busy { try await Task.sleep(for: .milliseconds(10)) }
+        try expect(busy && (try String(contentsOf: runs, encoding: .utf8)).split(separator: "\n").count == 2, "Repair started during a recording")
+        busy = false
+        try expect(next.isRepairing && !next.offersNeuralEngine, "Room that came back wasn't noticed, or a recording compiles beside the repair")
+        try expect(try await tries() == 3 && next.offersNeuralEngine, "A copy made once there was room isn't used")
+        next.ended(transcriber, used: true, compiling: false)
+        FileManager.default.createFile(atPath: fails.path, contents: nil)
+        next.ended(transcriber, used: false, compiling: true)
+        try expect(try await tries() == 4 && !next.offersNeuralEngine && next[.cohere].state == .ready, "A repair that failed didn't leave the work to the GPU")
+        try pretend("cohere-transcribe-2-nano", ["cohere-transcribe-2-nano"])
+        // What's in use goes on while another is fetched, and after that is stopped.
+        let model = open(helpers: helpers)
+        model.choose(.nano)
+        try expect(model.active == .nano && model.pending == nil && open(helpers: helpers).active == .nano, "A model that was ready wasn't used at once")
+        model.remove(.cohere)
+        try expect(model.active == .nano && model[.nano].state == .ready, "Deleting one model touched the other")
+        let left = root.appendingPathComponent("cohere-transcribe-2")
+        for _ in 0..<200 where FileManager.default.fileExists(atPath: left.path) { try await Task.sleep(for: .milliseconds(20)) }
+        try expect(!FileManager.default.fileExists(atPath: left.path) && model[.cohere].state == .notInstalled, "Delete left files behind")
+        model.choose(.cohere)
+        try expect(model.pending == .cohere && model.active == .nano, "The model in use changed before the next one was ready")
+        model.cancel()
+        try expect(model.pending == nil && model.active == .nano && model[.cohere].state == .notInstalled, "A stopped download changed the model in use")
+        await model.shutdown()
+
+        // Deleted while a recording is about to use it: that one gets what's in use then, and nothing is left of the model.
+        let deleted = open(helpers: helpers), nano = root.appendingPathComponent("cohere-transcribe-2-nano")
+        let asked = Task.immediate { try await deleted.transcriber() }
+        deleted.remove(.nano)
+        try expect(try await asked.value == nil && deleted.active == .parakeet, "A recording failed because its model was deleted")
+        for _ in 0..<200 where FileManager.default.fileExists(atPath: nano.path) { try await Task.sleep(for: .milliseconds(20)) }
+        try expect(!FileManager.default.fileExists(atPath: nano.path) && deleted[.nano].state == .notInstalled, "A deleted model came back")
+        defaults.set("cohere-nano", forKey: RecordingSpeechModel.choiceKey)
+        try pretend("cohere-transcribe-2-nano", ["cohere-transcribe-2-nano"])
+
+        // Files at the right sizes aren't enough: the first check of their contents finds these out.
+        let damaged = open(helpers: helpers)
+        try expect(damaged.active == .nano, "A prepared model wasn't found again")
+        let used = try? await damaged.transcriber()
+        try expect(used == nil, "A damaged model was used")
+        guard case .failed = damaged[.nano].state else { throw CheckFailure(message: "A model that can't start stayed ready") }
+        try expect(damaged.active == .parakeet && open(helpers: helpers).active == .parakeet, "A model that can't start was used again")
+        let cache = folder.appendingPathComponent("goblin-transcriber")
+        let files = root.appendingPathComponent("cohere-transcribe-2")
+        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: files, withIntermediateDirectories: true)
+        let unavailable = open(helpers: root)
+        unavailable.remove(.cohere)
+        for _ in 0..<200 where FileManager.default.fileExists(atPath: cache.path) { try await Task.sleep(for: .milliseconds(20)) }
+        try expect(!FileManager.default.fileExists(atPath: cache.path) && !FileManager.default.fileExists(atPath: files.path),
+                   "A build without the helper left its files or compiled cache behind")
+        let folders = ["Apple M1", "Apple M3 Max", "Apple M4 Pro", "Apple M5", "Apple M6", ""].map { RecordingSpeechModel.encoder(for: $0)?.folder }
+        try expect(folders == ["encoder-fp16", "encoder-fp16", "encoder", "encoder", nil, nil], "A chip got another chip's Neural Engine files")
+        print("PASS recordings start with Parakeet, go on with the model in use until another is ready, and fail where someone sees it")
     }
 
     @MainActor private static func settle(_ service: SpeechModelService) async throws {
@@ -932,7 +1075,7 @@ private final class DownloadFixtureProtocol: URLProtocol, @unchecked Sendable {
             try await shoot("model-all-" + suffix, page(true), dark: dark)
             try await shoot("model-hebrew-" + suffix, page(language: "he"), dark: dark)
             try await shoot("model-empty-" + suffix, page(query: "sensevoice"), dark: dark)
-            try await shoot("model-languages-" + suffix, ModelLanguagesPopover(model: SpeechModelCatalog.parakeet),
+            try await shoot("model-languages-" + suffix, ModelLanguagesPopover(name: SpeechModelCatalog.parakeet.name, codes: SpeechModelCatalog.parakeet.capabilities.languageCodes),
                             width: 320, height: 330, dark: dark)
             try await shoot("model-accessible-" + suffix, page(), dark: dark, accessible: true)
         }

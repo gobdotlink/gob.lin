@@ -103,9 +103,19 @@ struct SettingsView: View {
                             .labelsHidden().pickerStyle(.segmented).tint(GoblinBrand.moss)
                             .frame(maxWidth: 440).padding(.vertical, 6)
                         }
-                        Form { sectionContents }
-                            .formStyle(PlateFormStyle(maxWidth: section == .dictionary ? 920 : 760))
-                            .id(section.id)
+                        ScrollViewReader { proxy in
+                            Form { sectionContents }
+                                .formStyle(PlateFormStyle(maxWidth: section == .dictionary ? 920 : 760))
+                                .id(section.id)
+                                .onChange(of: model.showsRecordingModel, initial: true) { _, shows in
+                                    guard shows, section == .advanced else { return }
+                                    // Once the page is laid out: in a small window the choice is below the catalog.
+                                    DispatchQueue.main.async {
+                                        proxy.scrollTo(RecordingModelSection.place, anchor: .center)
+                                        model.showsRecordingModel = false
+                                    }
+                                }
+                        }
                     }
                 }
             }
@@ -137,7 +147,7 @@ struct SettingsView: View {
             GeneralSettingsView(model: model, cleanup: cleanup, cleanupProblem: model.commandCleanupProblem(cleanup))
         case .audio: AudioSettingsView(permissions: model.permissions, preview: model.audioPreview, microphones: model.microphones)
         case .advanced:
-            if let speechModels { ModelSettingsView(service: speechModels) }
+            if let speechModels { ModelSettingsView(service: speechModels, recordings: model.recordings.speechModel) }
             else { Section { Text("The speech model service is not connected.").foregroundStyle(.secondary) } }
         case .dictionary: DictionarySettingsView(model: model.dictionary, service: speechModels ?? model.speechModels, defaults: model.defaults)
         case .writing, .profiles, .cleanup:

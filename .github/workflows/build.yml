@@ -34,7 +34,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: .build
-          key: spm-v2-${{ steps.xcode.outputs.build }}-${{ steps.xcode.outputs.image }}-${{ hashFiles('Package.resolved') }}
+          key: spm-v2-${{ steps.xcode.outputs.build }}-${{ steps.xcode.outputs.image }}-${{ hashFiles('Package.resolved', 'scripts/build-transcriber.sh', 'Helpers/Transcriber/*', 'Helpers/TranscriberNano/Package.*', 'Helpers/TranscriberNano/Sources/*/*') }}
           restore-keys: spm-v2-${{ steps.xcode.outputs.build }}-
       - name: Build package, smoke executables and tests together
         run: swift build --build-tests --disable-index-store --disable-build-manifest-caching
@@ -56,6 +56,14 @@ jobs:
       - name: Check dictionary and text-processing guardrails
         # Concurrent media work can starve cancellation and deadline tests on small runners.
         run: swift test --skip-build --no-parallel
+      # Kept in .build, so this does nothing while the restored ones are up to date.
+      - name: Build the recordings transcribers
+        run: |
+          xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+          scripts/build-transcriber.sh
+      - name: Check what the Nano transcriber does with sound and text
+        # Native SwiftPM copies the Metal sources without compiling them on Xcode 26.
+        run: swift test --build-system native --package-path Helpers/TranscriberNano --scratch-path "$RUNNER_TEMP/transcriber-nano" --force-resolved-versions
       - name: Check credentials, updater, live delivery, capture, meeting levels and media ownership
         env:
           GOBLIN_PREBUILT: '1'

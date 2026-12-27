@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import GoblinEngines
 
@@ -85,4 +86,41 @@ func theMeetingSpeakerModelIsPinnedLikeTheSpeechModels(preset: String) throws {
         } catch SpeechModelStoreError.invalidCache { }
         try Data("good".utf8).write(to: url)
     }
+}
+
+/// A server that takes a request and never answers.
+private final class SilentServer: URLProtocol, @unchecked Sendable {
+    static let requests = Mutex((begun: 0, ended: 0))
+    static func wait(until done: ((begun: Int, ended: Int)) -> Bool) async throws {
+        for _ in 0..<500 where !done(requests.withLock { $0 }) { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(done(requests.withLock { $0 }))
+    }
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() { Self.requests.withLock { $0.begun += 1 } }
+    override func stopLoading() { Self.requests.withLock { $0.ended += 1 } }
+}
+
+@Test func stoppingADownloadEndsItsRequestAndTheNextTryBegins() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [SilentServer.self]
+    let files = PinnedModelFiles(manifestID: "nemotron-3-diarization-offline", directory: directory, configuration: configuration)
+    for round in 1...2 {
+        let first = Task { try await files.ensureAvailable() }
+        try await SilentServer.wait { $0.begun == round }
+        // Cancelling a caller leaves the shared download running.
+        first.cancel()
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(SilentServer.requests.withLock { $0.ended } == round - 1)
+        await files.stop()
+        await #expect(throws: CancellationError.self) { try await first.value }
+        try await SilentServer.wait { $0.ended == round }
+    }
+    // A caller that had given up before doesn't begin one.
+    let late = Task { try? await Task.sleep(for: .seconds(60)); return try await files.ensureAvailable() }
+    late.cancel()
+    await #expect(throws: CancellationError.self) { try await late.value }
+    #expect(SilentServer.requests.withLock { $0.begun } == 2)
 }

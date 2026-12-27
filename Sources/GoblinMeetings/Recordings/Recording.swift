@@ -193,6 +193,8 @@ public struct RecordingTranscript: Codable, Sendable, Equatable {
     public var hasWordTimes: Bool
     /// Why voices weren't told apart, as a sentence; nil when they were.
     public var speakersNote: String?
+    /// Says that words are missing, as a sentence; nil when none are known to be.
+    public var missingNote: String?
     public var createdAt: Date
 
     public init(turns: [TranscriptTurn], engine: String, hasWordTimes: Bool, speakersNote: String? = nil, createdAt: Date = Date()) {

@@ -49,6 +49,7 @@ struct DictationLanguageSection: View {
 
 struct ModelSettingsView: View {
     @ObservedObject var service: SpeechModelService
+    var recordings: RecordingSpeechModel?
     @State private var selectionError: String?
     @State private var failedModelID: String?
     @State private var showAllModels = false
@@ -56,8 +57,9 @@ struct ModelSettingsView: View {
     @State private var languageFilter = "all"
     @State private var downloadedModelIDs: Set<String> = []
 
-    init(service: SpeechModelService, showAllModels: Bool = false, search: String = "", languageFilter: String = "all") {
+    init(service: SpeechModelService, recordings: RecordingSpeechModel? = nil, showAllModels: Bool = false, search: String = "", languageFilter: String = "all") {
         self.service = service
+        self.recordings = recordings
         _showAllModels = State(initialValue: showAllModels)
         _search = State(initialValue: search)
         _languageFilter = State(initialValue: languageFilter)
@@ -68,7 +70,7 @@ struct ModelSettingsView: View {
             Section {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        CapsHeader("Speech Model").padding(.leading, 14)
+                        CapsHeader("Dictation").padding(.leading, 14).accessibilityAddTraits(.isHeader)
                         Spacer()
                         Picker("Catalog", selection: $showAllModels) {
                             Text("Recommended \(SpeechModelCatalog.recommended.count)").tag(false)
@@ -107,6 +109,7 @@ struct ModelSettingsView: View {
                 }
             }
             .containerValue(\.plateless, true)
+            if let recordings { RecordingModelSection(model: recordings, dictation: service.selectedModel, downloaded: downloadedModelIDs) }
             Section {
                 LabeledContent {
                     Picker("Unload after idle", selection: $service.idleTimeout) {
@@ -201,10 +204,8 @@ struct SpeechModelRow: View {
     let downloaded: Bool
     var selectionError: String?
     let select: () -> Void
-    @State private var showLanguages = false
     @State private var showProgressDetails = false
     @State private var showFailureDetails = false
-    @Environment(\.colorSchemeContrast) private var contrast
 
     /// A name, a summary and a details line, with 8 pt above and below.
     static let height: CGFloat = 72
@@ -213,43 +214,21 @@ struct SpeechModelRow: View {
     private var pending: Bool { service.pendingModel?.id == model.id }
 
     var body: some View {
-        HStack(spacing: 16) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(model.name).fontWeight(.semibold)
-                Text(model.selectionSummary).font(.status).foregroundStyle(.secondary).lineLimit(1)
-                // The dictionary marker is the first thing to go when the row is narrow.
-                ViewThatFits(in: .horizontal) {
-                    if model.capabilities.customVocabulary { details(dictionary: true) }
-                    details(dictionary: false)
-                }.font(.meta).foregroundStyle(.secondary)
-            }.frame(maxWidth: .infinity, alignment: .leading)
-            VStack(spacing: 4) { action }
-                .font(.status).frame(width: 128)
-        }
-        // The current model is an inset tinted row, like first run's current permission.
-        .padding(.horizontal, 10).frame(height: Self.height)
-        .background(current ? (contrast == .increased ? GoblinBrand.moss.opacity(0.3) : GoblinBrand.selection) : Color.clear,
-                    in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
-        .accessibilityElement(children: .contain)
+        ModelRowLayout(name: model.name, summary: model.selectionSummary, current: current) {
+            // The dictionary marker is the first thing to go when the row is narrow.
+            ViewThatFits(in: .horizontal) {
+                if model.capabilities.customVocabulary { details(dictionary: true) }
+                details(dictionary: false)
+            }
+        } action: { action }
+            .frame(height: Self.height)
     }
 
     private func details(dictionary: Bool) -> some View {
         HStack(spacing: 5) {
             Text(modelSize(model)).monospacedDigit()
             Text("·")
-            Button {
-                showLanguages = true
-            } label: {
-                HStack(spacing: 3) {
-                    Text(model.capabilities.languageCodes.count == 1 ? "\(languageName(model.capabilities.languageCodes[0])) only"
-                         : "\(model.capabilities.languageCodes.count) languages").monospacedDigit()
-                        .underline(color: GoblinBrand.mossText.opacity(0.4))
-                    Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
-                }.contentShape(Rectangle())
-            }
-            .buttonStyle(.plain).foregroundStyle(GoblinBrand.mossText)
-            .accessibilityLabel("Show languages supported by \(model.name)")
-            .popover(isPresented: $showLanguages) { ModelLanguagesPopover(model: model) }
+            ModelLanguagesLink(name: model.name, codes: model.capabilities.languageCodes)
             Text("·")
             Text(model.capabilities.livePreview ? "Text while speaking" : "Text after recording")
             if dictionary {
@@ -309,17 +288,6 @@ struct SpeechModelRow: View {
             }.controlSize(.small)
         case .stopped: status(.off, "Stopped")
         }
-    }
-
-    private func wideButton(_ title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) { Text(title).frame(maxWidth: .infinity) }.buttonStyle(.bordered)
-    }
-
-    private func status(_ light: LightState, _ text: String) -> some View {
-        HStack(spacing: 5) {
-            StatusLight(state: light)
-            Text(text).font(.meta).foregroundStyle(.secondary)
-        }.accessibilityElement(children: .combine)
     }
 
     private func preparation(_ progress: SpeechModelPreparationProgress, cancellable: Bool) -> some View {
@@ -387,14 +355,268 @@ struct SpeechModelRow: View {
     }
 }
 
+/// A model in a list of choices: its name, what it's good for and a details line, beside what can be done with it.
+private struct ModelRowLayout<Details: View, Action: View>: View {
+    let name: String
+    let summary: String
+    let current: Bool
+    /// A summary that can be a whole sentence gets the lines it needs, and the row the height.
+    var grows = false
+    @ViewBuilder var details: Details
+    @ViewBuilder var action: Action
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        HStack(spacing: 16) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(name).fontWeight(.semibold)
+                Text(summary).font(.status).foregroundStyle(.secondary).lineLimit(grows ? nil : 1).fixedSize(horizontal: false, vertical: grows)
+                details.font(.meta).foregroundStyle(.secondary)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            VStack(spacing: 4) { action }
+                .font(.status).frame(width: 128)
+        }
+        // The current model is an inset tinted row, like first run's current permission.
+        .padding(.horizontal, 10).padding(.vertical, grows ? 7 : 0).frame(minHeight: SpeechModelRow.height)
+        .background(current ? (contrast == .increased ? GoblinBrand.moss.opacity(0.3) : GoblinBrand.selection) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
+        .accessibilityElement(children: .contain)
+    }
+}
+
+private func wideButton(_ title: String, action: @escaping () -> Void) -> some View {
+    Button(action: action) { Text(title).frame(maxWidth: .infinity) }.buttonStyle(.bordered)
+}
+
+private func status(_ light: LightState, _ text: String) -> some View {
+    HStack(spacing: 5) {
+        StatusLight(state: light)
+        Text(text).font(.meta).foregroundStyle(.secondary)
+    }.accessibilityElement(children: .combine)
+}
+
+/// Which model transcribes new recordings: the Parakeet they've always had, or one that's fetched only when someone asks
+/// for it. Dictation and meetings never use this choice.
+struct RecordingModelSection: View {
+    @ObservedObject var model: RecordingSpeechModel
+    let dictation: SpeechModelDescriptor
+    /// The models from the catalog that are on this Mac.
+    let downloaded: Set<String>
+
+    /// Where Recordings › Add › Transcription Model… opens the page.
+    static let place = "recording-model"
+
+    /// The Parakeet recordings use: dictation's own when it can serve them, else a separate one.
+    static func parakeet(dictation: SpeechModelDescriptor) -> SpeechModelDescriptor {
+        dictation.servesMeetings ? dictation : SpeechModelCatalog.parakeet
+    }
+
+    /// The name of a choice, which for Parakeet is that of the one recordings use.
+    static func name(of choice: RecordingSpeechModel.Choice, dictation: SpeechModelDescriptor) -> String {
+        choice == .parakeet ? parakeet(dictation: dictation).name : choice.name
+    }
+
+    private var parakeet: SpeechModelDescriptor { Self.parakeet(dictation: dictation) }
+
+    var body: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 4) {
+                    CapsHeader("New Recordings").accessibilityAddTraits(.isHeader)
+                    InfoButton {
+                        Text("Each recording uses the current model when transcription starts, including recordings already waiting. This choice leaves existing transcripts, dictation and meetings unchanged.")
+                        Text("Every model here runs on this Mac, so the audio never leaves it. The Cohere models detect the language by themselves.")
+                    }
+                }
+                .padding(.leading, 14)
+                Plate(padding: 0) {
+                    VStack(spacing: 2) {
+                        ForEach(RecordingSpeechModel.Choice.allCases) { choice in
+                            if choice == .parakeet { parakeetRow } else {
+                                OptionalModelRow(model: model, choice: choice, parakeet: parakeet, inUse: Self.name(of: model.active, dictation: dictation))
+                            }
+                        }
+                    }.padding(4)
+                }
+            }
+            .id(Self.place)
+        }
+        .containerValue(\.plateless, true)
+    }
+
+    /// The languages of an optional model, as its row opens them.
+    static func languages(_ model: RecordingSpeechModel, _ choice: RecordingSpeechModel.Choice, parakeet: SpeechModelDescriptor) -> ModelLanguagesPopover {
+        ModelLanguagesPopover(name: choice.name, codes: model[choice].languages, note: OptionalModelRow.otherLanguages(parakeet))
+    }
+
+    private var parakeetRow: some View {
+        let current = model.active == .parakeet, here = downloaded.contains(parakeet.id)
+        return ModelRowLayout(name: parakeet.name, summary: dictation.servesMeetings ? "The default. Shared with dictation."
+                                : "The default. Dictation uses \(dictation.name) instead.", current: current, grows: true) {
+            recordingModelDetails(modelSize(parakeet), name: parakeet.name, codes: parakeet.capabilities.languageCodes)
+        } action: {
+            if current {
+                currentLabel
+                status(here ? .ready : .off, here ? "Downloaded" : "\(modelSize(parakeet)) on first use")
+            } else {
+                wideButton("Use Model") { model.choose(.parakeet) }.disabled(model.pending != nil)
+                    .accessibilityLabel("Use \(parakeet.name) for new recordings")
+                Text(here ? "Downloaded" : "\(modelSize(parakeet)) on first use").font(.meta).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+/// A model for new recordings that has to be downloaded first. While one is, the others wait: `pending` holds their buttons.
+private struct OptionalModelRow: View {
+    @ObservedObject var model: RecordingSpeechModel
+    let choice: RecordingSpeechModel.Choice
+    let parakeet: SpeechModelDescriptor
+    /// The name of the model new recordings get now.
+    let inUse: String
+    @State private var confirmingDelete = false
+
+    private var name: String { choice.name }
+    private var mine: RecordingSpeechModel.Model { model[choice] }
+    private var size: String { modelSize(mine.downloadBytes) }
+    /// All of it is here, from a check that was cancelled or failed.
+    private var isWhole: Bool { mine.reusableBytes >= mine.downloadBytes }
+    /// The size, with how much of it an earlier try left here.
+    private var download: String {
+        switch mine.state {
+        case .notInstalled where mine.keptBytes > 0, .failed where mine.keptBytes > 0:
+            isWhole ? "\(size) downloaded" : "\(modelSize(mine.reusableBytes)) of \(size) downloaded"
+        default: size
+        }
+    }
+
+    static func otherLanguages(_ parakeet: SpeechModelDescriptor) -> String {
+        "Other languages can produce incorrect transcripts without warning. \(parakeet.name) also supports Russian, Ukrainian and Czech."
+    }
+
+    var body: some View {
+        ModelRowLayout(name: name, summary: summary, current: model.active == choice, grows: true) {
+            recordingModelDetails(download, name: name, codes: mine.languages, note: Self.otherLanguages(parakeet),
+                                  room: mine.state == .notInstalled ? "Needs \(modelSize(mine.roomNeeded)) free" : nil)
+        } action: { action }
+        .confirmationDialog("Delete \(name)?", isPresented: $confirmingDelete) {
+            Button("Delete Download", role: .destructive) { model.remove(choice) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("New recordings keep using \(inUse). Your transcripts stay. To use \(name) again, I'd have to download it again (\(size)).")
+        }
+    }
+
+    /// What it's good for, or whatever matters more just now.
+    private var summary: String {
+        switch mine.state {
+        case .unavailable(let reason), .failed(let reason): reason
+        case .downloading: "New recordings use \(inUse) until this is ready."
+        case .preparing where choice == .cohere: "Downloaded. Checking it can take a few minutes, after any call or dictation ends."
+        case .preparing: "Downloaded. Checking that it works here, after any call or dictation ends."
+        case .notInstalled, .ready: choice == .cohere ? "Best for accuracy. Takes longer than Nano." : "Faster than the full model, with a smaller download."
+        }
+    }
+
+    @ViewBuilder private var action: some View {
+        switch mine.state {
+        case .unavailable:
+            status(.off, "Not available")
+            if mine.keptBytes > 0 { delete }
+        case .notInstalled:
+            choose(isWhole ? "Use Model" : "Download & Use", label: "\(isWhole ? "Use" : "Download and use") \(name) for new recordings, \(download)")
+            if mine.keptBytes > 0 { delete } else { Text("Download required").font(.meta).foregroundStyle(.secondary) }
+        case .downloading(let fraction):
+            HStack(spacing: 4) {
+                Text("Downloading…")
+                Spacer(minLength: 0)
+                Text(fraction, format: .percent.precision(.fractionLength(0))).monospacedDigit()
+            }
+            .font(.meta).accessibilityHidden(true)
+            ProgressView(value: fraction).tint(GoblinBrand.moss).accessibilityLabel("\(name) download progress")
+            cancel.help("Keeps what's downloaded so far")
+        case .preparing:
+            Text("Checking…").font(.meta).accessibilityHidden(true)
+            ProgressView().controlSize(.small).frame(height: 12).accessibilityLabel("Checking \(name)")
+            cancel
+        case .ready where model.active == choice:
+            currentLabel
+            status(.ready, "Ready offline")
+        case .ready:
+            choose("Use Model", label: "Use \(name) for new recordings")
+            delete
+        case .failed:
+            status(.problem, "Couldn't finish")
+            choose("Try Again", label: "Try \(name) again")
+            if mine.keptBytes > 0 { delete }
+        }
+    }
+
+    private func choose(_ title: String, label: String) -> some View {
+        wideButton(title) { model.choose(choice) }.disabled(model.pending != nil).accessibilityLabel(label)
+    }
+
+    private var cancel: some View {
+        Button("Cancel") { model.cancel() }.controlSize(.small).accessibilityLabel("Cancel getting \(name)")
+    }
+
+    private var delete: some View {
+        Button("Delete Download…") { confirmingDelete = true }.buttonStyle(.plain).font(.meta).foregroundStyle(GoblinBrand.mossText)
+            .frame(minHeight: 20).contentShape(.rect).accessibilityLabel("Delete the \(name) download")
+    }
+}
+
+private var currentLabel: some View {
+    Label("Current", systemImage: "checkmark").fontWeight(.semibold).foregroundStyle(GoblinBrand.mossText)
+}
+
+/// `room` is the space it takes to get it: the download, and what macOS makes of it once it's here.
+@MainActor private func recordingModelDetails(_ size: String, name: String, codes: [String], note: String? = nil, room: String? = nil) -> some View {
+    HStack(spacing: 5) {
+        Text(size).monospacedDigit()
+        Text("·")
+        ModelLanguagesLink(name: name, codes: codes, note: note)
+        Text("·")
+        Text("Runs on this Mac")
+        if let room {
+            Text("·")
+            Text(room).monospacedDigit()
+        }
+    }
+}
+
+/// "25 languages", which opens the list of them.
+private struct ModelLanguagesLink: View {
+    let name: String
+    let codes: [String]
+    var note: String?
+    @State private var shown = false
+
+    var body: some View {
+        Button { shown = true } label: {
+            HStack(spacing: 3) {
+                Text(codes.count == 1 ? "\(languageName(codes[0])) only" : "\(codes.count) languages").monospacedDigit()
+                    .underline(color: GoblinBrand.mossText.opacity(0.4))
+                Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
+            }.contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).foregroundStyle(GoblinBrand.mossText)
+        .accessibilityLabel("Show languages supported by \(name)")
+        .popover(isPresented: $shown) { ModelLanguagesPopover(name: name, codes: codes, note: note) }
+    }
+}
+
 struct ModelLanguagesPopover: View {
-    let model: SpeechModelDescriptor
+    let name: String
+    let codes: [String]
+    /// What happens in a language that isn't listed, when that needs saying.
+    var note: String?
     @State private var search = ""
     @FocusState private var searchFocused: Bool
     @Environment(\.dismiss) private var dismiss
 
     private var languages: [String] {
-        sortedLanguages(model.capabilities.languageCodes).filter {
+        sortedLanguages(codes).filter {
             search.isEmpty || languageName($0).localizedStandardContains(search) || $0.localizedStandardContains(search)
         }
     }
@@ -404,7 +626,7 @@ struct ModelLanguagesPopover: View {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Supported Languages").font(.row.weight(.semibold))
-                    Text(model.name).font(.status).foregroundStyle(.secondary)
+                    Text(name).font(.status).foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button("Close", systemImage: "xmark") { dismiss() }.labelStyle(.iconOnly)
@@ -418,8 +640,9 @@ struct ModelLanguagesPopover: View {
                     ForEach(languages, id: \.self) { code in Text(languageName(code)).font(.status) }
                 }
             }.frame(height: 180)
-            Text("\(languages.count) of \(model.capabilities.languageCodes.count) supported languages")
+            Text("\(languages.count) of \(codes.count) supported languages")
                 .font(.meta).monospacedDigit().foregroundStyle(.secondary)
+            if let note { Text(note).font(.status).fixedSize(horizontal: false, vertical: true) }
         }
         .padding(16).frame(width: 320)
         .onAppear { searchFocused = true }
@@ -432,9 +655,8 @@ private func languageName(_ code: String) -> String {
 private func sortedLanguages(_ codes: [String]) -> [String] {
     codes.sorted { languageName($0).localizedStandardCompare(languageName($1)) == .orderedAscending }
 }
-private func modelSize(_ model: SpeechModelDescriptor) -> String {
-    ByteCountFormatter.string(fromByteCount: model.downloadBytes, countStyle: .decimal)
-}
+private func modelSize(_ model: SpeechModelDescriptor) -> String { modelSize(model.downloadBytes) }
+private func modelSize(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .decimal) }
 
 private func dictionarySupport(_ model: SpeechModelDescriptor) -> String {
     model.capabilities.customVocabulary ? "Spelling hints while recognizing" : "Aliases and Cleanup only"

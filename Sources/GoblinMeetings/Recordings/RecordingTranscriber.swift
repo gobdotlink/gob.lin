@@ -43,14 +43,80 @@ public enum RecordingTranscriber {
         try Task.checkCancellation()
         segments = timed(segments)
         log(String(format: "transcribed %.0f s of sound into %d lines in %.1f s", audio.seconds, segments.count, Date().timeIntervalSince(started)))
-
-        var heard: (spans: [DiarizedSpan], note: String?) = ([], nil)
+        var told: Voices = ([], nil)
         if !segments.isEmpty {
             progress(RecordingProgress(stage: .transcript, detail: "Telling the voices apart"))
-            heard = try await voices(url, seconds: audio.seconds, diarizer: diarizer, pause: pause, log: log)
+            told = try await voices(url, seconds: audio.seconds, diarizer: diarizer, pause: pause, log: log)
         }
-        return RecordingTranscript(turns: turns(segments, spans: heard.spans), engine: engine.identifier,
-                                   hasWordTimes: segments.allSatisfy { !$0.words.isEmpty }, speakersNote: heard.note)
+        return transcript(segments, voices: told, engine: engine.identifier)
+    }
+
+    #if os(macOS)
+    /// Whether the voices can be told apart while Cohere Transcribe works. With 8 GB of memory both at once would fill it.
+    /// And their model's download has a progress of its own and doesn't stop when asked, so the first time it comes after
+    /// the words, which then don't wait for it, whether they fail, are stopped or there are none.
+    private static var fitsVoicesAlongside: Bool {
+        ProcessInfo.processInfo.physicalMemory >= 16 << 30 && MeetingSpeakerModel.files(preset: MeetingPostProcessOptions.defaultPreset).isDownloaded
+    }
+
+    /// The same with Cohere Transcribe, which finds the speech and cuts the sound by itself. It runs outside gob.lin, so
+    /// the voices can be told apart meanwhile instead of after it (`together`; nil decides by what fits).
+    static func transcribe(_ url: URL, facts: RecordingMediaFacts, cohere: CohereTranscriber, diarizer: MeetingDiarizer?,
+                           together: Bool? = nil,
+                           pause: @escaping RecordingPause, progress: @escaping @Sendable (RecordingProgress) -> Void,
+                           log: @escaping @Sendable (String) -> Void) async throws -> RecordingTranscript {
+        progress(RecordingProgress(stage: .transcript, detail: "Getting the speech model ready"))
+        let started = Date()
+        // One that may be too long waits until its sound has been measured. Leaving here early, for a stop or because there
+        // are no words, stops this too.
+        let early = (together ?? fitsVoicesAlongside) && facts.duration > 0 && facts.duration <= longestForVoices
+        async let alongside: Voices? = early ? voices(url, seconds: facts.duration, diarizer: diarizer, pause: pause, log: log) : nil
+        let heard: CohereTranscriber.Heard, seconds: Double
+        do { (heard, seconds) = try await listen(to: url, facts: facts, with: cohere, pause: pause, progress: progress, log: log) } catch let failure as CohereTranscriber.Failure {
+            log("Cohere Transcribe: \(failure.reason)")
+            guard cohere.neural != nil else { throw failure }
+            // The Neural Engine is the likelier cause, and the GPU does the same work alone.
+            do { (heard, seconds) = try await listen(to: url, facts: facts, with: cohere.onGPUAlone, pause: pause, progress: progress, log: log) } catch let failure as CohereTranscriber.Failure {
+                log("Cohere Transcribe, on the GPU alone: \(failure.reason)")
+                throw failure
+            }
+        }
+        log(String(format: "transcribed %.0f s of sound into %d parts in %.1f s", seconds, heard.segments.count, Date().timeIntervalSince(started)))
+        var told: Voices = ([], nil)
+        if !heard.segments.isEmpty {
+            progress(RecordingProgress(stage: .transcript, detail: "Telling the voices apart"))
+            if let done = try await alongside { told = done } else {
+                told = try await voices(url, seconds: seconds, diarizer: diarizer, pause: pause, log: log)
+            }
+        }
+        var transcript = transcript(heard.segments, voices: told, engine: cohere.identifier)
+        if heard.missing > 0 {
+            transcript.missingNote = heard.segments.isEmpty || heard.missing > seconds / 10
+                ? "I missed a lot of this. Cohere Transcribe supports 14 languages."
+                : "I may have missed a few words where there was a lot to write down at once."
+        }
+        return transcript
+    }
+
+    private static func listen(to url: URL, facts: RecordingMediaFacts, with cohere: CohereTranscriber, pause: RecordingPause,
+                               progress: @escaping @Sendable (RecordingProgress) -> Void,
+                               log: @escaping @Sendable (String) -> Void) async throws -> (CohereTranscriber.Heard, Double) {
+        var audio = try await RecordingAudioReader.open(url)
+        try await pause()
+        let heard = try await cohere.transcribe(&audio, pause: pause, progress: { seconds in
+            progress(RecordingProgress(stage: .transcript, fraction: facts.duration > 0 ? min(1, seconds / facts.duration) : nil))
+        }, log: log)
+        return (heard, audio.seconds)
+    }
+    #endif
+
+    /// Who talked when, and what to say if that couldn't be told.
+    private typealias Voices = (spans: [DiarizedSpan], note: String?)
+
+    /// The lines as a transcript: who said what, in paragraphs.
+    private static func transcript(_ segments: [TranscriptSegment], voices: Voices, engine: String) -> RecordingTranscript {
+        RecordingTranscript(turns: turns(segments, spans: voices.spans), engine: engine, hasWordTimes: segments.allSatisfy { !$0.words.isEmpty },
+                            speakersNote: voices.note)
     }
 
     /// How much louder the chunker hears a recording (18 dB). It takes sound for speech above a level that suits a call:
@@ -99,7 +165,7 @@ public enum RecordingTranscriber {
 
     /// Who talked when. Whatever goes wrong here costs the voices, never the words.
     private static func voices(_ url: URL, seconds: Double, diarizer: MeetingDiarizer?, pause: RecordingPause,
-                               log: @escaping @Sendable (String) -> Void) async throws -> (spans: [DiarizedSpan], note: String?) {
+                               log: @escaping @Sendable (String) -> Void) async throws -> Voices {
         let unsplit = "I couldn't tell the voices apart, so every line has the same speaker."
         guard let diarizer else { return ([], unsplit) }
         let tooLong = "It's too long for me to tell the voices apart, so every line has the same speaker."
@@ -149,7 +215,7 @@ public enum RecordingTranscriber {
         let words = turn.text.split(whereSeparator: \.isWhitespace)
         guard words.count == turn.words.count else { return [turn] }
         var starts = [0]
-        for index in words.indices.dropLast() where words[index].last.map({ ".?!…".contains($0) }) == true
+        for index in words.indices.dropLast() where words[index].last.map({ ".?!…。？！".contains($0) }) == true
             && turn.words[index].end - turn.words[starts.last!].start >= passage && turn.end - turn.words[index].end >= passage / 2 {
             starts.append(index + 1)
         }

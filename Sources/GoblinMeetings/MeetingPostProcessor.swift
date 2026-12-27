@@ -192,7 +192,9 @@ public struct MeetingPostProcessOptions: Sendable {
     }
 
     /// Nemotron 3 from FluidAudio, loaded from gob.lin's pinned copy; downloads and checks it on first use.
-    public static func nemotron(preset: String, modelDownload: (@Sendable (Double?) -> Void)? = nil) -> MeetingDiarizer {
+    /// `pause` is asked before each minute of sound, so a recording's work can give way or stop there. A meeting's never does.
+    public static func nemotron(preset: String, modelDownload: (@Sendable (Double?) -> Void)? = nil,
+                                pause: @escaping RecordingPause = {}) -> MeetingDiarizer {
         let files = MeetingSpeakerModel.files(preset: preset)
         return { samples, log in
             let config = MeetingSpeakerModel.config(preset: preset)
@@ -215,6 +217,7 @@ public struct MeetingPostProcessOptions: Sendable {
                 }
             }
             for start in stride(from: 0, to: samples.count, by: 960_000) {
+                try await pause()
                 diarizer.appendAudio(Array(samples[start..<min(start + 960_000, samples.count)]))
                 take(try diarizer.processBufferedAudio())
             }

@@ -45,6 +45,12 @@ extension AppModel {
         openWindow?("settings")
     }
 
+    /// Open Speech Models at the choice for recordings, wherever the page was.
+    func openRecordingModel() {
+        showsRecordingModel = true
+        openSettings(.advanced)
+    }
+
     /// Open Writing with `profile` selected.
     func openProfile(_ profile: String, page: SettingsSection = .profiles) {
         cleanupProfileFocus = profile

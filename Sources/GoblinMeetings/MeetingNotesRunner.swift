@@ -757,11 +757,11 @@ enum ToolProcess {
         var stderr: Data
     }
 
-    enum Failure: Error { case timedOut }
+    enum Failure: Error { case timedOut, stillRunning }
 
     /// `onOutput` gets stdout as it arrives, in order, off the main thread.
     static func run(_ executable: URL, _ arguments: [String], stdin: Data? = nil, environment: [String: String],
-                    directory: URL? = nil, timeout: TimeInterval, onOutput: (@Sendable (Data) -> Void)? = nil) async throws -> Result {
+                    directory: URL? = nil, timeout: TimeInterval, waitOnTimeout: Bool = false, onOutput: (@Sendable (Data) -> Void)? = nil) async throws -> Result {
         let process = Process()
         process.executableURL = executable
         process.arguments = arguments
@@ -814,7 +814,8 @@ enum ToolProcess {
                 DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) {
                     guard finished.set() else { return }
                     stop(process)
-                    continuation.resume(throwing: Failure.timedOut)
+                    let failed = waitOnTimeout && !waitForExit(process)
+                    continuation.resume(throwing: failed ? Failure.stillRunning : Failure.timedOut)
                 }
             }
         } onCancel: {
@@ -835,11 +836,18 @@ enum ToolProcess {
         return Result(status: status, stdout: stdout.value, stderr: stderr.value)
     }
 
+    /// Off the main and cooperative queues. Give the two-second escalation in stop time to finish.
+    static func waitForExit(_ process: Process) -> Bool {
+        let deadline = DispatchTime.now() + 5
+        while process.isRunning && DispatchTime.now() < deadline { usleep(20_000) }
+        return !process.isRunning
+    }
+
     /// Ends the command and its own children, and nothing else: `Process` starts each command as the leader of a new
     /// process group, whose number is the command's own until everything in it is gone. They're asked first, and
     /// ended after two seconds if any is still there. It stops looking once the group is empty, so a number used
     /// again by someone else's process is never signalled.
-    private static func stop(_ process: Process) {
+    static func stop(_ process: Process) {
         let group = process.processIdentifier
         guard process.isRunning, group > 1, getpgid(group) == group else { return }
         kill(-group, SIGTERM)
