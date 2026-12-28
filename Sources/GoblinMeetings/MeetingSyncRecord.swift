@@ -346,6 +346,7 @@ extension MeetingStore {
         row.revision += 1
         row.sent = ours ? nil : row.revision
         ledger.meetings[record.name] = row
+        if changed { exportLedger?.noteMeetingChanged(row.folder, directory: directory) }
         return changed
     }
 
@@ -367,6 +368,7 @@ extension MeetingStore {
         try? options.voices?.people.forget(meetingID: row.folder)
         try FileManager.default.removeItem(at: directory)
         ledger.meetings[id] = nil
+        exportLedger?.noteMeetingDeleted(row.folder)
         return true
     }
 

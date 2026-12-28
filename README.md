@@ -240,7 +240,7 @@ What a connected app can use depends on three switches, checked on every request
 
 | On | Tools |
 |---|---|
-| Record meetings | `list_meetings`, `search_meetings`, `get_transcript`, `get_notes` |
+| Record meetings, or Sync Meetings | `list_meetings`, `search_meetings`, `get_transcript`, `get_notes` |
 | Let AI apps read recordings (off at first) | `list_recordings`, `get_recording`, `get_recording_transcript`, `get_key_pictures` |
 | Let AI apps add recordings as well (off at first) | `import_recording`, `get_import_status` |
 
@@ -285,6 +285,18 @@ saved limit.
 Remove the key to turn this off. That stops new signed requests, and any gob.lin hasn't
 handed to Recordings yet, as turning off either of those switches does. A signed video already
 in Recordings can still start, and you can stop it there.
+
+`import_recording`, `import_automatic_recording` and `get_import_status` also return structured
+JSON in MCP `structuredContent`, with core stage readiness (`download`, `transcript` and
+`pictures`, independent of `summary`), canonical YouTube and X clip URLs, and safe retryable
+vs. terminal failure codes.
+
+Local programs can also read ready meetings and recordings incrementally as JSONL using
+`/Applications/gob.lin.app/Contents/MacOS/GoblinApp export [--since EPOCH:SEQ] [--limit N]`
+under the same switches (Record meetings or Sync Meetings for meetings; Let AI apps read
+recordings for recordings). Changes advance an atomic `export.rev` marker in gob.lin's
+Application Support folder without exporting dictations, raw audio or video, voiceprints,
+meeting screen images, or `ask.json`.
 
 For development, `goblin mcp [--root <dir>] [--recordings-root <dir>]` serves a meetings
 folder and a recordings folder from the CLI, whatever the switches say. With neither, it

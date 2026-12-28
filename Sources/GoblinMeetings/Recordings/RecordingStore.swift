@@ -23,6 +23,7 @@ public actor RecordingStore {
     }
 
     public nonisolated let root: URL
+    public nonisolated let exportLedger: LibraryExportLedger?
     /// Remember voices, as meetings have it; nil leaves voiceprints and People alone.
     private nonisolated let voices: MeetingVoiceOptions?
     /// Remembering voices was said yes to for recordings too. The yes for meetings covers no recording.
@@ -32,8 +33,9 @@ public actor RecordingStore {
     private var heard: [UUID: (stamp: [MeetingQuery.Stamp], hints: RecordingVoiceHints)] = [:]
 
     public init(root: URL = RecordingStore.defaultRoot, voices: MeetingVoiceOptions? = nil,
-                remembersVoices: @escaping @Sendable () -> Bool = { false }) {
+                remembersVoices: @escaping @Sendable () -> Bool = { false }, exportLedger: LibraryExportLedger? = nil) {
         self.root = root.standardizedFileURL
+        self.exportLedger = exportLedger
         self.voices = voices
         self.remembersVoices = remembersVoices
     }
@@ -232,6 +234,7 @@ public actor RecordingStore {
     public func add(_ recording: Recording) throws {
         try FileManager.default.createDirectory(at: directory(recording.id), withIntermediateDirectories: true)
         try write(recording, Self.recordFile, recording.id)
+        exportLedger?.noteRecordingChanged(recording.id)
     }
 
     /// Changes a recording's record. Throws `notFound` once it was deleted, so late work can't bring it back.
@@ -241,6 +244,7 @@ public actor RecordingStore {
         change(&recording)
         recording.id = id
         try write(recording, Self.recordFile, id)
+        exportLedger?.noteRecordingChanged(id)
         return recording
     }
 
@@ -284,6 +288,7 @@ public actor RecordingStore {
             names[label] = name.isEmpty ? nil : name
         }
         try write(names, Self.speakersFile, id)
+        exportLedger?.noteRecordingChanged(id)
         try learnVoices(id)
     }
 
@@ -293,6 +298,7 @@ public actor RecordingStore {
         _ = try recording(id)
         let marked = Set(read([String].self, Self.notVoicesFile, id) ?? [])
         try write((on ? marked.union(labels) : marked.subtracting(labels)).sorted(), Self.notVoicesFile, id)
+        exportLedger?.noteRecordingChanged(id)
     }
 
     /// Replaces the transcript at once. The one before stays whole until then. Names, and what isn't a voice, stay only
@@ -306,6 +312,7 @@ public actor RecordingStore {
         // The voiceprints were the old transcript's voices.
         try? FileManager.default.removeItem(at: directory(id).appendingPathComponent(Self.voicesFile))
         try write(transcript, Self.transcriptFile, id)
+        exportLedger?.noteRecordingChanged(id)
     }
 
     /// Replaces the pictures a scan found with a new scan's, whose images are in `folder`. Pictures the person kept,
@@ -318,6 +325,7 @@ public actor RecordingStore {
         let added = try index(found, from: folder, beside: kept, of: id, after: old.map(\.id).max() ?? 0)
         let keep = Set((kept + added).map(\.file))
         for moment in old where !keep.contains(moment.file) { try? FileManager.default.removeItem(at: imageURL(moment, of: id)) }
+        exportLedger?.noteRecordingChanged(id)
     }
 
     /// Adds pictures beside the ones there: one the person kept, or ones a summary looked up. Returns them with their
@@ -326,7 +334,9 @@ public actor RecordingStore {
     public func addMoments(_ found: [RecordingMoment], imagesIn folder: URL, for id: UUID) throws -> [RecordingMoment] {
         _ = try recording(id)
         let old = moments(id)
-        return try index(found, from: folder, beside: old, of: id, after: old.map(\.id).max() ?? 0)
+        let added = try index(found, from: folder, beside: old, of: id, after: old.map(\.id).max() ?? 0)
+        exportLedger?.noteRecordingChanged(id)
+        return added
     }
 
     /// Changes one picture's text, such as after reading it again.
@@ -335,6 +345,7 @@ public actor RecordingStore {
         guard let index = all.firstIndex(where: { $0.id == momentID }) else { return }
         all[index].text = text
         try write(all.sorted { $0.id < $1.id }, Self.momentsFile, id)
+        exportLedger?.noteRecordingChanged(id)
     }
 
     /// Moves new pictures' images in and saves them beside `kept`. When either fails, the images moved so far go again,
@@ -494,6 +505,7 @@ public actor RecordingStore {
             }
         }
         try write(summary, Self.summaryFile, id)
+        exportLedger?.noteRecordingChanged(id)
     }
 
     /// Saves what the writer wrote and the pictures it looked up, whose images are in `folder`, in one go. It's marked
@@ -543,6 +555,7 @@ public actor RecordingStore {
         guard var summary = summary(id) else { return }
         change(&summary)
         try write(summary, Self.summaryFile, id)
+        exportLedger?.noteRecordingChanged(id)
     }
 
     static func cited(_ summary: RecordingSummary) -> [Int] {
@@ -559,6 +572,7 @@ public actor RecordingStore {
         try voices?.people.forget(meetingID: VoiceSample.meetingID(ofRecording: id))
         try FileManager.default.removeItem(at: folder)
         heard[id] = nil
+        exportLedger?.noteRecordingDeleted(id)
     }
 
     /// Deletes media fetched from a link, keeping everything made from it. Media that can't be deleted keeps its

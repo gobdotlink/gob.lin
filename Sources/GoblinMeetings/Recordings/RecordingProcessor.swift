@@ -78,8 +78,9 @@ public struct RecordingProcessor: Sendable {
         } catch {
             log("\(stage.rawValue) failed: \(type(of: error))")
             let message = (error as? CocoaError)?.code == .fileWriteOutOfSpace ? RecordingError.noSpace.localizedDescription : error.localizedDescription
+            let failureCode = stage == .summary ? nil : RecordingFailureCode.classify(error, stage: stage)
             try await store.update(id) { recording in
-                recording[stage] = RecordingWork(.failed, message: message)
+                recording[stage] = RecordingWork(.failed, message: message, failureCode: failureCode)
                 // Nothing after a failed fetch can run, and it runs again with it.
                 if stage == .download {
                     for later in [RecordingStage.transcript, .pictures] where recording[later].status == .waiting { recording[later] = RecordingWork(.cancelled) }
@@ -140,14 +141,14 @@ public struct RecordingProcessor: Sendable {
         // A site can misstate both duration and resolution. Never keep a video over either limit.
         if let cap = fetched.maximumShortSide, facts.hasVideo,
            !(1...min(cap, RecordingDownloader.automaticShortSide(facts.duration, slack: 1))).contains(min(facts.height, facts.width)) {
-            throw RecordingError.download("That video is larger than I fetch for another app, so I didn't keep it. To add it yourself, paste its link in Recordings.")
+            throw RecordingError.download("That video is larger than I fetch for another app, so I didn't keep it. To add it yourself, paste its link in Recordings.", code: .exceedsLimit)
         }
         // Fetched again, it has to fit the times saved from it before. Another encoding of it can differ a little in length.
         let before = try await store.evidence(id), hasTimes = before.transcript?.turns.isEmpty == false || !before.moments.isEmpty
         if hasTimes, let known = before.recording.media,
            abs(known.duration - facts.duration) > 2 || (known.hasAudio && !facts.hasAudio) || (known.hasVideo && !facts.hasVideo) {
             throw RecordingError.download("What's at that link now doesn't match this recording, so I kept what I had. "
-                + "To keep both versions, add the new one as a file or use a different link.")
+                + "To keep both versions, add the new one as a file or use a different link.", code: .unsupportedMedia)
         }
         let name = "media." + (fetched.file.pathExtension.isEmpty ? "mp4" : fetched.file.pathExtension)
         let kept = store.directory(id).appendingPathComponent(name)

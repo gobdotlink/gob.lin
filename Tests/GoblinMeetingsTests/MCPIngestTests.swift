@@ -391,10 +391,171 @@ private func id(in answer: String) throws -> UUID {
         #expect(link.url.absoluteString == url)
         #expect(MCPBrowse.page(Recording(title: "Demo", source: .init(name: link.site, link: link.saved))) == url)
     }
+    // Trailing slash on /video/2 still preserves the clip identity.
+    let trailing = Recording(title: "Demo", source: .init(name: "x.com", link: .init(identity: "", page: URL(string: post + "/video/2/")!)))
+    #expect(MCPBrowse.page(trailing) == post + "/video/2")
     for bad in [post + "?x=1", post + "/video/0", post + "/video/01", post + "/video/1/extra", post + "\n",
                 "https://x.com@example.org/demo/status/123", "https://x.com.evil.org/test/status/123", "https://x.com/demo/../status/123",
                 "https://x.com/Name/status/123", "https://twitter.com/demo/status/123", "file:///tmp/video.mp4", "https://localhost/video.mp4",
                 youtube + "&list=123", youtube + "#secret", "https://www.youtube.com/watch?v=live_stream", "https://youtu.be/aBc12345678"] {
         #expect(throws: RecordingError.self) { try RecordingLink(automatic: bad) }
+    }
+}
+
+@MainActor @Test func mcpImportStructuredResultsSeparateCoreReadinessFromSummaryAndClassifyFailures() async throws {
+    let bench = try Bench()
+    let keyFile = bench.folder.appendingPathComponent("key")
+    try Data(String(repeating: "2a", count: 32).utf8).write(to: keyFile)
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyFile.path)
+
+    let server = MeetingsMCPServer(root: bench.folder.appendingPathComponent("Meetings"),
+                                   recordingsRoot: bench.store.root, automaticImports: true) { source in
+        let flags = bench.on.withLock { $0 }
+        return MCPLibraryAccess.refusal(source, meetings: false, recordings: flags.recordings, imports: flags.imports)
+    }
+
+    func rpc(_ tool: String, _ args: JSONValue) async throws -> JSONValue {
+        let req: JSONValue = ["jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                              "params": ["name": .string(tool), "arguments": args]]
+        let raw = try #require(await server.handle(line: MeetingsMCPServer.encode(req)))
+        return try #require(try JSONDecoder().decode(JSONValue.self, from: Data(raw.utf8))["result"])
+    }
+
+    // 1. Signed automatic import for X /video/2 returns structuredContent preserving clip identity.
+    let job = UUID(), clip2 = "https://x.com/demo/status/456/video/2"
+    let mac = HMAC<SHA256>.authenticationCode(for: Data("automatic-import-v1\n\(job.uuidString.lowercased())\n\(clip2)".utf8),
+                                              using: SymmetricKey(data: Data(repeating: 0x2a, count: 32)))
+    let submit = try await rpc(MCPIngest.automatic, ["job_id": .string(job.uuidString), "url": .string(clip2),
+                                                     "signature": .string(Data(mac).base64EncodedString())])
+    #expect(submit["isError"]?.bool == false)
+    let submitStruct = try #require(submit["structuredContent"])
+    let recID = try #require(submitStruct["recording_id"]?.string.flatMap(UUID.init(uuidString:)))
+    #expect(submitStruct["v"]?.number == 1 && submitStruct["url"]?.string == clip2 && submitStruct["app_open"]?.bool == true)
+    try await bench.until { bench.queue.isEmpty }
+
+    // 2. Core stage readiness is independent of summary across every summary status!
+    for summary in [RecordingWork.Status.none, .waiting, .running, .done, .failed, .cancelled] {
+        try await bench.store.update(recID) {
+            $0.download = RecordingWork(.done)
+            $0.transcript = RecordingWork(.done)
+            $0.pictures = RecordingWork(.skipped)
+            $0.summary = RecordingWork(summary, message: "SENTINEL summary detail")
+        }
+        let res = try await rpc("get_import_status", ["recording_id": .string(recID.uuidString)])
+        let sc = try #require(res["structuredContent"])
+        #expect(res["isError"]?.bool == false)
+        #expect(sc["status"]?.string == "ready" && sc["ready"]?.bool == true, "\(summary)")
+        #expect(sc["summary_status"]?.string == summary.rawValue)
+        #expect(sc["stages"]?["summary"]?.string == summary.rawValue)
+        #expect(sc["url"]?.string == clip2)
+        #expect(sc["failure"] == nil)
+        #expect(!MeetingsMCPServer.encode(res).contains("SENTINEL"))
+    }
+
+    // 3. Partial readiness (transcript done + pictures failed) is still core-ready with partial=true.
+    try await bench.store.update(recID) {
+        $0.transcript = RecordingWork(.done)
+        $0.pictures = RecordingWork(.failed, message: "SENTINEL", failureCode: .processingFailed)
+        $0.summary = RecordingWork(.none)
+    }
+    let partialRes = try await rpc("get_import_status", ["recording_id": .string(recID.uuidString)])
+    #expect(partialRes["structuredContent"]?["status"]?.string == "ready")
+    #expect(partialRes["structuredContent"]?["ready"]?.bool == true)
+    #expect(partialRes["structuredContent"]?["partial"]?.bool == true)
+
+    // 4. Retryable vs terminal core download failures.
+    let cases: [(RecordingFailureCode, Bool)] = [
+        (.privateMedia, false), (.mediaUnavailable, false), (.authRequired, false), (.exceedsLimit, false),
+        (.rateLimited, true), (.networkError, true), (.toolUnavailable, true), (.liveStream, true),
+    ]
+    for (code, expectedRetryable) in cases {
+        try await bench.store.update(recID) {
+            $0.download = RecordingWork(.failed, message: "SENTINEL https://x.com/secret", failureCode: code)
+            $0.transcript = RecordingWork(.cancelled)
+            $0.pictures = RecordingWork(.cancelled)
+        }
+        let res = try await rpc("get_import_status", ["recording_id": .string(recID.uuidString)])
+        let sc = try #require(res["structuredContent"])
+        #expect(sc["status"]?.string == "failed" && sc["ready"]?.bool == false)
+        #expect(sc["failure"]?["code"]?.string == code.rawValue)
+        #expect(sc["failure"]?["retryable"]?.bool == expectedRetryable, "\(code)")
+        #expect(sc["failure"]?["stage"]?.string == "download")
+        #expect(!MeetingsMCPServer.encode(res).contains("SENTINEL"))
+    }
+
+    // 5. User cancelled download => terminal cancelled.
+    try await bench.store.update(recID) {
+        $0.download = RecordingWork(.cancelled)
+        $0.transcript = RecordingWork(.cancelled)
+        $0.pictures = RecordingWork(.cancelled)
+    }
+    let cancelled = try await rpc("get_import_status", ["recording_id": .string(recID.uuidString)])
+    #expect(cancelled["structuredContent"]?["status"]?.string == "cancelled")
+    #expect(cancelled["structuredContent"]?["failure"]?["code"]?.string == "cancelled")
+    #expect(cancelled["structuredContent"]?["failure"]?["retryable"]?.bool == false)
+
+    // 6. Both transcript and pictures skipped => terminal no_content.
+    try await bench.store.update(recID) {
+        $0.download = RecordingWork(.done)
+        $0.transcript = RecordingWork(.skipped)
+        $0.pictures = RecordingWork(.skipped)
+    }
+    let empty = try await rpc("get_import_status", ["recording_id": .string(recID.uuidString)])
+    #expect(empty["structuredContent"]?["status"]?.string == "failed")
+    #expect(empty["structuredContent"]?["failure"]?["code"]?.string == "no_content")
+    #expect(empty["structuredContent"]?["failure"]?["retryable"]?.bool == false)
+
+    // 7. Invalid signature => terminal refused; unknown ID (app open) => terminal not_found; switch off => retryable disabled; app closed => retryable app_not_running.
+    let badSig = try await rpc(MCPIngest.automatic, ["job_id": .string(job.uuidString), "url": .string(clip2), "signature": "bad"])
+    #expect(badSig["isError"]?.bool == true)
+    #expect(badSig["structuredContent"]?["failure"]?["code"]?.string == "invalid_signature")
+    #expect(badSig["structuredContent"]?["failure"]?["retryable"]?.bool == false)
+
+    let missing = try await rpc("get_import_status", ["recording_id": .string(UUID().uuidString)])
+    #expect(missing["isError"]?.bool == true)
+    #expect(missing["structuredContent"]?["status"]?.string == "not_found")
+    #expect(missing["structuredContent"]?["failure"]?["retryable"]?.bool == false)
+
+    bench.on.withLock { $0.imports = false }
+    let disabled = try await rpc(MCPIngest.automatic, ["job_id": .string(job.uuidString), "url": .string(clip2), "signature": "x"])
+    #expect(disabled["isError"]?.bool == true)
+    #expect(disabled["structuredContent"]?["status"]?.string == "disabled")
+    #expect(disabled["structuredContent"]?["failure"]?["code"]?.string == "imports_disabled")
+    #expect(disabled["structuredContent"]?["failure"]?["retryable"]?.bool == true)
+    bench.on.withLock { $0.imports = true }
+
+    bench.desk.close()
+    let closed = try await rpc(MCPIngest.automatic, ["job_id": .string(job.uuidString), "url": .string(clip2),
+                                                     "signature": .string(Data(mac).base64EncodedString())])
+    #expect(closed["isError"]?.bool == true)
+    #expect(closed["structuredContent"]?["status"]?.string == "app_unavailable")
+    #expect(closed["structuredContent"]?["failure"]?["code"]?.string == "app_not_running")
+    #expect(closed["structuredContent"]?["failure"]?["retryable"]?.bool == true)
+}
+
+@Test func downloadErrorClassificationSeparatesRetryableFromTerminal() {
+    let terminalSamples = [
+        ("ERROR: Private video", RecordingFailureCode.privateMedia),
+        ("ERROR: Video unavailable. This video has been removed", .mediaUnavailable),
+        ("ERROR: Sign in to confirm your age", .authRequired),
+        ("ERROR: This video is not available in your country", .geoRestricted),
+        ("ERROR: This video is DRM protected", .protectedMedia),
+        ("ERROR: Unsupported URL", .unsupportedMedia),
+    ]
+    for (stderr, expected) in terminalSamples {
+        let code = PageRun.reason(stderr, site: "YouTube", joins: true).failureCode(for: .download)
+        #expect(code == expected && !code.isRetryable, "\(stderr): \(code)")
+    }
+    let retryableSamples = [
+        ("ERROR: HTTP Error 429: Too Many Requests", RecordingFailureCode.rateLimited),
+        ("ERROR: [Errno 8] nodename nor servname provided", .networkError),
+        ("ERROR: timed out", .networkError),
+        ("ERROR: This live event will begin in 2 hours", .liveStream),
+        ("ERROR: HTTP Error 403: Forbidden", .toolUnavailable),
+        ("ERROR: no space left on device", .noSpace),
+    ]
+    for (stderr, expected) in retryableSamples {
+        let code = PageRun.reason(stderr, site: "YouTube", joins: true).failureCode(for: .download)
+        #expect(code == expected && code.isRetryable, "\(stderr): \(code)")
     }
 }

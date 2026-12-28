@@ -151,6 +151,7 @@ public actor MeetingStore {
     static let liveWriteWindow: TimeInterval = 10
 
     public nonisolated let root: URL
+    public nonisolated let exportLedger: LibraryExportLedger?
     let options: MeetingPostProcessOptions
     private(set) var recording: Set<String> = []
     /// What Sync Meetings knows of iCloud's copy, read from the meetings folder when first needed. See `MeetingsSync`.
@@ -172,9 +173,11 @@ public actor MeetingStore {
     /// What a meeting whose transcript.json won't decode says.
     static let unreadableTranscript = "The transcript file is damaged. Try Again rebuilds it."
 
-    public init(root: URL = MeetingStorage.root, options: MeetingPostProcessOptions = MeetingPostProcessOptions()) {
+    public init(root: URL = MeetingStorage.root, options: MeetingPostProcessOptions = MeetingPostProcessOptions(),
+                exportLedger: LibraryExportLedger? = nil) {
         self.root = root.standardizedFileURL
         self.options = options
+        self.exportLedger = exportLedger
     }
 
     // MARK: Reading
@@ -283,6 +286,7 @@ public actor MeetingStore {
         if FileManager.default.fileExists(atPath: directory.appendingPathComponent(MeetingStorage.transcriptFile).path) {
             try MeetingPostProcessor.render(directory: directory)
         }
+        exportLedger?.noteMeetingChanged(id, directory: directory)
     }
 
     /// Renames every voice currently shown as `currentName`. Renaming to a name another voice already
@@ -384,6 +388,7 @@ public actor MeetingStore {
         for label in guessed + filled.keys { voices.matches[label] = nil }
         try voices.write(directory)
         try relearn(directory)
+        exportLedger?.noteMeetingChanged(id, directory: directory)
     }
 
     /// People learns the meeting's names as they now stand, from its voiceprints; nothing without Remember voices.
@@ -393,6 +398,7 @@ public actor MeetingStore {
         var learning: (any Error)?
         do { try relearn(directory) } catch { learning = error }
         let turns = try MeetingPostProcessor.render(directory: directory)
+        exportLedger?.noteMeetingChanged(directory.lastPathComponent, directory: directory)
         if let learning { throw learning }
         return turns
     }
@@ -547,7 +553,10 @@ public actor MeetingStore {
         guard updated != saved else { return nil }
         try updated.write(directory)
         let now = updated.guesses(beside: names)
-        if now != before { try MeetingPostProcessor.render(directory: directory) }
+        if now != before {
+            try MeetingPostProcessor.render(directory: directory)
+            exportLedger?.noteMeetingChanged(meeting.id, directory: directory)
+        }
         return Set(now.values).subtracting(names.values).subtracting(before.values)
     }
 
@@ -582,7 +591,10 @@ public actor MeetingStore {
             do {
                 try FileManager.default.removeItem(at: url)
                 // The names that stood only on the voiceprints go with them.
-                if guessed { try MeetingPostProcessor.render(directory: meeting.directory) }
+                if guessed {
+                    try MeetingPostProcessor.render(directory: meeting.directory)
+                    exportLedger?.noteMeetingChanged(meeting.id, directory: meeting.directory)
+                }
             } catch { failures.append(meeting.title) }
         }
         do { try options.voices?.people.removeAll() } catch { failures.append("People") }
@@ -621,6 +633,7 @@ public actor MeetingStore {
         let syncID = MeetingMetadata.read(directory).syncID
         try FileManager.default.removeItem(at: directory)
         noteDeleted(folder: id, syncID: syncID)
+        exportLedger?.noteMeetingDeleted(id)
     }
 
     /// Deletes one shared screen: its image and its entry in screens.json. Returns both, for `restoreScreen` to undo it.
@@ -637,6 +650,7 @@ public actor MeetingStore {
         // ponytail: the index is what lists a screen, so once it's saved the screen is gone; an image left behind is only
         // bytes, counted in the storage line.
         try? FileManager.default.removeItem(at: url)
+        exportLedger?.noteMeetingChanged(id, directory: directory)
         return (removed, image)
     }
 
@@ -647,6 +661,7 @@ public actor MeetingStore {
         try FileManager.default.createDirectory(at: MeetingScreens.folderURL(in: directory), withIntermediateDirectories: true)
         try image.write(to: MeetingScreens.imageURL(screen, in: directory), options: .atomic)
         try MeetingScreens.save(MeetingScreens.load(from: directory).filter { $0.id != screen.id } + [screen], to: directory)
+        exportLedger?.noteMeetingChanged(id, directory: directory)
     }
 
     /// Deletes both tracks' audio, keeping the transcript, the shared screens and everything else.
@@ -715,6 +730,7 @@ public actor MeetingStore {
             metadata.failure = nil
             metadata.pending = false
             try metadata.write(directory)
+            exportLedger?.noteMeetingChanged(id, directory: directory)
             logged(String(format: "done in %.1f s", Date().timeIntervalSince(began)))
             return turns
         } catch {

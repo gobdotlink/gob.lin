@@ -35,6 +35,9 @@ final class AppModel: ObservableObject {
     let meetings: MeetingsController
     /// Files and links brought in to read, search and play. Works with Meetings off.
     let recordings: RecordingsController
+    /// Tracks incremental export revisions and `export.rev` marker for ready meetings and recordings.
+    let exportLedger: LibraryExportLedger?
+    private var lastExportAccess: LibraryExportAccess?
     /// Treasures found by using gob.lin, and the one a day the overlay celebrates.
     let hoard: HoardModel
     /// The meeting's overlay questions, the Sidekick and ⌃⌥M.
@@ -99,13 +102,28 @@ final class AppModel: ObservableObject {
         captureDirectory = dataDirectory?.appendingPathComponent("Captures", isDirectory: true)
         feedback = servicesEnabled ? GoblinBrand.assetDirectory.map { FeedbackSounds(directory: $0) } : nil
         speechModels = SpeechModelService(defaults: defaults)
+        let meetingsRoot = dataDirectory?.appendingPathComponent("Meetings", isDirectory: true) ?? MeetingStorage.root
+        let recordingsRoot = dataDirectory?.appendingPathComponent("Recordings", isDirectory: true) ?? RecordingStore.defaultRoot
+        let exportDataDirectory = dataDirectory ?? LibraryExportLedger.defaultDataDirectory
+        let exportMeetingsFlag = DefaultsFlag(defaults, key: MeetingsController.enabledKey)
+        let exportRecordingsFlag = DefaultsFlag(defaults, key: MCPLibraryAccess.recordingsKey)
+        let exportLedger: LibraryExportLedger? = servicesEnabled ? LibraryExportLedger(
+            dataDirectory: exportDataDirectory,
+            meetingsRoot: meetingsRoot,
+            recordingsRoot: recordingsRoot,
+            access: {
+                LibraryExportAccess(meetings: exportMeetingsFlag.value || LibraryExportAccess.meetingsSyncEnabled(in: meetingsRoot),
+                                    recordings: exportRecordingsFlag.value)
+            }
+        ) : nil
+        self.exportLedger = exportLedger
         meetings = MeetingsController(defaults: defaults, servicesEnabled: servicesEnabled, speechModels: speechModels,
-                                      gate: speechPriority,
-                                      root: dataDirectory?.appendingPathComponent("Meetings", isDirectory: true) ?? MeetingStorage.root)
+                                      gate: speechPriority, root: meetingsRoot, exportLedger: exportLedger)
         let remembersRecordings = DefaultsFlag(defaults, key: RecordingsController.rememberVoicesKey)
         recordings = RecordingsController(defaults: defaults, servicesEnabled: servicesEnabled,
-                                          store: RecordingStore(root: dataDirectory?.appendingPathComponent("Recordings", isDirectory: true) ?? RecordingStore.defaultRoot,
-                                                                voices: meetings.library.voices, remembersVoices: { remembersRecordings.value }),
+                                          store: RecordingStore(root: recordingsRoot,
+                                                                voices: meetings.library.voices, remembersVoices: { remembersRecordings.value },
+                                                                exportLedger: exportLedger),
                                           notes: meetings.notes, speechModels: speechModels, gate: speechPriority)
         diagnostics = DiagnosticsModel(environment: diagnosticEnvironment, logDirectory: dataDirectory?.appendingPathComponent("logs", isDirectory: true))
         history = HistoryModel(directory: dataDirectory, defaults: defaults)
@@ -224,6 +242,7 @@ final class AppModel: ObservableObject {
         // Posted on whichever thread changed a default, and CloudKit changes some off the main one.
         NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification).receive(on: DispatchQueue.main).sink { [weak self] _ in
             self?.refreshConfiguration()
+            self?.syncExportAccessIfChanged()
         }.store(in: &subscriptions)
         hotkeys.$commandShortcut.sink { [weak self] shortcut in
             self?.overlay.model.commandKey = shortcut
@@ -352,9 +371,11 @@ final class AppModel: ObservableObject {
         // every change counts as it happens, and a treasure waits for the next dictation's moment.
         hoard.start()
         historySync.onStatus = { [diagnostics] in diagnostics.setHistorySync($0) }
-        Task { [historySync, meetingsSync] in
+        meetingsSync.onEnabledChanged = { [weak self] in self?.syncExportAccessIfChanged(force: true) }
+        Task { [weak self, historySync, meetingsSync] in
             // Sync Meetings' switch is read first, so the one engine starts with or without it.
             await meetingsSync.start()
+            self?.syncExportAccessIfChanged(force: true)
             await historySync.start()
         }
         NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification).sink { [weak self] _ in
@@ -363,6 +384,19 @@ final class AppModel: ObservableObject {
     }
 
     var canPasteLastTranscript: Bool { lastTranscript.map { !$0.isEmpty } ?? false }
+
+    private func syncExportAccessIfChanged(force: Bool = false) {
+        guard let exportLedger else { return }
+        let meetingsRoot = meetings.library.store.root
+        let current = LibraryExportAccess(
+            meetings: defaults.bool(forKey: MeetingsController.enabledKey) || meetingsSync.isOn
+                || LibraryExportAccess.meetingsSyncEnabled(in: meetingsRoot),
+            recordings: defaults.bool(forKey: MCPLibraryAccess.recordingsKey)
+        )
+        guard force || current != lastExportAccess else { return }
+        lastExportAccess = current
+        Task.detached(priority: .utility) { exportLedger.noteAccessChanged() }
+    }
 
     private func browseDictations() {
         guard !shuttingDown, !hotkeys.recorderActive else { return }

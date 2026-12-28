@@ -106,7 +106,7 @@ enum MCPBrowse {
         guard ["x.com", "mobile.x.com", "twitter.com", "mobile.twitter.com"].contains(link.site),
               let post = link.saved.page.path().prefixMatch(of: #//([A-Za-z0-9_]{1,15}|i/web)/status/([0-9]{1,20})(?:/|$)/#) else { return nil }
         let page = "https://x.com/\(post.1)/status/\(post.2)"
-        if let clip = link.saved.page.path().dropFirst(post.0.count).wholeMatch(of: #/video/([1-9][0-9]{0,5})/#), clip.1 != "1" {
+        if let clip = link.saved.page.path().dropFirst(post.0.count).wholeMatch(of: #/video/([1-9][0-9]{0,5})/?/#), clip.1 != "1" {
             return page + "/video/" + clip.1
         }
         return page

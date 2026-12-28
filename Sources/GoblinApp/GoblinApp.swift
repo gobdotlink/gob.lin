@@ -8,6 +8,9 @@ enum GoblinEntryPoint {
     @MainActor static func main() {
         if CommandLine.arguments.dropFirst() == ["--mute-output-while-dictating"] {
             runOutputMuteHelper()
+        } else if CommandLine.arguments.dropFirst().first == "export" {
+            LibraryExportCLI.serveStandardIO(arguments: Array(CommandLine.arguments.dropFirst(2)),
+                                             meetingsEnabledKey: MeetingsController.enabledKey)
         } else if CommandLine.arguments.dropFirst().first == "mcp" {
             // Only the app's own library: an option meant for `goblin mcp` (--root) mustn't quietly serve it instead.
             guard CommandLine.arguments.count == 2 else {
@@ -15,15 +18,15 @@ enum GoblinEntryPoint {
                 exit(2)
             }
             // Claude, Codex and ChatGPT start this to read the library: no window, no menu bar, stdio only. It reads
-            // meetings only while Meetings is on, as the app records only then, and recordings only once they're shared;
-            // asked again on every call.
+            // meetings while Meetings or Sync Meetings is on, and recordings only once they're shared; asked again on
+            // every call.
             let meetingsKey = MeetingsController.enabledKey
-            MeetingsMCPServer.serveStandardIO(recordingsRoot: RecordingStore.defaultRoot,
+            let env = LibraryExportCLI.resolveEnvironment()
+            MeetingsMCPServer.serveStandardIO(root: env.meetingsRoot, recordingsRoot: env.recordingsRoot,
                                               automaticImports: ProcessInfo.processInfo.environment["GOBLIN_AUTOMATIC_IMPORTS"] == "1") { source in
-                let defaults = UserDefaults.standard
-                return MCPLibraryAccess.refusal(source, meetings: defaults.bool(forKey: meetingsKey),
-                                                recordings: defaults.bool(forKey: MCPLibraryAccess.recordingsKey),
-                                                imports: defaults.bool(forKey: MCPLibraryAccess.importsKey))
+                MCPLibraryAccess.refusal(source, meetings: env.meetingsAllowed(enabledKey: meetingsKey),
+                                         recordings: env.bool(forKey: MCPLibraryAccess.recordingsKey),
+                                         imports: env.bool(forKey: MCPLibraryAccess.importsKey))
             }
         } else {
             GoblinApp.main()

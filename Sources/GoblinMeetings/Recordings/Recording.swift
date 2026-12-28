@@ -75,6 +75,58 @@ public enum RecordingStage: String, Codable, Sendable, CaseIterable {
     case download, transcript, pictures, summary
 }
 
+/// Machine-readable, privacy-safe failure classification for import requests and core recording stages.
+/// Never carries raw URLs, file paths, titles or external tool output.
+public enum RecordingFailureCode: String, Codable, Sendable, Equatable {
+    case appNotRunning = "app_not_running"
+    case appTimeout = "app_timeout"
+    case importsDisabled = "imports_disabled"
+    case invalidSignature = "invalid_signature"
+    case invalidRequest = "invalid_request"
+    case queueFull = "queue_full"
+    case declined
+    case notFound = "not_found"
+    case cancelled
+    case unusable
+    case privateMedia = "private_media"
+    case mediaUnavailable = "media_unavailable"
+    case authRequired = "auth_required"
+    case geoRestricted = "geo_restricted"
+    case protectedMedia = "protected_media"
+    case liveStream = "live_stream"
+    case unsupportedMedia = "unsupported_media"
+    case mediaTooLarge = "media_too_large"
+    case exceedsLimit = "exceeds_limit"
+    case freshLinkNeeded = "fresh_link_needed"
+    case rateLimited = "rate_limited"
+    case networkError = "network_error"
+    case toolUnavailable = "tool_unavailable"
+    case noSpace = "no_space"
+    case downloadFailed = "download_failed"
+    case damagedMedia = "damaged_media"
+    case mediaMissing = "media_missing"
+    case processingFailed = "processing_failed"
+    case noContent = "no_content"
+
+    public var isRetryable: Bool {
+        switch self {
+        case .appNotRunning, .appTimeout, .importsDisabled, .queueFull, .liveStream, .rateLimited, .networkError,
+             .toolUnavailable, .noSpace, .downloadFailed, .processingFailed:
+            true
+        case .invalidSignature, .invalidRequest, .declined, .notFound, .cancelled, .unusable, .privateMedia,
+             .mediaUnavailable, .authRequired, .geoRestricted, .protectedMedia, .unsupportedMedia, .mediaTooLarge,
+             .exceedsLimit, .freshLinkNeeded, .damagedMedia, .mediaMissing, .noContent:
+            false
+        }
+    }
+
+    public static func classify(_ error: any Error, stage: RecordingStage) -> RecordingFailureCode {
+        if let cocoa = error as? CocoaError, cocoa.code == .fileWriteOutOfSpace { return .noSpace }
+        if let recording = error as? RecordingError { return recording.failureCode(for: stage) }
+        return stage == .download ? .downloadFailed : .processingFailed
+    }
+}
+
 /// Where one stage stands.
 public struct RecordingWork: Codable, Sendable, Equatable {
     public enum Status: String, Codable, Sendable {
@@ -89,10 +141,13 @@ public struct RecordingWork: Codable, Sendable, Equatable {
     public var status: Status
     /// Why it was skipped or failed, as a sentence to show.
     public var message: String?
+    /// Safe machine-readable cause when a core stage failed; nil for summaries and non-failure states.
+    public var failureCode: RecordingFailureCode?
 
-    public init(_ status: Status, message: String? = nil) {
+    public init(_ status: Status, message: String? = nil, failureCode: RecordingFailureCode? = nil) {
         self.status = status
         self.message = message
+        self.failureCode = failureCode
     }
 
     /// Can be asked for again.
@@ -426,11 +481,30 @@ public enum RecordingError: Error, LocalizedError, Equatable {
     /// A voice no longer goes by the name it was recognized under, while a summary with that name was being written.
     case nameChanged
     case notALink
-    case unsupportedLink(String)
+    case unsupportedLink(String, code: RecordingFailureCode? = nil)
     case freshLinkNeeded
     case downloaderMissing
-    case download(String)
+    case download(String, code: RecordingFailureCode? = nil)
     case tooLarge(Int64)
+
+    public func failureCode(for stage: RecordingStage) -> RecordingFailureCode {
+        switch self {
+        case .notFound: .notFound
+        case .mediaMissing, .mediaChanged, .differentFile: .mediaMissing
+        case .notAFile, .unreadable, .unsupported, .nothingToPlay: .unsupportedMedia
+        case .protected: .protectedMedia
+        case .damaged: .damagedMedia
+        case .noSpace: .noSpace
+        case .noEvidence: .noContent
+        case .nameChanged: .cancelled
+        case .notALink: .invalidRequest
+        case .unsupportedLink(_, let code): code ?? .unsupportedMedia
+        case .freshLinkNeeded: .freshLinkNeeded
+        case .downloaderMissing: .toolUnavailable
+        case .download(_, let code): code ?? (stage == .download ? .downloadFailed : .processingFailed)
+        case .tooLarge: .mediaTooLarge
+        }
+    }
 
     public var errorDescription: String? {
         switch self {
@@ -448,10 +522,10 @@ public enum RecordingError: Error, LocalizedError, Equatable {
         case .noEvidence: "Nobody said anything I could make out, and there are no pictures, so there's nothing to summarize."
         case .nameChanged: "A speaker's name changed, so I stopped the summary before sending anything else."
         case .notALink: "That isn't a link I can open. Paste a web address that starts with https."
-        case .unsupportedLink(let reason): reason
+        case .unsupportedLink(let reason, _): reason
         case .freshLinkNeeded: "I didn't keep that link, because it can hold a password. Paste it again to fetch the recording."
         case .downloaderMissing: "I need yt-dlp to fetch videos from this site. Install it in Terminal with \(RecordingDownloader.installCommand), then try again."
-        case .download(let reason): reason
+        case .download(let reason, _): reason
         case .tooLarge(let limit): "That's over the \(ByteCountFormatter.string(fromByteCount: limit, countStyle: .file)) I fetch at once."
         }
     }

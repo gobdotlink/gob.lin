@@ -12,6 +12,7 @@ final class MeetingsSyncModel: ObservableObject {
     @Published private(set) var status: HistorySyncStatus = .off
     /// Shown only in builds signed for gob.lin's iCloud container, like Sync History.
     var isAvailable: Bool { previewing || host.isAvailable }
+    var onEnabledChanged: (@MainActor () -> Void)?
     private let sync: MeetingsSync
     private let host: HistorySyncModel
     private let meetings: MeetingsController
@@ -58,6 +59,7 @@ final class MeetingsSyncModel: ObservableObject {
         do { try await sync.setEnabled(on) } catch { return }
         isOn = on
         status = on ? .syncing : .off
+        onEnabledChanged?()
         await host.restart()
     }
 
@@ -73,6 +75,9 @@ final class MeetingsSyncModel: ObservableObject {
         if status == .off, isOn { return }
         self.status = status
         // Sync turned itself off; the status row says why.
-        if status == .purged || status == .differentAccount { isOn = false }
+        if status == .purged || status == .differentAccount {
+            isOn = false
+            onEnabledChanged?()
+        }
     }
 }

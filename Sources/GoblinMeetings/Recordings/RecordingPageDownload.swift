@@ -214,7 +214,7 @@ final class PageRun: Sendable {
             guard isJoining || size <= limits.bytes else { throw RecordingError.tooLarge(limits.bytes) }
             try RecordingDownloader.checkSpace(for: 0, at: folder, limits)
             guard max(heard, changed).duration(to: .now) < .seconds(limits.stall), started.duration(to: .now) < .seconds(limits.overall) else {
-                throw RecordingError.download("\(site) stopped sending, so I gave up. Nothing was kept. Try again.")
+                throw RecordingError.download("\(site) stopped sending, so I gave up. Nothing was kept. Try again.", code: .networkError)
             }
         }
     }
@@ -231,13 +231,13 @@ final class PageRun: Sendable {
         guard result.status == 0 else { throw Self.reason(String(decoding: result.stderr, as: UTF8.self), site: site, joins: joins) }
         guard let name = state.file.map({ URL(fileURLWithPath: $0).lastPathComponent }) else {
             // It skipped what it was told to skip, which isn't an error to it.
-            if ["is_live", "post_live"].contains(state.about?.live_status) { throw RecordingError.unsupportedLink(Self.live) }
-            if state.listed != 0 { throw RecordingError.unsupportedLink("There's more than one video at that address. Paste the link of just one.") }
-            throw RecordingError.download("I couldn't find a video on that page.")
+            if ["is_live", "post_live"].contains(state.about?.live_status) { throw RecordingError.unsupportedLink(Self.live, code: .liveStream) }
+            if state.listed != 0 { throw RecordingError.unsupportedLink("There's more than one video at that address. Paste the link of just one.", code: .unsupportedMedia) }
+            throw RecordingError.download("I couldn't find a video on that page.", code: .unsupportedMedia)
         }
         let file = folder.appendingPathComponent(name)
         let size = RecordingDownloader.bytes(of: file)
-        guard size > 0 else { throw RecordingError.download(Self.unexplained) }
+        guard size > 0 else { throw RecordingError.download(Self.unexplained, code: .downloadFailed) }
         // The watch only looks now and then, and not at all while joining.
         guard size <= limits.bytes else { throw RecordingError.tooLarge(limits.bytes) }
         let chapters = state.about?.chapters?.compactMap { chapter in chapter.start_time.map { RecordingChapter(title: chapter.title ?? "", start: $0) } }
@@ -252,48 +252,48 @@ final class PageRun: Sendable {
         func says(_ words: String...) -> Bool { words.contains { text.contains($0) } }
         let outdated = "yt-dlp is out of date, so \(site) turned it away. Update it with brew upgrade yt-dlp, then try again."
 
-        if says("no such option", "ambiguous option") { return .download("Your yt-dlp is too old for me to use. Update it with brew upgrade yt-dlp, then try again.") }
+        if says("no such option", "ambiguous option") { return .download("Your yt-dlp is too old for me to use. Update it with brew upgrade yt-dlp, then try again.", code: .toolUnavailable) }
         if says("no space left") { return .noSpace }
-        if says("this live event", "premieres in", "live stream recording", "will begin in", "not currently live") { return .unsupportedLink(live) }
-        if says("members-only", "members only", "channel's members", "join this channel") { return .download("That video is for the channel's members only, so I can't fetch it.") }
+        if says("this live event", "premieres in", "live stream recording", "will begin in", "not currently live") { return .unsupportedLink(live, code: .liveStream) }
+        if says("members-only", "members only", "channel's members", "join this channel") { return .download("That video is for the channel's members only, so I can't fetch it.", code: .authRequired) }
         if says("confirm your age", "age-restricted", "age restricted", "inappropriate for some") {
-            return .download("That video is age-restricted. \(site) only shows it to someone signed in, and I don't use your sign-in.")
+            return .download("That video is age-restricted. \(site) only shows it to someone signed in, and I don't use your sign-in.", code: .authRequired)
         }
         if says("not a bot", "rate-limit", "rate limit", "http error 429", "too many requests") {
-            return .download("\(site) has had too many requests from here. Wait an hour or so, then try again.")
+            return .download("\(site) has had too many requests from here. Wait an hour or so, then try again.", code: .rateLimited)
         }
-        if says("in your country", "from your location", "geo restrict", "geo-restrict", "in your region") { return .download("That video isn't available in your country.") }
-        if says("drm protected", "drm-protected") { return .download("That video is copy-protected, so I can't fetch it.") }
-        if says("requires payment", "purchase", "to rent") { return .download("That video has to be paid for, so I can't fetch it.") }
-        if says("private video", "video is private", "is private") { return .download("That video is private, so I can't fetch it.") }
+        if says("in your country", "from your location", "geo restrict", "geo-restrict", "in your region") { return .download("That video isn't available in your country.", code: .geoRestricted) }
+        if says("drm protected", "drm-protected") { return .download("That video is copy-protected, so I can't fetch it.", code: .protectedMedia) }
+        if says("requires payment", "purchase", "to rent") { return .download("That video has to be paid for, so I can't fetch it.", code: .authRequired) }
+        if says("private video", "video is private", "is private") { return .download("That video is private, so I can't fetch it.", code: .privateMedia) }
         if says("login required", "log in", "logged in", "logged-in", "sign in", "registered users", "--cookies", "authentication") {
-            return .download("\(site) only shows that to someone signed in, and I don't use your sign-in.")
+            return .download("\(site) only shows that to someone signed in, and I don't use your sign-in.", code: .authRequired)
         }
         if says("removed", "terminated", "no longer available", "video unavailable", "isn't available", "is not available anymore", "does not exist",
                 "http error 404", "http error 410", "deleted") {
-            return .download("That video isn't there any more. It was removed, or the link is wrong.")
+            return .download("That video isn't there any more. It was removed, or the link is wrong.", code: .mediaUnavailable)
         }
         if says("unsupported url", "no suitable extractor", "no video could be found", "no video in this", "there's no video") {
-            return .unsupportedLink("I couldn't find a video on that page. yt-dlp doesn't know the site, or the page has none.")
+            return .unsupportedLink("I couldn't find a video on that page. yt-dlp doesn't know the site, or the page has none.", code: .unsupportedMedia)
         }
         if says("nodename nor servname", "failed to resolve", "name resolution", "network is unreachable", "network is down", "no route to host") {
-            return .download("I can't reach \(site). Check that this Mac is online, then try again.")
+            return .download("I can't reach \(site). Check that this Mac is online, then try again.", code: .networkError)
         }
         if says("timed out", "connection reset", "connection refused", "connection aborted", "remote end closed", "incompleteread", "bytes read", "http error 5") {
-            return .download("The connection to \(site) kept dropping. Nothing was kept. Try again.")
+            return .download("The connection to \(site) kept dropping. Nothing was kept. Try again.", code: .networkError)
         }
         if !joins, says("requested format is not available") {
-            return .download("That video's picture and sound come apart, and I need ffmpeg to join them. Install it with brew install ffmpeg, then try again.")
+            return .download("That video's picture and sound come apart, and I need ffmpeg to join them. Install it with brew install ffmpeg, then try again.", code: .toolUnavailable)
         }
         // YouTube changes often, and these are how an old yt-dlp finds out. Without Deno it can't work the page out either.
         if site == "YouTube", says("requested format is not available", "http error 403", "no video formats", "unable to extract", "failed to extract", "signature") {
             guard !stderr.contains("No supported JavaScript runtime") else {
-                return .download("yt-dlp needs Deno to fetch from YouTube. Install it with brew install deno, then try again.")
+                return .download("yt-dlp needs Deno to fetch from YouTube. Install it with brew install deno, then try again.", code: .toolUnavailable)
             }
-            return .download(outdated)
+            return .download(outdated, code: .toolUnavailable)
         }
-        if says("requested format is not available", "no video formats") { return .download("That video only comes in a format macOS doesn't play.") }
-        return .download(unexplained)
+        if says("requested format is not available", "no video formats") { return .download("That video only comes in a format macOS doesn't play.", code: .unsupportedMedia) }
+        return .download(unexplained, code: .downloadFailed)
     }
 }
 #endif
