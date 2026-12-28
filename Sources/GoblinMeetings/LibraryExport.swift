@@ -402,9 +402,28 @@ public final class LibraryExportLedger: Sendable {
             let startSeq = since?.seq ?? 0
             // Fresh backfills (no --since) deliver only live upserts, never historical deletion tombstones.
             let includeDeletes = since != nil
-            let candidates = doc.items.values
+            var candidates = doc.items.values
                 .filter { ($0.state == .upsert || (includeDeletes && $0.state == .delete)) && $0.seq > startSeq }
                 .sorted { $0.seq < $1.seq }
+
+            // If a paginated fresh backfill would emit a continuation cursor below minRetainedSeq,
+            // advance older live upserts past the retention floor so page 2+ remain valid cursors
+            // without forcing caught-up consumers to replay unchanged items during normal pruning.
+            if since == nil, doc.minRetainedSeq > 0, candidates.count > boundedLimit,
+               candidates[boundedLimit - 1].seq < doc.minRetainedSeq {
+                let olderUpserts = doc.items.values
+                    .filter { $0.state == .upsert && $0.seq < doc.minRetainedSeq }
+                    .sorted { ($0.seq, $0.id) < ($1.seq, $1.id) }
+                    .map { Self.itemKey($0.kind, $0.id) }
+                for key in olderUpserts {
+                    doc.seq += 1
+                    doc.items[key]?.seq = doc.seq
+                    dirty = true
+                }
+                candidates = doc.items.values
+                    .filter { $0.state == .upsert && $0.seq > 0 }
+                    .sorted { $0.seq < $1.seq }
+            }
 
             let slice = Array(candidates.prefix(boundedLimit))
             let more = candidates.count > boundedLimit
@@ -591,17 +610,6 @@ public final class LibraryExportLedger: Sendable {
         for (key, seq) in expired {
             doc.items[key] = nil
             doc.minRetainedSeq = max(doc.minRetainedSeq, seq)
-            dirty = true
-        }
-        // Keep all remaining live entries at or above minRetainedSeq so paginated fresh backfills always yield valid cursors.
-        let olderEntries = doc.items.values
-            .filter { ($0.state == .upsert || $0.state == .delete) && $0.seq < doc.minRetainedSeq }
-            .sorted { ($0.seq, $0.id) < ($1.seq, $1.id) }
-            .map { Self.itemKey($0.kind, $0.id) }
-        for key in olderEntries {
-            doc.seq += 1
-            doc.items[key]?.seq = doc.seq
-            if doc.items[key]?.state == .delete { doc.items[key]?.revision = "del:\(doc.seq)" }
             dirty = true
         }
     }

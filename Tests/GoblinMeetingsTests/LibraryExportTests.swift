@@ -516,9 +516,9 @@ import Testing
         // Cursor from before the pruned deletion MUST trigger resync_required.
         let staleAfterPrune = try ledger.export(since: beforeDoomedDelete)
         #expect(staleAfterPrune.resyncRequired && staleAfterPrune.records.isEmpty && staleAfterPrune.checkpoint == nil)
-        // Cursor at/after the pruned deletion continues normally without resync_required.
+        // Cursor at/after the pruned deletion continues normally without resync_required or replaying unchanged records.
         let currentAfterPrune = try ledger.export(since: afterDoomedDelete)
-        #expect(!currentAfterPrune.resyncRequired)
+        #expect(!currentAfterPrune.resyncRequired && currentAfterPrune.records.isEmpty)
         // Fresh paginated backfill (limit=1) across older surviving items succeeds cleanly without resync_required!
         let bf1 = try ledger.export(since: nil, limit: 1)
         try #require(!bf1.resyncRequired && bf1.records.count == 1 && bf1.checkpoint?.more == true)
