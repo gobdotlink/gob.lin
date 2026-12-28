@@ -369,12 +369,13 @@ Right-clicking or Control-clicking the menu-bar icon opens a native menu instead
 
 `Sources/GoblinApp/Permissions/OnboardingView.swift` uses a 660 pt window in light or dark. The progress lights label Set up and Try dictation.
 
-1. **Set up** starts with “You talk. I type.” Explain Microphone and Accessibility and show speech recognition progress, cancellation and retry. Permission repair skips the introduction and offers Done once access is restored.
+1. **Set up** starts with “You talk. I type.” Explain Microphone and Accessibility. Permission repair skips the introduction and offers Done once access is restored.
    - The setup plate has one row per permission: a light with a label, a symbol, the name, one line on why, and the action.
    - Only the next permission gets the moss tint and primary button. Show a short instruction when the person needs System Settings.
    - The shut goblin at 128 pt grips the plate's top edge.
+   - Under the plate, one status row covers speech recognition. While it's on its way the light is hollow, and the row says what it's for and that setup can go on: a download has a 72 pt bar, the percentage and Cancel, and the speech model's gives its size; loading has only a small spinner. Never a bar as wide as the window, which reads as something to wait for. A failure offers Retry.
    - The existing failure and revocation explanations become amber status rows.
-2. **Try dictation** shows the talk key, a sentence to read and a practice field. Hold to practice. Tapping explains the gesture. A successful take gets a moss ring and Continue. Skip Practice closes setup.
+2. **Try dictation** shows the talk key, a sentence to read and a practice field. Hold to practice. Tapping explains the gesture. A successful take gets a moss ring and Continue. Skip Practice closes setup. Until speech recognition is ready, the same status row takes the place of the practice hint.
    - Practice runs locally, skips cleanup, paste and History, and discards the recording. Leaving the window cancels practice.
 3. **Finale** shows “You’re hired.” after a successful practice.
    - The 128 pt cackle goblin gets sparkles and coins. Reduce Motion shows the settled pose.

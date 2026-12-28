@@ -594,10 +594,12 @@ struct SettingsCapture {
                     let sample = "The goblin types faster than I do."
                     let long = Array(repeating: sample, count: 12).joined(separator: " ")
                     let downloading = SpeechModelState.preparing(.init(phase: .downloading, fractionCompleted: 0.45))
+                    let loading = SpeechModelState.preparing(.init(phase: .compiling, component: "Core ML"))
                     // Advance grants once. Resetting them between appearances simulates a revocation.
                     for dark in [false, true] {
                         let suffix = dark ? "-dark" : ""
                         try await shoot("onboarding-1" + suffix, OnboardingView(model: model, previewState: downloading), size: size, dark: dark)
+                        try await shoot("onboarding-1-loading" + suffix, OnboardingView(model: model, previewState: loading), size: size, dark: dark)
                         try await shoot("onboarding-repair" + suffix, OnboardingView(model: model, repair: true), size: size, dark: dark)
                     }
                     empty.permissions.updateSnapshot(.init(microphone: .authorized, accessibility: false, inputMonitoring: false))
@@ -614,6 +616,9 @@ struct SettingsCapture {
                             try await shoot("onboarding-\(step.rawValue + 1)" + suffix, view, size: size, dark: dark)
                             try await shoot("onboarding-\(step.rawValue + 1)-long" + suffix,
                                             OnboardingView(model: empty, startAt: step, take: long, previewState: .ready), size: size, dark: dark)
+                        }
+                        for (name, state) in [("downloading", downloading), ("loading", loading)] {
+                            try await shoot("onboarding-2-\(name)" + suffix, OnboardingView(model: empty, startAt: .firstTake, previewState: state), size: size, dark: dark)
                         }
                         try await shoot("onboarding-failed" + suffix, OnboardingView(model: empty, startAt: .firstTake, previewState: .failed("Offline")), size: size, dark: dark)
                     }

@@ -1,4 +1,5 @@
 import GoblinCore
+import GoblinEngines
 import SwiftUI
 
 /// First run and permission repair share the access checks. Only a successful local take reaches the finale.
@@ -178,18 +179,20 @@ struct OnboardingView: View {
         let selected = speech.selectedModel.name
         switch modelState {
         case .preparing(let progress):
-            VStack(spacing: 6) {
-                let downloading = progress.phase == .downloading
-                let model = speech.pendingModel ?? speech.selectedModel
-                let size = ByteCountFormatter.string(fromByteCount: model.downloadBytes, countStyle: .decimal)
-                let download = progress.component == "Speech detection" ? "Downloading speech detection…" : "Downloading \(model.name) (\(size))…"
-                let fraction = downloading ? progress.fractionCompleted : nil
-                StatusRow(.waiting, Text(downloading ? download : "Getting speech recognition ready…")) {
-                    if let fraction { Text(fraction, format: .percent.precision(.fractionLength(0))).monospacedDigit() }
+            let downloading = progress.phase == .downloading
+            let label = "\(downloading ? "Downloading" : "Loading") \(downloading && progress.component == Self.detector ? "speech detection" : "speech recognition")"
+            // Nothing on the first step waits for this, so its light stays hollow and the row says to keep going.
+            StatusRow(.off, Text(preparing(progress) + (step == .permissions ? " You can keep going." : ""))) {
+                if downloading, let fraction = progress.fractionCompleted {
+                    ProgressView(value: fraction).progressViewStyle(.linear).tint(GoblinBrand.moss).frame(width: 72)
+                        .accessibilityLabel(label)
+                    Text(fraction, format: .percent.precision(.fractionLength(0))).monospacedDigit().accessibilityHidden(true)
+                } else {
+                    ProgressView().controlSize(.small).accessibilityLabel(label)
+                }
+                if downloading {
                     Button("Cancel") { speech.cancelPreparation() }.disabled(speech.pendingModel == nil && speech.activeSessionCount > 0)
                 }
-                ProgressView(value: fraction).progressViewStyle(.linear).tint(GoblinBrand.moss)
-                    .accessibilityLabel("Preparing speech recognition")
             }
         case .failed(let message):
             StatusRow(.problem, recoveryStatus("I couldn’t load \(selected).")) {
@@ -214,6 +217,17 @@ struct OnboardingView: View {
         case .unloading, .cancelling, .stopped:
             StatusRow(.waiting, Text("Stopping speech recognition…"))
         }
+    }
+
+    /// The part that hears when someone is talking, by the name its download reports.
+    private static let detector = "Speech detection"
+
+    /// What's being fetched or loaded, and what it's for: this may be the first the person hears of it.
+    private func preparing(_ progress: SpeechModelPreparationProgress) -> String {
+        guard progress.phase == .downloading else { return "I’m loading speech recognition, which turns your voice into text." }
+        if progress.component == Self.detector { return "I’m downloading speech detection, which tells me when you’re talking." }
+        let size = ByteCountFormatter.string(fromByteCount: (speech.pendingModel ?? speech.selectedModel).downloadBytes, countStyle: .decimal)
+        return "I’m downloading speech recognition (\(size)), which turns your voice into text."
     }
 
     private var currentPermission: PermissionModel.Permission? {
@@ -262,7 +276,8 @@ struct OnboardingView: View {
             if modelState == .ready {
                 headline("Try dictation.", Text("Hold \(Text(shortcutName).fontWeight(.semibold)), read the sentence aloud, then let go."))
             } else {
-                headline("Try dictation.", Text("You can practice once speech recognition is ready."))
+                headline("Try dictation.", Text(take == nil ? "Practice once speech recognition is ready, or skip it."
+                                                           : "Your practice take worked. Continue when you’re ready."))
             }
             HStack(spacing: 16) {
                 if hotkeys.shortcut.keys.count <= 2 {
