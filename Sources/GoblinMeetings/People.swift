@@ -404,6 +404,23 @@ public final class PeopleStore: Sendable {
     }
 }
 
+/// `PeopleStore.saved()` for one pass over many meetings: decoded once, and again only when the file has changed since.
+struct PeopleReader {
+    private let store: PeopleStore
+    private var last: (stamp: PeopleStore.Stamp, people: [Person])?
+
+    init(_ store: PeopleStore) { self.store = store }
+
+    mutating func saved() throws -> [Person] {
+        // Taken before the read: a save in between is read twice, never missed.
+        let stamp = store.stamp
+        if let last, last.stamp == stamp { return last.people }
+        let people = try store.saved()
+        last = (stamp, people)
+        return people
+    }
+}
+
 /// Matching a meeting's voices against People.
 public enum VoiceMatching {
     /// At or above this, with `margin` over anyone else, a voice is named without asking. Your own voice across calls

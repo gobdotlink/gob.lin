@@ -1,5 +1,6 @@
 import Foundation
 import GoblinCore
+import Synchronization
 import Testing
 @testable import GoblinMeetings
 
@@ -320,6 +321,56 @@ private func threeCalls(in root: URL) async throws -> (store: MeetingStore, peop
     try await store.forgetVoices()
     #expect(try await speakers(ids[1]) == ["Speaker 1", "Speaker 2"])
     #expect(try await speakers(ids[0]) == ["Mira", "Speaker 2"])
+}
+
+@Test(.timeLimit(.minutes(1))) func peopleChangedDuringACheckCountsForTheMeetingsStillToCome() async throws {
+    let root = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let (store, people, ids) = try await threeCalls(in: root)
+    func guessed(_ id: String) async throws -> Set<String> { try await store.detail(id).namedFromVoice }
+    /// Checks every meeting, newest first, with `change` made once the newest is done.
+    func check(_ change: @escaping @Sendable () throws -> Void) async throws -> Int {
+        let asked = Mutex(0)
+        var options = voiceOptions(people)
+        options.voices?.enabled = {
+            if asked.withLock({ $0 += 1; return $0 }) == 2 { try? change() }
+            return true
+        }
+        return await MeetingStore(root: root.appendingPathComponent("Meetings"), options: options).recheckVoices(after: ids[0]).changed
+    }
+
+    try await store.renameSpeaker(ids[0], from: "Speaker 1", to: "Mira")
+    #expect(try await check { try people.update { $0[$0.firstIndex { $0.name == "Mira" }!].name = "Lena" } } == 2)
+    #expect(try await guessed(ids[2]) == ["Mira"])
+    #expect(try await guessed(ids[1]) == ["Lena"])
+
+    // Damaged halfway, it isn't taken for nobody, nor for what it said before: the rest keep the names they have.
+    #expect(try await check { try Data("{".utf8).write(to: people.url) } == 1)
+    #expect(try await guessed(ids[2]) == ["Lena"])
+    #expect(try await guessed(ids[1]) == ["Lena"])
+}
+
+@Test func peopleAreReadAgainWheneverTheFileIsAnother() throws {
+    let root = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let people = store(root)
+    var reader = PeopleReader(people)
+    #expect(try reader.saved().isEmpty)
+    let date = Date(timeIntervalSince1970: 1_700_000_000)
+    try people.update { $0 = [Voices.person("Mira", Voices.print(1))] }
+    try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: people.url.path)
+    #expect(try reader.saved().map(\.name) == ["Mira"])
+    // Another file of the same size and date, as a restore that keeps dates leaves.
+    let before = people.stamp
+    try people.update { $0[0].name = "Lena" }
+    try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: people.url.path)
+    #expect(people.stamp.size == before.size && people.stamp.modified == before.modified)
+    #expect(try reader.saved().map(\.name) == ["Lena"])
+    // A file that won't read is an error each time, and gone is nobody.
+    try Data("{".utf8).write(to: people.url)
+    for _ in 0..<2 { #expect(throws: (any Error).self) { try reader.saved() } }
+    try FileManager.default.removeItem(at: people.url)
+    #expect(try reader.saved().isEmpty)
 }
 
 @Test func aNewNameOnTheCallComesBeforeALookalikeItDidntList() {

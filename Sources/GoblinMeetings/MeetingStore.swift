@@ -545,13 +545,14 @@ public actor MeetingStore {
         guard let voiceOptions = options.voices else { return (changed, named) }
         rechecks += 1
         let check = rechecks
+        var people = PeopleReader(voiceOptions.people)
         for meeting in list() where meeting.state == .ready {
             // Other work on the store gets its turn between meetings, and may have started on this one.
             await Task.yield()
             guard check == rechecks, voiceOptions.enabled() else { break }
             // A damaged meeting or People file says so where it's edited; here it only leaves the names as they are.
             guard !recording.contains(meeting.id), !processing.contains(meeting.id),
-                  let new = try? fillIn(meeting, from: voiceOptions.people, onlySuggest: meeting.id == id) else { continue }
+                  let new = try? fillIn(meeting, from: &people, onlySuggest: meeting.id == id) else { continue }
             changed += 1
             for name in new { named[name, default: 0] += 1 }
         }
@@ -559,7 +560,7 @@ public actor MeetingStore {
     }
 
     /// One meeting's part of `recheckVoices`. Returns the names it shows for the first time, or nil when nothing changed.
-    private func fillIn(_ meeting: MeetingSummary, from people: PeopleStore, onlySuggest: Bool) throws -> Set<String>? {
+    private func fillIn(_ meeting: MeetingSummary, from people: inout PeopleReader, onlySuggest: Bool) throws -> Set<String>? {
         let directory = meeting.directory
         guard let saved = MeetingVoices.read(directory) else { return nil }
         let names = MeetingPostProcessor.givenNames(directory)
