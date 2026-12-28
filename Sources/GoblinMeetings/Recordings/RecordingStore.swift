@@ -304,7 +304,7 @@ public actor RecordingStore {
     /// Replaces the transcript at once. The one before stays whole until then. Names, and what isn't a voice, stay only
     /// when the voices were told apart the same way, since "Speaker 2" of another pass can be someone else.
     public func save(_ transcript: RecordingTranscript, for id: UUID) throws {
-        _ = try recording(id)
+        let current = try recording(id)
         if let before = read(RecordingTranscript.self, Self.transcriptFile, id), before.labels != transcript.labels {
             for file in [Self.speakersFile, Self.notVoicesFile] { try? FileManager.default.removeItem(at: directory(id).appendingPathComponent(file)) }
             try? voices?.people.forget(meetingID: VoiceSample.meetingID(ofRecording: id))
@@ -312,30 +312,30 @@ public actor RecordingStore {
         // The voiceprints were the old transcript's voices.
         try? FileManager.default.removeItem(at: directory(id).appendingPathComponent(Self.voicesFile))
         try write(transcript, Self.transcriptFile, id)
-        exportLedger?.noteRecordingChanged(id)
+        if !current.isUnfinished { exportLedger?.noteRecordingChanged(id) }
     }
 
     /// Replaces the pictures a scan found with a new scan's, whose images are in `folder`. Pictures the person kept,
     /// and ones a summary shows, stay as they are; the rest get IDs after every ID used so far.
     public func replaceMoments(_ found: [RecordingMoment], imagesIn folder: URL, for id: UUID) throws {
-        _ = try recording(id)
+        let current = try recording(id)
         let cited = Set((summary(id).map(Self.cited) ?? []) + earlierSummaries(id).flatMap { Self.cited($0.summary) })
         let old = moments(id)
         let kept = old.filter { $0.reason == .marked || cited.contains($0.id) }
         let added = try index(found, from: folder, beside: kept, of: id, after: old.map(\.id).max() ?? 0)
         let keep = Set((kept + added).map(\.file))
         for moment in old where !keep.contains(moment.file) { try? FileManager.default.removeItem(at: imageURL(moment, of: id)) }
-        exportLedger?.noteRecordingChanged(id)
+        if !current.isUnfinished { exportLedger?.noteRecordingChanged(id) }
     }
 
     /// Adds pictures beside the ones there: one the person kept, or ones a summary looked up. Returns them with their
     /// own IDs, in the order given.
     @discardableResult
     public func addMoments(_ found: [RecordingMoment], imagesIn folder: URL, for id: UUID) throws -> [RecordingMoment] {
-        _ = try recording(id)
+        let current = try recording(id)
         let old = moments(id)
         let added = try index(found, from: folder, beside: old, of: id, after: old.map(\.id).max() ?? 0)
-        exportLedger?.noteRecordingChanged(id)
+        if !current.isUnfinished { exportLedger?.noteRecordingChanged(id) }
         return added
     }
 

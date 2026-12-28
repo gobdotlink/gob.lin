@@ -18,15 +18,17 @@ enum GoblinEntryPoint {
                 exit(2)
             }
             // Claude, Codex and ChatGPT start this to read the library: no window, no menu bar, stdio only. It reads
-            // meetings while Meetings or Sync Meetings is on, and recordings only once they're shared; asked again on
-            // every call.
+            // meetings while Record meetings is on (or while Sync Meetings and its opt-in are both on), and recordings
+            // only once they're shared; asked again on every call.
             let meetingsKey = MeetingsController.enabledKey
             let env = LibraryExportCLI.resolveEnvironment()
             MeetingsMCPServer.serveStandardIO(root: env.meetingsRoot, recordingsRoot: env.recordingsRoot,
                                               automaticImports: ProcessInfo.processInfo.environment["GOBLIN_AUTOMATIC_IMPORTS"] == "1") { source in
-                MCPLibraryAccess.refusal(source, meetings: env.meetingsAllowed(enabledKey: meetingsKey),
-                                         recordings: env.bool(forKey: MCPLibraryAccess.recordingsKey),
-                                         imports: env.bool(forKey: MCPLibraryAccess.importsKey))
+                let syncOn = LibraryExportAccess.meetingsSyncEnabled(in: env.meetingsRoot)
+                return MCPLibraryAccess.refusal(source, meetings: env.meetingsAllowed(enabledKey: meetingsKey),
+                                                recordings: env.bool(forKey: MCPLibraryAccess.recordingsKey),
+                                                imports: env.bool(forKey: MCPLibraryAccess.importsKey),
+                                                syncMeetings: syncOn)
             }
         } else {
             GoblinApp.main()

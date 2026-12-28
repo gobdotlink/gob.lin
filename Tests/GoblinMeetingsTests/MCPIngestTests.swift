@@ -483,7 +483,26 @@ private func id(in answer: String) throws -> UUID {
         #expect(!MeetingsMCPServer.encode(res).contains("SENTINEL"))
     }
 
-    // 5. User cancelled download => terminal cancelled.
+    // 5. Post-download failures (transcript/pictures) always report retryable=false because re-sending a link cannot retry them.
+    for (stageCode, transcriptStatus, picturesStatus, expectedStage) in [
+        (RecordingFailureCode.processingFailed, RecordingWork.Status.failed, RecordingWork.Status.skipped, "transcript"),
+        (.noSpace, .failed, .skipped, "transcript"),
+        (.processingFailed, .skipped, .failed, "pictures"),
+    ] {
+        try await bench.store.update(recID) {
+            $0.download = RecordingWork(.done)
+            $0.transcript = RecordingWork(transcriptStatus, message: "SENTINEL", failureCode: transcriptStatus == .failed ? stageCode : nil)
+            $0.pictures = RecordingWork(picturesStatus, message: "SENTINEL", failureCode: picturesStatus == .failed ? stageCode : nil)
+        }
+        let res = try await rpc("get_import_status", ["recording_id": .string(recID.uuidString)])
+        let sc = try #require(res["structuredContent"])
+        #expect(sc["status"]?.string == "failed" && sc["ready"]?.bool == false)
+        #expect(sc["failure"]?["code"]?.string == stageCode.rawValue)
+        #expect(sc["failure"]?["retryable"]?.bool == false, "\(expectedStage): \(stageCode)")
+        #expect(sc["failure"]?["stage"]?.string == expectedStage)
+    }
+
+    // 6. User cancelled download => terminal cancelled.
     try await bench.store.update(recID) {
         $0.download = RecordingWork(.cancelled)
         $0.transcript = RecordingWork(.cancelled)
@@ -494,7 +513,7 @@ private func id(in answer: String) throws -> UUID {
     #expect(cancelled["structuredContent"]?["failure"]?["code"]?.string == "cancelled")
     #expect(cancelled["structuredContent"]?["failure"]?["retryable"]?.bool == false)
 
-    // 6. Both transcript and pictures skipped => terminal no_content.
+    // 7. Both transcript and pictures skipped => terminal no_content.
     try await bench.store.update(recID) {
         $0.download = RecordingWork(.done)
         $0.transcript = RecordingWork(.skipped)
@@ -505,7 +524,19 @@ private func id(in answer: String) throws -> UUID {
     #expect(empty["structuredContent"]?["failure"]?["code"]?.string == "no_content")
     #expect(empty["structuredContent"]?["failure"]?["retryable"]?.bool == false)
 
-    // 7. Invalid signature => terminal refused; unknown ID (app open) => terminal not_found; switch off => retryable disabled; app closed => retryable app_not_running.
+    // 8. Port loss mid-adding preserves the acknowledged ID while reporting app_open=false.
+    bench.held = []
+    let midAdd = Task { try await rpc("import_recording", ["url": "https://youtu.be/dQw4w9WgXcQ"]) }
+    try await bench.until { bench.held?.count == 1 }
+    bench.desk.close()
+    let midAddRes = try await midAdd.value
+    #expect(midAddRes["isError"]?.bool == false)
+    #expect(midAddRes["structuredContent"]?["status"]?.string == "adding")
+    #expect(midAddRes["structuredContent"]?["app_open"]?.bool == false)
+    bench.held = nil
+    bench.desk.open(root: bench.store.root)
+
+    // 9. Invalid signature => terminal refused; unknown ID (app open) => terminal not_found; switch off => retryable disabled; app closed => retryable app_not_running.
     let badSig = try await rpc(MCPIngest.automatic, ["job_id": .string(job.uuidString), "url": .string(clip2), "signature": "bad"])
     #expect(badSig["isError"]?.bool == true)
     #expect(badSig["structuredContent"]?["failure"]?["code"]?.string == "invalid_signature")
@@ -535,16 +566,18 @@ private func id(in answer: String) throws -> UUID {
 
 @Test func downloadErrorClassificationSeparatesRetryableFromTerminal() {
     let terminalSamples = [
-        ("ERROR: Private video", RecordingFailureCode.privateMedia),
-        ("ERROR: Video unavailable. This video has been removed", .mediaUnavailable),
-        ("ERROR: Sign in to confirm your age", .authRequired),
-        ("ERROR: This video is not available in your country", .geoRestricted),
-        ("ERROR: This video is DRM protected", .protectedMedia),
-        ("ERROR: Unsupported URL", .unsupportedMedia),
+        ("ERROR: Private video", "YouTube", RecordingFailureCode.privateMedia),
+        ("ERROR: Video unavailable. This video has been removed", "YouTube", .mediaUnavailable),
+        ("ERROR: Sign in to confirm your age", "YouTube", .authRequired),
+        ("ERROR: This video is not available in your country", "YouTube", .geoRestricted),
+        ("ERROR: This video is DRM protected", "YouTube", .protectedMedia),
+        ("ERROR: Unsupported URL", "YouTube", .unsupportedMedia),
+        ("ERROR: HTTP Error 401: Unauthorized", "x.com", .authRequired),
+        ("ERROR: HTTP Error 403: Forbidden", "x.com", .authRequired),
     ]
-    for (stderr, expected) in terminalSamples {
-        let code = PageRun.reason(stderr, site: "YouTube", joins: true).failureCode(for: .download)
-        #expect(code == expected && !code.isRetryable, "\(stderr): \(code)")
+    for (stderr, site, expected) in terminalSamples {
+        let code = PageRun.reason(stderr, site: site, joins: true).failureCode(for: .download)
+        #expect(code == expected && !code.isRetryable, "\(site) \(stderr): \(code)")
     }
     let retryableSamples = [
         ("ERROR: HTTP Error 429: Too Many Requests", RecordingFailureCode.rateLimited),

@@ -292,6 +292,9 @@ final class PageRun: Sendable {
             }
             return .download(outdated, code: .toolUnavailable)
         }
+        if says("http error 401", "http error 403") {
+            return .download("\(site) only shows that to someone signed in, and I don't use your sign-in.", code: .authRequired)
+        }
         if says("requested format is not available", "no video formats") { return .download("That video only comes in a format macOS doesn't play.", code: .unsupportedMedia) }
         return .download(unexplained, code: .downloadFailed)
     }

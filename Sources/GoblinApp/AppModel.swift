@@ -106,14 +106,21 @@ final class AppModel: ObservableObject {
         let recordingsRoot = dataDirectory?.appendingPathComponent("Recordings", isDirectory: true) ?? RecordingStore.defaultRoot
         let exportDataDirectory = dataDirectory ?? LibraryExportLedger.defaultDataDirectory
         let exportMeetingsFlag = DefaultsFlag(defaults, key: MeetingsController.enabledKey)
+        let exportSyncedMeetingsFlag = DefaultsFlag(defaults, key: MCPLibraryAccess.syncedMeetingsKey)
         let exportRecordingsFlag = DefaultsFlag(defaults, key: MCPLibraryAccess.recordingsKey)
         let exportLedger: LibraryExportLedger? = servicesEnabled ? LibraryExportLedger(
             dataDirectory: exportDataDirectory,
             meetingsRoot: meetingsRoot,
             recordingsRoot: recordingsRoot,
             access: {
-                LibraryExportAccess(meetings: exportMeetingsFlag.value || LibraryExportAccess.meetingsSyncEnabled(in: meetingsRoot),
-                                    recordings: exportRecordingsFlag.value)
+                LibraryExportAccess(
+                    meetings: MCPLibraryAccess.meetingsReadable(
+                        recordMeetings: exportMeetingsFlag.value,
+                        syncMeetings: LibraryExportAccess.meetingsSyncEnabled(in: meetingsRoot),
+                        syncedMeetingsShared: exportSyncedMeetingsFlag.value
+                    ),
+                    recordings: exportRecordingsFlag.value
+                )
             }
         ) : nil
         self.exportLedger = exportLedger
@@ -388,9 +395,13 @@ final class AppModel: ObservableObject {
     private func syncExportAccessIfChanged(force: Bool = false) {
         guard let exportLedger else { return }
         let meetingsRoot = meetings.library.store.root
+        let syncOn = meetingsSync.isOn || LibraryExportAccess.meetingsSyncEnabled(in: meetingsRoot)
         let current = LibraryExportAccess(
-            meetings: defaults.bool(forKey: MeetingsController.enabledKey) || meetingsSync.isOn
-                || LibraryExportAccess.meetingsSyncEnabled(in: meetingsRoot),
+            meetings: MCPLibraryAccess.meetingsReadable(
+                recordMeetings: defaults.bool(forKey: MeetingsController.enabledKey),
+                syncMeetings: syncOn,
+                syncedMeetingsShared: defaults.bool(forKey: MCPLibraryAccess.syncedMeetingsKey)
+            ),
             recordings: defaults.bool(forKey: MCPLibraryAccess.recordingsKey)
         )
         guard force || current != lastExportAccess else { return }

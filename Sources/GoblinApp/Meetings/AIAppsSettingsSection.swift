@@ -36,6 +36,16 @@ final class AIAppsModel: ObservableObject {
         self.failure = failure
     }
 
+    /// Whether a connected app can read synced meetings while Record meetings is off. Off until turned on here, so
+    /// apps connected earlier don't silently gain access when Sync Meetings is enabled.
+    var readsSyncedMeetings: Bool {
+        get { defaults.bool(forKey: MCPLibraryAccess.syncedMeetingsKey) }
+        set {
+            objectWillChange.send()
+            defaults.set(newValue, forKey: MCPLibraryAccess.syncedMeetingsKey)
+        }
+    }
+
     /// Whether a connected app can read recordings. Off until someone turns it on here, also for apps connected before
     /// there was a choice. The server asks on every call, so turning it off stops a session that's already running.
     var readsRecordings: Bool {
@@ -99,9 +109,15 @@ final class AIAppsModel: ObservableObject {
 /// Settings › Meeting Recording › AI apps.
 struct AIAppsSettingsSection: View {
     @ObservedObject var model: AIAppsModel
-    /// Meetings can be read only while Record meetings is on; connecting an app doesn't turn it on.
-    let meetingsOn: Bool
+    /// Meetings are readable while Record meetings is on, or while Sync Meetings and the sync-only opt-in are both on.
+    let recordMeetings: Bool
+    let syncMeetings: Bool
     @State private var confirmingAdds = false
+
+    private var meetingsOn: Bool {
+        MCPLibraryAccess.meetingsReadable(recordMeetings: recordMeetings, syncMeetings: syncMeetings,
+                                          syncedMeetingsShared: model.readsSyncedMeetings)
+    }
 
     var body: some View {
         Section {
@@ -115,6 +131,13 @@ struct AIAppsSettingsSection: View {
                     }
                     Text(line(app)).rowDetail()
                     if app == .codex { Text("Codex, the Codex app and ChatGPT for Mac share one setting, so this connects all three.") }
+                }
+            }
+            if !recordMeetings && syncMeetings {
+                Toggle(isOn: Binding(get: { model.readsSyncedMeetings }, set: { model.readsSyncedMeetings = $0 })) {
+                    Text("Let AI apps read meetings")
+                    Text("All meetings on this Mac, including those synced via iCloud. Connected apps can send what they read to their providers.").rowDetail()
+                    Text("Transcripts, notes, marks and the text on shared screens for every meeting on this Mac, while Record meetings is off and Sync Meetings is on. It goes for every app with gob.lin added, including ones you add yourself, and never includes audio or shared screen images. Turning it off works at once, even in a session that's already open; what an app has read stays with it.")
                 }
             }
             Toggle(isOn: Binding(get: { model.readsRecordings }, set: { model.readsRecordings = $0 })) {
@@ -140,7 +163,7 @@ struct AIAppsSettingsSection: View {
             statusRow
         } header: { CapsHeader("AI apps") } footer: {
             Text("Connecting adds gob.lin to the app's MCP servers; Copy Command lets you add it to another app yourself. The app then reads whenever it chooses, usually when you ask about something, and can send what it reads to its provider: usually Anthropic or OpenAI, or the gateway you've set in that app.")
-            Text("While Record meetings is on, it can list and search your meetings, and read transcripts, notes and the text on shared screens. Recordings stay out until you turn them on here. It never gets the audio, and can't change or delete anything.")
+            Text("While Record meetings is on, or while Sync Meetings and Let AI apps read meetings are on, it can list and search your meetings, and read transcripts, notes and the text on shared screens. Recordings stay out until you turn them on here. It never gets the audio, and can't change or delete anything.")
             Text("Disconnect takes gob.lin out of the app's settings; quit the app to end a session it already started.")
         }
         .task { await model.refresh() }
@@ -221,7 +244,10 @@ struct AIAppsSettingsSection: View {
                                        + (model.addsRecordings ? ", and add recordings." : ", never change them.")
                                        + claudeReopen)) { copyButton }
             } else {
-                StatusRow(.off, Text("\(apps) can't read anything: Record meetings and recordings are both off." + claudeReopen)) { copyButton }
+                let offReason = syncMeetings
+                    ? "Meeting and recording access is off."
+                    : "Record meetings and recordings are both off."
+                StatusRow(.off, Text("\(apps) can't read anything: \(offReason)" + claudeReopen)) { copyButton }
             }
         }
     }

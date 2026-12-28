@@ -113,17 +113,22 @@ enum MCPIngest {
                 return failureResult(Failure(MeetingsMCPServer.words(for: error), status: "app_unavailable", code: .appTimeout, appOpen: false))
             }
             // Usually over in a moment, and then the ID is the one it really has. A person's yes isn't waited for.
+            var pollError: (any Error)?
             for _ in 0..<15 where reply.state == .adding {
                 try? await Task.sleep(for: .milliseconds(100))
-                // It's in already, so an answer that doesn't come doesn't take its ID away.
-                guard let next = try? MCPImportPort.send(.status(reply.id), to: library.root) else { break }
-                reply = next
+                // It's in already, so an answer that doesn't come doesn't take its ID away, but we record that the app went away.
+                do {
+                    reply = try MCPImportPort.send(.status(reply.id), to: library.root)
+                } catch {
+                    pollError = error
+                    break
+                }
             }
             if case .refused(let why) = reply.state {
                 let classified = MCPImportDesk.refusalClassification(for: why)
                 return failureResult(Failure(why, status: classified.status, code: classified.code, appOpen: true))
             }
-            return await answer(reply, library)
+            return await answer(reply, library, silent: pollError)
         case "get_import_status":
             guard let id = requestedID else {
                 return failureResult(Failure("recording_id must be the ID import_recording gave."))
@@ -286,7 +291,9 @@ enum MCPIngest {
     }
 
     private static func failureObject(_ code: RecordingFailureCode, stage: String) -> JSONValue {
-        ["code": .string(code.rawValue), "retryable": .bool(code.isRetryable), "stage": .string(stage)]
+        // Re-sending a link over MCP can only retry import handoff or a failed download, never post-download stages.
+        let retryable = (stage == "import" || stage == "download") && code.isRetryable
+        return ["code": .string(code.rawValue), "retryable": .bool(retryable), "stage": .string(stage)]
     }
 
     private static func textBlock(_ text: String) -> JSONValue {

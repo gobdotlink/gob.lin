@@ -10,20 +10,23 @@ import Testing
         let meetingsRoot: URL
         let recordingsRoot: URL
         let access: Mutex<LibraryExportAccess>
+        let clock: Mutex<Date>
 
-        init(meetings: Bool = true, recordings: Bool = true) throws {
+        init(meetings: Bool = true, recordings: Bool = true, now: Date = Date(timeIntervalSince1970: 1_800_000_000)) throws {
             root = try Fixtures.temporaryDirectory()
             meetingsRoot = root.appendingPathComponent("Meetings", isDirectory: true)
             recordingsRoot = root.appendingPathComponent("Recordings", isDirectory: true)
             try FileManager.default.createDirectory(at: meetingsRoot, withIntermediateDirectories: true)
             try FileManager.default.createDirectory(at: recordingsRoot, withIntermediateDirectories: true)
             access = Mutex(LibraryExportAccess(meetings: meetings, recordings: recordings))
+            clock = Mutex(now)
         }
 
         deinit { try? FileManager.default.removeItem(at: root) }
 
         func ledger() -> LibraryExportLedger {
-            LibraryExportLedger(dataDirectory: root, meetingsRoot: meetingsRoot, recordingsRoot: recordingsRoot) { [self] in
+            LibraryExportLedger(dataDirectory: root, meetingsRoot: meetingsRoot, recordingsRoot: recordingsRoot,
+                                now: { [self] in clock.withLock { $0 } }) { [self] in
                 access.withLock { $0 }
             }
         }
@@ -158,14 +161,20 @@ import Testing
             store: recordingStore
         )
 
-        // 4. Non-ready recordings: in-progress download, in-progress transcript, failed download.
-        var inProgress = Recording(title: "Downloading", source: RecordingSource(name: "YouTube", link: ytLink.saved))
-        try await recordingStore.add(inProgress)
-        inProgress = Recording(title: "Failed", source: RecordingSource(name: "YouTube", link: ytLink.saved))
-        inProgress.download = RecordingWork(.failed, message: "SECRET failure", failureCode: .privateMedia)
-        inProgress.transcript = RecordingWork(.cancelled)
-        inProgress.pictures = RecordingWork(.cancelled)
-        try await recordingStore.add(inProgress)
+        // 4. Non-ready recordings: in-progress download WITH an existing transcript (exercises stage guard, not empty passages),
+        //    and failed download.
+        let inProgressRec = try await sandbox.makeReadyRecording(
+            title: "Downloading",
+            source: RecordingSource(name: "YouTube", link: ytLink.saved),
+            turns: [turn("Speaker 1", "Retained words during retry.", at: 1.0)],
+            store: recordingStore
+        )
+        try await recordingStore.update(inProgressRec.id) { $0.download = RecordingWork(.waiting) }
+        var failedRec = Recording(title: "Failed", source: RecordingSource(name: "YouTube", link: ytLink.saved))
+        failedRec.download = RecordingWork(.failed, message: "SECRET failure", failureCode: .privateMedia)
+        failedRec.transcript = RecordingWork(.cancelled)
+        failedRec.pictures = RecordingWork(.cancelled)
+        try await recordingStore.add(failedRec)
 
         let page = try ledger.export()
         #expect(!page.resyncRequired)
@@ -173,9 +182,10 @@ import Testing
         #expect(!checkpoint.more)
         #expect(checkpoint.sources == LibraryExportAccess(meetings: true, recordings: true))
 
+        let readyMeetingID = LibraryExportLedger.meetingID(forFolderName: readyMeeting.lastPathComponent)
         let exportedIDs = Set(page.records.map(\.id))
         #expect(exportedIDs == [
-            readyMeeting.lastPathComponent,
+            readyMeetingID,
             xClip2.id.uuidString,
             xClip1.id.uuidString,
             ytPartial.id.uuidString,
@@ -187,7 +197,7 @@ import Testing
         #expect(checkpoint.nextCursor == LibraryExportCursor(epoch: marker.epoch, seq: marker.seq).stringValue)
 
         // Verify meeting fields & strict no-imagePath rule for meeting screens.
-        guard case .upsert(let meetingUpsert)? = page.records.first(where: { $0.id == readyMeeting.lastPathComponent }) else {
+        guard case .upsert(let meetingUpsert)? = page.records.first(where: { $0.id == readyMeetingID }) else {
             Issue.record("missing ready meeting"); return
         }
         #expect(meetingUpsert.v == 1 && meetingUpsert.op == "upsert" && meetingUpsert.kind == .meeting)
@@ -207,7 +217,7 @@ import Testing
         #expect(clip2Upsert.url == "https://x.com/demo/status/987654321/video/2")
         #expect(clip2Upsert.author == "demo")
         let imagePassages = clip2Upsert.passages.filter { $0.imagePath != nil }
-        #expect(imagePassages.count == 2)
+        try #require(imagePassages.count == 2)
         #expect(imagePassages[0].text == "Slide text" && imagePassages[0].seconds == 10)
         #expect(imagePassages[1].text == "" && imagePassages[1].seconds == 25)
         let trustedPrefix = sandbox.recordingsRoot.resolvingSymlinksInPath().standardizedFileURL.path + "/"
@@ -277,8 +287,10 @@ import Testing
                                               vocabulary: ["Kestrel"], runner: { _ in Data(notesJSON.utf8) })
         let seqAfterNotes = try #require(ledger.readMarker()).seq
         #expect(seqAfterNotes > seqAfterInitial)
+        let m1ID = LibraryExportLedger.meetingID(forFolderName: m1Dir.lastPathComponent)
+        let m2ID = LibraryExportLedger.meetingID(forFolderName: m2Dir.lastPathComponent)
         let afterNotes = try ledger.export(since: cursor)
-        guard case .upsert(let m1Notes)? = afterNotes.records.first(where: { $0.id == m1Dir.lastPathComponent }) else {
+        guard case .upsert(let m1Notes)? = afterNotes.records.first(where: { $0.id == m1ID }) else {
             Issue.record("expected updated M1 after late notes"); return
         }
         #expect(m1Notes.passages.contains { $0.text.contains("Decision: Ship on Friday") })
@@ -292,8 +304,8 @@ import Testing
         #expect(recheck.changed >= 1)
         let afterCascade = try ledger.export(since: cursor)
         let updatedIDs = Set(afterCascade.records.map(\.id))
-        #expect(updatedIDs.contains(m1Dir.lastPathComponent) && updatedIDs.contains(m2Dir.lastPathComponent))
-        guard case .upsert(let m1Cascaded)? = afterCascade.records.first(where: { $0.id == m1Dir.lastPathComponent }) else {
+        #expect(updatedIDs.contains(m1ID) && updatedIDs.contains(m2ID))
+        guard case .upsert(let m1Cascaded)? = afterCascade.records.first(where: { $0.id == m1ID }) else {
             Issue.record("expected M1 after cascading speaker rewrite"); return
         }
         #expect(m1Cascaded.passages.contains { $0.speaker == "Sam Okafor" })
@@ -324,8 +336,8 @@ import Testing
         #expect(recUpdated.topics == ["Technology"])
     }
 
-    @Test func cloudKitArrivalsWaveTwoNotesRemoteDeleteAndSyncOnlyAccess() async throws {
-        // Record meetings is OFF; Sync Meetings is ON (sync-only access).
+    @Test func cloudKitArrivalsWaveTwoNotesRemoteDeleteAndSyncOnlyOptIn() async throws {
+        // Record meetings is OFF; Sync Meetings alone must NOT silently expose meetings until explicit opt-in is on.
         let sandbox = try Sandbox(meetings: false, recordings: false)
         let syncEnv = LibraryExportCLI.resolveEnvironment(
             environment: [LibraryExportCLI.dataDirEnv: sandbox.root.path],
@@ -335,21 +347,29 @@ import Testing
         #expect(!syncEnv.meetingsAllowed(enabledKey: "meetings.enabled"))
 
         let ledger = LibraryExportLedger(dataDirectory: sandbox.root, meetingsRoot: sandbox.meetingsRoot,
-                                         recordingsRoot: sandbox.recordingsRoot) {
+                                         recordingsRoot: sandbox.recordingsRoot, access: {
             syncEnv.exportAccess(meetingsEnabledKey: "meetings.enabled")
-        }
+        })
         let store = MeetingStore(root: sandbox.meetingsRoot, exportLedger: ledger)
         let sync = MeetingsSync(store: store)
         try await sync.setEnabled(true)
 
-        // Sync-only access is now true even with meetings.enabled == false!
+        // Sync Meetings ON without opt-in keeps meetings OFF!
         #expect(LibraryExportAccess.meetingsSyncEnabled(in: sandbox.meetingsRoot))
+        #expect(!syncEnv.meetingsAllowed(enabledKey: "meetings.enabled"))
+
+        // Turning on explicit sync-only opt-in enables meetings while Record meetings stays OFF.
+        let optInPlist = try PropertyListSerialization.data(
+            fromPropertyList: [MCPLibraryAccess.syncedMeetingsKey: true], format: .xml, options: 0
+        )
+        try optInPlist.write(to: sandbox.root.appendingPathComponent(LibraryExportCLI.syntheticPreferencesFile))
         #expect(syncEnv.meetingsAllowed(enabledKey: "meetings.enabled"))
 
         // Build a synthetic iPhone meeting record in another folder and serialize via MeetingSyncRecord.
         let remoteRoot = try Fixtures.temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: remoteRoot) }
         let remoteName = "2027-01-18 140000 iPhone walk"
+        let remoteID = LibraryExportLedger.meetingID(forFolderName: remoteName)
         let remoteDir = try Fixtures.meeting(in: remoteRoot, name: remoteName, title: "iPhone walk", source: "In person",
                                              startedAt: Date(timeIntervalSince1970: 1_800_200_000), seconds: 120)
         try JSONEncoder.pretty.encode([turn("You", "Voice note from phone.", at: 4)]).write(to: remoteDir.appendingPathComponent(MeetingStorage.attributedFile))
@@ -362,9 +382,9 @@ import Testing
         try await sync.applyRemote(saves: [SyncedRemoteRecord(name: syncID, type: MeetingSyncRecord.type, body: wave1Body, formatVersion: 1, serverFields: Data())], deletions: [])
 
         let page1 = try ledger.export()
-        #expect(page1.records.count == 1)
+        try #require(page1.records.count == 1)
         guard case .upsert(let w1) = page1.records[0] else { Issue.record("expected upsert"); return }
-        #expect(w1.id == remoteName && w1.kind == .meeting)
+        #expect(w1.id == remoteID && w1.kind == .meeting)
         #expect(w1.passages.contains { $0.text == "Voice note from phone." })
         let cursor1 = try cursor(from: page1)
 
@@ -384,18 +404,23 @@ import Testing
         try await sync.applyRemote(saves: [SyncedRemoteRecord(name: syncID, type: MeetingSyncRecord.type, body: wave2Body, formatVersion: 1, serverFields: Data())], deletions: [])
 
         let page2 = try ledger.export(since: cursor1)
-        #expect(page2.records.count == 1)
+        try #require(page2.records.count == 1)
         guard case .upsert(let w2) = page2.records[0] else { Issue.record("expected wave 2 upsert"); return }
         #expect(w2.revision != w1.revision)
         #expect(w2.passages.contains { $0.text == "Brainstormed new export design." })
         let cursor2 = try cursor(from: page2)
 
-        // Remote delete via CloudKit.
+        // Remote delete via CloudKit emits opaque ID and retains zero deleted titles on disk.
         try await sync.applyRemote(saves: [], deletions: [syncID])
         let page3 = try ledger.export(since: cursor2)
-        #expect(page3.records.count == 1)
+        try #require(page3.records.count == 1)
         guard case .delete(let del) = page3.records[0] else { Issue.record("expected delete"); return }
-        #expect(del.id == remoteName && del.kind == .meeting && del.op == "delete")
+        #expect(del.id == remoteID && del.kind == .meeting && del.op == "delete")
+        let ledgerText = try String(contentsOf: ledger.ledgerURL, encoding: .utf8)
+        #expect(!ledgerText.contains("iPhone walk"))
+        // Turning Sync Meetings OFF revokes sync-only access even if the opt-in pref stays on.
+        try await sync.setEnabled(false)
+        #expect(!syncEnv.meetingsAllowed(enabledKey: "meetings.enabled"))
     }
 
     @Test func mediaExpiryCausesZeroChurnAndDeletesEmitTombstonesWithoutLeakingPrivateFiles() async throws {
@@ -457,12 +482,24 @@ import Testing
         try await recordingStore.delete(unready.id)
         #expect(ledger.readMarker() == markerBeforeExpiry)
 
+        let mID = LibraryExportLedger.meetingID(forFolderName: mDir.lastPathComponent)
         try await meetingStore.delete(mDir.lastPathComponent)
         try await recordingStore.delete(rec.id)
         let afterDeletes = try ledger.export(since: cursor)
-        #expect(afterDeletes.records.count == 2)
+        try #require(afterDeletes.records.count == 2)
         #expect(afterDeletes.records.allSatisfy { if case .delete = $0 { true } else { false } })
-        #expect(Set(afterDeletes.records.map(\.id)) == [mDir.lastPathComponent, rec.id.uuidString])
+        #expect(Set(afterDeletes.records.map(\.id)) == [mID, rec.id.uuidString])
+        // Fresh backfill never emits historical delete tombstones, and ledger never stores deleted meeting titles.
+        let freshAfterDelete = try ledger.export(since: nil)
+        #expect(freshAfterDelete.records.isEmpty)
+        let ledgerContents = try String(contentsOf: ledger.ledgerURL, encoding: .utf8)
+        #expect(!ledgerContents.contains("Weekly sync"))
+
+        // Tombstones older than 90 days are pruned cleanly on reconcile.
+        sandbox.clock.withLock { $0 = $0.addingTimeInterval(LibraryExportLedger.tombstoneRetentionSeconds + 60) }
+        _ = try ledger.reconcile()
+        let pruned = try ledger.export(since: cursor)
+        #expect(pruned.records.isEmpty)
     }
 
     @Test func paginationAcrossFilteredRecordsConsentTogglesConcurrentWritesAndCrashRecovery() async throws {
@@ -471,11 +508,13 @@ import Testing
         let meetingStore = MeetingStore(root: sandbox.meetingsRoot, exportLedger: ledger)
         let recordingStore = RecordingStore(root: sandbox.recordingsRoot, exportLedger: ledger)
 
+        var meetingFolders: [String] = []
         var meetingIDs: [String] = []
         for i in 1...5 {
             let dir = try sandbox.makeReadyMeeting(name: "2027-01-1\(i) 080000 Meeting \(i)", title: "Meeting \(i)",
                                                    turns: [turn("You", "Hello \(i)", at: 1)])
-            meetingIDs.append(dir.lastPathComponent)
+            meetingFolders.append(dir.lastPathComponent)
+            meetingIDs.append(LibraryExportLedger.meetingID(forFolderName: dir.lastPathComponent))
         }
         var recordingIDs: [String] = []
         for i in 1...2 {
@@ -484,9 +523,11 @@ import Testing
             recordingIDs.append(rec.id.uuidString)
         }
 
-        // Seed ledger with everything, then turn meetings OFF to verify pagination over filtered records.
-        _ = try ledger.reconcile()
+        // Seed ledger with everything, then turn meetings OFF to verify pagination over filtered records and marker advance.
+        let markerBeforeDisable = try ledger.reconcile()
         sandbox.access.withLock { $0 = LibraryExportAccess(meetings: false, recordings: true) }
+        let markerAfterDisable = try ledger.reconcile()
+        #expect(markerAfterDisable.seq > markerBeforeDisable.seq)
 
         var seenWhileMeetingsOff: [String] = []
         var cursor: LibraryExportCursor? = nil
@@ -504,13 +545,14 @@ import Testing
             if !cp.more { break }
         } while pages < 20
         #expect(pages >= 3)
-        #expect(Set(seenWhileMeetingsOff) == Set(recordingIDs))
+        #expect(seenWhileMeetingsOff.count == recordingIDs.count)
+        #expect(seenWhileMeetingsOff.sorted() == recordingIDs.sorted())
 
         // While meetings are OFF, delete Meeting 1 and edit Meeting 2 on disk.
-        try await meetingStore.delete(meetingIDs[0])
-        try await meetingStore.rename(meetingIDs[1], title: "Meeting 2 renamed")
+        try await meetingStore.delete(meetingFolders[0])
+        try await meetingStore.rename(meetingFolders[1], title: "Meeting 2 renamed")
 
-        // Turn meetings BACK ON: all active meetings + the missed delete arrive without re-exporting recordings!
+        // Turn meetings BACK ON: all 5 meetings (4 active + 1 missed delete) arrive with no duplicates and without re-exporting recordings!
         sandbox.access.withLock { $0 = LibraryExportAccess(meetings: true, recordings: true) }
         var afterReenable: [LibraryExportRecord] = []
         var reCursor = cursor
@@ -523,6 +565,8 @@ import Testing
             if !cp.more { break }
         }
         #expect(afterReenable.allSatisfy { $0.kind == .meeting })
+        #expect(afterReenable.count == meetingIDs.count)
+        #expect(afterReenable.map(\.id).sorted() == meetingIDs.sorted())
         #expect(afterReenable.contains { if case .delete(let d) = $0 { d.id == meetingIDs[0] } else { false } })
         #expect(afterReenable.contains { if case .upsert(let u) = $0 { u.id == meetingIDs[1] && u.title == "Meeting 2 renamed" } else { false } })
 
@@ -538,6 +582,7 @@ import Testing
         let p1Cursor = try self.cursor(from: p1)
         let concurrentDir = try sandbox.makeReadyMeeting(name: "2027-01-20 080000 Concurrent", title: "Concurrent",
                                                          turns: [turn("You", "Arrived mid-page", at: 1)])
+        let concurrentID = LibraryExportLedger.meetingID(forFolderName: concurrentDir.lastPathComponent)
         ledger.noteMeetingChanged(concurrentDir.lastPathComponent, directory: concurrentDir)
         var rest: [String] = p1.records.map(\.id)
         var cur = p1Cursor
@@ -548,7 +593,9 @@ import Testing
             cur = try #require(LibraryExportCursor(parsing: cp.nextCursor))
             if !cp.more { break }
         }
-        #expect(rest.contains(concurrentDir.lastPathComponent))
+        let expectedLive = Set(meetingIDs.dropFirst() + recordingIDs + [concurrentID])
+        #expect(rest.contains(concurrentID))
+        #expect(expectedLive.isSubset(of: Set(rest)))
 
         // Crash recovery: missing export.rev repaired; offline disk write recovered; corrupt ledger resets epoch safely.
         let savedMarker = try #require(ledger.readMarker())
@@ -559,8 +606,9 @@ import Testing
 
         let offlineDir = try sandbox.makeReadyMeeting(name: "2027-01-21 080000 Offline", title: "Offline",
                                                       turns: [turn("You", "Written before crash", at: 1)])
+        let offlineID = LibraryExportLedger.meetingID(forFolderName: offlineDir.lastPathComponent)
         let recovered = try ledger.export(since: cur)
-        #expect(recovered.records.map(\.id) == [offlineDir.lastPathComponent])
+        #expect(recovered.records.map(\.id) == [offlineID])
 
         try Data("{corrupt".utf8).write(to: ledger.ledgerURL)
         let afterCorrupt = try ledger.export(since: cur)
@@ -568,7 +616,128 @@ import Testing
         let freshMarker = try #require(ledger.readMarker())
         #expect(freshMarker.epoch != savedMarker.epoch)
         let fullBackfill = try ledger.export()
-        #expect(fullBackfill.records.contains { $0.id == offlineDir.lastPathComponent })
+        #expect(fullBackfill.records.contains { $0.id == offlineID })
+    }
+
+    @Test func temporarilyUnreadyItemsRepublishAfterRecoveryWithSameContent() async throws {
+        let sandbox = try Sandbox()
+        let ledger = sandbox.ledger()
+        let recordingStore = RecordingStore(root: sandbox.recordingsRoot, exportLedger: ledger)
+
+        // 1. Meeting in ledger enters Try Again (`pending = true`) while reader backfills past its seq, then finishes with identical text.
+        let mDir = try sandbox.makeReadyMeeting(name: "2027-01-22 080000 Retried meeting", title: "Retried meeting",
+                                                turns: [turn("You", "Same exact words.", at: 1)])
+        let mID = LibraryExportLedger.meetingID(forFolderName: mDir.lastPathComponent)
+        // 2. Recording in ledger enters media refetch (`download = .running`) while reader backfills past its seq, then finishes with identical text.
+        let rec = try await sandbox.makeReadyRecording(
+            title: "Refetched talk",
+            source: RecordingSource(name: "YouTube", link: try RecordingLink("https://www.youtube.com/watch?v=aBc12345678").saved),
+            turns: [turn("Speaker 1", "Same recording words.", at: 2)],
+            store: recordingStore
+        )
+        _ = try ledger.reconcile()
+
+        var meta = MeetingMetadata.read(mDir)
+        meta.pending = true
+        try meta.write(mDir)
+        try await recordingStore.update(rec.id) { $0.download = RecordingWork(.running) }
+
+        let duringRetry = try ledger.export(since: nil)
+        #expect(duringRetry.records.isEmpty)
+        let afterRetryCursor = try cursor(from: duringRetry)
+
+        // Both finish with zero content changes: must re-publish at fresh seqs!
+        meta.pending = false
+        try meta.write(mDir)
+        try await recordingStore.update(rec.id) { $0.download = RecordingWork(.done) }
+
+        let recovered = try ledger.export(since: afterRetryCursor)
+        #expect(Set(recovered.records.map(\.id)) == [mID, rec.id.uuidString])
+        #expect(recovered.records.allSatisfy { if case .upsert = $0 { true } else { false } })
+    }
+
+    @Test func clampsCorruptedNumbersPreservesSameSecondMarksAndEnforcesDirectoryBoundaries() async throws {
+        let sandbox = try Sandbox()
+        let ledger = sandbox.ledger()
+        let recordingStore = RecordingStore(root: sandbox.recordingsRoot, exportLedger: nil)
+
+        // Corrupted huge/negative timestamps & duration + two distinct marks in the same second (only one noted).
+        let mDir = try sandbox.makeReadyMeeting(
+            name: "2027-01-23 080000 Edge numbers",
+            title: "Edge numbers",
+            turns: [turn("You", "Huge time.", at: 1e300), turn("You", "Negative time.", at: -42)],
+            marks: [MeetingMark(t: 10.1, label: "first mark"), MeetingMark(t: 10.8, label: "second mark")]
+        )
+        let notes = MeetingNotes(
+            title: "Edge numbers", summary: "Summary.", decisions: [], actionItems: [], sections: [],
+            marks: [.init(t: 10.1, label: "first mark", note: "Noted first mark")],
+            fixes: [], speakers: ["S1": "You"],
+            written: .init(tool: nil, model: "api", effort: nil, template: .auto, style: .concise,
+                           createdAt: Date(), seconds: 1, transcriptHash: MeetingNotesFile.sourceHash(mDir), promptVersion: 6)
+        )
+        try MeetingNotesFile.write(notes, to: mDir)
+
+        // Recording with huge duration + sibling-directory symlink replacing `frames/`.
+        let rec = try await sandbox.makeReadyRecording(
+            title: "Sibling frames",
+            source: RecordingSource(name: "demo.mp4"),
+            turns: [turn("Speaker 1", "Speech.", at: 1e300)],
+            store: recordingStore
+        )
+        try await recordingStore.update(rec.id) {
+            $0.media = RecordingMediaFacts(duration: 1e300, hasAudio: true, hasVideo: true, width: 100, height: 100)
+        }
+        let recDir = recordingStore.directory(rec.id)
+        let sibling = recDir.appendingPathComponent("sibling-secret", isDirectory: true)
+        try FileManager.default.createDirectory(at: sibling, withIntermediateDirectories: true)
+        try Data("secret".utf8).write(to: sibling.appendingPathComponent("sneaky.heic"))
+        try FileManager.default.createSymbolicLink(at: recDir.appendingPathComponent("frames"), withDestinationURL: sibling)
+        try JSONEncoder.pretty.encode([
+            RecordingMoment(id: 1, file: "sneaky.heic", at: 5, spans: [.init(start: 5, end: 10)], width: 10, height: 10, reason: .scene, text: "OCR kept")
+        ]).write(to: recDir.appendingPathComponent(RecordingStore.momentsFile))
+
+        // Symlinked UUID folder pointing outside Recordings must be ignored entirely.
+        let externalRoot = try Fixtures.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: externalRoot) }
+        let externalStore = RecordingStore(root: externalRoot)
+        let externalRec = try await sandbox.makeReadyRecording(
+            title: "External secret",
+            source: RecordingSource(name: "secret.mp4"),
+            turns: [turn("Speaker 1", "EXTERNAL_SECRET", at: 1)],
+            store: externalStore
+        )
+        try FileManager.default.createSymbolicLink(
+            at: sandbox.recordingsRoot.appendingPathComponent(externalRec.id.uuidString),
+            withDestinationURL: externalStore.directory(externalRec.id)
+        )
+
+        let page = try ledger.export()
+        let raw = try page.jsonLines().joined(separator: "\n")
+        #expect(!raw.contains("EXTERNAL_SECRET") && !raw.contains("sibling-secret") && !raw.contains("sneaky.heic"))
+
+        let mID = LibraryExportLedger.meetingID(forFolderName: mDir.lastPathComponent)
+        guard case .upsert(let mUpsert)? = page.records.first(where: { $0.id == mID }) else {
+            Issue.record("missing edge meeting"); return
+        }
+        #expect(mUpsert.passages.contains { $0.text == "Marked moment: second mark" && $0.seconds == 10 })
+        #expect(mUpsert.passages.contains { $0.text == "Huge time." && $0.seconds == Int(Int32.max) })
+        #expect(mUpsert.passages.contains { $0.text == "Negative time." && $0.seconds == 0 })
+
+        guard case .upsert(let rUpsert)? = page.records.first(where: { $0.id == rec.id.uuidString }) else {
+            Issue.record("missing sibling-frames recording"); return
+        }
+        #expect(rUpsert.activity?.seconds == Int(Int32.max))
+        #expect(rUpsert.passages.allSatisfy { $0.imagePath == nil })
+        #expect(rUpsert.passages.contains { $0.text == "OCR kept" })
+
+        // Access revocation mid-export aborts without returning revoked content.
+        let calls = Mutex(0)
+        let revokingLedger = LibraryExportLedger(dataDirectory: sandbox.root, meetingsRoot: sandbox.meetingsRoot,
+                                                 recordingsRoot: sandbox.recordingsRoot, access: {
+            let count = calls.withLock { $0 += 1; return $0 }
+            return LibraryExportAccess(meetings: count == 1, recordings: false)
+        })
+        #expect(throws: LibraryExportLedger.ExportError.accessRevoked) { _ = try revokingLedger.export() }
     }
 
     @Test func environmentIsolationPreventsConsentBypassOnRealStorage() throws {
@@ -600,6 +769,20 @@ import Testing
             #expect(!env.bool(forKey: "meetings.enabled"))
             #expect(!env.bool(forKey: MCPLibraryAccess.recordingsKey))
         }
+
+        // Mid-session swap of an isolated fixture child onto real storage fails closed!
+        let dynamicDir = aliasParent.appendingPathComponent("dynamic", isDirectory: true)
+        try FileManager.default.createDirectory(at: dynamicDir, withIntermediateDirectories: true)
+        try plist.write(to: dynamicDir.appendingPathComponent(LibraryExportCLI.syntheticPreferencesFile))
+        let dynamicEnv = LibraryExportCLI.resolveEnvironment(
+            environment: [LibraryExportCLI.dataDirEnv: dynamicDir.path],
+            realDataDirectory: real,
+            defaults: { _ in false }
+        )
+        #expect(dynamicEnv.isIsolated && dynamicEnv.bool(forKey: MCPLibraryAccess.recordingsKey))
+        try FileManager.default.createSymbolicLink(at: dynamicDir.appendingPathComponent("Recordings"),
+                                                   withDestinationURL: real.appendingPathComponent("Recordings"))
+        #expect(!dynamicEnv.bool(forKey: MCPLibraryAccess.recordingsKey))
 
         // Strict argument parsing rejects malformed cursors and bad limits.
         #expect(throws: LibraryExportCLI.ParseError.self) { try LibraryExportCLI.parse(["--since", "no-colon"]) }

@@ -215,32 +215,54 @@ public final class LibraryExportLedger: Sendable {
     public var lockURL: URL { dataDirectory.appendingPathComponent(Self.lockFile) }
     public var markerURL: URL { dataDirectory.appendingPathComponent(Self.markerFile) }
 
+    public static let tombstoneRetentionSeconds: TimeInterval = 90 * 24 * 60 * 60
+
+    public enum ExportError: Error, LocalizedError, Equatable {
+        case accessRevoked
+
+        public var errorDescription: String? {
+            switch self {
+            case .accessRevoked: "Library export access was turned off before the response could be sent."
+            }
+        }
+    }
+
     private let lock = NSLock()
     private let accessProvider: @Sendable () -> LibraryExportAccess
+    private let now: @Sendable () -> Date
 
     public init(dataDirectory: URL = LibraryExportLedger.defaultDataDirectory, meetingsRoot: URL? = nil,
-                recordingsRoot: URL? = nil, access: (@Sendable () -> LibraryExportAccess)? = nil) {
+                recordingsRoot: URL? = nil, now: @escaping @Sendable () -> Date = Date.init,
+                access: (@Sendable () -> LibraryExportAccess)? = nil) {
         let root = dataDirectory.standardizedFileURL
         self.dataDirectory = root
         let meetings = (meetingsRoot ?? root.appendingPathComponent("Meetings", isDirectory: true)).standardizedFileURL
         let recordings = (recordingsRoot ?? root.appendingPathComponent("Recordings", isDirectory: true)).standardizedFileURL
         self.meetingsRoot = meetings
         self.recordingsRoot = recordings
+        self.now = now
         self.accessProvider = access ?? { LibraryExportAccess(meetings: true, recordings: true) }
+    }
+
+    /// Opaque stable identifier for a meeting folder: lowercase 64-char hex SHA-256 of the folder name.
+    public static func meetingID(forFolderName folderName: String) -> String {
+        SHA256.hash(data: Data(folderName.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
     // MARK: Ledger Schema
 
     private struct Document: Codable, Equatable {
-        var version = 1
+        static let currentVersion = 2
+
+        var version = currentVersion
         var epoch: String
         var seq: Int64 = 0
         var lastMeetingsAllowed = false
         var lastRecordingsAllowed = false
-        /// Keyed by `"meeting:<id>"` or `"recording:<id>"`.
+        /// Keyed by `"meeting:<opaque-sha256>"` or `"recording:<uuid>"`. Never retains deleted meeting titles.
         var items: [String: Entry] = [:]
 
-        static func fresh() -> Document { Document(epoch: UUID().uuidString.lowercased()) }
+        static func fresh() -> Document { Document(version: currentVersion, epoch: UUID().uuidString.lowercased()) }
     }
 
     private struct Entry: Codable, Equatable {
@@ -257,6 +279,7 @@ public final class LibraryExportLedger: Sendable {
         var seq: Int64
         var revision: String?
         var stamp: String?
+        var deletedAt: Double?
     }
 
     private static func itemKey(_ kind: LibraryExportKind, _ id: String) -> String { "\(kind.rawValue):\(id)" }
@@ -264,32 +287,38 @@ public final class LibraryExportLedger: Sendable {
     // MARK: Single-Item Incremental Hooks (O(1))
 
     /// Records a meeting commit or edit if meetings export is currently permitted.
-    public func noteMeetingChanged(_ id: String, directory: URL? = nil) {
+    public func noteMeetingChanged(_ folderName: String, directory: URL? = nil) {
         guard accessProvider().meetings else { return }
         _ = try? withLockedLedger { doc, dirty in
             let access = accessProvider()
             guard access.meetings else { return }
             applyAccessTransitions(&doc, access: access, dirty: &dirty)
-            let folder = directory ?? meetingsRoot.appendingPathComponent(id, isDirectory: true)
+            pruneExpiredTombstones(&doc, dirty: &dirty)
+            let id = Self.meetingID(forFolderName: folderName)
+            let folder = directory ?? meetingsRoot.appendingPathComponent(folderName, isDirectory: true)
             let key = Self.itemKey(.meeting, id)
-            guard FileManager.default.fileExists(atPath: folder.path), MeetingStore.isMeetingFolder(folder) else {
+            let expectedRoot = Self.canonicalPath(meetingsRoot)
+            guard Self.isDirectChild(folder, ofCanonicalRoot: expectedRoot, expectedName: folderName),
+                  FileManager.default.fileExists(atPath: folder.path),
+                  MeetingStore.isMeetingFolder(folder) else {
                 markDeleted(&doc, kind: .meeting, id: id, dirty: &dirty)
                 return
             }
             let stamp = Self.meetingStamp(in: folder)
-            let canonical = Self.extractMeeting(id: id, directory: folder)
+            let canonical = Self.extractMeeting(id: id, folderName: folderName, directory: folder)
             applyInspection(&doc, key: key, kind: .meeting, id: id, stamp: stamp, canonical: canonical, dirty: &dirty)
         }
     }
 
     /// Records a meeting deletion if meetings export is currently permitted.
-    public func noteMeetingDeleted(_ id: String) {
+    public func noteMeetingDeleted(_ folderName: String) {
         guard accessProvider().meetings else { return }
         _ = try? withLockedLedger { doc, dirty in
             let access = accessProvider()
             guard access.meetings else { return }
             applyAccessTransitions(&doc, access: access, dirty: &dirty)
-            markDeleted(&doc, kind: .meeting, id: id, dirty: &dirty)
+            pruneExpiredTombstones(&doc, dirty: &dirty)
+            markDeleted(&doc, kind: .meeting, id: Self.meetingID(forFolderName: folderName), dirty: &dirty)
         }
     }
 
@@ -300,15 +329,18 @@ public final class LibraryExportLedger: Sendable {
             let access = accessProvider()
             guard access.recordings else { return }
             applyAccessTransitions(&doc, access: access, dirty: &dirty)
+            pruneExpiredTombstones(&doc, dirty: &dirty)
             let idString = id.uuidString
             let folder = recordingsRoot.appendingPathComponent(idString, isDirectory: true)
             let key = Self.itemKey(.recording, idString)
-            guard FileManager.default.fileExists(atPath: folder.appendingPathComponent(RecordingStore.recordFile).path) else {
+            let expectedRoot = Self.canonicalPath(recordingsRoot)
+            guard Self.isDirectChild(folder, ofCanonicalRoot: expectedRoot, expectedName: idString),
+                  FileManager.default.fileExists(atPath: folder.appendingPathComponent(RecordingStore.recordFile).path) else {
                 markDeleted(&doc, kind: .recording, id: idString, dirty: &dirty)
                 return
             }
             let stamp = Self.recordingStamp(in: folder)
-            let canonical = Self.extractRecording(id: id, recordingsRoot: recordingsRoot)
+            let canonical = Self.extractRecording(id: id, recordingsRoot: recordingsRoot, canonicalRecordingsRoot: expectedRoot)
             applyInspection(&doc, key: key, kind: .recording, id: idString, stamp: stamp, canonical: canonical, dirty: &dirty)
         }
     }
@@ -320,6 +352,7 @@ public final class LibraryExportLedger: Sendable {
             let access = accessProvider()
             guard access.recordings else { return }
             applyAccessTransitions(&doc, access: access, dirty: &dirty)
+            pruneExpiredTombstones(&doc, dirty: &dirty)
             markDeleted(&doc, kind: .recording, id: id.uuidString, dirty: &dirty)
         }
     }
@@ -340,8 +373,10 @@ public final class LibraryExportLedger: Sendable {
         try withLockedLedger { doc, dirty in
             let access = override ?? accessProvider()
             applyAccessTransitions(&doc, access: access, dirty: &dirty)
+            pruneExpiredTombstones(&doc, dirty: &dirty)
             var cache: [String: LibraryExportUpsert] = [:]
-            try reconcileSources(&doc, access: access, dirty: &dirty, extracted: &cache)
+            var meetingFolders: [String: URL] = [:]
+            try reconcileSources(&doc, access: access, dirty: &dirty, extracted: &cache, cacheLimit: 0, meetingFolders: &meetingFolders)
             return LibraryExportMarker(epoch: doc.epoch, seq: doc.seq)
         }
     }
@@ -353,21 +388,27 @@ public final class LibraryExportLedger: Sendable {
         return try withLockedLedger { doc, dirty in
             let access = override ?? accessProvider()
             applyAccessTransitions(&doc, access: access, dirty: &dirty)
+            pruneExpiredTombstones(&doc, dirty: &dirty)
             var extracted: [String: LibraryExportUpsert] = [:]
-            try reconcileSources(&doc, access: access, dirty: &dirty, extracted: &extracted)
+            var meetingFolders: [String: URL] = [:]
+            try reconcileSources(&doc, access: access, dirty: &dirty, extracted: &extracted,
+                                 cacheLimit: boundedLimit, meetingFolders: &meetingFolders)
 
             if let since, since.epoch != doc.epoch || since.seq > doc.seq {
                 return LibraryExportPage(resyncRequired: true, records: [], checkpoint: nil)
             }
             let startSeq = since?.seq ?? 0
+            // Fresh backfills (no --since) deliver only live upserts, never historical deletion tombstones.
+            let includeDeletes = since != nil
             let candidates = doc.items.values
-                .filter { ($0.state == .upsert || $0.state == .delete) && $0.seq > startSeq }
+                .filter { ($0.state == .upsert || (includeDeletes && $0.state == .delete)) && $0.seq > startSeq }
                 .sorted { $0.seq < $1.seq }
 
             let slice = Array(candidates.prefix(boundedLimit))
             let more = candidates.count > boundedLimit
             let nextSeq: Int64 = if more { slice.last?.seq ?? doc.seq } else { doc.seq }
 
+            let canonicalRecordingsRoot = Self.canonicalPath(recordingsRoot)
             var records: [LibraryExportRecord] = []
             records.reserveCapacity(slice.count)
             for entry in slice where access.allows(entry.kind) {
@@ -379,11 +420,26 @@ public final class LibraryExportLedger: Sendable {
                     let key = Self.itemKey(entry.kind, entry.id)
                     if let cached = extracted[key] {
                         records.append(.upsert(cached))
-                    } else if let built = extract(kind: entry.kind, id: entry.id) {
+                    } else if let built = extract(kind: entry.kind, id: entry.id, meetingFolders: meetingFolders,
+                                                  canonicalRecordingsRoot: canonicalRecordingsRoot) {
                         records.append(.upsert(built))
+                    } else {
+                        // Temporarily unready (e.g. Try Again or media refetch) while the cursor moves past this seq:
+                        // clear revision and stamp while keeping `.upsert` so it re-emits at a new seq once ready,
+                        // and still emits a delete tombstone if removed meanwhile.
+                        doc.items[key]?.revision = nil
+                        doc.items[key]?.stamp = nil
+                        dirty = true
                     }
                 case .unready:
                     break
+                }
+            }
+            // Recheck consent right before returning buffered content so revocation mid-reconcile fails closed.
+            if override == nil {
+                let latest = accessProvider()
+                if records.contains(where: { !latest.allows($0.kind) }) {
+                    throw ExportError.accessRevoked
                 }
             }
             let checkpoint = LibraryExportCheckpoint(nextCursor: LibraryExportCursor(epoch: doc.epoch, seq: nextSeq).stringValue,
@@ -427,10 +483,11 @@ public final class LibraryExportLedger: Sendable {
             return (.fresh(), true)
         }
         let data = try Data(contentsOf: ledgerURL)
-        if let decoded = try? JSONDecoder().decode(Document.self, from: data), !decoded.epoch.isEmpty, decoded.seq >= 0 {
+        if let decoded = try? JSONDecoder().decode(Document.self, from: data),
+           decoded.version == Document.currentVersion, !decoded.epoch.isEmpty, decoded.seq >= 0 {
             return (decoded, false)
         }
-        // Corrupted ledger JSON: recover cleanly with a fresh epoch so consumers resync safely.
+        // Corrupted or older-schema ledger JSON: recover cleanly with a fresh epoch so consumers resync safely.
         return (.fresh(), true)
     }
 
@@ -472,7 +529,9 @@ public final class LibraryExportLedger: Sendable {
                     written += count
                 }
             }
-            if fcntl(fd, F_FULLFSYNC) != 0 { _ = fsync(fd) }
+            if fcntl(fd, F_FULLFSYNC) != 0, fsync(fd) != 0 {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSFilePathErrorKey: temporary.path])
+            }
             close(fd)
             closed = true
             guard rename(temporary.path, url.path) == 0 else {
@@ -488,6 +547,8 @@ public final class LibraryExportLedger: Sendable {
     // MARK: Consent Transitions & Reconciliation
 
     private func applyAccessTransitions(_ doc: inout Document, access: LibraryExportAccess, dirty: inout Bool) {
+        let initialSeq = doc.seq
+        var transitioned = false
         func handle(kind: LibraryExportKind, now: Bool, was: inout Bool) {
             if now && !was {
                 // Re-publish existing active items and tombstones so nothing skipped while disabled is missed.
@@ -502,35 +563,64 @@ public final class LibraryExportLedger: Sendable {
                 }
                 was = true
                 dirty = true
+                transitioned = true
             } else if !now && was {
                 was = false
                 dirty = true
+                transitioned = true
             }
         }
         handle(kind: .meeting, now: access.meetings, was: &doc.lastMeetingsAllowed)
         handle(kind: .recording, now: access.recordings, was: &doc.lastRecordingsAllowed)
+        // Ensure export.rev advances even when disabling a source or enabling an empty source.
+        if transitioned && doc.seq == initialSeq {
+            doc.seq += 1
+            dirty = true
+        }
+    }
+
+    private func pruneExpiredTombstones(_ doc: inout Document, dirty: inout Bool) {
+        let cutoff = now().timeIntervalSince1970 - Self.tombstoneRetentionSeconds
+        let expired = doc.items.compactMap { key, entry -> String? in
+            guard entry.state == .delete, let deletedAt = entry.deletedAt, deletedAt <= cutoff else { return nil }
+            return key
+        }
+        for key in expired {
+            doc.items[key] = nil
+            dirty = true
+        }
     }
 
     private func reconcileSources(_ doc: inout Document, access: LibraryExportAccess, dirty: inout Bool,
-                                  extracted: inout [String: LibraryExportUpsert]) throws {
-        if access.meetings { try reconcileMeetings(&doc, dirty: &dirty, extracted: &extracted) }
-        if access.recordings { try reconcileRecordings(&doc, dirty: &dirty, extracted: &extracted) }
+                                  extracted: inout [String: LibraryExportUpsert], cacheLimit: Int,
+                                  meetingFolders: inout [String: URL]) throws {
+        if access.meetings {
+            try reconcileMeetings(&doc, dirty: &dirty, extracted: &extracted, cacheLimit: cacheLimit, meetingFolders: &meetingFolders)
+        }
+        if access.recordings {
+            try reconcileRecordings(&doc, dirty: &dirty, extracted: &extracted, cacheLimit: cacheLimit)
+        }
     }
 
     private func reconcileMeetings(_ doc: inout Document, dirty: inout Bool,
-                                   extracted: inout [String: LibraryExportUpsert]) throws {
+                                   extracted: inout [String: LibraryExportUpsert], cacheLimit: Int,
+                                   meetingFolders: inout [String: URL]) throws {
         let folders = try directoryChildren(of: meetingsRoot)
+        let canonicalRoot = Self.canonicalPath(meetingsRoot)
         var present: Set<String> = []
         for folder in folders {
-            guard (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+            let folderName = folder.lastPathComponent
+            guard Self.isDirectChild(folder, ofCanonicalRoot: canonicalRoot, expectedName: folderName),
+                  (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
                   MeetingStore.isMeetingFolder(folder) else { continue }
-            let id = folder.lastPathComponent
+            let id = Self.meetingID(forFolderName: folderName)
             present.insert(id)
+            meetingFolders[id] = folder
             let key = Self.itemKey(.meeting, id)
             let stamp = Self.meetingStamp(in: folder)
             if let existing = doc.items[key], existing.state != .delete, existing.stamp == stamp { continue }
-            let canonical = Self.extractMeeting(id: id, directory: folder)
-            if let canonical { extracted[key] = canonical }
+            let canonical = Self.extractMeeting(id: id, folderName: folderName, directory: folder)
+            if let canonical, extracted.count < cacheLimit { extracted[key] = canonical }
             applyInspection(&doc, key: key, kind: .meeting, id: id, stamp: stamp, canonical: canonical, dirty: &dirty)
         }
         let missing = doc.items.values
@@ -540,19 +630,22 @@ public final class LibraryExportLedger: Sendable {
     }
 
     private func reconcileRecordings(_ doc: inout Document, dirty: inout Bool,
-                                     extracted: inout [String: LibraryExportUpsert]) throws {
+                                     extracted: inout [String: LibraryExportUpsert], cacheLimit: Int) throws {
         let folders = try directoryChildren(of: recordingsRoot)
+        let canonicalRoot = Self.canonicalPath(recordingsRoot)
         var present: Set<String> = []
         for folder in folders {
-            guard let uuid = UUID(uuidString: folder.lastPathComponent),
+            let name = folder.lastPathComponent
+            guard let uuid = UUID(uuidString: name),
+                  Self.isDirectChild(folder, ofCanonicalRoot: canonicalRoot, expectedName: name),
                   FileManager.default.fileExists(atPath: folder.appendingPathComponent(RecordingStore.recordFile).path) else { continue }
             let id = uuid.uuidString
             present.insert(id)
             let key = Self.itemKey(.recording, id)
             let stamp = Self.recordingStamp(in: folder)
             if let existing = doc.items[key], existing.state != .delete, existing.stamp == stamp { continue }
-            let canonical = Self.extractRecording(id: uuid, recordingsRoot: recordingsRoot)
-            if let canonical { extracted[key] = canonical }
+            let canonical = Self.extractRecording(id: uuid, recordingsRoot: recordingsRoot, canonicalRecordingsRoot: canonicalRoot)
+            if let canonical, extracted.count < cacheLimit { extracted[key] = canonical }
             applyInspection(&doc, key: key, kind: .recording, id: id, stamp: stamp, canonical: canonical, dirty: &dirty)
         }
         let missing = doc.items.values
@@ -611,7 +704,8 @@ public final class LibraryExportLedger: Sendable {
         switch existing.state {
         case .upsert:
             doc.seq += 1
-            doc.items[key] = Entry(kind: kind, id: id, state: .delete, seq: doc.seq, revision: "del:\(doc.seq)", stamp: nil)
+            doc.items[key] = Entry(kind: kind, id: id, state: .delete, seq: doc.seq, revision: "del:\(doc.seq)",
+                                   stamp: nil, deletedAt: now().timeIntervalSince1970)
             dirty = true
         case .unready:
             doc.items[key] = nil
@@ -621,12 +715,16 @@ public final class LibraryExportLedger: Sendable {
         }
     }
 
-    private func extract(kind: LibraryExportKind, id: String) -> LibraryExportUpsert? {
+    private func extract(kind: LibraryExportKind, id: String, meetingFolders: [String: URL],
+                         canonicalRecordingsRoot: String) -> LibraryExportUpsert? {
         switch kind {
         case .meeting:
-            Self.extractMeeting(id: id, directory: meetingsRoot.appendingPathComponent(id, isDirectory: true))
+            guard let folder = meetingFolders[id] else { return nil }
+            return Self.extractMeeting(id: id, folderName: folder.lastPathComponent, directory: folder)
         case .recording:
-            UUID(uuidString: id).flatMap { Self.extractRecording(id: $0, recordingsRoot: recordingsRoot) }
+            return UUID(uuidString: id).flatMap {
+                Self.extractRecording(id: $0, recordingsRoot: recordingsRoot, canonicalRecordingsRoot: canonicalRecordingsRoot)
+            }
         }
     }
 
@@ -677,9 +775,18 @@ public final class LibraryExportLedger: Sendable {
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func wholeSeconds(_ value: Double) -> Int {
-        guard value.isFinite else { return 0 }
-        return max(0, Int(value.rounded(.down)))
+    private static func clampedSeconds(_ value: Double, round: Bool = false) -> Int {
+        guard value.isFinite, value > 0 else { return 0 }
+        let adjusted = round ? value.rounded() : value.rounded(.down)
+        return Int(min(adjusted, Double(Int32.max)))
+    }
+
+    private static func wholeSeconds(_ value: Double) -> Int { clampedSeconds(value, round: false) }
+
+    private static func markKey(at seconds: Double, label: String?) -> String {
+        let ms = seconds.isFinite ? Int(min(max(0, (seconds * 1_000).rounded()), Double(Int32.max))) : 0
+        let normalized = (label ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return "\(ms):\(normalized)"
     }
 
     private static func isoTimestamp(_ date: Date) -> String {
@@ -690,7 +797,7 @@ public final class LibraryExportLedger: Sendable {
     }
 
     /// Extracts a ready meeting without mutating disk. Never exports raw audio, `ask.json`, voiceprints, or shared screen images.
-    static func extractMeeting(id: String, directory: URL) -> LibraryExportUpsert? {
+    static func extractMeeting(id: String, folderName: String, directory: URL) -> LibraryExportUpsert? {
         guard let session = MeetingStore.session(directory), let endedAt = session.endedAt else { return nil }
         let metadata = MeetingMetadata.read(directory)
         guard metadata.failure == nil, !metadata.pending else { return nil }
@@ -700,7 +807,7 @@ public final class LibraryExportLedger: Sendable {
 
         let notes = MeetingNotesFile.read(directory)
         let title = MeetingTitles.display(typed: metadata.title,
-                                          recorded: session.title.isEmpty ? MeetingStorage.title(fromFolderName: id) : session.title,
+                                          recorded: session.title.isEmpty ? MeetingStorage.title(fromFolderName: folderName) : session.title,
                                           generated: notes?.title)
         let startedAt = session.startedAt
         let duration = max(0, endedAt.timeIntervalSince(startedAt))
@@ -710,7 +817,7 @@ public final class LibraryExportLedger: Sendable {
         var passages: [LibraryExportPassage] = []
 
         // 1. AI notes (resolved speaker tokens + active spelling fixes), falling back to notes.md when notes.json is absent.
-        var notedMarkTimes: Set<Int> = []
+        var notedMarks: Set<String> = []
         if let notes {
             let names = MeetingNotesFile.names(for: notes, directory: directory)
             func resolve(_ text: String) -> String { notes.resolve(text, names: names).trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -743,8 +850,10 @@ public final class LibraryExportLedger: Sendable {
                 let note = resolve(mark.note)
                 guard !note.isEmpty else { continue }
                 let sec = wholeSeconds(mark.t)
-                notedMarkTimes.insert(sec)
-                let prefix = mark.label.map(resolve).flatMap { $0.isEmpty ? nil : "Marked moment (\($0)): " } ?? "Marked moment: "
+                let label = mark.label.map(resolve)
+                notedMarks.insert(markKey(at: mark.t, label: label))
+                if let rawLabel = mark.label { notedMarks.insert(markKey(at: mark.t, label: rawLabel)) }
+                let prefix = label.flatMap { $0.isEmpty ? nil : "Marked moment (\($0)): " } ?? "Marked moment: "
                 passages.append(LibraryExportPassage(text: prefix + note, seconds: sec))
             }
         } else if let markdown = MeetingQuery.notesMarkdown(directory) {
@@ -766,12 +875,11 @@ public final class LibraryExportLedger: Sendable {
             }
         }
 
-        // 3. Labeled marks not already represented by notes.marks.
+        // 3. Labeled marks not already represented by notes.marks (matched by exact timestamp + normalized label).
         for mark in MeetingMark.read(directory) {
             let label = mark.label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let sec = wholeSeconds(mark.t)
-            if !label.isEmpty, !notedMarkTimes.contains(sec) {
-                passages.append(LibraryExportPassage(text: "Marked moment: \(label)", seconds: sec))
+            if !label.isEmpty, !notedMarks.contains(markKey(at: mark.t, label: label)) {
+                passages.append(LibraryExportPassage(text: "Marked moment: \(label)", seconds: wholeSeconds(mark.t)))
             }
         }
 
@@ -799,7 +907,7 @@ public final class LibraryExportLedger: Sendable {
         guard !passages.isEmpty else { return nil }
 
         let at = isoTimestamp(startedAt)
-        let activity = LibraryExportActivity(seconds: max(0, Int(duration.rounded())), from: sourceName)
+        let activity = LibraryExportActivity(seconds: clampedSeconds(duration, round: true), from: sourceName)
         let revision = revisionHash(HashPayload(id: id, kind: .meeting, at: at, title: title, url: nil, author: nil,
                                                 passages: passages, topics: nil, activity: activity))
         return LibraryExportUpsert(id: id, kind: .meeting, revision: revision, at: at, title: title, url: nil,
@@ -814,8 +922,10 @@ public final class LibraryExportLedger: Sendable {
 
     /// Extracts a core-ready recording without mutating disk. Uses user-given speaker names only (no voiceprint guesses),
     /// redacts private link filenames, includes verified `imagePath` inside `frames/`, and never exports raw media.
-    static func extractRecording(id: UUID, recordingsRoot: URL) -> LibraryExportUpsert? {
+    static func extractRecording(id: UUID, recordingsRoot: URL, canonicalRecordingsRoot: String? = nil) -> LibraryExportUpsert? {
         let directory = recordingsRoot.appendingPathComponent(id.uuidString, isDirectory: true)
+        let canonicalRoot = canonicalRecordingsRoot ?? canonicalPath(recordingsRoot)
+        guard isDirectChild(directory, ofCanonicalRoot: canonicalRoot, expectedName: id.uuidString) else { return nil }
         func read<Value: Decodable>(_ type: Value.Type, _ file: String) -> Value? {
             (try? Data(contentsOf: directory.appendingPathComponent(file))).flatMap { try? recordingDecoder.decode(type, from: $0) }
         }
@@ -879,11 +989,11 @@ public final class LibraryExportLedger: Sendable {
             }
         }
 
-        // 3. Key pictures with verified trusted imagePath inside `Recordings/<UUID>/frames/`.
+        // 3. Key pictures with verified trusted imagePath strictly inside `<canonicalRecordingsRoot>/<UUID>/frames/`.
         let framesDir = directory.appendingPathComponent(RecordingStore.framesFolder, isDirectory: true)
-        let resolvedDirPrefix = directory.resolvingSymlinksInPath().standardizedFileURL.path + "/"
-        let resolvedFrames = framesDir.resolvingSymlinksInPath().standardizedFileURL.path
-        let resolvedFramesPrefix: String? = resolvedFrames.hasPrefix(resolvedDirPrefix) ? (resolvedFrames + "/") : nil
+        let expectedFrames = canonicalRoot + "/" + id.uuidString + "/" + RecordingStore.framesFolder
+        let resolvedFrames = canonicalPath(framesDir)
+        let resolvedFramesPrefix: String? = resolvedFrames.lowercased() == expectedFrames.lowercased() ? (resolvedFrames + "/") : nil
         for moment in moments {
             let ocr = moment.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let verifiedPath = resolvedFramesPrefix.flatMap { Self.verifiedFramePath(moment.file, in: framesDir, resolvedPrefix: $0) }
@@ -899,7 +1009,7 @@ public final class LibraryExportLedger: Sendable {
         let url = MCPBrowse.page(recording)
         let author = recording.source.link?.channel?.trimmingCharacters(in: .whitespacesAndNewlines)
         let topics = recording.categories?.words
-        let durationSeconds = recording.media.map { max(0, Int($0.duration.rounded())) }
+        let durationSeconds = recording.media.map { clampedSeconds($0.duration, round: true) }
         let fromSource = recording.source.link != nil ? recording.source.name : nil
         let activity: LibraryExportActivity? = (durationSeconds != nil || fromSource != nil)
             ? LibraryExportActivity(seconds: durationSeconds, from: fromSource) : nil
@@ -918,8 +1028,18 @@ public final class LibraryExportLedger: Sendable {
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: candidate.path, isDirectory: &isDir), !isDir.boolValue else { return nil }
         let resolved = candidate.resolvingSymlinksInPath().standardizedFileURL.path
-        guard resolved.hasPrefix(resolvedPrefix) else { return nil }
+        guard resolved.lowercased().hasPrefix(resolvedPrefix.lowercased()) else { return nil }
         return resolved
+    }
+
+    private static func isDirectChild(_ candidate: URL, ofCanonicalRoot canonicalRoot: String, expectedName: String) -> Bool {
+        guard !expectedName.isEmpty, !expectedName.contains("/"), !expectedName.contains("\\") else { return false }
+        let expected = canonicalRoot + "/" + expectedName
+        return canonicalPath(candidate).lowercased() == expected.lowercased()
+    }
+
+    static func canonicalPath(_ url: URL, depth: Int = 0) -> String {
+        LibraryExportCLI.canonicalPath(url, depth: depth)
     }
 }
 
@@ -960,7 +1080,11 @@ public enum LibraryExportCLI {
         public func bool(forKey key: String) -> Bool { readBool(key) }
 
         public func meetingsAllowed(enabledKey: String) -> Bool {
-            readBool(enabledKey) || LibraryExportAccess.meetingsSyncEnabled(in: meetingsRoot)
+            MCPLibraryAccess.meetingsReadable(
+                recordMeetings: readBool(enabledKey),
+                syncMeetings: LibraryExportAccess.meetingsSyncEnabled(in: meetingsRoot),
+                syncedMeetingsShared: readBool(MCPLibraryAccess.syncedMeetingsKey)
+            )
         }
 
         public func exportAccess(meetingsEnabledKey: String) -> LibraryExportAccess {
@@ -1026,21 +1150,24 @@ public enum LibraryExportCLI {
         if let raw = environment[dataDirEnv]?.trimmingCharacters(in: .whitespacesAndNewlines),
            raw.hasPrefix("/") {
             let candidate = URL(fileURLWithPath: raw, isDirectory: true).standardizedFileURL
-            let candidateResolved = canonicalPath(candidate)
             let meetingsCandidate = candidate.appendingPathComponent("Meetings", isDirectory: true)
             let recordingsCandidate = candidate.appendingPathComponent("Recordings", isDirectory: true)
-            let meetingsResolved = canonicalPath(meetingsCandidate)
-            let recordingsResolved = canonicalPath(recordingsCandidate)
-            if !overlaps(candidateResolved, realResolved),
-               !overlaps(meetingsResolved, realResolved),
-               !overlaps(recordingsResolved, realResolved) {
+            if isIsolatedFromReal(dataDirectory: candidate, meetingsRoot: meetingsCandidate,
+                                  recordingsRoot: recordingsCandidate, realResolved: realResolved) {
                 let prefsURL = candidate.appendingPathComponent(syntheticPreferencesFile)
                 return RuntimeEnvironment(
                     dataDirectory: candidate,
                     meetingsRoot: meetingsCandidate,
                     recordingsRoot: recordingsCandidate,
                     isIsolated: true,
-                    readBool: { key in Self.readPlistBool(key, from: prefsURL) }
+                    readBool: { key in
+                        // Re-verify fixture isolation dynamically so mid-session symlink swaps fail closed.
+                        guard Self.isIsolatedFromReal(dataDirectory: candidate, meetingsRoot: meetingsCandidate,
+                                                      recordingsRoot: recordingsCandidate, realResolved: realResolved) else {
+                            return false
+                        }
+                        return Self.readPlistBool(key, from: prefsURL)
+                    }
                 )
             }
         }
@@ -1068,12 +1195,16 @@ public enum LibraryExportCLI {
         }
         let env = resolveEnvironment()
         let ledger = LibraryExportLedger(dataDirectory: env.dataDirectory, meetingsRoot: env.meetingsRoot,
-                                         recordingsRoot: env.recordingsRoot) {
+                                         recordingsRoot: env.recordingsRoot, access: {
             env.exportAccess(meetingsEnabledKey: meetingsEnabledKey)
-        }
+        })
         do {
             let page = try ledger.export(since: options.since, limit: options.limit)
             let lines = try page.jsonLines()
+            let latestAccess = env.exportAccess(meetingsEnabledKey: meetingsEnabledKey)
+            if page.records.contains(where: { !latestAccess.allows($0.kind) }) {
+                throw LibraryExportLedger.ExportError.accessRevoked
+            }
             var payload = Data()
             for line in lines {
                 payload.append(contentsOf: line.utf8)
@@ -1087,6 +1218,12 @@ public enum LibraryExportCLI {
         }
     }
 
+    private static func isIsolatedFromReal(dataDirectory: URL, meetingsRoot: URL, recordingsRoot: URL, realResolved: String) -> Bool {
+        !overlaps(canonicalPath(dataDirectory), realResolved)
+            && !overlaps(canonicalPath(meetingsRoot), realResolved)
+            && !overlaps(canonicalPath(recordingsRoot), realResolved)
+    }
+
     private static func readPlistBool(_ key: String, from url: URL) -> Bool {
         guard let data = try? Data(contentsOf: url),
               let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
@@ -1095,7 +1232,7 @@ public enum LibraryExportCLI {
     }
 
     /// Resolves symlinks (including dangling symlinks and non-existent leaves) by walking to the deepest existing node.
-    private static func canonicalPath(_ url: URL, depth: Int = 0) -> String {
+    static func canonicalPath(_ url: URL, depth: Int = 0) -> String {
         guard depth < 40 else { return url.standardizedFileURL.path }
         var current = url.standardizedFileURL
         var tail: [String] = []
@@ -1124,6 +1261,7 @@ public enum LibraryExportCLI {
     }
 
     private static func overlaps(_ a: String, _ b: String) -> Bool {
-        a == b || a.hasPrefix(b + "/") || b.hasPrefix(a + "/")
+        let lhs = a.lowercased(), rhs = b.lowercased()
+        return lhs == rhs || lhs.hasPrefix(rhs + "/") || rhs.hasPrefix(lhs + "/")
     }
 }

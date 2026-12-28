@@ -185,7 +185,9 @@ with tempfile.TemporaryDirectory(prefix="goblin-mcp-smoke-") as temporary:
 
 # Real GoblinApp executable on isolated synthetic storage (export + mcp).
 app_binary = binary_directory / "GoblinApp"
-if app_binary.is_file():
+ran_app_smoke = app_binary.is_file()
+if ran_app_smoke:
+    import hashlib
     import plistlib
 
     def run_app(*arguments, env_dir, status=0, input=None, extra_env=None):
@@ -204,9 +206,10 @@ if app_binary.is_file():
         meetings_dir.mkdir()
         recordings_dir.mkdir()
 
-        # Seed a ready synced meeting (sync-only access, Record meetings OFF).
-        meeting_id = "2027-01-15 080000 Synced standup"
-        m_dir = meetings_dir / meeting_id
+        # Seed a ready synced meeting (Sync Meetings ON, Record meetings OFF).
+        meeting_folder = "2027-01-15 080000 Synced standup"
+        meeting_id = hashlib.sha256(meeting_folder.encode("utf-8")).hexdigest()
+        m_dir = meetings_dir / meeting_folder
         m_dir.mkdir()
         (m_dir / "session.json").write_text(json.dumps({
             "title": "Synced standup", "kind": "call", "source": "Zoom", "target": "Zoom",
@@ -244,8 +247,24 @@ if app_binary.is_file():
             {"id": 1, "file": "frame1.heic", "at": 5.0, "spans": [{"start": 5.0, "end": 10.0}], "width": 720, "height": 1280, "reason": "scene", "text": "On slide"}
         ]))
 
-        # With recordings switch OFF and Sync Meetings ON: only meeting exports!
-        lines1 = [json.loads(l) for l in run_app("export", env_dir=data_dir).stdout.splitlines()]
+        # With Sync Meetings ON alone (no opt-in, Record meetings OFF, recordings OFF): nothing is exposed!
+        lines0 = [json.loads(l) for l in run_app("export", env_dir=data_dir).stdout.splitlines()]
+        assert [r["op"] for r in lines0] == ["checkpoint"]
+        assert lines0[0]["sources"] == {"meetings": False, "recordings": False}
+        mcp_denied_reqs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_meetings", "arguments": {}}},
+        ]
+        mcp_denied = [json.loads(l) for l in run_app(
+            "mcp", env_dir=data_dir, input="".join(json.dumps(r) + "\n" for r in mcp_denied_reqs)
+        ).stdout.splitlines()]
+        assert mcp_denied[1]["result"]["isError"] is True
+        assert "Let AI apps read meetings" in mcp_denied[1]["result"]["content"][0]["text"]
+
+        # Opt into synced meetings only: meeting exports with opaque sha256 ID; recordings stay off.
+        with (data_dir / "preferences.plist").open("wb") as handle:
+            plistlib.dump({"mcpSyncedMeetingsEnabled": True}, handle)
+        lines1 = [json.loads(l) for l in run_app("export", "--since", lines0[0]["nextCursor"], env_dir=data_dir).stdout.splitlines()]
         assert [r["op"] for r in lines1] == ["upsert", "checkpoint"]
         assert lines1[0]["id"] == meeting_id and lines1[0]["kind"] == "meeting"
         assert lines1[1]["sources"] == {"meetings": True, "recordings": False}
@@ -255,7 +274,7 @@ if app_binary.is_file():
 
         # Enable recordings + imports in synthetic preferences.plist: recording exports incrementally!
         with (data_dir / "preferences.plist").open("wb") as handle:
-            plistlib.dump({"mcpRecordingsEnabled": True, "mcpImportsEnabled": True}, handle)
+            plistlib.dump({"mcpSyncedMeetingsEnabled": True, "mcpRecordingsEnabled": True, "mcpImportsEnabled": True}, handle)
         lines2 = [json.loads(l) for l in run_app("export", "--since", lines1[1]["nextCursor"], env_dir=data_dir).stdout.splitlines()]
         assert [r["op"] for r in lines2] == ["upsert", "checkpoint"]
         assert lines2[0]["id"] == rec_id and lines2[0]["kind"] == "recording"
@@ -274,14 +293,18 @@ if app_binary.is_file():
         bad = run_app("export", "--limit", "0", env_dir=data_dir, status=2)
         assert bad.stdout == ""
 
-        # Delete meeting & verify delete tombstone on real executable; repair missing export.rev automatically.
+        # Delete meeting & verify opaque delete tombstone on incremental pull, zero deletes on fresh backfill,
+        # zero deleted title stored in export-ledger.json, and automatic repair of missing export.rev.
         import shutil
         shutil.rmtree(m_dir)
         (data_dir / "export.rev").unlink()
         lines3 = [json.loads(l) for l in run_app("export", "--since", lines2[1]["nextCursor"], env_dir=data_dir).stdout.splitlines()]
         assert [r["op"] for r in lines3] == ["delete", "checkpoint"]
         assert lines3[0]["id"] == meeting_id and lines3[0]["kind"] == "meeting"
+        assert "Synced standup" not in (data_dir / "export-ledger.json").read_text()
         assert (data_dir / "export.rev").is_file()
+        fresh_after_delete = [json.loads(l) for l in run_app("export", env_dir=data_dir).stdout.splitlines()]
+        assert [r["op"] for r in fresh_after_delete] == ["upsert", "checkpoint"] and fresh_after_delete[0]["id"] == rec_id
 
         # Storage error (Meetings is a file, not a directory) exits nonzero with empty stdout.
         broken_dir = data_dir / "broken-env"
@@ -292,7 +315,7 @@ if app_binary.is_file():
         err = run_app("export", env_dir=broken_dir, status=1)
         assert err.stdout == "" and err.stderr != ""
 
-        # Real GoblinApp mcp honors sync-only meetings access and returns structuredContent on get_import_status & import_automatic_recording!
+        # Real GoblinApp mcp honors sync-only opt-in and returns structuredContent on get_import_status & import_automatic_recording!
         (m_dir).mkdir()
         (m_dir / "session.json").write_text(json.dumps({
             "title": "Synced standup", "kind": "call", "source": "Zoom", "target": "Zoom",
@@ -322,4 +345,5 @@ if app_binary.is_file():
         assert mcp_out[3]["result"]["isError"] is True and auto_sc["status"] == "app_unavailable"
         assert auto_sc["failure"] == {"code": "app_not_running", "retryable": True, "stage": "import"}
 
-print("CLI smoke passed: JSON/JSONL, recorded replay, isolated history export, ID-aligned eval, structured failures, local-only missing-model result, MCP stdio, GoblinApp export.")
+app_status = "GoblinApp export" if ran_app_smoke else "GoblinApp export skipped (not built)"
+print(f"CLI smoke passed: JSON/JSONL, recorded replay, isolated history export, ID-aligned eval, structured failures, local-only missing-model result, MCP stdio, {app_status}.")

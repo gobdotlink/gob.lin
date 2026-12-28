@@ -236,11 +236,11 @@ that asks for the command and its arguments separately takes them like this:
 { "command": "/Applications/gob.lin.app/Contents/MacOS/GoblinApp", "args": ["mcp"] }
 ```
 
-What a connected app can use depends on three switches, checked on every request:
+What a connected app can use depends on these switches, checked on every request:
 
 | On | Tools |
 |---|---|
-| Record meetings, or Sync Meetings | `list_meetings`, `search_meetings`, `get_transcript`, `get_notes` |
+| Record meetings, or Sync Meetings with Let AI apps read meetings (off at first) | `list_meetings`, `search_meetings`, `get_transcript`, `get_notes` |
 | Let AI apps read recordings (off at first) | `list_recordings`, `get_recording`, `get_recording_transcript`, `get_key_pictures` |
 | Let AI apps add recordings as well (off at first) | `import_recording`, `get_import_status` |
 
@@ -293,10 +293,12 @@ vs. terminal failure codes.
 
 Local programs can also read ready meetings and recordings incrementally as JSONL using
 `/Applications/gob.lin.app/Contents/MacOS/GoblinApp export [--since EPOCH:SEQ] [--limit N]`
-under the same switches (Record meetings or Sync Meetings for meetings; Let AI apps read
-recordings for recordings). Changes advance an atomic `export.rev` marker in gob.lin's
-Application Support folder without exporting dictations, raw audio or video, voiceprints,
-meeting screen images, or `ask.json`.
+under the same switches (Record meetings, or Sync Meetings with Let AI apps read meetings,
+for meetings; Let AI apps read recordings for recordings). Changes advance an atomic
+`export.rev` marker in gob.lin's Application Support folder without exporting dictations, raw
+audio or video, voiceprints, meeting screen images, or `ask.json`. Exported recordings include
+local file paths for kept pictures inside gob.lin's Recordings folder; exported meetings use
+opaque hashed IDs and retain deletion markers for up to 90 days without keeping deleted titles.
 
 For development, `goblin mcp [--root <dir>] [--recordings-root <dir>]` serves a meetings
 folder and a recordings folder from the CLI, whatever the switches say. With neither, it
