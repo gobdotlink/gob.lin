@@ -244,11 +244,11 @@ final class PageRun: Sendable {
         return RecordingDownloader.Fetched(file: file, title: state.about?.title, channel: state.about?.channel ?? state.about?.uploader, chapters: chapters)
     }
 
-    /// yt-dlp's own words can hold the address, so they pick a sentence and are never passed on. The first match
-    /// counts: what's particular comes before what's general.
+    /// Errors are saved and logged. Only quote known phrases, since the rest of the line can hold a private link.
     static func reason(_ stderr: String, site: String, joins: Bool) -> RecordingError {
         let lines = stderr.split(whereSeparator: \.isNewline)
-        let text = lines.filter { $0.contains("ERROR:") || $0.contains("error:") }.joined(separator: "\n").lowercased()
+        let errors = lines.filter { $0.contains("ERROR:") || $0.contains("error:") }.joined(separator: "\n")
+        let text = errors.lowercased()
         func says(_ words: String...) -> Bool { words.contains { text.contains($0) } }
         let outdated = "yt-dlp is out of date, so \(site) turned it away. Update it with brew upgrade yt-dlp, then try again."
 
@@ -259,8 +259,18 @@ final class PageRun: Sendable {
         if says("confirm your age", "age-restricted", "age restricted", "inappropriate for some") {
             return .download("That video is age-restricted. \(site) only shows it to someone signed in, and I don't use your sign-in.", code: .authRequired)
         }
-        if says("not a bot", "rate-limit", "rate limit", "http error 429", "too many requests") {
-            return .download("\(site) has had too many requests from here. Wait an hour or so, then try again.", code: .rateLimited)
+        if let prompt = errors.firstMatch(of: /Sign in to confirm you['’]re not a bot/) {
+            return .download("\(site) says “\(prompt.output).” I don't use your browser sign-in. Try again later or import the file.", code: .rateLimited)
+        }
+        if says("captcha challenge", "not a bot") {
+            let check = says("captcha") ? "a CAPTCHA" : "human verification"
+            return .download("\(site) requires \(check) that I can't complete. Try again later or import the file.", code: .rateLimited)
+        }
+        if says("http error 429") {
+            return .download("\(site) returned HTTP Error 429 (Too Many Requests). Try again later.", code: .rateLimited)
+        }
+        if says("rate-limit", "rate limit", "too many requests") {
+            return .download("\(site) received too many requests. Try again later.", code: .rateLimited)
         }
         if says("in your country", "from your location", "geo restrict", "geo-restrict", "in your region") { return .download("That video isn't available in your country.", code: .geoRestricted) }
         if says("drm protected", "drm-protected") { return .download("That video is copy-protected, so I can't fetch it.", code: .protectedMedia) }

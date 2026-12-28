@@ -54,7 +54,7 @@ struct RecordingInput: NSViewRepresentable {
             if page.renaming != nil, let title = window.firstResponder as? NSTextView, !title.bounds.contains(title.convert(point, from: nil)) {
                 window.makeFirstResponder(nil)
             }
-            guard clicks == 1, plain, page.original == .here, !hasSelection(window),
+            guard clicks == 1, plain, page.playsHere, !hasSelection(window),
                   // On words, not on something lying over them.
                   let hit = window.contentView?.superview?.hitTest(point), hit is NSTextField || hit is NSTextView,
                   let start = RecordingLineMark.start(at: point, in: window.contentView) else { return }
@@ -68,7 +68,7 @@ struct RecordingInput: NSViewRepresentable {
                     text.setSelectedRange(NSRange(location: text.selectedRange().location, length: 0))
                 }
                 try? await Task.sleep(for: .seconds(NSEvent.doubleClickInterval))
-                if !Task.isCancelled { page.play(from: start, lead: 0, inScript: true) }
+                if !Task.isCancelled, page.playsHere { page.play(from: start, lead: 0, inScript: true) }
             }
         }
 
@@ -93,7 +93,7 @@ struct RecordingInput: NSViewRepresentable {
         /// Space and the arrows, while the keyboard is with text that can't be typed in, or with nothing. A focused
         /// control or field, the video, and a picture under the pointer (Quick Look) keep theirs.
         private func pressed(_ code: UInt16, in window: NSWindow) -> Bool {
-            guard page.original == .here else { return false }
+            guard page.playsHere else { return false }
             switch window.firstResponder {
             case let text as NSTextView where !text.isEditable && holds(text): break
             case let anchor as QuickLookAnchor.AnchorView where holds(anchor): break

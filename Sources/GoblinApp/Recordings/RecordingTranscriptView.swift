@@ -46,7 +46,7 @@ struct RecordingScroller: View {
     var body: some View {
         Color.clear
             .onChange(of: page.player.line) { _, line in
-                if let line, page.following, page.player.playing, page.query.isEmpty { show(.line(line)) }
+                if let line, page.following, page.player.playing || page.player.youTube != nil, page.query.isEmpty { show(.line(line)) }
             }
             .onChange(of: page.reveal, initial: true) { _, row in
                 guard let row else { return }
@@ -316,7 +316,7 @@ private struct RecordingMatchRow: View {
 
 // MARK: - Times
 
-/// A time in moss that plays from there, or opens the link's page there once the media is gone. Plain when neither can.
+/// A time in moss that plays from there, or opens the original site. Plain when neither can.
 struct RecordingTime: View {
     let at: Double
     let page: RecordingPage

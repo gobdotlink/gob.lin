@@ -14,8 +14,8 @@ public actor RecordingStore {
     static let framesFolder = "frames"
     static let earlierFolder = "summaries"
     static let earlierLimit = 10
-    /// Fetched media goes this long after it was fetched, as meeting audio does; what was made from it stays.
-    public static let fetchedMediaRetention: TimeInterval = 7 * 86_400
+    /// Only the downloaded file expires. The recording and everything made from it stay.
+    public static let fetchedMediaRetention: TimeInterval = 48 * 3600
 
     public static var defaultRoot: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -585,7 +585,22 @@ public actor RecordingStore {
         try update(id) { $0.source.link?.mediaFile = nil }
     }
 
-    /// Once at launch: work a quit cut short waits again, and fetched media past its week goes. Returns why voiceprints
+    /// Check work and download dates on the store actor. The caller also knows what's open or queued.
+    public func expireFetchedMedia(excluding inUse: Set<UUID>, now: Date = Date()) -> Bool {
+        var changed = false
+        for recording in list() where !inUse.contains(recording.id) && !recording.summary.isOpen {
+            if expireFetchedMedia(recording, now: now) { changed = true }
+        }
+        return changed
+    }
+
+    private func expireFetchedMedia(_ recording: Recording, now: Date) -> Bool {
+        guard !recording.isUnfinished, let link = recording.source.link, link.mediaFile != nil,
+              now.timeIntervalSince(link.fetchedAt ?? recording.addedAt) >= Self.fetchedMediaRetention else { return false }
+        return (try? deleteFetchedMedia(recording.id)) != nil
+    }
+
+    /// Once at launch: work a quit cut short waits again, and expired downloads go. Returns why voiceprints
     /// that should be gone couldn't be deleted.
     @discardableResult
     public func recover(now: Date = Date()) -> (any Error)? {
@@ -606,10 +621,7 @@ public actor RecordingStore {
                     }
                 }
             }
-            if !recording.isUnfinished, let link = recording.source.link, link.mediaFile != nil,
-               now.timeIntervalSince(link.fetchedAt ?? recording.addedAt) > Self.fetchedMediaRetention {
-                try? deleteFetchedMedia(recording.id)
-            }
+            _ = expireFetchedMedia(recording, now: now)
             // Anything half written: downloads, scans and summaries that never finished.
             for folder in [scratch(recording.id), summaryScratch(recording.id)] { try? FileManager.default.removeItem(at: folder) }
         }
@@ -644,9 +656,9 @@ public actor RecordingStore {
 
     // MARK: Files
 
-    /// A file of ours inside a recording's folder; nil for a name that would lead out of it.
+    /// Only the downloaded file, never a sibling like the transcript or the frames folder.
     private static func owned(_ name: String, in directory: URL) -> URL? {
-        guard !name.isEmpty, !name.hasPrefix("."), !name.contains("/") else { return nil }
+        guard name.hasPrefix("media."), !name.contains("/") else { return nil }
         return directory.appendingPathComponent(name)
     }
 

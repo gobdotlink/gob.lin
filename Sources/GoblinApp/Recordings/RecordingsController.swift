@@ -113,6 +113,7 @@ final class RecordingsController: ObservableObject {
     private var quitting = false
     private var watching: AnyCancellable?
     private var watchingAccess: AnyCancellable?
+    private var cleanup: AnyCancellable?
 
     private struct SummaryRequest {
         var override: NotesSettings?
@@ -301,7 +302,7 @@ final class RecordingsController: ObservableObject {
         guard let recording = try? await store.recording(id), !recording[stage].isOpen else { return }
         var stages: Set = [stage]
         if let source = recording.source.link {
-            // Fetched media goes after a week, so looking at it again starts by fetching it.
+            // Fetched media expires, so looking at it again starts by fetching it.
             if source.mediaFile == nil { stages.insert(.download) }
             if stages.contains(.download), link == nil, source.needsFreshLink, !queue.hasLink(id) {
                 wantsLink[id] = stage
@@ -786,6 +787,13 @@ final class RecordingsController: ObservableObject {
         let runs = servicesEnabled
         if runs {
             importDesk.open(root: store.root)
+            cleanup = Timer.publish(every: 15 * 60, tolerance: 30, on: .main, in: .common).autoconnect().sink { [weak self] _ in
+                Task { [weak self] in
+                    guard let self, !quitting else { return }
+                    let inUse = Set(recordings.map(\.id).filter { isShowing($0) || queue.contains($0) || summaries[$0] != nil })
+                    if await store.expireFetchedMedia(excluding: inUse) { await reload() }
+                }
+            }
             // Turned off in Settings: what an AI app still wanted added goes at once.
             watchingAccess = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
                 .receive(on: DispatchQueue.main)
@@ -816,6 +824,7 @@ final class RecordingsController: ObservableObject {
     func shutdown() async {
         guard servicesEnabled, !quitting else { return }
         quitting = true
+        cleanup = nil
         importDesk.close()
         for summary in summaries.values { summary.cancel() }
         notes.ask.cancelAll()

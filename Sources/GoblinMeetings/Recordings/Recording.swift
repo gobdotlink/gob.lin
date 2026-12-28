@@ -199,7 +199,7 @@ public struct RecordingSource: Codable, Sendable, Equatable {
         public var channel: String?
         /// The fetched media's file name inside the recording's folder; nil before it's fetched and after it's removed.
         public var mediaFile: String?
-        /// When that was fetched: its week starts then, also when it's fetched again.
+        /// Fetching the media again restarts its retention period.
         public var fetchedAt: Date?
 
         public init(identity: String, page: URL, needsFreshLink: Bool = false, startAt: Double? = nil, channel: String? = nil,

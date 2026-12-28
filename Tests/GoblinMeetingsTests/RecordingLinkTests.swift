@@ -351,7 +351,12 @@ struct RecordingDownloadTests {
             (error("Join this channel to get access to members-only content like this video"), "members only"),
             (error("The uploader has not made this video available in your country"), "in your country"),
             (error("This live event will begin in 2 hours."), "live stream"),
-            (error("Sign in to confirm you’re not a bot. Use --cookies"), "too many requests"),
+            (error("Sign in to confirm you’re not a bot. Use --cookies"), "Sign in to confirm you’re not a bot"),
+            (error("Sign in to confirm you're not a bot. Use --cookies-from-browser"), "Sign in to confirm you're not a bot"),
+            (error("Verify that you're not a bot"), "human verification"),
+            (error("YouTube is requiring a captcha challenge before playback"), "CAPTCHA"),
+            (error("Unable to download webpage: HTTP Error 429: Too Many Requests"), "HTTP Error 429"),
+            (error("This content isn't available, try again later. The current session has been rate-limited by YouTube for up to an hour."), "too many requests"),
             (error("Unsupported URL:"), "couldn't find a video"),
             (error("No suitable extractor (Generic) found for URL"), "couldn't find a video"),
             (error("Unable to download webpage: [Errno 8] nodename nor servname provided"), "online"),
@@ -369,7 +374,7 @@ struct RecordingDownloadTests {
             let error = await #expect(throws: RecordingError.self) { try await fetchPage(script, limits: limits, root: root) }
             let message = error?.localizedDescription ?? ""
             #expect(message.contains(reason), "\(script): \(message)")
-            #expect(!message.contains("secret") && !message.contains("http"))
+            #expect(!message.contains("secret") && !message.contains("http") && !message.contains("--cookies"))
             #expect(try isEmpty(root.appendingPathComponent("work")))
         }
     }
