@@ -108,6 +108,8 @@ public enum PeopleError: Error, LocalizedError, Equatable {
 public final class PeopleStore: Sendable {
     public let url: URL
     private let lock = NSLock()
+    /// The last `namedCount`, and people.json as it was then.
+    private let counted = OSAllocatedUnfairLock<(stamp: Stamp, count: Int)?>(initialState: nil)
     /// Beside people.json; held for every read-modify-write, so the app and the CLI never overwrite each other.
     private var lockURL: URL { url.deletingLastPathComponent().appendingPathComponent(".people.lock") }
 
@@ -133,11 +135,32 @@ public final class PeopleStore: Sendable {
 
     public func people() -> [Person] { lock.withLock { read() } }
 
+    /// How many people meetings named, you aside. The Hoard asks after every dictation, so the file, nearly all
+    /// voiceprints, is only read again once it has changed.
+    public func namedCount() -> Int {
+        // Taken before the read: a save in between is read next time, never missed.
+        let stamp = stamp
+        if let last = counted.withLock({ $0 }), last.stamp == stamp { return last.count }
+        // A file that won't read counts nobody and is tried again next time.
+        guard let people = try? saved() else { return 0 }
+        let count = people.filter { !$0.isMe && !$0.isOnlyFromRecordings }.count
+        if stamp.inode != nil { counted.withLock { $0 = (stamp, count) } }
+        return count
+    }
+
     /// Names known from meetings, which correct how meetings' transcripts spell them. One given only in a recording doesn't.
     public func namesFromMeetings() -> [String] { people().filter { !$0.isOnlyFromRecordings }.map(\.name) }
 
     /// The same, but a file that won't read is an error, not nobody.
     func saved() throws -> [Person] { try lock.withLock { try loadDocument().people } }
+
+    /// Which people.json is on disk; nil values when there's none. Every save replaces the file, which gives it a new inode.
+    struct Stamp: Equatable { var inode: Int?, size: Int?, modified: Date? }
+
+    var stamp: Stamp {
+        let file = try? FileManager.default.attributesOfItem(atPath: url.path)
+        return Stamp(inode: file?[.systemFileNumber] as? Int, size: file?[.size] as? Int, modified: file?[.modificationDate] as? Date)
+    }
 
     /// Whether naming a voice this teaches it, You included.
     static func isLearned(_ name: String) -> Bool { name == MeetingPostProcessor.microphoneLabel || isPersonName(name) }

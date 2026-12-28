@@ -28,6 +28,9 @@ final class HoardModel: ObservableObject {
     private let recordings: RecordingsController
     private let dictionary: DictionaryModel
     private var counting: Task<[Treasure], Never>?
+    /// The ledger as last written, so a dictation that changes nothing doesn't write it all again. Nil until the first
+    /// save, which always writes: reading fills in what an older build's ledger lacks, such as a salt.
+    private var saved: HoardLedger?
     /// The last tally History gave, so other shelves keep counting while it can't be read.
     private var lastTally: HoardTally?
     private var subscriptions: Set<AnyCancellable> = []
@@ -213,8 +216,7 @@ final class HoardModel: ObservableObject {
         }
         if includeMeetings { await countMeetings() }
         // Read from People's own file rather than the published list, so the first count sees everyone already named.
-        let people = meetings.library.people.people().filter { !$0.isMe && !$0.isOnlyFromRecordings }.count
-        ledger.people = max(ledger.people, people)
+        ledger.people = max(ledger.people, meetings.library.people.namedCount())
         ledger.dictionaryWords = max(ledger.dictionaryWords, dictionary.entries.count)
         tally.words = ledger.legacyOffset.map { tally.words + $0 } ?? max(tally.words, ledger.legacyWords)
         let now = Date()
@@ -254,6 +256,8 @@ final class HoardModel: ObservableObject {
     }
 
     private func save() {
-        if let data = try? JSONEncoder().encode(ledger) { defaults.set(data, forKey: Self.ledgerKey) }
+        guard ledger != saved, let data = try? JSONEncoder().encode(ledger) else { return }
+        defaults.set(data, forKey: Self.ledgerKey)
+        saved = ledger
     }
 }

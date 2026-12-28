@@ -855,3 +855,47 @@ private func voiceOptions(_ people: PeopleStore, enabled: Bool = true) -> Meetin
     MeetingPostProcessor.nameVoice(shownAs: "Speaker 2", "Mira Patel", names: &names, before: names, labels: ["Speaker 2"])
     #expect(names == ["Speaker 1": "Mira Patel", "Speaker 2": "Mira Patel"])
 }
+
+@Test func theHoardsCountOfPeopleFollowsEveryChangeToTheFile() throws {
+    let root = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let people = store(root), files = FileManager.default
+    let mira = Voices.person("Mira Patel", Voices.print(1)), jonas = Voices.person("Jonas Berg", Voices.print(2))
+    let recorded = Voices.person("Priya Shah", Voices.print(3), meeting: VoiceSample.meetingID(ofRecording: UUID()))
+    /// The count that remembers, against one that reads the file afresh.
+    func expect(_ count: Int, _ comment: Comment) {
+        #expect(people.namedCount() == count, comment)
+        #expect(PeopleStore(url: people.url).namedCount() == count, comment)
+        #expect(people.namedCount() == count, comment)
+    }
+    expect(0, "no file yet")
+    try people.update { $0 = [Voices.person("Ana Ruiz", Voices.print(5), isMe: true), mira, recorded] }
+    expect(1, "neither you nor someone only recordings know counts")
+    try people.update { $0.append(jonas) }
+    expect(2, "someone added")
+    try people.rename(jonas.id, to: "Jonas B")
+    expect(2, "renamed")
+    let earlier = try Data(contentsOf: people.url), date = try files.attributesOfItem(atPath: people.url.path)[.modificationDate] as? Date
+    try people.merge(jonas.id, into: mira.id)
+    expect(1, "merged")
+
+    // Another copy of the file, as long and as old as the one counted: the size and date alone wouldn't tell.
+    var other = try Data(contentsOf: people.url)
+    other.append(Data(repeating: UInt8(ascii: " "), count: earlier.count - other.count))
+    for (data, count) in [(earlier, 2), (other, 1), (earlier, 2)] {
+        try data.write(to: people.url, options: .atomic)
+        try files.setAttributes([.modificationDate: try #require(date)], ofItemAtPath: people.url.path)
+        expect(count, "replaced by a copy with the same size and date")
+    }
+    try Data("[ not json".utf8).write(to: people.url)
+    expect(0, "damaged")
+    try earlier.write(to: people.url, options: .atomic)
+    expect(2, "restored")
+    let aside = root.appendingPathComponent("aside.json")
+    try files.moveItem(at: people.url, to: aside)
+    expect(0, "gone")
+    try files.moveItem(at: aside, to: people.url)
+    expect(2, "put back")
+    try people.removeAll()
+    expect(0, "everyone forgotten")
+}
