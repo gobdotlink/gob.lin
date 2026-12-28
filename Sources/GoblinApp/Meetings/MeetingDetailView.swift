@@ -14,6 +14,10 @@ struct MeetingDetailView: View {
     let revision: Int
     /// What processing is doing right now: sorting out voices, or the speaker model's one-time download.
     var processingLine = MeetingCopy.processing(download: nil)
+    /// Settings › Keep audio, for the date this meeting's goes.
+    var audioRetention = MeetingAudioRetention.week
+    /// Keep Audio Forever was turned on or off for this meeting; the page around it saves it, asking first when it has to.
+    var onKeepAudio: (Bool) -> Void = { _ in }
     /// Remember voices is on: names given here are learned, and Who's This? says so.
     var remembersVoices = false
     /// Everyone People knows, for completing names.
@@ -278,6 +282,8 @@ struct MeetingDetailView: View {
                 .accessibilityLabel("Meeting title")
                 .help("Click to rename the meeting")
             Text(subtitle).font(.status).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
+            // Without audio here there's nothing to keep, and the bar under the page says where it went.
+            if meeting.hasAudio { keepAudio.padding(.top, 4) }
         }
         .onAppear { title = meeting.title }
         .onChange(of: meeting.title) { _, now in if !titleFocused { title = now } }
@@ -288,6 +294,28 @@ struct MeetingDetailView: View {
             + meeting.startedAt.formatted(.dateTime.hour().minute())
         return [when, MeetingTimeline.length(meeting.duration), MeetingsView.sourceName(meeting)].joined(separator: " · ")
     }
+
+    /// Keep Audio Forever, and until it's on, when the audio goes.
+    private var keepAudio: some View {
+        HStack(spacing: 8) {
+            Toggle("Keep audio forever", isOn: Binding(get: { meeting.starred }, set: { onKeepAudio($0) }))
+                .toggleStyle(.checkbox)
+                .help("Keep this meeting's audio until you delete it, whatever Keep audio is set to in Settings")
+            if !meeting.starred, let audioFate {
+                Text(audioFate).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
+            }
+        }
+        .font(.status)
+    }
+
+    /// "Otherwise it's deleted on Mon 23 Nov."; nothing while the meeting is still recording or processing.
+    private var audioFate: String? {
+        guard meeting.state == .ready || meeting.state == .failed else { return nil }
+        guard let until = meeting.audioKeptUntil(under: audioRetention) else { return "Every meeting keeps its audio, as set in Settings." }
+        return until > Date() ? "Otherwise it's deleted on \(Self.day(until))." : "Otherwise it's deleted soon."
+    }
+
+    private static func day(_ date: Date) -> String { date.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated)) }
 
     /// One name per voice, each with its colour and talk time and its own menu; then the participants nobody heard.
     private func cast(_ colors: VoiceColors) -> some View {
@@ -343,7 +371,9 @@ struct MeetingDetailView: View {
                 notice { StatusRow(.waiting, Text(processingLine)) { ProgressView().controlSize(.small) } }
             case .failed:
                 notice {
-                    StatusRow(.problem, Text("I kept the recording, but couldn't finish the transcript: \(meeting.failure ?? "unknown error")")) {
+                    // Without the audio, whose time was up, trying again still has the words written down during the call.
+                    StatusRow(.problem, Text((meeting.hasAudio ? "I kept the recording, but " : "I ")
+                                             + "couldn't finish the transcript: \(meeting.failure ?? "unknown error")")) {
                         Button("Try Again") { retry() }
                     }
                 }
@@ -380,11 +410,8 @@ struct MeetingDetailView: View {
         let audio: String
         if meeting.recordedElsewhere { audio = "audio on the device that recorded it" }
         else if !meeting.hasAudio { audio = "audio deleted" }
-        else if meeting.starred { audio = "audio kept while starred" }
-        else {
-            let until = (meeting.endedAt ?? meeting.startedAt).addingTimeInterval(MeetingStore.audioRetention)
-            audio = "audio until " + until.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated))
-        }
+        else if let until = meeting.audioKeptUntil(under: audioRetention) { audio = "audio until " + Self.day(until) }
+        else { audio = "audio kept" }
         return [lines, audio].compactMap { $0 }.joined(separator: " · ")
     }
 
@@ -399,6 +426,8 @@ struct MeetingDetailView: View {
         let fixes = (try? await store.corrections(meeting.id)) ?? []
         let directory = meeting.directory
         let kept = await Task.detached { MeetingScreens.load(from: directory) }.value
+        // A newer load has started, perhaps because the audio just went: this one may still have it.
+        guard !Task.isCancelled else { return }
         if detail?.microphoneAudio != next.microphoneAudio || detail?.systemAudio != next.systemAudio || detail == nil {
             player.load(microphone: next.microphoneAudio, system: next.systemAudio)
         }

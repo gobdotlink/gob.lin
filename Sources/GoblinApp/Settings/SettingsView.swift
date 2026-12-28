@@ -177,8 +177,8 @@ struct SettingsView: View {
     }
 }
 
-/// Reading meetings is available with either recording or sync. Setup stays reachable on every Mac.
-private struct SettingsSidebar: View {
+/// The Library shows Meetings by `AppModel.showsMeetings`. Setup stays reachable on every Mac.
+struct SettingsSidebar: View {
     @ObservedObject var model: AppModel
     @ObservedObject private var meetings: MeetingsController
     @ObservedObject private var meetingsSync: MeetingsSyncModel
@@ -196,7 +196,7 @@ private struct SettingsSidebar: View {
     }
 
     private var pages: [SettingsSection] {
-        SettingsSection.sidebar(showMeetings: meetings.enabled || meetingsSync.isOn, showPeople: hasRecordings)
+        SettingsSection.sidebar(showMeetings: model.showsMeetings, showPeople: hasRecordings)
     }
 
     var body: some View {
@@ -236,6 +236,10 @@ private struct SettingsSidebar: View {
         .onChange(of: pages) { _, pages in
             if !pages.contains(section.sidebarItem) { model.settingsSelection = .meetingRecording }
             Task { await countNeedsNames() }
+        }
+        // Meetings can also go while the window is closed, or be opened for a meeting that's gone.
+        .onChange(of: section == .meetings && !pages.contains(.meetings), initial: true) { _, gone in
+            if gone { model.settingsSelection = .meetingRecording }
         }
     }
 
@@ -598,8 +602,10 @@ private struct PrivacySettingsView: View {
     }
 
     private var meetingSummary: String {
-        guard meetings.enabled else { return "Recording is off on this Mac." }
-        var parts = ["I remove unstarred audio at the next cleanup after one week."]
+        let audio = meetings.audioRetention == .forever ? "I keep meeting audio until you delete it."
+            : "I delete meeting audio after \(meetings.audioRetention.phrase), unless you keep a meeting's audio forever."
+        guard meetings.enabled else { return "Recording is off on this Mac." + (meetings.setupFinished || meetings.hasMeetings ? " \(audio)" : "") }
+        var parts = [audio]
         if meetings.rememberVoices { parts.append(meetingsSync.isOn ? "Voiceprints in People, including yours, sync to iCloud." : "Voiceprints stay on this Mac.") }
         if notes.afterEachCall {
             if notes.consented, notes.paused == nil, let recipient = notes.notesRecipient {

@@ -466,7 +466,7 @@ import Testing
         let cursor = try cursor(from: initial)
 
         // 7-day meeting audio expiry & recording fetched media expiry must cause ZERO churn!
-        let expiredMeetings = await meetingStore.applyRetention(now: Date(timeIntervalSince1970: 1_802_000_000), keepAudio: false)
+        let expiredMeetings = await meetingStore.applyRetention(now: Date(timeIntervalSince1970: 1_802_000_000), keepAudio: false, keep: { .week })
         #expect(expiredMeetings == [mDir.lastPathComponent])
         try await recordingStore.deleteFetchedMedia(rec.id)
         #expect(!FileManager.default.fileExists(atPath: recordingStore.directory(rec.id).appendingPathComponent("media.mp4").path))

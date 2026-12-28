@@ -52,6 +52,8 @@ struct LibrarySearchView: View {
         .background { Button("Find") { typing = true }.keyboardShortcut("f").opacity(0).accessibilityHidden(true) }
         .onAppear {
             search.refresh()
+            // With recording off the list isn't read at launch, and the results take their icons from it.
+            if model.showsMeetings, meetings.meetings.isEmpty { meetings.refreshList() }
             // Back from a moment: the arrow keys go on from there.
             DispatchQueue.main.async { if search.selection == nil { typing = true } else { inResults = true } }
         }

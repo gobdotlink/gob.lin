@@ -217,10 +217,11 @@ Ask, Always or Never. A recording includes your microphone and
 the call app's audio, shows live captions in the Sidekick panel, and afterwards
 separates the voices on your Mac, leaves out what you said while muted or dictated,
 and lets you name each voice. Record Conversation in the menu bar records people in
-the room from the microphone alone. Meetings appear in the Library and audio is deleted
-after a week unless the meeting is starred. It needs System Audio Recording and
-Notifications; see [permissions](docs/permissions.md#meetings) and
-[privacy](PRIVACY.md#meetings).
+the room from the microphone alone. Meetings appear in the Library, and saved ones stay
+there with Record meetings off. Audio is deleted after a week by default; choose from a day to
+forever in Settings → Meeting Recording → Storage, or turn on Keep audio forever on a
+meeting's page to keep that one. It needs System Audio Recording and Notifications; see
+[permissions](docs/permissions.md#meetings) and [privacy](PRIVACY.md#meetings).
 
 ## AI apps
 

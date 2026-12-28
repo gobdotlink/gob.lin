@@ -37,9 +37,9 @@ final class MeetingNotesModel: ObservableObject {
     @Published private(set) var writing: Set<String> = []
     /// What each run in `writing` is writing with, which may be a one-off model rather than the setting.
     @Published private(set) var active: [String: NotesSettings] = [:]
-    /// Whether Meetings is on; set by the meetings controller.
+    /// Whether the Meetings page is there, where notes are asked for; set by the app model.
     var meetingsEnabled: @MainActor () -> Bool = { true }
-    /// Whether recording is on, which shows Settings › Meeting Recording, where the notes model is chosen.
+    /// Whether recording is on, so there are calls to write notes after.
     var recordingEnabled: @MainActor () -> Bool = { true }
     /// Why the last run for a meeting failed, until the next one starts.
     @Published private(set) var failures: [String: String] = [:]
@@ -349,8 +349,8 @@ final class MeetingNotesModel: ObservableObject {
 
     /// Writes a meeting's notes with the current settings, or `override` for this meeting only. Saying yes here
     /// is the consent for later calls too.
-    /// A write the person asked for. It's still checked right before the transcript goes: Meetings turned off, or
-    /// notes switched to None meanwhile, stop it.
+    /// A write the person asked for. It's still checked right before the transcript goes: notes switched
+    /// to None meanwhile, or the Meetings page gone, stops it.
     /// `onDone` is told whether notes were saved: false when the write was skipped, cancelled or failed.
     func write(_ meetingID: String, override: NotesSettings? = nil, consent: Bool = true, onDone: (@MainActor (Bool) -> Void)? = nil) {
         // Any change of the notes model in Settings meanwhile (None, or another tool) stops it: the destination the
@@ -390,8 +390,7 @@ final class MeetingNotesModel: ObservableObject {
                 if isManual { failures[meetingID] = nil; failedRequests[meetingID] = nil }
                 return false
             }
-            failures[meetingID] = recordingEnabled() ? "There's no notes model to write with. Choose one in Settings › Meeting Recording."
-                : "There's no notes model to write with. Turn on Record meetings in Settings › Meeting Recording to choose one."
+            failures[meetingID] = "There's no notes model to write with. Choose one in Settings › Meeting Recording."
             failedRequests[meetingID] = nil
             return false
         }

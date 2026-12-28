@@ -243,6 +243,10 @@ final class MeetingsController: ObservableObject {
     /// Whether processing is downloading a model rather than sorting out voices.
     var processingDownloads: Bool { speakerModelDownload != nil || speechModelDownload != nil }
 
+    /// Whether any meeting is saved here, which shows the Meetings page even with recording and sync off (see
+    /// `AppModel.showsMeetings`). `meetings` can't say: with recording off it isn't read at launch.
+    @Published private(set) var hasMeetings = false
+
     let library: MeetingLibrary
     /// Notes after each call, and the settings for them.
     private(set) var notes: MeetingNotesModel!
@@ -329,6 +333,9 @@ final class MeetingsController: ObservableObject {
     /// and the next launch runs it again.
     private var processingWork: Task<String?, Never>?
     private var leftovers: Task<Void, Never>?
+    /// Deletes meeting audio when its time is up, with Meetings on or off. Nil without services, as in screenshots.
+    private var audioCleanup: MeetingAudioCleanup?
+    private var clockObserver: (any NSObjectProtocol)?
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
     /// Every live line of the current recording, for Copy All and Copy New.
     private var transcriptLines: [MeetingLine] = []
@@ -409,9 +416,12 @@ final class MeetingsController: ObservableObject {
         }
         notifications.onResponse = { [weak self] response in self?.respond(response) }
         relay.target = self
+        if servicesEnabled { startAudioCleanup() }
         if enabled {
             activate()
             refreshList()
+        } else {
+            hasMeetings = MeetingStore.hasMeetings(in: root)
         }
     }
 
@@ -754,8 +764,63 @@ final class MeetingsController: ObservableObject {
         Task {
             let list = await library.list()
             if list != meetings { meetings = list }
+            if hasMeetings == list.isEmpty { hasMeetings.toggle() }
             refreshPeople()
         }
+    }
+
+    // MARK: Keep audio
+
+    /// Settings › Meeting Recording › Keep audio.
+    var audioRetention: MeetingAudioRetention { MeetingAudioRetention(stored: defaults.string(forKey: MeetingAudioRetention.defaultsKey)) }
+
+    /// Applies at once: a shorter time deletes the audio already past it, so Settings asks first (`audioToDelete`).
+    func setAudioRetention(_ retention: MeetingAudioRetention) {
+        guard retention != audioRetention else { return }
+        objectWillChange.send()
+        defaults.set(retention.rawValue, forKey: MeetingAudioRetention.defaultsKey)
+        logger.notice("meeting audio is kept \(retention.phrase, privacy: .public)")
+        audioCleanup?.run()
+    }
+
+    /// The meetings that would lose their audio if it were kept this long.
+    func audioToDelete(under retention: MeetingAudioRetention) async -> Set<String> {
+        Set(await library.store.audioToDelete(under: retention).map(\.id))
+    }
+
+    /// Keep Audio Forever for one meeting. Turned off, its audio goes when Keep audio says, which can be now
+    /// (`losesAudioIfNotKept`).
+    func setKeepsAudio(_ keeps: Bool, meeting id: String) async throws {
+        try await library.store.setStarred(id, keeps)
+        // Its audio may be the next that's due.
+        if !keeps { audioCleanup?.run() }
+    }
+
+    /// Whether the meeting's audio is already older than Keep audio allows, so only Keep Audio Forever holds it.
+    func losesAudioIfNotKept(_ meeting: MeetingSummary) -> Bool {
+        var meeting = meeting
+        meeting.starred = false
+        guard !MeetingStorage.keepAudioFlag, meeting.state != .recording,
+              let until = meeting.audioKeptUntil(under: audioRetention) else { return false }
+        return Date() > until
+    }
+
+    private func startAudioCleanup() {
+        let gate = gate, retention = DefaultsFlag(defaults, key: MeetingAudioRetention.defaultsKey)
+        let cleanup = MeetingAudioCleanup(store: library.store, keep: { MeetingAudioRetention(stored: retention.text) },
+                                          waitForQuiet: { try await gate.waitForQuiet() }) { [weak self] deleted in
+            guard let self else { return }
+            self.logger.notice("deleted the audio of \(deleted.count, privacy: .public) meetings past their time")
+            // The list, the storage lines, and the page of a meeting that's open.
+            self.refreshList()
+            NotificationCenter.default.post(name: .meetingsEdited, object: nil)
+        }
+        audioCleanup = cleanup
+        clockObserver = NotificationCenter.default.addObserver(forName: .NSSystemClockDidChange, object: nil, queue: .main) { [weak cleanup] _ in
+            MainActor.assumeIsolated { cleanup?.clockChanged() }
+        }
+        // Launch repair can take long, or wait for a model; what's finished needn't. It runs this again for what it repairs.
+        cleanup.run()
     }
 
     // MARK: Remember voices
@@ -1877,8 +1942,10 @@ final class MeetingsController: ObservableObject {
             guard !Task.isCancelled else { return }
             // Each message starts with the meeting's folder name, which holds its title.
             let repaired = await store.repairUnfinished { message in logger.notice("\(message, privacy: .private)") }
-            let removed = await store.applyRetention()
-            if !repaired.isEmpty || !removed.isEmpty { refreshList() }
+            if !repaired.isEmpty {
+                audioCleanup?.run()
+                refreshList()
+            }
             // The ready card first, as after Stop; notes follow.
             await announceRepaired(repaired, store: store)
             // Meetings finished now, after a quit or crash, get their notes as they would have after Stop. Only those
@@ -1935,6 +2002,7 @@ final class MeetingsController: ObservableObject {
         discardListening()
         processingWork?.cancel()
         leftovers?.cancel()
+        audioCleanup?.stop()
         detector?.stop()
         timer?.invalidate()
         timer = nil
@@ -1994,6 +2062,7 @@ final class DefaultsFlag: @unchecked Sendable {
     }
 
     var value: Bool { defaults.bool(forKey: key) }
+    var text: String? { defaults.string(forKey: key) }
 }
 
 @MainActor private final class DownloadRelay {

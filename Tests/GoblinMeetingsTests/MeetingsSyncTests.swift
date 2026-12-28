@@ -172,6 +172,7 @@ private actor Cloud {
     let arrived = try #require(await phone.store.list().first)
     let original = try await mac.store.summary(id)
     #expect(arrived.id == id && arrived.state == .ready && !arrived.hasAudio)
+    #expect(MeetingStore.hasMeetings(in: phone.root), "One that only arrived shows the Meetings page too")
     #expect(arrived.recordedElsewhere && !original.recordedElsewhere)
     #expect(arrived.title == "Release planning" && arrived.starred)
     #expect(arrived.startedAt == original.startedAt && arrived.endedAt == original.endedAt && arrived.kind == original.kind)
@@ -266,6 +267,7 @@ private actor Cloud {
     try await cloud.sync(mac, phone)
     #expect(await mac.folders.isEmpty)
     #expect(await phone.folders.isEmpty)
+    #expect(!MeetingStore.hasMeetings(in: phone.root), "What sync keeps beside the meetings isn't one")
     #expect(await cloud.records.isEmpty)
 }
 

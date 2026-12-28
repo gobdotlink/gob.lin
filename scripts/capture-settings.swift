@@ -468,6 +468,50 @@ struct SettingsCapture {
                         SystemAudioAccess.shared.override = .granted
                     }
                 }
+                if wanted("meetings") || only == "meeting-audio" {
+                    let store = model.meetings.library.store
+                    // Keep Audio Forever off, then on: on the page, in the list and in the transcript's line.
+                    for (name, kept) in [("meetings-not-kept", false), ("meetings-kept", true)] {
+                        for id in [sampleMeetings.stopped, sampleMeetings.weekly] { try await store.setStarred(id, kept) }
+                        model.meetings.refreshList()
+                        defaults.set(kept, forKey: MeetingsView.showsTranscriptKey)
+                        for dark in [false, true] {
+                            model.settingsSelection = .meetings
+                            model.meetings.focusedMeetingID = sampleMeetings.stopped
+                            try await shoot(name + (dark ? "-dark" : ""), SettingsView(model: model, speechModels: model.speechModels),
+                                            size: NSSize(width: 1180, height: 860), dark: dark, settle: .milliseconds(1_200))
+                        }
+                    }
+                    for id in [sampleMeetings.stopped, sampleMeetings.weekly] { try await store.setStarred(id, false) }
+                    defaults.set(false, forKey: MeetingsView.showsTranscriptKey)
+                    // Settings › Meeting Recording › Storage, below the fold of the page shot.
+                    for retention in [MeetingAudioRetention.week, .forever] {
+                        model.meetings.setAudioRetention(retention)
+                        for dark in [false, true] {
+                            let section = Form { MeetingStorageSection(meetings: model.meetings) }.formStyle(PlateFormStyle())
+                            try await shoot("meeting-storage-\(retention.rawValue)" + (dark ? "-dark" : ""), section, size: NSSize(width: 760, height: 190), dark: dark)
+                        }
+                    }
+                    model.meetings.setAudioRetention(.week)
+                    model.meetings.refreshList()
+                    // Record meetings and Sync Meetings off: the page stays for what's saved, and with nothing saved it isn't there.
+                    defaults.set(false, forKey: MeetingsController.enabledKey)
+                    for dark in [false, true] {
+                        model.settingsSelection = .meetings
+                        model.meetings.focusedMeetingID = sampleMeetings.stopped
+                        try await shoot("meetings-recording-off" + (dark ? "-dark" : ""), SettingsView(model: model, speechModels: model.speechModels),
+                                        size: NSSize(width: 1180, height: 860), dark: dark, settle: .milliseconds(1_200))
+                        empty.settingsSelection = .meetingRecording
+                        try await shoot("meetings-recording-off-none" + (dark ? "-dark" : ""), SettingsView(model: empty, speechModels: empty.speechModels),
+                                        size: NSSize(width: 1040, height: 900), dark: dark)
+                        // By itself too: a locked display leaves the window's sidebar blank.
+                        for (name, shown) in [("", model), ("-none", empty)] {
+                            let sidebar = SettingsSidebar(model: shown, section: shown.settingsSelection ?? .general).background(GoblinBrand.caseBackground)
+                            try await shoot("meetings-recording-off\(name)-sidebar" + (dark ? "-dark" : ""), sidebar, size: NSSize(width: 200, height: 500), dark: dark)
+                        }
+                    }
+                    defaults.set(true, forKey: MeetingsController.enabledKey)
+                }
                 // Settings › Meeting Recording › AI apps, below the fold of the page shot: what a connected app may read and
                 // add, with Meetings on and off, then a failure.
                 if wanted("meetings") || only == "ai-apps" {

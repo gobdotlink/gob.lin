@@ -388,7 +388,7 @@ final class Driver: NSObject, NSApplicationDelegate {
         // 8. Every Settings page.
         let settingsWindow = windows().first { $0.label.contains("gob.lin Settings") || $0.find { $0.label == "General" } != nil && $0.find { $0.label == "Advanced" } != nil }
         var switches: [String: Double] = [:]
-        let pages = await MainActor.run { SettingsSection.sidebar(showMeetings: model.meetings.enabled || model.meetingsSync.isOn) }
+        let pages = await MainActor.run { SettingsSection.sidebar(showMeetings: model.showsMeetings) }
         for section in pages {
             guard let row = settingsWindow?.find({ $0.role == kAXButtonRole && $0.label.hasPrefix(section.rawValue) }) else { check("sidebar row \(section.rawValue)", false); continue }
             row.press()

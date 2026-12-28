@@ -13,9 +13,6 @@ struct MeetingRecordingSettingsView: View {
     @ObservedObject private var screenRecording = ScreenRecordingAccess.shared
     @State private var setup: SystemAudioAccess.SetupChoices?
     @State private var confirmingForget = false
-    @State private var audioBytes: Int?
-    @State private var screenBytes = 0
-    @State private var count = 0
 
     var body: some View {
         Section {
@@ -79,6 +76,8 @@ struct MeetingRecordingSettingsView: View {
         if meetings.enabled { recordingOptions } else {
             MeetingNotesSettingsSection(model: meetings.notes)
             AIAppsSettingsSection(model: meetings.aiApps, recordMeetings: false, syncMeetings: meetingsSync.isOn)
+            // Audio already here still goes when its time is up, also in meetings copied from another Mac.
+            if meetings.setupFinished || meetings.hasMeetings { MeetingStorageSection(meetings: meetings) }
         }
     }
 
@@ -150,28 +149,7 @@ struct MeetingRecordingSettingsView: View {
         } header: { CapsHeader("Speakers") }
         MeetingNotesSettingsSection(model: meetings.notes)
         AIAppsSettingsSection(model: meetings.aiApps, recordMeetings: true, syncMeetings: meetingsSync.isOn)
-        Section {
-            LabeledContent {
-                Text("1 week").foregroundStyle(.secondary)
-            } label: {
-                Text("Keep audio")
-                Text("Transcripts, names and marks stay after the audio goes.").rowDetail()
-                Text("Starred meetings keep their audio.")
-            }
-            StatusRow(.ready, Text(storageLine)) {
-                Button("Show in Finder") {
-                    let root = meetings.library.store.root
-                    try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-                    NSWorkspace.shared.open(root)
-                }
-            }
-        } header: { CapsHeader("Storage") }
-        .task(id: meetings.meetings) {
-            let store = meetings.library.store
-            count = await store.list().count
-            audioBytes = await store.audioBytes()
-            screenBytes = await store.screenBytes()
-        }
+        MeetingStorageSection(meetings: meetings)
         .onAppear {
             systemAudio.refresh()
             meetings.checkScreenRecording()
@@ -238,16 +216,6 @@ struct MeetingRecordingSettingsView: View {
         }
     }
 
-    private var storageLine: String {
-        let size = ByteCountFormatter.string(fromByteCount: Int64(audioBytes ?? 0), countStyle: .file)
-        let screens = screenBytes > 0 ? " and \(ByteCountFormatter.string(fromByteCount: Int64(screenBytes), countStyle: .file)) of screens" : ""
-        switch count {
-        case 0: return "No meetings yet."
-        case 1: return "1 meeting uses \(size) of audio\(screens)."
-        default: return "\(count) meetings use \(size) of audio\(screens)."
-        }
-    }
-
     @ViewBuilder private var statusRow: some View {
         if systemAudio.status == .denied {
             StatusRow(.waiting, Text("**System Audio Recording is off,** so I can only hear your side.")) {
@@ -270,6 +238,88 @@ struct MeetingRecordingSettingsView: View {
                     }
                 }
             }
+        }
+    }
+}
+
+/// How long meeting audio is kept, and what the meetings take up.
+struct MeetingStorageSection: View {
+    @ObservedObject var meetings: MeetingsController
+    @State private var audioBytes: Int?
+    @State private var screenBytes = 0
+    @State private var count = 0
+    /// A time chosen that deletes audio already here, until it's confirmed. The menu keeps showing the one in use.
+    @State private var shortening: Shortening?
+    /// The latest choice being looked into; an earlier one no longer counts.
+    @State private var choosing: Task<Void, Never>?
+
+    struct Shortening: Equatable {
+        var retention: MeetingAudioRetention
+        var due: Set<String>
+        var meetings: Int { due.count }
+
+        var title: String { "Delete the audio of \(meetings == 1 ? "1 meeting" : "\(meetings.formatted()) meetings")?" }
+        var message: String {
+            meetings == 1 ? "It ended more than \(retention.phrase) ago. I'll keep its transcript, names and marks, but you won't be able to play it."
+                : "They ended more than \(retention.phrase) ago. I'll keep their transcripts, names and marks, but you won't be able to play them."
+        }
+    }
+
+    var body: some View {
+        Section {
+            Picker(selection: Binding(get: { meetings.audioRetention }, set: { choose($0) })) {
+                ForEach(MeetingAudioRetention.allCases) { Text($0.title).tag($0) }
+            } label: {
+                Text("Keep audio")
+                Text(meetings.audioRetention == .forever ? "Audio stays until you delete it."
+                     : "Transcripts, names and marks stay after the audio goes.").rowDetail()
+                Text("Counted from when a meeting ends. I delete audio while I'm running, whether or not Record meetings is on. To keep one meeting's audio whatever you choose here, turn on Keep audio forever on its page in Meetings.")
+            }
+            .pickerStyle(.menu)
+            .confirmationDialog(shortening?.title ?? "", isPresented: Binding(get: { shortening != nil }, set: { if !$0 { shortening = nil } }),
+                                presenting: shortening) { shortening in
+                Button("Delete Audio", role: .destructive) { choose(shortening.retention, agreed: shortening.due) }
+                Button("Cancel", role: .cancel) {}
+            } message: { Text($0.message) }
+            StatusRow(.ready, Text(storageLine)) {
+                Button("Show in Finder") {
+                    let root = meetings.library.store.root
+                    try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+                    NSWorkspace.shared.open(root)
+                }
+            }
+        } header: { CapsHeader("Storage") }
+        // A choice still being looked into goes with the page, or it could overrule one made after coming back.
+        .onDisappear { choosing?.cancel() }
+        .task(id: meetings.meetings) {
+            let store = meetings.library.store
+            count = await store.list().count
+            audioBytes = await store.audioBytes()
+            screenBytes = await store.screenBytes()
+        }
+    }
+
+    /// Applies at once, unless a shorter time would delete audio already here: then it asks, and Cancel changes nothing.
+    /// `agreed` is what the person said yes to; more that has come due since asks again.
+    private func choose(_ retention: MeetingAudioRetention, agreed: Set<String> = []) {
+        choosing?.cancel()
+        shortening = nil
+        guard retention != meetings.audioRetention else { return }
+        guard retention.isShorter(than: meetings.audioRetention) else { return meetings.setAudioRetention(retention) }
+        choosing = Task {
+            let due = await meetings.audioToDelete(under: retention)
+            guard !Task.isCancelled else { return }
+            if due.isSubset(of: agreed) { meetings.setAudioRetention(retention) } else { shortening = Shortening(retention: retention, due: due) }
+        }
+    }
+
+    private var storageLine: String {
+        let size = ByteCountFormatter.string(fromByteCount: Int64(audioBytes ?? 0), countStyle: .file)
+        let screens = screenBytes > 0 ? " and \(ByteCountFormatter.string(fromByteCount: Int64(screenBytes), countStyle: .file)) of screens" : ""
+        switch count {
+        case 0: return "No meetings yet."
+        case 1: return "1 meeting uses \(size) of audio\(screens)."
+        default: return "\(count) meetings use \(size) of audio\(screens)."
         }
     }
 }

@@ -139,6 +139,13 @@ struct MeetingMetadata: Codable, Sendable, Equatable {
         data.flatMap { try? JSONDecoder.meeting.decode(MeetingMetadata.self, from: $0) } ?? MeetingMetadata()
     }
 
+    /// As `read`, but throws when meeting.json is there and damaged, which `read` takes for one that says nothing.
+    static func readIntact(_ directory: URL) throws -> MeetingMetadata {
+        let url = directory.appendingPathComponent(MeetingStorage.metadataFile)
+        guard FileManager.default.fileExists(atPath: url.path) else { return MeetingMetadata() }
+        return try JSONDecoder.meeting.decode(MeetingMetadata.self, from: Data(contentsOf: url))
+    }
+
     func write(_ directory: URL) throws {
         try JSONEncoder.pretty.encode(self).write(to: directory.appendingPathComponent(MeetingStorage.metadataFile), options: .atomic)
     }
@@ -148,10 +155,8 @@ struct MeetingMetadata: Codable, Sendable, Equatable {
 /// All file access goes through this actor; recording itself is `MeetingSession`'s.
 ///
 /// The app should call `setRecording(id, true)` when a session starts and `process(id)` after it
-/// stops (which clears the flag), and `repairUnfinished()` then `applyRetention()` once at launch.
+/// stops (which clears the flag), and `repairUnfinished()` at launch. `MeetingAudioCleanup` calls `applyRetention()`.
 public actor MeetingStore {
-    /// Audio is deleted this long after a meeting ends unless it is starred or `MeetingStorage.keepAudioFlag` is set.
-    public static let audioRetention: TimeInterval = 7 * 86_400
     /// A folder without an end time whose files changed this recently is taken to be recording in another process.
     static let liveWriteWindow: TimeInterval = 10
 
@@ -320,7 +325,7 @@ public actor MeetingStore {
     /// Sets the displayed title; an empty title goes back to the recorded one. The folder keeps its name.
     public func rename(_ id: String, title: String) throws {
         let directory = try directory(for: id)
-        var metadata = MeetingMetadata.read(directory)
+        var metadata = try MeetingMetadata.readIntact(directory)
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         metadata.title = trimmed.isEmpty ? nil : trimmed
         try metadata.write(directory)
@@ -661,9 +666,10 @@ public actor MeetingStore {
         }
     }
 
+    /// Keep Audio Forever: a starred meeting's audio stays for as long as it's starred, whatever Keep audio says.
     public func setStarred(_ id: String, _ starred: Bool) throws {
         let directory = try directory(for: id)
-        var metadata = MeetingMetadata.read(directory)
+        var metadata = try MeetingMetadata.readIntact(directory)
         metadata.starred = starred
         try metadata.write(directory)
     }
@@ -715,32 +721,64 @@ public actor MeetingStore {
         try deleteAudio(at: directory)
     }
 
-    /// Deletes audio of meetings that ended more than `audioRetention` ago, unless starred or
-    /// `keepAudio` (the developer flag) is set. Skips anything recording, processing or unrepaired.
-    /// Returns the IDs whose audio went.
+    /// Deletes the audio of meetings that ended longer ago than `keep` says, unless they're starred or `keepAudio` (the
+    /// developer flag) is set. Skips anything recording, processing or unrepaired. Returns the IDs whose audio went.
+    /// Each meeting is judged again right before its audio goes, and the store takes other calls in between, so Keep
+    /// Audio Forever, a longer time chosen or a clock set back meanwhile still counts.
     @discardableResult
-    public func applyRetention(now: Date = Date(), keepAudio: Bool = MeetingStorage.keepAudioFlag) -> [String] {
-        let meetings = list()
-        removeSpentCleanedMicrophones(of: meetings, now: now)
-        guard !keepAudio else { return [] }
+    public func applyRetention(now: @autoclosure @Sendable () -> Date = Date(), keepAudio: Bool = MeetingStorage.keepAudioFlag,
+                               keep: @Sendable () -> MeetingAudioRetention = { MeetingStorage.audioRetention }) async -> [String] {
+        await removeSpentCleanedMicrophones(now: now(), keep: keep)
         var deleted: [String] = []
-        for meeting in meetings where meeting.hasAudio && !meeting.starred
-            && [.ready, .failed].contains(meeting.state)
-            && now.timeIntervalSince(meeting.endedAt ?? meeting.startedAt) > Self.audioRetention {
-            if (try? deleteAudio(at: meeting.directory)) != nil { deleted.append(meeting.id) }
+        for meeting in audioToDelete(under: keep(), now: now(), keepAudio: keepAudio) {
+            await Task.yield()
+            guard !Task.isCancelled else { break }
+            // Nothing between this check and the deletion lets another call in.
+            guard let current = try? summary(meeting.id), Self.audioIsDue(current, under: keep(), now: now()) else { continue }
+            if (try? deleteAudio(at: current.directory)) != nil { deleted.append(current.id) }
         }
         return deleted
     }
 
+    /// The meetings `applyRetention` would delete the audio of under `keep`, for asking before a shorter time is chosen.
+    public func audioToDelete(under keep: MeetingAudioRetention, now: Date = Date(),
+                              keepAudio: Bool = MeetingStorage.keepAudioFlag) -> [MeetingSummary] {
+        guard !keepAudio, keep != .forever else { return [] }
+        return list().filter { Self.audioIsDue($0, under: keep, now: now) }
+    }
+
+    /// When the next audio is due to go under `keep`, or nil while there's none that will.
+    public func nextAudioDeletion(under keep: MeetingAudioRetention, keepAudio: Bool = MeetingStorage.keepAudioFlag) -> Date? {
+        guard !keepAudio, keep != .forever else { return nil }
+        return list().filter(Self.canLoseAudio).compactMap { $0.audioKeptUntil(under: keep) }.min()
+    }
+
+    private static func audioIsDue(_ meeting: MeetingSummary, under keep: MeetingAudioRetention, now: Date) -> Bool {
+        guard canLoseAudio(meeting), let until = meeting.audioKeptUntil(under: keep) else { return false }
+        return now > until
+    }
+
+    /// Finished one way or the other, with audio here. meeting.json is read again: the command line tool may have just
+    /// started processing, and one that's there but can't be read might say the audio is kept, so that audio stays.
+    private static func canLoseAudio(_ meeting: MeetingSummary) -> Bool {
+        guard meeting.hasAudio, [.ready, .failed].contains(meeting.state),
+              let metadata = try? MeetingMetadata.readIntact(meeting.directory) else { return false }
+        return !metadata.pending && !metadata.starred
+    }
+
     /// The echo-cancelled microphone is only there to save processing a wait, so it never stays longer than that takes:
     /// it goes from a finished meeting (a crash can come between the transcript and its deletion), from one whose
-    /// microphone track is gone, and from any older than the retention window, starred or not.
-    private func removeSpentCleanedMicrophones(of meetings: [MeetingSummary], now: Date) {
-        for meeting in meetings where FileManager.default.fileExists(atPath: CleanedMicrophone.url(in: meeting.directory).path) {
-            guard !processing.contains(meeting.id), meeting.state != .recording else { continue }
+    /// microphone track is gone, and from any older than Keep audio says, a week at most, kept forever or not. Each is
+    /// judged again right before its file goes, as the recordings are.
+    private func removeSpentCleanedMicrophones(now: Date, keep: @Sendable () -> MeetingAudioRetention) async {
+        for listed in list() where FileManager.default.fileExists(atPath: CleanedMicrophone.url(in: listed.directory).path) {
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            guard let meeting = try? summary(listed.id), !processing.contains(meeting.id), meeting.state != .recording else { continue }
             let microphone = meeting.directory.appendingPathComponent(MeetingStorage.audioFile(.microphone))
+            let week = MeetingAudioRetention.week.duration!, limit = min(keep().duration ?? week, week)
             if [.ready, .interrupted].contains(meeting.state) || !FileManager.default.fileExists(atPath: microphone.path)
-                || now.timeIntervalSince(meeting.endedAt ?? meeting.startedAt) > Self.audioRetention {
+                || now.timeIntervalSince(max(meeting.endedAt ?? meeting.startedAt, meeting.startedAt)) > limit {
                 try? CleanedMicrophone.remove(from: meeting.directory)
             }
         }
@@ -1041,6 +1079,13 @@ public actor MeetingStore {
         }
         known.transcript = files.isKeepable ? stamp.map { ($0, speakers) } : nil
         return speakers
+    }
+
+    /// Whether `list()` would have any meeting. Stops at the first and opens no file, so it can be asked at launch.
+    public static func hasMeetings(in root: URL) -> Bool {
+        let folders = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey],
+                                                                    options: [.skipsHiddenFiles])) ?? []
+        return folders.contains { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true && isMeetingFolder($0) }
     }
 
     static func isMeetingFolder(_ directory: URL) -> Bool {

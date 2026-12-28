@@ -146,6 +146,11 @@ public enum MeetingStorage {
 
     public static var keepAudioFlag: Bool { appDefaults.bool(forKey: keepAudioDefaultsKey) }
 
+    /// Settings › Meeting Recording › Keep audio, for every meeting that isn't set to keep its audio forever.
+    public static var audioRetention: MeetingAudioRetention {
+        MeetingAudioRetention(stored: appDefaults.string(forKey: MeetingAudioRetention.defaultsKey))
+    }
+
     /// The app's own settings, from the app or from the command line tool.
     static var appDefaults: UserDefaults {
         // Inside the app its own domain is `.standard`; a suite named after the app's own bundle ID does not work.

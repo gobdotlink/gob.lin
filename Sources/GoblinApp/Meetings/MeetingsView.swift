@@ -29,10 +29,11 @@ struct MeetingsView: View {
     static let showsTranscriptKey = "meetings.showsTranscript"
 
     enum Filter: Hashable { case all, needsNames, source(String) }
-    enum Deletion: Identifiable { case audio(StoredMeeting), meeting(StoredMeeting), notes(StoredMeeting)
+    enum Deletion: Identifiable { case audio(StoredMeeting), unkeptAudio(StoredMeeting), meeting(StoredMeeting), notes(StoredMeeting)
         var id: String {
             switch self {
             case .audio(let m): "audio-" + m.id
+            case .unkeptAudio(let m): "unkept-" + m.id
             case .meeting(let m): "meeting-" + m.id
             case .notes(let m): "notes-" + m.id
             }
@@ -121,7 +122,7 @@ struct MeetingsView: View {
             .onChange(of: list.map(\.id)) { _, ids in
                 if selectedID.map({ ids.contains($0) }) != true { selectedID = shown.first?.id }
             }
-            .alert("I couldn't delete that", isPresented: Binding(get: { editFailure != nil }, set: { if !$0 { editFailure = nil } })) {
+            .alert("I couldn't change that", isPresented: Binding(get: { editFailure != nil }, set: { if !$0 { editFailure = nil } })) {
                 Button("OK") { editFailure = nil }
             } message: {
                 Text(editFailure ?? "")
@@ -129,6 +130,7 @@ struct MeetingsView: View {
             .alert(deletionTitle, isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), presenting: deleting) { deletion in
                 switch deletion {
                 case .audio(let meeting): Button("Delete Audio", role: .destructive) { edit { try await store.deleteAudio(meeting.id) } }
+                case .unkeptAudio(let meeting): Button("Delete Audio", role: .destructive) { edit { try await meetings.setKeepsAudio(false, meeting: meeting.id) } }
                 case .meeting(let meeting): Button("Delete Meeting", role: .destructive) {
                     edit { try await store.delete(meeting.id); meetings.notes.ask.forget(meeting.directory); meetings.recheckVoices() }
                 }
@@ -141,6 +143,8 @@ struct MeetingsView: View {
             } message: { deletion in
                 switch deletion {
                 case .audio: Text("I'll keep the transcript, names and marks, but you won't be able to play it.")
+                case .unkeptAudio:
+                    Text("It ended more than \(meetings.audioRetention.phrase) ago, so its audio goes unless it's kept forever. I'll keep the transcript, names and marks, but you won't be able to play it.")
                 case .meeting:
                     Text(model.meetingsSync.isOn ? "This removes its transcript, names, marks and audio from this Mac, and the meeting from your other devices."
                          : deletingInICloud ? "This removes its transcript, names, marks and audio from this Mac, and the meeting from your other devices once Sync Meetings is back on."
@@ -187,7 +191,8 @@ struct MeetingsView: View {
                 Group {
                     if let meeting = selected {
                         MeetingDetailView(meeting: meeting, store: store, notesModel: meetings.notes, revision: revision,
-                                          processingLine: meetings.processingLine, remembersVoices: meetings.rememberVoices,
+                                          processingLine: meetings.processingLine, audioRetention: meetings.audioRetention,
+                                          onKeepAudio: { keepAudio($0, meeting) }, remembersVoices: meetings.rememberVoices,
                                           people: meetings.people.map(\.name),
                                           askWho: meetings.askWhoMeetingID == meeting.id, onAskedWho: { meetings.askWhoMeetingID = nil },
                                           moment: model.libraryMoment.flatMap { $0.id == .meeting(meeting.id) ? $0 : nil }, onShownMoment: { model.libraryMoment = nil },
@@ -260,7 +265,7 @@ struct MeetingsView: View {
     private var storageFooter: some View {
         let sizes = [ByteCountFormatter.string(fromByteCount: Int64(audioBytes), countStyle: .file)]
             + (screenBytes > 0 ? ["screens \(ByteCountFormatter.string(fromByteCount: Int64(screenBytes), countStyle: .file))"] : [])
-        let kept = Text((["Audio kept 1 week"] + sizes).joined(separator: " · ")).font(.meta).foregroundStyle(.secondary).monospacedDigit()
+        let kept = Text((["Audio kept \(meetings.audioRetention.phrase)"] + sizes).joined(separator: " · ")).font(.meta).foregroundStyle(.secondary).monospacedDigit()
         return kept.frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 16).padding(.vertical, 12)
             .overlay(alignment: .top) { Divider() }
@@ -287,6 +292,11 @@ struct MeetingsView: View {
                                 .contextMenu {
                                     Button("Copy All") { copy(meeting) }.disabled(meeting.state != .ready)
                                     Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([meeting.directory]) }
+                                    // Only with audio here to keep, as on the meeting's page.
+                                    if meeting.hasAudio {
+                                        Divider()
+                                        Toggle("Keep Audio Forever", isOn: Binding(get: { meeting.starred }, set: { keepAudio($0, meeting) }))
+                                    }
                                     Divider()
                                     // As the toolbar's Delete: the store refuses either while the meeting is busy.
                                     let busy = meeting.state == .recording || meeting.state == .processing
@@ -306,7 +316,7 @@ struct MeetingsView: View {
 
     private var deletionTitle: String {
         switch deleting {
-        case .audio(let meeting): "Delete the audio for \(meeting.title)?"
+        case .audio(let meeting), .unkeptAudio(let meeting): "Delete the audio for \(meeting.title)?"
         case .meeting(let meeting): "Delete \(meeting.title)?"
         case .notes(let meeting): "Delete the notes for \(meeting.title)?"
         case nil: ""
@@ -340,6 +350,13 @@ struct MeetingsView: View {
         if next != list { list = next }
         if selectedID == nil || !next.contains(where: { $0.id == selectedID }) { selectedID = shown.first?.id }
         loaded = true
+    }
+
+    /// Keep Audio Forever, from the meeting's page or its context menu. Turning it off asks first when that deletes audio
+    /// already past its time.
+    private func keepAudio(_ keeps: Bool, _ meeting: StoredMeeting) {
+        if !keeps, meetings.losesAudioIfNotKept(meeting) { deleting = .unkeptAudio(meeting) }
+        else { edit { try await meetings.setKeepsAudio(keeps, meeting: meeting.id) } }
     }
 
     private func edit(_ change: @escaping () async throws -> Void) {
@@ -393,24 +410,11 @@ private struct MeetingRow: View {
                     Text(meeting.startedAt, format: .dateTime.hour().minute()).font(.status).foregroundStyle(.secondary).monospacedDigit()
                 }
                 Text(preview).font(.status).lineLimit(2).foregroundStyle(.primary).opacity(selected ? 1 : 0.86)
-                HStack(spacing: 6) {
-                    Text(MeetingTimeline.length(meeting.duration)).monospacedDigit()
-                    Text("·")
-                    Text(MeetingsView.sourceName(meeting))
-                    if let screens = meeting.screens, screens > 0 { Text("· \(screens == 1 ? "1 screen" : "\(screens) screens")").monospacedDigit() }
-                    ForEach(badges, id: \.self) { badge in
-                        switch badge {
-                        case .needsNames:
-                            let count = meeting.speakers.filter(MeetingTimeline.isUnnamed).count
-                            HStack(spacing: 4) { StatusLight(state: .waiting); Text(count == 1 ? "1 voice to name" : "\(count) voices to name") }
-                        case .failed:
-                            HStack(spacing: 4) { StatusLight(state: .problem); Text(badge.title) }
-                        case .recording, .processing:
-                            HStack(spacing: 4) { StatusLight(state: .waiting); Text(badge.title) }
-                        case .stoppedEarly, .noAudio:
-                            Text("· " + badge.title)
-                        }
-                    }
+                Group {
+                    if meeting.starred, meeting.hasAudio, (meeting.screens ?? 0) > 0 {
+                        // A crowded line gives up the screen count before it cuts off "Audio kept".
+                        ViewThatFits(in: .horizontal) { states(badges); states(badges, countsScreens: false) }
+                    } else { states(badges) }
                 }
                 .font(.meta).foregroundStyle(.secondary).lineLimit(1).padding(.top, 1)
             }
@@ -419,6 +423,30 @@ private struct MeetingRow: View {
         .background(selected ? AnyShapeStyle(GoblinBrand.selection) : AnyShapeStyle(.clear), in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(selected ? [.isSelected, .isButton] : [.isButton])
+    }
+
+    /// The length, the source, and the states that need a look.
+    private func states(_ badges: [MeetingBadge], countsScreens: Bool = true) -> some View {
+        HStack(spacing: 6) {
+            Text(MeetingTimeline.length(meeting.duration)).monospacedDigit()
+            Text("·")
+            Text(MeetingsView.sourceName(meeting))
+            if countsScreens, let screens = meeting.screens, screens > 0 { Text("· \(screens == 1 ? "1 screen" : "\(screens) screens")").monospacedDigit() }
+            ForEach(badges, id: \.self) { badge in
+                switch badge {
+                case .needsNames:
+                    let count = meeting.speakers.filter(MeetingTimeline.isUnnamed).count
+                    HStack(spacing: 4) { StatusLight(state: .waiting); Text(count == 1 ? "1 voice to name" : "\(count) voices to name") }
+                case .failed:
+                    HStack(spacing: 4) { StatusLight(state: .problem); Text(badge.title) }
+                case .recording, .processing:
+                    HStack(spacing: 4) { StatusLight(state: .waiting); Text(badge.title) }
+                case .stoppedEarly, .noAudio:
+                    Text("· " + badge.title)
+                }
+            }
+            if meeting.starred, meeting.hasAudio { Text("· Audio kept") }
+        }
     }
 
     private var preview: String {

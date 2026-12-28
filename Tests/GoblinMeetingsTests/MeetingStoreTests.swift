@@ -114,7 +114,7 @@ private func transcript(_ directory: URL) throws -> [TranscriptTurn] {
     #expect(await store.applyRetention(now: now, keepAudio: true).isEmpty)
     #expect(await store.list().allSatisfy(\.hasAudio))
 
-    #expect(await store.applyRetention(now: now, keepAudio: false) == [ids["plain"]!])
+    #expect(await store.applyRetention(now: now, keepAudio: false, keep: { .week }) == [ids["plain"]!])
     let plain = try await store.detail(ids["plain"]!)
     #expect(!plain.summary.hasAudio)
     #expect(plain.systemAudio == nil && plain.microphoneAudio == nil)
@@ -123,7 +123,7 @@ private func transcript(_ directory: URL) throws -> [TranscriptTurn] {
     #expect(try await store.summary(ids["recent"]!).hasAudio)
     // Once the star comes off, the next pass takes it.
     try await store.setStarred(ids["starred"]!, false)
-    #expect(await store.applyRetention(now: now, keepAudio: false) == [ids["starred"]!])
+    #expect(await store.applyRetention(now: now, keepAudio: false, keep: { .week }) == [ids["starred"]!])
 }
 
 @Test func anUnfinishedRecordingIsRepairedAndProcessedAtLaunch() async throws {

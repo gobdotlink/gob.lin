@@ -1,5 +1,6 @@
 import AppKit
 import GoblinCore
+import GoblinMeetings
 import SwiftUI
 
 /// File-only fixtures and offscreen views; no microphone, clipboard or desktop interaction.
@@ -134,7 +135,70 @@ struct HistoryLayoutChecks {
         defer { popoverWindow.close() }
         try await capture(popoverHost, to: output.appendingPathComponent("popover-empty.png"))
         await model.shutdown()
-        print("History checks passed: shared-window routing, focus/search reset, filters, persistence, search, deletion, retained totals and starred retention; populated, Insights, General, empty and retention captures. Live menu clicks remain unverified.")
+        try await checkMeetingsPage(in: directory.appendingPathComponent("library", isDirectory: true), defaults: defaults)
+        print("History checks passed: shared-window routing, focus/search reset, filters, persistence, search, deletion, retained totals and starred retention; when Meetings shows; populated, Insights, General, empty and retention captures. Live menu clicks remain unverified.")
+    }
+
+    /// Meetings shows while it's recorded, synced or saved, and showing it turns nothing on.
+    @MainActor private static func checkMeetingsPage(in directory: URL, defaults: UserDefaults) async throws {
+        precondition(!defaults.bool(forKey: MeetingsController.enabledKey))
+        func launch() -> AppModel { AppModel(dataDirectory: directory, defaults: defaults, servicesEnabled: false) }
+        func save(_ name: String) throws {
+            let folder = directory.appendingPathComponent("Meetings/\(name)", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            var session = MeetingSessionInfo(title: name, source: "Zoom", target: "Zoom (1 process)", startedAt: Date(timeIntervalSinceNow: -120))
+            session.endedAt = Date(timeIntervalSinceNow: -60)
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            try encoder.encode(session).write(to: folder.appendingPathComponent(MeetingStorage.sessionFile))
+            try Data("[]".utf8).write(to: folder.appendingPathComponent(MeetingStorage.transcriptFile))
+        }
+        func settle(_ message: String, _ done: () -> Bool) async {
+            for _ in 0..<200 where !done() { try? await Task.sleep(for: .milliseconds(10)) }
+            precondition(done(), message)
+        }
+        let none = launch()
+        precondition(!none.showsMeetings, "Nothing recorded, synced or saved: no page")
+        await none.shutdown()
+
+        try save("One")
+        let model = launch()
+        precondition(model.showsMeetings && model.meetings.meetings.isEmpty, "Known at launch, before any list is read")
+        precondition(!model.meetings.enabled && !model.meetingsSync.isOn && !model.meetings.canStart && model.meetings.phase == .off,
+                     "The page turns nothing on")
+        precondition(model.meetingMenu.isEmpty, "The menu bar's meetings are for recording")
+        precondition(SettingsSection.sidebar(showMeetings: model.showsMeetings).contains(.people), "Named voices can be forgotten")
+
+        // The last meeting deleted while its page is open, with the real sidebar.
+        model.settingsSelection = .meetings
+        let host = NSHostingView(rootView: SettingsView(model: model, speechModels: model.speechModels).frame(width: 1100, height: 720))
+        let window = NSWindow(contentRect: NSRect(x: -2000, y: -2000, width: 1100, height: 720), styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        defer { window.close() }
+        try await Task.sleep(for: .milliseconds(350))
+        precondition(model.settingsSelection == .meetings)
+        try await model.meetings.library.store.delete("One")
+        model.meetings.refreshList()
+        await settle("The page goes with its last meeting") { !model.showsMeetings && model.settingsSelection == .meetingRecording }
+        model.openMeeting("One")
+        await settle("A meeting that's gone opens no hidden page") { model.settingsSelection == .meetingRecording }
+
+        // One arriving, as a sync brings it, then deleted. Each setting shows the page on its own.
+        try save("Two")
+        model.meetings.refreshList()
+        await settle("A meeting that arrives shows the page") { model.showsMeetings }
+        try await model.meetings.library.store.delete("Two")
+        model.meetings.refreshList()
+        await settle("Off again with nothing saved") { !model.showsMeetings }
+        defaults.set(true, forKey: MeetingsController.enabledKey)
+        precondition(model.showsMeetings)
+        defaults.set(false, forKey: MeetingsController.enabledKey)
+        precondition(!model.showsMeetings)
+        model.meetingsSync.preview(.syncing)
+        precondition(model.showsMeetings)
+        model.meetingsSync.preview(.off)
+        precondition(!model.showsMeetings)
+        await model.shutdown()
     }
 
     @MainActor private static func expectEntries(_ history: HistoryModel, _ ids: [UUID]) async {

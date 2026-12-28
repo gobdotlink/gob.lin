@@ -217,8 +217,9 @@ struct LibraryMoment: Equatable {
 }
 
 extension AppModel {
-    /// The Meetings page is there, so what's in it can be searched and opened.
-    var showsMeetings: Bool { meetings.enabled || meetingsSync.isOn }
+    /// Whether the Meetings page is there, so what's in it can be searched, opened and asked about: while Record meetings or
+    /// Sync Meetings is on, and always while a meeting is saved, so its audio can be kept. It gives no AI app access.
+    var showsMeetings: Bool { meetings.enabled || meetingsSync.isOn || meetings.hasMeetings }
 
     /// Opens a meeting's or a recording's page at a moment, paused.
     func openLibrary(_ moment: LibraryMoment) {
