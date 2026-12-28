@@ -145,8 +145,7 @@ public struct CohereTranscriber: Sendable {
             throw Failure(reason: "it wouldn't start: \(error.localizedDescription)")
         }
         let writer = input.fileHandleForWriting
-        // Writing to a program that has gone is then an error here, not the end of gob.lin.
-        _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
+        ToolProcess.surviveExit(whileWritingTo: writer)
         var failure: Error?
         do {
             try await withTaskCancellationHandler {

@@ -370,6 +370,37 @@ private let settings = NotesSettings(tool: .codex, model: "gpt-6.2-sol", effort:
     #expect(try! await lines.next(timeout: 1) == Data("a".utf8))
 }
 
+/// Without `surviveExit` these two end the whole test run, as they would the app.
+@Test func cancellingWhileARequestIsStillBeingSentLeavesTheAppRunning() async throws {
+    // It reads nothing, so far more than a pipe holds is still being written when it's stopped.
+    let running = Task {
+        try await ToolProcess.run(URL(fileURLWithPath: "/bin/sleep"), ["60"], stdin: Data(count: 1_000_000), environment: [:], timeout: 60)
+    }
+    try await Task.sleep(for: .milliseconds(300))
+    running.cancel()
+    #expect(try await running.value.status != 0)
+    // The write fails on a thread of its own.
+    try await Task.sleep(for: .milliseconds(300))
+}
+
+@Test func codexQuittingBeforeItIsWrittenToIsAnError() async throws {
+    let folder = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let codex = folder.appendingPathComponent("codex")
+    // It stops listening before it answers, so what's sent next has nowhere to go.
+    try Data("""
+    #!/bin/sh
+    if [ "$1" = mcp ]; then echo '[]'; exit; fi
+    read -r line
+    exec 0<&-
+    echo '{"id":1,"result":{}}'
+    """.utf8).write(to: codex)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: codex.path)
+    await #expect(throws: MeetingNotesError.failed(.codex, "it stopped without answering.")) {
+        _ = try await CodexAppServer.Connection.start(install: NotesToolInstall(tool: .codex, executable: codex, version: nil, signedIn: true, signIn: nil), directory: folder)
+    }
+}
+
 @Test func toolsRunWithNothingButTheConversation() {
     let request = NotesModelRequest(instructions: "rules", input: "meeting", model: "sonnet", effort: "high")
     let claude = ClaudeCodeCLI.arguments(request)

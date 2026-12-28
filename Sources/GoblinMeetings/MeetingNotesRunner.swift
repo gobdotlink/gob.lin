@@ -575,6 +575,7 @@ enum CodexAppServer {
                 for line in buffer.appendLines(chunk) { queue.push(line) }
             }
             let connection = Connection(process: process, input: stdin.fileHandleForWriting, lines: queue)
+            ToolProcess.surviveExit(whileWritingTo: connection.input)
             stderr.fileHandleForReading.readabilityHandler = { [weak connection] handle in
                 let chunk = handle.availableData
                 if chunk.isEmpty { handle.readabilityHandler = nil } else { connection?.stderr.append(chunk) }
@@ -601,7 +602,7 @@ enum CodexAppServer {
         func send(_ message: [String: Any]) throws {
             var data = try JSONSerialization.data(withJSONObject: message, options: .withoutEscapingSlashes)
             data.append(0x0A)
-            try input.write(contentsOf: data)
+            do { try input.write(contentsOf: data) } catch { throw MeetingNotesError.failed(.codex, NotesTools.errorLine(stderr.value) ?? "it stopped without answering.") }
         }
 
         /// Sends a request and waits for its result, answering anything the server asks along the way.
@@ -807,6 +808,7 @@ enum ToolProcess {
                 try? output.fileHandleForWriting.close()
                 try? errors.fileHandleForWriting.close()
                 let writer = input.fileHandleForWriting
+                surviveExit(whileWritingTo: writer)
                 DispatchQueue.global(qos: .utility).async {
                     if let stdin { try? writer.write(contentsOf: stdin) }
                     try? writer.close()
@@ -835,6 +837,9 @@ enum ToolProcess {
         }
         return Result(status: status, stdout: stdout.value, stderr: stderr.value)
     }
+
+    /// Writing to a program that has gone, such as one just cancelled, is then an error here, not the end of gob.lin.
+    static func surviveExit(whileWritingTo writer: FileHandle) { _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1) }
 
     /// Off the main and cooperative queues. Give the two-second escalation in stop time to finish.
     static func waitForExit(_ process: Process) -> Bool {
