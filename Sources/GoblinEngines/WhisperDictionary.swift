@@ -2,6 +2,7 @@ import ArgmaxCore
 import CoreML
 import Foundation
 import GoblinCore
+import Synchronization
 @preconcurrency import WhisperKit
 
 enum WhisperDictionary {
@@ -27,16 +28,36 @@ enum WhisperDictionary {
         return Prompt(tokens: tokens, usage: SpeechDictionaryUsage(included: included,
             excluded: Array(ordered.dropFirst(included.count)), tokenCount: tokens.count, tokenLimit: tokenLimit))
     }
+
+    /// With words in the prompt the decoder gets one try. The SDK would repeat a failed one at rising temperatures with
+    /// the same words, which takes seconds and can end with no text; the engine decodes again without them instead.
+    static func options(_ options: DecodingOptions, prompt: [Int]) -> DecodingOptions {
+        guard !prompt.isEmpty else { return options }
+        var options = options
+        options.promptTokens = prompt
+        options.temperatureFallbackCount = 0
+        return options
+    }
+}
+
+/// Whether any window of the latest decode failed the SDK's checks. Its results don't say so.
+final class WhisperFailedDecode: Sendable {
+    private let state = Mutex(false)
+    var happened: Bool { state.withLock { $0 } }
+    func reset() { state.withLock { $0 = false } }
+    func note(_ result: DecodingResult) { if result.fallback?.needsFallback == true { state.withLock { $0 = true } } }
 }
 
 /// The decoder strips its vocabulary prefix from text but retains it in the alignment cache.
 struct WhisperDictionarySegmentSeeker: SegmentSeeking {
     private let base = SegmentSeeker()
+    let failedDecode: WhisperFailedDecode
 
     func findSeekPointAndSegments(decodingResult: DecodingResult, options: DecodingOptions, allSegmentsCount: Int,
                                  currentSeek: Int, segmentSize: Int, sampleRate: Int, timeToken: Int,
                                  specialToken: Int, tokenizer: any WhisperTokenizer) -> (Int, [TranscriptionSegment]?) {
-        base.findSeekPointAndSegments(decodingResult: decodingResult, options: options, allSegmentsCount: allSegmentsCount,
+        failedDecode.note(decodingResult)
+        return base.findSeekPointAndSegments(decodingResult: decodingResult, options: options, allSegmentsCount: allSegmentsCount,
             currentSeek: currentSeek, segmentSize: segmentSize, sampleRate: sampleRate, timeToken: timeToken,
             specialToken: specialToken, tokenizer: tokenizer)
     }

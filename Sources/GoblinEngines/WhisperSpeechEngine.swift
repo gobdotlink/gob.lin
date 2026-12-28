@@ -12,6 +12,7 @@ public actor WhisperSpeechEngine: PCMSpeechEngine {
     private var runtime: WhisperKit?
     private var decodingOptions: DecodingOptions?
     private var beginSuppressTokens: [Int] = []
+    private let failedDecode = WhisperFailedDecode()
     private var detector: SpeechActivityDetector?
     private var busy = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
@@ -37,7 +38,7 @@ public actor WhisperSpeechEngine: PCMSpeechEngine {
         let computeOptions: ModelComputeOptions? = nil
         #endif
         let runtime = try await WhisperKit(WhisperKitConfig(modelFolder: directory.path, tokenizerFolder: directory,
-            computeOptions: computeOptions, segmentSeeker: WhisperDictionarySegmentSeeker(),
+            computeOptions: computeOptions, segmentSeeker: WhisperDictionarySegmentSeeker(failedDecode: failedDecode),
             verbose: false, prewarm: false, load: false, download: false))
         do {
             // Tokenizer injection would skip the SDK's model capability initialization.
@@ -134,22 +135,32 @@ public actor WhisperSpeechEngine: PCMSpeechEngine {
         decodeOptions.language = language
         decodeOptions.detectLanguage = language == nil && runtime.textDecoder.isModelMultilingual
         decodeOptions.windowClipTime = samples.count <= WhisperKit.sampleRate ? 0 : 1
-        decodeOptions.promptTokens = prompt.tokens.isEmpty ? nil : prompt.tokens
-        let sampleBegin = (runtime.textDecoder.isModelMultilingual ? 4 : 2)
-            + (prompt.tokens.isEmpty ? 0 : prompt.tokens.count + 1)
+        var decoded = try await decode(samples, prompt: prompt.tokens, options: decodeOptions, runtime: runtime, tokenizer: tokenizer)
+        if !prompt.tokens.isEmpty, failedDecode.happened || decoded.text.isEmpty {
+            // The words threw the decoder off, or its text was dropped because the word timing came out as nothing, as a
+            // lone "No" can. Leaving them out gives what an empty dictionary gives.
+            try Task.checkCancellation()
+            decoded = try await decode(samples, prompt: [], options: decodeOptions, runtime: runtime, tokenizer: tokenizer)
+        }
+        try Task.checkCancellation()
+        return .init(text: decoded.text, tokens: decoded.tokens, speechPresence: presence, dictionaryUsage: prompt.usage)
+    }
+
+    private func decode(_ samples: [Float], prompt: [Int], options: DecodingOptions, runtime: WhisperKit,
+                        tokenizer: any WhisperTokenizer) async throws -> (text: String, tokens: [TranscriptionToken]) {
+        let sampleBegin = (runtime.textDecoder.isModelMultilingual ? 4 : 2) + (prompt.isEmpty ? 0 : prompt.count + 1)
         runtime.textDecoder.logitsFilters = [WhisperBeginSuppressionFilter(tokens: beginSuppressTokens, sampleBegin: sampleBegin)]
-        if !prompt.tokens.isEmpty {
+        if !prompt.isEmpty {
             // The SDK's multilingual timestamp filter looks for the task in the first three tokens.
             runtime.textDecoder.logitsFilters?.append(TimestampRulesFilter(specialTokens: tokenizer.specialTokens,
                 sampleBegin: sampleBegin, maxInitialTimestampIndex: nil, isModelMultilingual: false))
         }
-        let results = try await runtime.transcribe(audioArray: samples, decodeOptions: decodeOptions)
-        try Task.checkCancellation()
+        failedDecode.reset()
+        let results = try await runtime.transcribe(audioArray: samples, decodeOptions: WhisperDictionary.options(options, prompt: prompt))
         let tokens = results.flatMap(\.allWords).map {
             TranscriptionToken(text: $0.word, startSeconds: Double($0.start), endSeconds: Double($0.end), confidence: $0.probability)
         }
-        return .init(text: results.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines),
-                     tokens: tokens, speechPresence: presence, dictionaryUsage: prompt.usage)
+        return (results.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines), tokens)
     }
 
     private func acquire() async {
