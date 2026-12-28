@@ -13,6 +13,8 @@ public struct RecordingProcessor: Sendable {
     let diarizer: MeetingDiarizer?
     let log: @Sendable (String) -> Void
     private let lanes = RecordingLanes()
+    /// Voiceprints aren't a stage of their own, so they take turns here, as the transcripts they're made from do.
+    let voiceprints = RecordingLanes()
     #if os(macOS)
     /// Asked before each transcript: the other speech model, while the person has it chosen, instead of `engine`.
     public var cohere: @Sendable () async throws -> CohereTranscriber? = { nil }
@@ -33,19 +35,28 @@ public struct RecordingProcessor: Sendable {
                     progress: @escaping @Sendable (RecordingProgress) -> Void = { _ in }) async throws {
         defer { try? FileManager.default.removeItem(at: store.scratch(id)) }
         let run: @Sendable (RecordingStage) async throws -> Void = { try await step($0, id, link: link, pause: pause, progress: progress) }
+        let isNew = try await store.recording(id).isUnfinished
         try await run(.download)
         // Neither needs the other: one is the sound, one is the picture.
         async let transcript: Void = {
             try await run(.transcript)
-            try await makeVoiceprints(id, pause: pause)
+            try await makeVoiceprints(id, ahead: isNew, pause: pause)
         }()
         async let pictures: Void = run(.pictures)
         _ = try await (transcript, pictures)
     }
 
     /// After the transcript is saved and done, so whatever goes wrong here costs the voiceprints and never the words. A
-    /// recording without them gets another try the next time it's opened.
-    private func makeVoiceprints(_ id: UUID, pause: @escaping RecordingPause) async throws {
+    /// recording without them gets another try the next time it's opened. One recording at a time: each holds its whole
+    /// sound in memory, and decoding blocks its thread, so one for every core would leave none for the decoder and stop
+    /// them all for good. New work goes `ahead` of recordings that were only opened: it isn't ready until this is done.
+    private func makeVoiceprints(_ id: UUID, ahead: Bool, pause: @escaping RecordingPause) async throws {
+        if !voiceprints.enter(.transcript) {
+            // One that needs none doesn't wait behind those that do.
+            guard await store.needsVoiceprints(id) else { return }
+            try await voiceprints.wait(.transcript, ahead: ahead)
+        }
+        defer { voiceprints.leave(.transcript) }
         do { try await RecordingVoiceprints.make(id, in: store, pause: pause) } catch where !(error is CancellationError || Task.isCancelled) {
             log("voices: \(type(of: error))")
         }

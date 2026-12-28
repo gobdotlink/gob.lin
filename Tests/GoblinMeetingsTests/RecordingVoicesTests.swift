@@ -833,3 +833,117 @@ private final class Bench: Sendable {
     try await RecordingProcessor(store: bench.store, engine: ScriptedEngine(), diarizer: nil).run(id)
     #expect(bench.hasVoiceprints(id))
 }
+
+/// Recordings whose voiceprints the app's one worker makes, all of them asked for at once.
+private final class Turns: Sendable {
+    let bench: Bench
+    let processor: RecordingProcessor
+    /// Recordings held between two blocks of their sound, and whose blocks were read, in order: two at once take turns in it.
+    private let held = Mutex<Set<UUID>>([]), heard = Mutex<[UUID]>([])
+
+    init() throws {
+        bench = try Bench()
+        processor = RecordingProcessor(store: bench.store, engine: ScriptedEngine(), diarizer: nil)
+    }
+
+    var order: [UUID] { heard.withLock { $0 } }
+
+    /// Starts on it, and returns once it's being listened to or waits its turn.
+    func start(_ id: UUID, held hold: Bool = false, throwing error: (any Error)? = nil) async throws -> Task<Void, any Error> {
+        if hold { held.withLock { _ = $0.insert(id) } }
+        let before = processor.voiceprints.waiting(.transcript)
+        let isNew = try await bench.store.recording(id).isUnfinished
+        let work = Task { [self] in
+            try await processor.run(id, pause: { [self] in
+                // Its pictures, which wait for nobody here.
+                if try await bench.store.recording(id).isUnfinished { return }
+                heard.withLock { if $0.last != id { $0.append(id) } }
+                while held.withLock({ $0.contains(id) }) { try await Task.sleep(for: .milliseconds(5)) }
+                try Task.checkCancellation()
+                if let error { throw error }
+            })
+        }
+        for _ in 0..<2_000 where !order.contains(id) && processor.voiceprints.waiting(.transcript) == before { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(order.contains(id) || processor.voiceprints.waiting(.transcript) == before + 1)
+        for _ in 0..<2_000 where isNew { if try await !bench.store.recording(id).isUnfinished { break }; try await Task.sleep(for: .milliseconds(5)) }
+        try #require(try await !bench.store.recording(id).isUnfinished)
+        return work
+    }
+
+    func release(_ id: UUID) { held.withLock { _ = $0.remove(id) } }
+}
+
+@Test func voiceprintsAreMadeOneRecordingAtATimeInTheOrderAskedFor() async throws {
+    let turns = try Turns(), bench = turns.bench
+    var ids: [UUID] = [], work: [Task<Void, any Error>] = []
+    for _ in 0..<5 { ids.append(try await bench.recording([(1, 10), (2, 6)])) }
+    // The third breaks off, which costs its voiceprints and nobody else's.
+    struct Unplugged: Error {}
+    for id in ids { work.append(try await turns.start(id, held: id == ids[0], throwing: id == ids[2] ? Unplugged() : nil)) }
+    #expect(turns.order == [ids[0]] && turns.processor.voiceprints.waiting(.transcript) == 4)
+    // One whose voiceprints aren't wanted doesn't wait behind them.
+    try await turns.processor.run(try await bench.recording([]))
+    turns.release(ids[0])
+    for task in work { try await task.value }
+    #expect(turns.order == ids)
+    #expect(ids.map(bench.hasVoiceprints) == [true, true, false, true, true])
+    // The turn was given back.
+    #expect(turns.processor.voiceprints.enter(.transcript))
+}
+
+@Test func cancellingVoiceprintsGivesTheTurnToTheNext() async throws {
+    let turns = try Turns(), bench = turns.bench
+    var ids: [UUID] = [], work: [Task<Void, any Error>] = []
+    for _ in 0..<4 { ids.append(try await bench.recording([(1, 10), (2, 6)])) }
+    for id in ids { work.append(try await turns.start(id, held: id == ids[0])) }
+    // One that waits leaves at once, while the first still has its turn.
+    work[1].cancel()
+    await #expect(throws: CancellationError.self) { try await work[1].value }
+    #expect(turns.order == [ids[0]] && turns.processor.voiceprints.waiting(.transcript) == 2)
+    // One at work gives its turn to the next.
+    work[0].cancel()
+    await #expect(throws: CancellationError.self) { try await work[0].value }
+    try await work[2].value
+    try await work[3].value
+    #expect(turns.order == [ids[0], ids[2], ids[3]])
+    #expect(ids.map(bench.hasVoiceprints) == [false, false, true, true])
+    #expect(turns.processor.voiceprints.enter(.transcript))
+}
+
+@Test func newRecordingsGetTheirVoiceprintsBeforeOnesThatWereOnlyOpened() async throws {
+    let turns = try Turns(), bench = turns.bench
+    var ids: [UUID] = [], work: [Task<Void, any Error>] = []
+    for _ in 0..<5 { ids.append(try await bench.recording([(1, 10), (2, 6)])) }
+    // Added while the others are worked through: done with everything else, and ready once this is made.
+    for id in ids[3...] { try await bench.store.update(id) { $0.pictures = RecordingWork(.waiting) } }
+    for id in ids { work.append(try await turns.start(id, held: id == ids[0])) }
+    #expect(turns.processor.voiceprints.waiting(.transcript) == 4)
+    turns.release(ids[0])
+    for task in work { try await task.value }
+    #expect(turns.order == [ids[0], ids[3], ids[4], ids[1], ids[2]])
+    #expect(ids.allSatisfy(bench.hasVoiceprints))
+}
+
+@Test func voiceprintsNoLongerWantedAreNotMadeWhenTheirTurnComes() async throws {
+    let turns = try Turns(), bench = turns.bench
+    let first = try await bench.recording([(1, 10), (2, 6)]), deleted = try await bench.recording([(1, 10), (2, 6)])
+    // Asked for twice, the second time finds them made.
+    var work = [try await turns.start(first, held: true), try await turns.start(deleted)]
+    work.append(Task { try await turns.processor.run(first, pause: { Issue.record("It listened again.") }) })
+    for _ in 0..<2_000 where turns.processor.voiceprints.waiting(.transcript) < 2 { try await Task.sleep(for: .milliseconds(5)) }
+    #expect(turns.processor.voiceprints.waiting(.transcript) == 2)
+    try await bench.store.delete(deleted)
+    turns.release(first)
+    for task in work { try await task.value }
+    #expect(turns.order == [first] && bench.hasVoiceprints(first))
+
+    // Turned off meanwhile: the one at work stops, and the one waiting never starts.
+    let working = try await bench.recording([(1, 10), (2, 6)]), waiting = try await bench.recording([(1, 10), (2, 6)])
+    work = [try await turns.start(working, held: true), try await turns.start(waiting)]
+    let count = bench.embedded.withLock { $0 }
+    bench.recordingsToo.withLock { $0 = false }
+    turns.release(working)
+    for task in work { try await task.value }
+    #expect(turns.order == [first, working] && bench.embedded.withLock { $0 } == count)
+    #expect(!bench.hasVoiceprints(working) && !bench.hasVoiceprints(waiting))
+}

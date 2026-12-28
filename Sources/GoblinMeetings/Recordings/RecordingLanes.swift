@@ -7,7 +7,7 @@ import Synchronization
 final class RecordingLanes: Sendable {
     private struct Lane {
         var free: Int
-        var waiting: [(ticket: UUID, turn: CheckedContinuation<Void, any Error>)] = []
+        var waiting: [(ticket: UUID, ahead: Bool, turn: CheckedContinuation<Void, any Error>)] = []
     }
 
     private let lanes: Mutex<[RecordingStage: Lane]> = Mutex([.download: Lane(free: 3)])
@@ -21,8 +21,9 @@ final class RecordingLanes: Sendable {
         }
     }
 
-    /// Returns once there's a place, and has taken it; throws when cancelled first.
-    func wait(_ stage: RecordingStage) async throws {
+    /// Returns once there's a place, and has taken it; throws when cancelled first. One that goes `ahead` waits only for
+    /// others that do.
+    func wait(_ stage: RecordingStage, ahead: Bool = false) async throws {
         let ticket = UUID()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { turn in
@@ -33,7 +34,8 @@ final class RecordingLanes: Sendable {
                         lanes[stage, default: Lane(free: 1)].free -= 1
                         return .success(())
                     }
-                    lanes[stage, default: Lane(free: 1)].waiting.append((ticket, turn))
+                    let place = ahead ? lanes[stage]?.waiting.firstIndex { !$0.ahead } : nil
+                    lanes[stage, default: Lane(free: 1)].waiting.insert((ticket, ahead, turn), at: place ?? lanes[stage]?.waiting.endIndex ?? 0)
                     return nil
                 }
                 if let now { turn.resume(with: now) }
@@ -46,7 +48,10 @@ final class RecordingLanes: Sendable {
         }
     }
 
-    /// Gives the place back, or to whoever waited longest. Only once the work has really let go.
+    /// How many are waiting for a place now.
+    func waiting(_ stage: RecordingStage) -> Int { lanes.withLock { $0[stage]?.waiting.count ?? 0 } }
+
+    /// Gives the place back, or to whoever is next. Only once the work has really let go.
     func leave(_ stage: RecordingStage) {
         let next = lanes.withLock { lanes -> CheckedContinuation<Void, any Error>? in
             if lanes[stage]?.waiting.isEmpty == false { return lanes[stage]?.waiting.removeFirst().turn }
