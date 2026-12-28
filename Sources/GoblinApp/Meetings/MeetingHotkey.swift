@@ -3,9 +3,10 @@ import AppKit
 import GoblinMeetings
 import os
 
-/// A meeting shortcut, Control-Option and a letter, from any app:
+/// A fixed shortcut, Control-Option and a letter, from any app:
 /// - ⌃⌥M marks the moment, registered only while a meeting records, so the combination stays free the rest of the time.
 /// - ⌃⌥R starts or stops a recording, registered while Meetings is on.
+/// - ⌃⌥B brings the menu-bar icon back into view, registered while gob.lin runs. B is for bar: window managers use ⌃⌥G.
 ///
 /// Three routes, so a press always lands once:
 /// - a Carbon hot key, from any app, which needs no permission and swallows the press;
@@ -20,13 +21,14 @@ final class MeetingHotkey {
         let letter: String
         /// The ANSI key, for a layout that can't be read.
         let ansiKeyCode: UInt16
-        /// Tells this shortcut's hot key from the other's.
+        /// Tells this shortcut's hot key from the others'.
         let id: UInt32
         /// For the log.
         let name: String
 
         static let mark = Shortcut(title: "⌃⌥M", letter: "m", ansiKeyCode: MeetingMarkShortcut.ansiKeyCode, id: 1, name: "mark")
         static let record = Shortcut(title: "⌃⌥R", letter: "r", ansiKeyCode: MeetingRecordShortcut.ansiKeyCode, id: 2, name: "record")
+        static let menuBar = Shortcut(title: "⌃⌥B", letter: "b", ansiKeyCode: 11, id: 3, name: "menu bar")
     }
 
     private static let signature: OSType = 0x474F_424D // "GOBM"
@@ -127,7 +129,7 @@ final class MeetingHotkey {
     private func registerHotKey() -> OSStatus {
         if handler == nil {
             var event = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-            // Each shortcut has its own handler on the application target; a press for the other one is passed on.
+            // Each shortcut has its own handler on the application target; a press for another one is passed on.
             let callback: EventHandlerUPP = { _, event, context in
                 guard let event, let context else { return OSStatus(eventNotHandledErr) }
                 var id = EventHotKeyID()

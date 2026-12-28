@@ -106,11 +106,15 @@ struct HotkeyShortcut: Hashable, Sendable {
         if flags == [.maskShift, .maskCommand], matches("z") {
             return "⇧⌘Z is for Redo. Choose another shortcut."
         }
-        // Meetings registers the ANSI key when the layout can't produce its letter.
-        if flags == [.maskControl, .maskAlternate], keyCode == (keyFor("m", 0) ?? 46) || keyCode == (keyFor("r", 0) ?? 15) {
-            return "I already use that shortcut. Choose another."
-        }
-        return nil
+        return fixedConflict(keyFor: keyFor)
+    }
+
+    /// ⌃⌥M, ⌃⌥R and ⌃⌥B are Mark This, Record and Show in Menu Bar. Each takes the ANSI key when the layout can't
+    /// produce its letter.
+    func fixedConflict(keyFor: (String, UInt32) -> UInt16?) -> String? {
+        guard CGEventFlags(rawValue: modifiers) == [.maskControl, .maskAlternate],
+              [("m", 46), ("r", 15), ("b", 11)].contains(where: { keyCode == (keyFor($0.0, 0) ?? $0.1) }) else { return nil }
+        return "I already use that shortcut. Choose another."
     }
 
     var isValid: Bool {

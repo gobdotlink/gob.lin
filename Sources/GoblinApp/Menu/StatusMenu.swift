@@ -71,6 +71,15 @@ extension AppModel {
 }
 
 extension AppModel {
+    /// ⌃⌥B: puts the icon back where it can be seen. Where macOS won't move it, the main window opens instead, so
+    /// there's always a way in.
+    func showInMenuBar() {
+        closePopover?()
+        Task {
+            if await !MenuBarIcon.bringIntoView() { openSettings(.general) }
+        }
+    }
+
     /// While Meetings is on: Stop and Mark This during a recording; otherwise Record for a call on the mic, and
     /// Record Conversation for people talking in the room. ⌃⌥R sits beside whichever one it would do.
     var meetingMenu: [[MenuCommand]] {
@@ -133,6 +142,43 @@ enum StatusMenu {
             }
             return handled ? nil : event
         }
+    }
+}
+
+/// Finds the menu-bar icon when the notch or a crowd of other icons hides it.
+///
+/// macOS has no call for placing an icon. It reads the place it saved for one, counted from the right, when the icon gets
+/// its name, so writing the place and naming the icon again moves it. Hiding the icon and showing it again isn't a way
+/// round this: SwiftUI takes that as the icon being removed and quits the app.
+@MainActor
+enum MenuBarIcon {
+    /// Moves the icon to the right-hand end, beside macOS's own. False if it still can't be seen there.
+    static func bringIntoView() async -> Bool {
+        // Neither the item behind SwiftUI's icon nor the saved place is documented, so check for both.
+        guard let window = NSApp.windows.first(where: { $0.contentView?.statusBarButton != nil }),
+              window.responds(to: NSSelectorFromString("statusItem")),
+              let item = window.value(forKey: "statusItem") as? NSStatusItem, let name = item.autosaveName else { return false }
+        let defaults = UserDefaults.standard
+        let place = "NSStatusItem Preferred Position "
+        // Through another name and back, so the place is saved under the name SwiftUI gives the icon at the next launch.
+        let passing = name + "-moving"
+        for step in [passing, name] {
+            defaults.set(0, forKey: place + step)
+            item.autosaveName = step
+        }
+        defaults.removeObject(forKey: place + passing)
+        // The menu bar rearranges itself after this returns to the run loop.
+        try? await Task.sleep(for: .milliseconds(500))
+        return isInView(window)
+    }
+
+    private static func isInView(_ window: NSWindow) -> Bool {
+        guard let screen = window.screen else { return false }
+        let icon = window.frame
+        guard icon.minX >= screen.frame.minX, icon.maxX <= screen.frame.maxX else { return false }
+        // The areas either side of the notch; a screen without one has neither.
+        guard let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea else { return true }
+        return icon.minX >= right.minX || icon.maxX <= left.maxX
     }
 }
 

@@ -308,6 +308,12 @@ private struct GeneralSettingsView: View {
             LabeledContent("Cancel Dictation") {
                 if hotkeys.shortcut.keyCode == 53 { Text("× on the overlay").foregroundStyle(.secondary) } else { KeyCap("esc") }
             }
+            LabeledContent {
+                KeyCombo(label: MeetingHotkey.Shortcut.menuBar.title).accessibilityLabel("Control Option B")
+            } label: {
+                Text("Show in Menu Bar")
+                Text("Brings my icon back if the notch or other icons hide it.").rowDetail()
+            }
             StatusRow(keyLight, Text(keyStatus)) {
                 if !permissions.snapshot.ready || permissions.tapFailure != nil {
                     Button("Open Setup…") { permissions.showOnboarding() }

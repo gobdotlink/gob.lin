@@ -258,6 +258,11 @@ final class HotkeyService: ObservableObject {
             talkConflict = "Choose a talk key that doesn’t overlap the Command Mode shortcut."
             return
         }
+        // The talk key gets every press first, so it would leave the fixed shortcut dead. One saved earlier keeps working.
+        if let issue = value.fixedConflict(keyFor: KeyboardLayout.keyCode) {
+            talkConflict = issue
+            return
+        }
         guard value.isValid else { lastFailure = .hotkeyUnavailable; status = "Choose a supported shortcut"; return }
         setOtherShortcutsSuspended(true)
         stop()

@@ -42,6 +42,8 @@ final class AppModel: ObservableObject {
     let hoard: HoardModel
     /// The meeting's overlay questions, the Sidekick and ⌃⌥M.
     private var meetingSurfaces: MeetingSurfaces?
+    /// ⌃⌥B, which brings the menu-bar icon back into view.
+    private var menuBarHotkey: MeetingHotkey?
     let updates = UpdateChecker()
     @Published var mascotState: MascotState = .idle
     @Published var settingsSelection: SettingsSection? = .general
@@ -327,6 +329,10 @@ final class AppModel: ObservableObject {
         meetingSurfaces = servicesEnabled ? MeetingSurfaces(meetings: meetings, overlay: overlay, defaults: defaults) { [weak self] id in
             self?.openMeeting(id)
         } : nil
+        if servicesEnabled {
+            menuBarHotkey = MeetingHotkey(.menuBar) { [weak self] in self?.showInMenuBar() }
+            menuBarHotkey?.register()
+        }
         if permissions.snapshot.ready { defaults.set(true, forKey: "setup.permissionsGranted") }
         permissions.onSetupExit = { [weak self] in self?.cancelPracticeRecording() }
         permissions.onboardingContent = { [weak self] in
@@ -338,6 +344,7 @@ final class AppModel: ObservableObject {
         hotkeys.onShortcutsSuspendedChange = { [weak self] suspended in
             guard let self, !self.shuttingDown else { return }
             self.meetingSurfaces?.shortcutsSuspended = suspended
+            if suspended { self.menuBarHotkey?.unregister() } else { self.menuBarHotkey?.register() }
         }
         insertion.onPasteRequested = { [weak self] action in
             guard let self, self.pastePanel == nil else { return }
@@ -1441,6 +1448,7 @@ final class AppModel: ObservableObject {
         let recordingsShutdown = Task { [recordings] in await recordings.shutdown() }
         diagnostics.developmentLog.record(.shutdownRequested, area: .application)
         hotkeys.shutdown()
+        menuBarHotkey?.unregister()
         permissions.stop()
         insertionTask?.cancel()
         await insertionTask?.value

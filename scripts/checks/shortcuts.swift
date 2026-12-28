@@ -68,7 +68,7 @@ func checkShortcuts() {
     func conflict(_ code: UInt16, _ flags: UInt64) -> String? {
         let shortcut = HotkeyShortcut(keyCode: code, modifiers: flags, keyLabel: "Other")
         return shortcut.commandConflict(with: .fn, paste: .defaultPaste(code: 9)) { letter, modifiers in
-            modifiers == 0 ? ["m": 46, "r": 15][letter] : editorKeys[letter]
+            modifiers == 0 ? ["m": 46, "r": 15, "b": 45][letter] : editorKeys[letter]
         }
     }
     for code in editorKeys.values {
@@ -78,9 +78,10 @@ func checkShortcuts() {
     expect(conflict(6, shift | command) != nil, "the editor keeps Redo")
     expect(conflict(9, option | shift | command) != nil, "paste last dictation remains available")
     expect(conflict(46, control | option) != nil && conflict(15, control | option) != nil, "meeting keys remain available")
-    for code: UInt16 in [46, 15] {
+    expect(conflict(45, control | option) != nil && conflict(11, control | option) == nil, "Show in Menu Bar follows the layout's B")
+    for code: UInt16 in [46, 15, 11] {
         let key = HotkeyShortcut(keyCode: code, modifiers: control | option, keyLabel: "Other")
-        expect(key.commandConflict(with: .fn, paste: .defaultPaste(code: 9)) { _, _ in nil } != nil, "meetings keep their fallback key on non-Latin layouts")
+        expect(key.commandConflict(with: .fn, paste: .defaultPaste(code: 9)) { _, _ in nil } != nil, "fixed shortcuts keep their fallback key on non-Latin layouts")
     }
     expect(conflict(53, 0) != nil, "Esc stays available for cancellation")
     expect(conflict(49, option) == nil && conflict(49, fn) != nil, "only the combination overlapping the talk key is refused")
