@@ -17,6 +17,8 @@ import SwiftUI
     private(set) var youTubeID: String?
     private(set) var youTube: RecordingYouTube?
     private(set) var youTubeFailed = false
+    /// YouTube played to its own end, which can be a little off the saved length.
+    @ObservationIgnored private(set) var youTubeEnded = false
     /// Has been played or moved since it was opened.
     private(set) var started = false
     /// The system shows the video over other windows, so the page needn't.
@@ -77,6 +79,8 @@ import SwiftUI
     func cue(_ seconds: Double) {
         guard youTubeID != nil, youTube == nil, seconds.isFinite else { return }
         time = max(0, seconds)
+        // The very start counts too.
+        started = true
         place()
     }
 
@@ -87,6 +91,7 @@ import SwiftUI
         settle()
         youTubeID = nil
         youTubeFailed = false
+        youTubeEnded = false
         if url != nil {
             if let ticker { av.removeTimeObserver(ticker) }
             ticker = nil
@@ -122,8 +127,8 @@ import SwiftUI
             updateYouTube(max(0, seconds), playing: true)
             settling = (time, .now + .seconds(1))
             if let youTube { return youTube.play(from: time) }
-            youTube = RecordingYouTube(videoID: youTubeID, start: time, onTime: { [weak self] time, playing in
-                self?.updateYouTube(time, playing: playing)
+            youTube = RecordingYouTube(videoID: youTubeID, start: time, onTime: { [weak self] time, playing, ended in
+                self?.updateYouTube(time, playing: playing, ended: ended)
             }, onFailure: { [weak self] in self?.failYouTube() })
             return
         }
@@ -132,7 +137,7 @@ import SwiftUI
         av.play()
     }
 
-    func updateYouTube(_ seconds: Double, playing: Bool) {
+    func updateYouTube(_ seconds: Double, playing: Bool, ended: Bool = false) {
         guard youTubeID != nil, !youTubeFailed, seconds.isFinite, seconds >= 0, seconds < Double(Int.max) else { return }
         late?.cancel()
         // Just after a seek it can still say where it was, and a second skip would count from there. Nothing more comes
@@ -140,11 +145,12 @@ import SwiftUI
         if let settling, abs(seconds - settling.target) >= 1.5, .now < settling.until {
             late = Task { [weak self] in
                 try? await Task.sleep(until: settling.until)
-                if !Task.isCancelled { self?.updateYouTube(seconds, playing: playing) }
+                if !Task.isCancelled { self?.updateYouTube(seconds, playing: playing, ended: ended) }
             }
             return
         }
         settle()
+        youTubeEnded = ended
         self.playing = playing
         time = seconds
         place()
@@ -179,7 +185,10 @@ import SwiftUI
         } else if isLoaded { av.pause() }
     }
 
-    func skip(_ seconds: Double) { seek(time + seconds) }
+    func skip(_ seconds: Double) {
+        // Before YouTube is loaded, this moves where it starts.
+        if youTubeID != nil, youTube == nil, !youTubeFailed { cue(time + seconds) } else { seek(time + seconds) }
+    }
 
     /// Moves the playhead, playing on if it was playing. `exact` is off while scrubbing, where keeping up matters more.
     func seek(_ seconds: Double, exact: Bool = true) {

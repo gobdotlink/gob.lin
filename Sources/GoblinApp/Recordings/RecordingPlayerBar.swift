@@ -272,7 +272,10 @@ struct RecordingStrip: View {
                     .onEnded { drag in
                         let at = seconds(drag.location.x, width, length)
                         if scrubbing {
-                            if page.player.youTube != nil { page.goesToVideo = true }
+                            if page.player.youTube != nil {
+                                if !page.transcriptBeside { page.following = false }
+                                page.goesToVideo = true
+                            }
                             page.player.seek(at)
                         } else { page.play(from: tick(near: drag.location.x, width, length)?.at ?? at, lead: 0) }
                         scrubbing = false

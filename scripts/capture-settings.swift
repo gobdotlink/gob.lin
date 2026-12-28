@@ -1051,12 +1051,18 @@ struct SettingsCapture {
                 var wrong = link
                 wrong.identity = "youtube:northwind02"
                 precondition(wrong.youTubeID == nil)
+                // The arrow keys move where it will start, all the way to the beginning.
+                player.skip(-60)
+                precondition(player.youTube == nil && player.time == 0 && player.started, "The start wasn't kept as a chosen place")
+                player.skip(42)
                 page.playPreview()
                 precondition(player.time == 42 && player.playing && page.goesToVideo)
                 page.transcriptBeside = true
                 page.play(from: page.turns[1].start, lead: 0, inScript: true)
                 let playback = player.youTube
                 precondition(playback != nil && page.goesToVideo && page.following && player.time == 21)
+                page.transcriptBeside = false
+                precondition(!page.following, "The transcript would scroll YouTube away")
                 page.togglePlay()
                 precondition(!player.playing && player.youTube === playback)
                 player.skip(5)
@@ -1073,21 +1079,25 @@ struct SettingsCapture {
                 precondition(player.time == 128.3)
                 // Sent past the end it stops there, and says so only once.
                 player.play(from: 900)
-                player.updateYouTube(872, playing: false)
+                player.updateYouTube(872, playing: false, ended: true)
                 precondition(player.time == 900)
                 try await Task.sleep(for: .seconds(1.3))
-                precondition(!player.playing && player.time == 872, "Where YouTube stopped was lost")
+                precondition(!player.playing && player.time == 872 && player.youTubeEnded, "Where YouTube stopped was lost")
+                // Only YouTube says when it's over. Its video can be longer or shorter than the saved length.
+                player.updateYouTube(page.length, playing: false)
+                page.togglePlay()
+                precondition(player.playing && player.time == page.length, "Play started over before the end")
+                player.updateYouTube(page.length - 1, playing: false, ended: true)
+                page.togglePlay()
+                precondition(player.playing && player.time == 0 && !player.youTubeEnded, "Play didn't start over at the end")
+                player.updateYouTube(0.2, playing: true)
                 player.updateYouTube(284.5, playing: false)
                 precondition(!player.playing && player.line == page.turns[11].id && player.picture == 5)
-                player.failYouTube()
-                precondition(!page.playsYouTube && player.youTube == nil && !page.moments.isEmpty)
-                precondition(page.playTitle(player.time) == "Open on YouTube at 4:44")
-                precondition(link.page(at: player.time).absoluteString == "https://www.youtube.com/watch?v=northwind01&t=284s")
                 let store = recordings.store
                 try FileManager.default.copyItem(at: local, to: store.directory(page.id).appendingPathComponent("media.mov"))
                 let restored = try await store.update(page.id) { $0.source.link?.mediaFile = "media.mov" }
                 await page.load(restored)
-                precondition(page.original == .here && player.isLoaded && !player.youTubeFailed)
+                precondition(page.original == .here && player.isLoaded && player.youTube == nil)
                 precondition(player.time == 284.5 && player.started && player.picture == 5, "Fetching again lost the place")
                 try await store.deleteFetchedMedia(page.id)
                 await page.load(samples.gone)
@@ -1098,7 +1108,9 @@ struct SettingsCapture {
                 page.reveal = nil
                 page.play(from: 284.5)
                 player.failYouTube()
-                precondition(player.youTube == nil)
+                precondition(!page.playsYouTube && player.youTube == nil && !page.moments.isEmpty)
+                precondition(page.playTitle(player.time) == "Open on YouTube at 4:44")
+                precondition(link.page(at: player.time).absoluteString == "https://www.youtube.com/watch?v=northwind01&t=284s")
             }
             var portrait = samples.silent
             portrait.id = UUID()

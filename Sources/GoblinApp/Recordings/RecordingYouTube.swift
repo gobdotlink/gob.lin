@@ -4,7 +4,8 @@ import WebKit
 /// One user-requested playback. Only mounting the player contacts YouTube.
 @MainActor final class RecordingYouTube: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
     private let videoID: String
-    private let onTime: (Double, Bool) -> Void
+    /// The time, whether it's playing, and whether it ran to its end.
+    private let onTime: (Double, Bool, Bool) -> Void
     private let onFailure: () -> Void
     private let base = URL(string: "https://\(Bundle.main.bundleIdentifier ?? "app.goblin.dictation")/")!
     // WebKit retains its message handler. SwiftUI owns the view.
@@ -15,7 +16,7 @@ import WebKit
     private var start: Double
     private var playing = true
 
-    init(videoID: String, start: Double, onTime: @escaping (Double, Bool) -> Void, onFailure: @escaping () -> Void) {
+    init(videoID: String, start: Double, onTime: @escaping (Double, Bool, Bool) -> Void, onFailure: @escaping () -> Void) {
         self.videoID = videoID
         self.start = start.isFinite ? max(0, start) : 0
         self.onTime = onTime
@@ -116,7 +117,7 @@ import WebKit
                   sample[0].isFinite, sample[0] >= 0, [0, 1, 2].contains(sample[1]) else { return }
             start = sample[0]
             playing = sample[1] == 1
-            onTime(start, playing)
+            onTime(start, playing, sample[1] == 0)
         }
     }
 

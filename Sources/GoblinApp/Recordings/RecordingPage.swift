@@ -124,7 +124,10 @@ extension RecordingSource.Link {
     /// Put the keyboard in the find field, once it's there.
     var startsFind = false
     /// The transcript sits beside the page, so playing from anywhere can move it without moving the page.
-    @ObservationIgnored var transcriptBeside = false
+    @ObservationIgnored var transcriptBeside = false {
+        // Back on the page, the transcript would scroll YouTube away.
+        didSet { if !transcriptBeside, player.youTube != nil { following = false } }
+    }
     /// The video on the page is in view; otherwise a small one stays in the corner while it plays.
     var videoInView = true
     var goesToVideo = false
@@ -304,7 +307,7 @@ extension RecordingSource.Link {
         }
     }
 
-    func playPreview() { play(from: player.time, lead: 0) }
+    func playPreview() { if playsYouTube { togglePlay() } else { play(from: player.time, lead: 0) } }
 
     func playTitle(_ at: Double) -> String {
         let time = MeetingTimeline.clock(at)
@@ -315,8 +318,10 @@ extension RecordingSource.Link {
 
     func togglePlay() {
         if playsYouTube {
-            if player.playing { player.pause() } else { play(from: player.time >= length - 0.15 ? 0 : player.time) }
-            return
+            if player.playing { return player.pause() }
+            // Until YouTube is loaded, only the saved length can tell whether it's over.
+            let over = player.youTube == nil ? player.time >= length - 0.15 : player.youTubeEnded
+            return play(from: over ? 0 : player.time)
         }
         following = transcriptBeside
         dockClosed = false

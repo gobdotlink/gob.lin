@@ -195,8 +195,8 @@ private struct RecordingPageView: View {
     }
 
     @ViewBuilder private func bar(narrow: Bool) -> some View {
-        let plays = page.original == .here || page.canPlay && (page.hasScript || page.summary != nil || !page.moments.isEmpty
-            || recording.download.status == .done && !recording.isUnfinished)
+        let plays = page.original == .here || page.player.youTube != nil || page.canPlay && (page.hasScript || page.summary != nil
+            || !page.moments.isEmpty || recording.download.status == .done && !recording.isUnfinished)
         if plays || page.summary != nil || ask.isOpen {
             VStack(alignment: .leading, spacing: 8) {
                 if plays { RecordingPlayerBar(page: page, narrow: narrow) }
