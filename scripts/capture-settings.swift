@@ -1032,14 +1032,84 @@ struct SettingsCapture {
                             NSSize(width: 460, height: 300), dark)
 
             func page(_ name: String, _ recording: Recording, height: CGFloat = 860, width: CGFloat = compactSize == nil ? 649 : 439,
-                      prepare: (RecordingPage) async -> Void = { _ in }) async throws {
+                      prepare: (RecordingPage) async throws -> Void = { _ in }) async throws {
                 let page = RecordingPage(recording, controller: recordings)
                 await page.load(recording)
-                await prepare(page)
+                try await prepare(page)
                 let view = RecordingDetailView(recording: recording, controller: recordings, previewPage: page).background(GoblinBrand.plate)
                 try await shoot("recordings-" + name + suffix, AnyView(view), NSSize(width: width, height: height), dark)
                 page.player.close()
             }
+            try await page("link-gone", samples.gone) { page in
+                precondition(page.playsYouTube && page.player.youTube == nil && !page.moments.isEmpty)
+            }
+            let local = try await recordings.store.mediaURL(samples.tutorial.id)
+            try await page("link-blocked", samples.gone) { page in
+                // Exercise the player before mounting any view, so the check stays offline.
+                let player = page.player, link = samples.gone.source.link!
+                precondition(link.youTubeID == "northwind01")
+                var wrong = link
+                wrong.identity = "youtube:northwind02"
+                precondition(wrong.youTubeID == nil)
+                page.playPreview()
+                precondition(player.time == 42 && player.playing && page.goesToVideo)
+                page.transcriptBeside = true
+                page.play(from: page.turns[1].start, lead: 0, inScript: true)
+                let playback = player.youTube
+                precondition(playback != nil && page.goesToVideo && page.following && player.time == 21)
+                page.togglePlay()
+                precondition(!player.playing && player.youTube === playback)
+                player.skip(5)
+                precondition(!player.playing && player.time == 26)
+                page.play(from: 118)
+                precondition(player.playing && player.time == 118 && player.youTube === playback)
+                // YouTube can still say where it was, and a second skip mustn't count from there.
+                player.skip(5)
+                player.updateYouTube(118.2, playing: true)
+                player.skip(5)
+                player.updateYouTube(123.1, playing: true)
+                precondition(player.playing && player.time == 128, "A quick second skip was lost")
+                player.updateYouTube(128.3, playing: true)
+                precondition(player.time == 128.3)
+                // Sent past the end it stops there, and says so only once.
+                player.play(from: 900)
+                player.updateYouTube(872, playing: false)
+                precondition(player.time == 900)
+                try await Task.sleep(for: .seconds(1.3))
+                precondition(!player.playing && player.time == 872, "Where YouTube stopped was lost")
+                player.updateYouTube(284.5, playing: false)
+                precondition(!player.playing && player.line == page.turns[11].id && player.picture == 5)
+                player.failYouTube()
+                precondition(!page.playsYouTube && player.youTube == nil && !page.moments.isEmpty)
+                precondition(page.playTitle(player.time) == "Open on YouTube at 4:44")
+                precondition(link.page(at: player.time).absoluteString == "https://www.youtube.com/watch?v=northwind01&t=284s")
+                let store = recordings.store
+                try FileManager.default.copyItem(at: local, to: store.directory(page.id).appendingPathComponent("media.mov"))
+                let restored = try await store.update(page.id) { $0.source.link?.mediaFile = "media.mov" }
+                await page.load(restored)
+                precondition(page.original == .here && player.isLoaded && !player.youTubeFailed)
+                precondition(player.time == 284.5 && player.started && player.picture == 5, "Fetching again lost the place")
+                try await store.deleteFetchedMedia(page.id)
+                await page.load(samples.gone)
+                precondition(page.playsYouTube && player.youTube == nil)
+                precondition(player.time == 284.5 && player.started && player.picture == 5, "Deleting the media lost the place")
+                page.show(at: 118, picture: nil, source: nil)
+                precondition(player.youTube == nil && !player.playing && player.time == 118 && page.reveal != nil)
+                page.reveal = nil
+                page.play(from: 284.5)
+                player.failYouTube()
+                precondition(player.youTube == nil)
+            }
+            var portrait = samples.silent
+            portrait.id = UUID()
+            let site = try RecordingLink("https://video.example/watch")
+            portrait.source = RecordingSource(name: site.site, link: site.saved)
+            try await recordings.store.add(portrait)
+            try await SampleRecordings.add(SampleRecordings.phoneScreens(), to: portrait.id, in: recordings.store)
+            try await page("link-portrait", portrait) { page in
+                precondition(!page.playsHere && page.canPlay && !page.moments.isEmpty)
+            }
+            try await recordings.store.delete(portrait.id)
             try await page("tutorial", samples.tutorial, height: 4_200) { $0.player.seek(246) }
             try await page("tutorial-window", samples.tutorial)
             try await page("voices", samples.voices, height: 700)
@@ -1199,7 +1269,6 @@ struct SettingsCapture {
             try await page("silent", samples.silent, height: 1_900)
             try await page("short", samples.short, height: 1_500)
             try await page("memo", samples.memo, height: 1_100)
-            try await page("link-gone", samples.gone, height: 1_500)
             try await page("working", samples.working)
             recordings.usePreview(progress: work, yielding: true)
             try await page("yielding", samples.working)
@@ -2055,7 +2124,7 @@ private enum SampleRecordings {
 
         let page = URL(string: "https://www.youtube.com/watch?v=northwind01")!
         let gone = try await tutorial("Sharing a folder with Northwind Sync",
-                                      RecordingSource(name: "YouTube", link: .init(identity: "youtube:northwind01", page: page, channel: "Northwind")), ago: 9 * day)
+                                      RecordingSource(name: "YouTube", link: .init(identity: "youtube:northwind01", page: page, startAt: 42, channel: "Northwind")), ago: 9 * day)
         try await store.save(summary(evidence: store.evidenceRevision(gone.id), style: .concise), for: gone.id)
 
         // The same two people, without names here: one is close to someone known from the tutorial, not close enough to name.
@@ -2309,7 +2378,7 @@ private enum SampleRecordings {
         var text: String
     }
 
-    private static func add(_ screens: [Screen], to id: UUID, in store: RecordingStore) async throws {
+    static func add(_ screens: [Screen], to id: UUID, in store: RecordingStore) async throws {
         let folder = store.scratch(id)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let moments = screens.enumerated().map { index, screen in

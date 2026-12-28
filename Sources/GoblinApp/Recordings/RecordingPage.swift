@@ -4,6 +4,15 @@ import Observation
 import SwiftUI
 import UniformTypeIdentifiers
 
+extension RecordingSource.Link {
+    var youTubeID: String? {
+        guard identity.utf8.allSatisfy({ $0 < 128 }), let match = identity.wholeMatch(of: /youtube:([A-Za-z0-9_-]{11})/),
+              match.1 != "videoseries", match.1 != "live_stream",
+              page.absoluteString == "https://www.youtube.com/watch?v=\(match.1)" else { return nil }
+        return String(match.1)
+    }
+}
+
 /// What a recording's page shows and does: everything read from the store, the player, and find. The views take this
 /// one object, so a tick of progress or of the playhead redraws only the small views that read it.
 @Observable @MainActor final class RecordingPage {
@@ -12,7 +21,7 @@ import UniformTypeIdentifiers
         case opening
         /// On this Mac, in the player.
         case here
-        /// The media went and the link stays, so times open its page instead.
+        /// The media went and the link stays. YouTube can still play here.
         case page(RecordingSource.Link)
         /// The person's file is missing, or is another version now; says which.
         case missing(String, changed: Bool)
@@ -118,6 +127,7 @@ import UniformTypeIdentifiers
     @ObservationIgnored var transcriptBeside = false
     /// The video on the page is in view; otherwise a small one stays in the corner while it plays.
     var videoInView = true
+    var goesToVideo = false
     var dockClosed = false
     /// The title as it was when renaming it began, so one that arrives meanwhile isn't put back by leaving it. Nil while
     /// it's only there to read.
@@ -172,7 +182,7 @@ import UniformTypeIdentifiers
         guard let media = recording.media, media.width > 0, media.height > 0 else { return 1.6 }
         return min(3, max(0.4, CGFloat(media.width) / CGFloat(media.height)))
     }
-    var isDocked: Bool { hasVideo && !videoInView && !dockClosed && player.started && !player.inPictureInPicture }
+    var isDocked: Bool { original == .here && hasVideo && !videoInView && !dockClosed && player.started && !player.inPictureInPicture }
 
     func moment(_ id: Int) -> RecordingMoment? { moments.first { $0.id == id } }
     func imageURL(_ moment: RecordingMoment) -> URL { store.imageURL(moment, of: id) }
@@ -231,7 +241,9 @@ import UniformTypeIdentifiers
         }
         file = recording.source.file == nil ? nil : media
         self.media = media
-        player.load(media, at: recording.source.link?.startAt ?? 0)
+        let link = recording.source.link
+        let canStream = media == nil && (recording.download.status == .done || recording.media != nil || !moments.isEmpty || hasScript)
+        player.load(media, youTubeID: canStream ? link?.youTubeID : nil, at: link?.startAt ?? 0)
         self.original = original
         loaded = true
         if let replaced { rewrote(replaced) }
@@ -268,27 +280,44 @@ import UniformTypeIdentifiers
 
     var isMissing: Bool { if case .missing = original { true } else { false } }
 
-    /// Plays from just before `at`, or opens the link's page there. `inScript`: asked for on the transcript itself, so
-    /// it follows along even when it's part of the page.
+    var playsYouTube: Bool { player.youTubeID != nil && !player.youTubeFailed }
+    var playsHere: Bool { original == .here || playsYouTube }
+
+    func openOriginal(_ link: RecordingSource.Link, at seconds: Double? = nil) {
+        guard link.page.scheme == "https" else { return }
+        player.pause()
+        NSWorkspace.shared.open(link.page(at: seconds ?? player.time))
+    }
+
+    /// The inline transcript mustn't scroll the YouTube player away. A separate panel can follow it.
     func play(from at: Double, lead: Double = RecordingPlayer.lead, inScript: Bool = false) {
-        switch original {
-        case .here:
+        if playsYouTube {
+            following = transcriptBeside
+            goesToVideo = true
+            player.play(from: at)
+        } else if original == .here {
             following = inScript || transcriptBeside
             dockClosed = false
             player.play(from: at - lead)
-        case .page(let link):
-            NSWorkspace.shared.open(link.page(at: max(0, at - lead)))
-        case .opening, .missing: break
+        } else if case .page(let link) = original {
+            openOriginal(link, at: at)
         }
     }
 
-    /// "Play from 4:02", or "Open YouTube at 4:02" once the media is gone.
+    func playPreview() { play(from: player.time, lead: 0) }
+
     func playTitle(_ at: Double) -> String {
-        guard case .page(let link) = original else { return "Play From \(MeetingTimeline.clock(at))" }
-        return link.page(at: 1) == link.page ? "Open \(recording.source.name)" : "Open \(recording.source.name) at \(MeetingTimeline.clock(at))"
+        let time = MeetingTimeline.clock(at)
+        if playsYouTube { return "Play From \(time) via YouTube" }
+        guard case .page(let link) = original else { return "Play From \(time)" }
+        return link.page(at: 1) == link.page ? "Open \(recording.source.name)" : "Open on \(recording.source.name) at \(time)"
     }
 
     func togglePlay() {
+        if playsYouTube {
+            if player.playing { player.pause() } else { play(from: player.time >= length - 0.15 ? 0 : player.time) }
+            return
+        }
         following = transcriptBeside
         dockClosed = false
         player.toggle()
@@ -531,7 +560,7 @@ import UniformTypeIdentifiers
         if original == .here {
             // Words on screen are where find shows them; anything else is at its own time.
             if source == .screen, let moment, let visit = moment.spans.first { player.seek(still(moment, visit)) } else { player.seek(at) }
-        }
+        } else if playsYouTube { player.cue(at) }
         reveal = moment.map { .picture($0.id) } ?? (turns.last { $0.start <= at } ?? turns.first).map { .line($0.id) }
     }
 

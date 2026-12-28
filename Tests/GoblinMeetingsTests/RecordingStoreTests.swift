@@ -41,6 +41,8 @@ private func summary(citing moments: [Int]) -> RecordingSummary {
     let (recording, original) = try await imported(store, in: folder)
     let before = try Data(contentsOf: original)
     try await store.save(transcript([turn("Speaker 1", "hello", at: 8)]), for: recording.id)
+    try await store.update(recording.id) { $0.transcript = RecordingWork(.done); $0.pictures = RecordingWork(.done) }
+    #expect(await !store.expireFetchedMedia(excluding: [], now: .distantFuture))
 
     #expect(try await store.mediaURL(recording.id).lastPathComponent == "interview.mov")
     try await store.deleteFetchedMedia(recording.id)
@@ -179,26 +181,47 @@ private func summary(citing moments: [Int]) -> RecordingSummary {
     #expect(!FileManager.default.fileExists(atPath: store.scratch(recording.id).path))
 }
 
-@Test func fetchedMediaGoesAfterItsWeekAndWhatWasMadeFromItStays() async throws {
+@Test func fetchedMediaExpiresAfter48HoursAndWhatWasMadeFromItStays() async throws {
     let folder = try Fixtures.temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: folder) }
     let store = RecordingStore(root: folder.appendingPathComponent("Recordings"))
     let link = RecordingSource.Link(identity: "youtube:abc", page: URL(string: "https://www.youtube.com/watch?v=abc")!, mediaFile: "media.mp4")
-    var recording = Recording(title: "A talk", source: RecordingSource(name: "YouTube", link: link))
+    var recording = Recording(title: "A talk", addedAt: Date(timeIntervalSince1970: 1_800_000_000), source: RecordingSource(name: "YouTube", link: link))
     for stage in [RecordingStage.download, .transcript, .pictures] { recording[stage] = RecordingWork(.done) }
     try await store.add(recording)
     let media = store.directory(recording.id).appendingPathComponent("media.mp4")
     try Data("media".utf8).write(to: media)
     try await store.save(transcript([turn("Speaker 1", "hello", at: 1)]), for: recording.id)
 
-    await store.recover(now: recording.addedAt.addingTimeInterval(6 * 86_400))
+    let (pictures, images) = try scanned([1], in: folder)
+    try await store.replaceMoments(pictures, imagesIn: images, for: recording.id)
+    let saved = try #require(await store.moments(recording.id).first)
+    try await store.save(summary(citing: [saved.id]), for: recording.id)
+    let notes = try #require(await store.summary(recording.id))
+    let expiry = recording.addedAt.addingTimeInterval(48 * 3600)
+    await store.recover(now: expiry.addingTimeInterval(-1))
     #expect(try await store.mediaURL(recording.id) == media)
-    await store.recover(now: recording.addedAt.addingTimeInterval(8 * 86_400))
+    #expect(await !store.expireFetchedMedia(excluding: [recording.id], now: expiry))
+    try await store.update(recording.id) { $0.transcript = RecordingWork(.waiting) }
+    await store.recover(now: expiry)
+    #expect(try await store.mediaURL(recording.id) == media)
+    try await store.update(recording.id) { $0.transcript = RecordingWork(.done) }
+    for stage in RecordingStage.allCases {
+        try await store.update(recording.id) { $0[stage] = RecordingWork(.running) }
+        #expect(await !store.expireFetchedMedia(excluding: [], now: expiry))
+        try await store.update(recording.id) { $0[stage] = RecordingWork(.done) }
+    }
+    #expect(await store.expireFetchedMedia(excluding: [], now: expiry))
+    #expect(await !store.expireFetchedMedia(excluding: [], now: expiry))
+    #expect(await store.moments(recording.id) == [saved])
+    #expect(try String(contentsOf: store.imageURL(saved, of: recording.id), encoding: .utf8) == "picture at 1.0")
+    #expect(await store.summary(recording.id) == notes)
     #expect(!FileManager.default.fileExists(atPath: media.path))
+    #expect(try await store.recording(recording.id).source.link?.mediaFile == nil)
     #expect(await store.transcript(recording.id)?.turns.count == 1)
     #expect(try await store.recording(recording.id).source.link?.page(at: 75.4).absoluteString == "https://www.youtube.com/watch?v=abc&t=75s")
 
-    // Fetched again, its week starts again.
+    // Fetching again restarts the clock.
     try await store.update(recording.id) { $0.source.link?.mediaFile = "media.mp4"; $0.source.link?.fetchedAt = $0.addedAt.addingTimeInterval(9 * 86_400) }
     try Data("media".utf8).write(to: media)
     await store.recover(now: recording.addedAt.addingTimeInterval(10 * 86_400))
@@ -209,13 +232,20 @@ private func summary(citing moments: [Int]) -> RecordingSummary {
     await #expect(throws: (any Error).self) { try await store.deleteFetchedMedia(recording.id) }
     #expect(try await store.mediaURL(recording.id) == media)
     try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: media.path)
-    await store.recover(now: recording.addedAt.addingTimeInterval(17 * 86_400))
+    try await store.update(recording.id) { $0.summary = RecordingWork(.running) }
+    await store.recover(now: recording.addedAt.addingTimeInterval(11 * 86_400))
     #expect(!FileManager.default.fileExists(atPath: media.path))
+    #expect(try await store.recording(recording.id).summary.status == .failed)
 
-    // A name that leads out of the folder is never followed, even to a file that's there.
+    // A bad media reference can't delete saved pictures or a file outside the recording.
+    try await store.update(recording.id) { $0.source.link?.mediaFile = "frames" }
+    await store.recover(now: .distantFuture)
+    #expect(FileManager.default.fileExists(atPath: store.imageURL(saved, of: recording.id).path))
     try Data("the person's own bytes".utf8).write(to: folder.appendingPathComponent("interview.mov"))
     try await store.update(recording.id) { $0.source.link?.mediaFile = "../../interview.mov" }
     await #expect(throws: RecordingError.mediaMissing("A talk")) { try await store.mediaURL(recording.id) }
+    await store.recover(now: .distantFuture)
+    #expect(FileManager.default.fileExists(atPath: folder.appendingPathComponent("interview.mov").path))
 }
 
 @Test func mediaFetchedAgainHasToMatchWhatWasMadeFromIt() async throws {

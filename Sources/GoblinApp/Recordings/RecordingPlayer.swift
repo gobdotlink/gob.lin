@@ -5,8 +5,7 @@ import Observation
 import SwiftUI
 
 /// Plays a recording, sound or video, from one playhead that the video, the strip, the transcript, the pictures and the
-/// summary share. It opens paused and only plays when asked. AVKit's own controls drive the same `AVPlayer`, so what's
-/// here is read back from it.
+/// summary share. It opens paused and only connects to YouTube when asked to play.
 @Observable @MainActor final class RecordingPlayer {
     /// A point in the summary, a picture or a match plays from this much before it, so there's a moment to catch on.
     static let lead = 1.5
@@ -15,6 +14,9 @@ import SwiftUI
     private(set) var time = 0.0
     private(set) var playing = false
     private(set) var isLoaded = false
+    private(set) var youTubeID: String?
+    private(set) var youTube: RecordingYouTube?
+    private(set) var youTubeFailed = false
     /// Has been played or moved since it was opened.
     private(set) var started = false
     /// The system shows the video over other windows, so the page needn't.
@@ -30,6 +32,10 @@ import SwiftUI
     @ObservationIgnored private var status: AnyCancellable?
     /// Seeks still on their way; the player reports old times until they land.
     @ObservationIgnored private var seeking = 0
+    /// Where YouTube was last sent, until it says it's there or had a second to be.
+    @ObservationIgnored private var settling: (target: Double, until: ContinuousClock.Instant)?
+    /// A time from elsewhere, held back until then.
+    @ObservationIgnored private var late: Task<Void, Never>?
     @ObservationIgnored private var lines: [Stretch<UUID>] = []
     @ObservationIgnored private var visits: [Stretch<Int>] = []
 
@@ -39,11 +45,19 @@ import SwiftUI
         var end: Double
     }
 
-    /// Opens the media, paused at `start`. The same file again changes nothing.
-    func load(_ url: URL?, at start: Double = 0) {
-        guard url != self.url else { return }
+    /// Opens the media, paused at `start`, or where it was when its media was fetched again or went. The same file again
+    /// changes nothing.
+    func load(_ url: URL?, youTubeID: String? = nil, at start: Double = 0) {
+        guard url != self.url || youTubeID != self.youTubeID else { return }
+        let wasStarted = started, start = wasStarted ? time : start
         close()
-        guard let url else { return }
+        started = wasStarted
+        guard let url else {
+            self.youTubeID = youTubeID
+            if youTubeID != nil || wasStarted, start < Double(Int.max) { time = max(0, start) }
+            if wasStarted { place() }
+            return
+        }
         self.url = url
         av.replaceCurrentItem(with: AVPlayerItem(asset: RecordingMedia.asset(url)))
         ticker = av.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 10), queue: .main) { [weak self] now in
@@ -52,22 +66,35 @@ import SwiftUI
         status = av.publisher(for: \.timeControlStatus).receive(on: RunLoop.main).sink { [weak self] status in
             MainActor.assumeIsolated {
                 let now = status != .paused
-                if let self, self.playing != now { self.playing = now }
+                if let self, self.url == url, self.playing != now { self.playing = now }
             }
         }
         isLoaded = true
-        if start > 0 { seek(start) }
+        if start > 0 { seek(start) } else if wasStarted { place() }
+    }
+
+    /// Where YouTube starts once it's asked to play. This doesn't contact it.
+    func cue(_ seconds: Double) {
+        guard youTubeID != nil, youTube == nil, seconds.isFinite else { return }
+        time = max(0, seconds)
+        place()
     }
 
     /// Stops and lets go of the file.
     func close() {
-        guard url != nil else { return }
-        if let ticker { av.removeTimeObserver(ticker) }
-        ticker = nil
-        status = nil
-        av.pause()
-        av.replaceCurrentItem(with: nil)
-        url = nil
+        youTube?.close()
+        youTube = nil
+        settle()
+        youTubeID = nil
+        youTubeFailed = false
+        if url != nil {
+            if let ticker { av.removeTimeObserver(ticker) }
+            ticker = nil
+            status = nil
+            av.pause()
+            av.replaceCurrentItem(with: nil)
+            url = nil
+        }
         seeking = 0
         playing = false
         isLoaded = false
@@ -90,25 +117,80 @@ import SwiftUI
     }
 
     func play(from seconds: Double) {
+        if let youTubeID, !youTubeFailed {
+            settle()
+            updateYouTube(max(0, seconds), playing: true)
+            settling = (time, .now + .seconds(1))
+            if let youTube { return youTube.play(from: time) }
+            youTube = RecordingYouTube(videoID: youTubeID, start: time, onTime: { [weak self] time, playing in
+                self?.updateYouTube(time, playing: playing)
+            }, onFailure: { [weak self] in self?.failYouTube() })
+            return
+        }
         guard isLoaded else { return }
         seek(seconds)
         av.play()
     }
 
+    func updateYouTube(_ seconds: Double, playing: Bool) {
+        guard youTubeID != nil, !youTubeFailed, seconds.isFinite, seconds >= 0, seconds < Double(Int.max) else { return }
+        late?.cancel()
+        // Just after a seek it can still say where it was, and a second skip would count from there. Nothing more comes
+        // when that's really where it stopped, as at the end, so it still counts a little later.
+        if let settling, abs(seconds - settling.target) >= 1.5, .now < settling.until {
+            late = Task { [weak self] in
+                try? await Task.sleep(until: settling.until)
+                if !Task.isCancelled { self?.updateYouTube(seconds, playing: playing) }
+            }
+            return
+        }
+        settle()
+        self.playing = playing
+        time = seconds
+        place()
+    }
+
+    private func settle() {
+        late?.cancel()
+        late = nil
+        settling = nil
+    }
+
+    func failYouTube() {
+        youTube?.close()
+        youTube = nil
+        settle()
+        playing = false
+        youTubeFailed = true
+    }
+
     func toggle() {
+        if playing { return pause() }
         guard isLoaded else { return }
-        if playing { return av.pause() }
         // Play at the very end starts over, as every player does.
         if let end = av.currentItem?.duration.seconds, end.isFinite, time >= end - 0.15 { seek(0) }
         av.play()
     }
 
-    func pause() { av.pause() }
+    func pause() {
+        if let youTube {
+            youTube.pause()
+            playing = false
+        } else if isLoaded { av.pause() }
+    }
 
     func skip(_ seconds: Double) { seek(time + seconds) }
 
     /// Moves the playhead, playing on if it was playing. `exact` is off while scrubbing, where keeping up matters more.
     func seek(_ seconds: Double, exact: Bool = true) {
+        if youTube != nil {
+            // Send a drag only on release. Playing a new time also resumes a paused web player.
+            guard exact else { return }
+            let resume = playing
+            play(from: seconds)
+            if !resume { pause() }
+            return
+        }
         guard isLoaded else { return }
         let end = av.currentItem?.duration.seconds ?? .nan
         let target = max(0, end.isFinite && end > 0 ? min(seconds, end) : seconds)
@@ -125,7 +207,7 @@ import SwiftUI
     }
 
     private func tick(_ now: Double) {
-        guard seeking == 0, now.isFinite, abs(now - time) > 0.01 else { return }
+        guard url != nil, seeking == 0, now.isFinite, abs(now - time) > 0.01 else { return }
         time = now
         place()
     }

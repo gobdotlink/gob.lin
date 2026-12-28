@@ -126,16 +126,23 @@ private struct RecordingPageView: View {
                     .frame(maxWidth: .infinity, alignment: .center)
                 }
                 .scrollEdgeEffectStyle(.hard, for: .top)
+                .onChange(of: page.goesToVideo) { _, show in
+                    guard show else { return }
+                    page.goesToVideo = false
+                    proxy.scrollTo(Self.video)
+                }
                 .onScrollPhaseChange { _, phase in if !beside, phase == .interacting || phase == .tracking { page.following = false } }
                 .background { if !beside { RecordingScroller(page: page, proxy: proxy) } }
                 .background { AskScroller(source: askSource, thread: ask, proxy: proxy) { if !beside { page.following = false } } }
-                .overlay(alignment: .bottom) { if !wayBackAside { AskWayBack(thread: ask).padding(12) } }
+                .overlay(alignment: .bottom) { if !wayBackAside, page.player.youTube == nil { AskWayBack(thread: ask).padding(12) } }
                 .environment(ask)
                 .overlay(alignment: .bottom) {
                     HStack(alignment: .bottom) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            if wayBackAside { AskWayBack(thread: ask) }
-                            if !beside { ShowCurrentLineButton(page: page) }
+                        if page.player.youTube == nil {
+                            VStack(alignment: .leading, spacing: 8) {
+                                if wayBackAside { AskWayBack(thread: ask) }
+                                if !beside { ShowCurrentLineButton(page: page) }
+                            }
                         }
                         Spacer(minLength: 8)
                         RecordingDockedVideo(page: page) {
@@ -146,6 +153,14 @@ private struct RecordingPageView: View {
                     }
                     .padding(12)
                 }
+            }
+            if page.player.youTube != nil {
+                // No floating controls over YouTube. Each is padded by itself, so with neither showing this has no height.
+                HStack(spacing: 8) {
+                    AskWayBack(thread: ask).padding(.vertical, 8)
+                    if !beside { ShowCurrentLineButton(page: page).padding(.vertical, 8) }
+                }
+                .padding(.horizontal, 12)
             }
             if page.loaded { bar(narrow: narrow) }
         }
@@ -161,6 +176,7 @@ private struct RecordingPageView: View {
     }
 
     private static let top = "top"
+    private static let video = "video"
 
     private var ask: AskThread { controller.notes.ask.thread(controller.store.directory(recording.id)) }
     private var writing: Bool { progress?.stage == .summary || [.waiting, .running].contains(recording.summary.status) }
@@ -173,13 +189,12 @@ private struct RecordingPageView: View {
 
     private func key(_ action: () -> Void) -> KeyPress.Result {
         // A field that has only just got the keyboard isn't in `hasKeyboard` yet.
-        guard hasKeyboard, !(NSApp.keyWindow?.firstResponder is NSText), page.original == .here else { return .ignored }
+        guard hasKeyboard, !(NSApp.keyWindow?.firstResponder is NSText), page.playsHere else { return .ignored }
         action()
         return .handled
     }
 
     @ViewBuilder private func bar(narrow: Bool) -> some View {
-        // With the media gone there are only times to open its page at, once something has a time, or the media to fetch again.
         let plays = page.original == .here || page.canPlay && (page.hasScript || page.summary != nil || !page.moments.isEmpty
             || recording.download.status == .done && !recording.isUnfinished)
         if plays || page.summary != nil || ask.isOpen {
@@ -215,7 +230,11 @@ private struct RecordingPageView: View {
                 if recording.isUnfinished || !page.isMissing {
                     RecordingWorkView(recording: recording, controller: controller, progress: progress).padding(.top, 14)
                 }
-                if page.hasVideo, page.original == .here { RecordingInlineVideo(page: page).padding(.top, 18) }
+                if page.hasVideo, page.original == .here {
+                    RecordingInlineVideo(page: page).padding(.top, 18)
+                } else if case .page = page.original, page.player.youTubeID != nil || !page.moments.isEmpty {
+                    RecordingLinkVideo(page: page).padding(.top, 18).id(Self.video)
+                }
                 if page.hasScript || !page.moments.isEmpty || page.summary != nil, !recording.isUnfinished || page.summary != nil {
                     RecordingSummarySection(page: page, recording: recording, controller: controller, notes: controller.notes,
                                             progress: progress?.stage == .summary ? progress : nil, openNotesSettings: openNotesSettings)
@@ -373,8 +392,13 @@ private struct RecordingHeader: View {
             // The way back to the original has a line of its own, and a link keeps it once its media is gone.
             Group {
                 if let link = recording.source.link {
-                    Button("Open on \(recording.source.name)", systemImage: "arrow.up.right") { NSWorkspace.shared.open(link.page) }
-                        .help(link.page.absoluteString)
+                    HStack {
+                        Button("Open on \(recording.source.name)", systemImage: "arrow.up.right") { page.openOriginal(link) }
+                            .help(link.youTubeID == nil ? link.page.absoluteString : "Open at the current time in your browser")
+                        if page.playsYouTube {
+                            Text("Use your browser for Premium.").font(.status).foregroundStyle(GoblinBrand.plateDetail)
+                        }
+                    }
                 } else if let file = page.file {
                     Button("Show in Finder", systemImage: "folder") { NSWorkspace.shared.activateFileViewerSelecting([file]) }
                 }

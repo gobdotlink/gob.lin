@@ -126,7 +126,7 @@ struct RecordingsView: View {
                 Button("Cancel", role: .cancel) {}
             } message: { deletion in
                 switch deletion {
-                case .media: Text("I'll keep the transcript, pictures and summary, but you can't play it until I fetch it again.")
+                case .media: Text("I'll delete the download and keep the link, transcript, pictures and summary.")
                 case .recording(let recording):
                     Text(recording.source.link == nil ? "This removes its transcript, pictures and summary from this Mac. Your own file stays where it is."
                                                       : "This removes its transcript, pictures, summary and fetched media from this Mac.")
@@ -207,7 +207,7 @@ struct RecordingsView: View {
     private var storageFooter: some View {
         let size = ByteCountFormatter.string(fromByteCount: Int64(recordings.bytes), countStyle: .file)
         let fetched = list.contains { $0.source.link?.mediaFile != nil }
-        return Text(fetched ? "Fetched media kept about a week · \(size)" : "\(size) used").font(.meta).foregroundStyle(.secondary).monospacedDigit()
+        return Text(fetched ? "Fetched media kept for 48 hours · \(size)" : "\(size) used").font(.meta).foregroundStyle(.secondary).monospacedDigit()
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 16).padding(.vertical, 12)
             .overlay(alignment: .top) { Divider() }
