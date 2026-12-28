@@ -68,6 +68,8 @@ public actor LiveTranscriber {
     private var cancelled = false
     private var finishing = false
     private var previewStopped = false
+    /// The preview under way at key-up was stopped, so what it would have heard is unknown.
+    private var previewAbandoned = false
     public private(set) var requiresFinalRecovery = false
     public private(set) var computeMilliseconds = 0.0
     private var chunksUsable: Bool { chunking && received - chunkStart <= Int64(maximumSamples) }
@@ -197,8 +199,12 @@ public actor LiveTranscriber {
         return parts.filter { !$0.isEmpty }.joined(separator: " ")
     }
 
-    /// At key-up: the closed chunks as decoded, then what the previews heard in the open one.
+    /// At key-up: the closed chunks as decoded, then what the previews heard in the open one. Empty for an engine that
+    /// decodes slowly: its last preview is likely to lack the last words, and cleanup of it would be thrown away.
     public func speculativeText() async -> String {
+        // Nothing heard yet: no wait for a model that may still be loading.
+        guard !chunks.isEmpty || !committed.isEmpty || !previous.isEmpty || !settled.isEmpty || !tentative.isEmpty else { return "" }
+        if let runtime = try? await engine.value, !runtime.decodesQuickly { return "" }
         guard chunksUsable, let closed = await chunkText() else { return Self.join(committedText, tentative) }
         return Self.join(closed, Self.text(openPreviewWords))
     }
@@ -209,14 +215,15 @@ public actor LiveTranscriber {
     /// At key-up, before capture's last frames arrive: the closed chunks, then the open one decoded from the audio received
     /// so far, as the final transcript will decode it. Cleanup starts on it at once; people stop talking before they let go,
     /// so it usually has the final transcript's words. The final transcript is still decoded once capture stops.
-    /// Nil without usable chunks.
+    /// Nil without usable chunks, or when the engine decodes too slowly for it to save time: decodes run one at a time, so
+    /// the final transcript would wait for this one.
     public func releaseText() async -> String? {
         guard !cancelled, chunksUsable else { return nil }
         if release == nil {
             guard received > chunkStart, let window = contextWindow(through: received), window.origin <= chunkStart else { return nil }
             let engine = engine, options = options, start = chunkStart
             release = Task {
-                guard let runtime = try? await engine.value,
+                guard let runtime = try? await engine.value, runtime.decodesQuickly,
                       let open = try? await Self.decode(window, from: start, runtime: runtime, options: options) else { return nil }
                 return open.text
             }
@@ -240,12 +247,14 @@ public actor LiveTranscriber {
     /// The words a decode of `window` places in its chunk: starting from `start` and, for a closed chunk, before `end`.
     /// Boundaries sit between words, and one shared threshold just before each assigns every word to exactly one chunk.
     /// Start times are compared, not gaps: a word's end can stretch to punctuation emitted after it, which moved gaps and
-    /// repeated words at seams on real dictation. Nil without word timings.
+    /// repeated words at seams on real dictation. Nil without word timings. `speechEnd` is where the engine heard speech
+    /// end, never earlier than it did, or `.max` when it doesn't say.
     private static func decode(_ window: (audio: [Float], origin: Int64), from start: Int64, before end: Int64? = nil,
-                               runtime: any PCMSpeechEngine, options: RecognitionOptions) async throws -> (text: String, presence: SpeechPresence?)? {
+                               runtime: any PCMSpeechEngine, options: RecognitionOptions) async throws
+        -> (text: String, presence: SpeechPresence?, speechEnd: Int64)? {
         var window = window
         var result = try await runtime.transcribe(samples: window.audio, options: options)
-        if result.speechPresence == .notDetected { return ("", .notDetected) }
+        if result.speechPresence == .notDetected { return ("", .notDetected, start) }
         // Parakeet v3 can decode a whole window with speech in it to nothing, depending on exactly where the audio ends
         // (FluidAudio #909, whose own retries skip quiet audio). Ending it a quarter second later in silence decodes it
         // again, instead of the take falling back to recognizing its whole recording. Making room for the silence may
@@ -255,13 +264,17 @@ public actor LiveTranscriber {
            drop == 0 || window.origin + Int64(drop) <= start - 1_600 - 8_000 {
             window = (Array(window.audio.dropFirst(drop)) + [Float](repeating: 0, count: blankRetrySamples), window.origin + Int64(drop))
             result = try await runtime.transcribe(samples: window.audio, options: options)
-            if result.speechPresence == .notDetected { return ("", .notDetected) }
+            if result.speechPresence == .notDetected { return ("", .notDetected, start) }
         }
+        var speechEnd = Int64.max
+        if case .detected(let seconds) = result.speechPresence { speechEnd = window.origin + Int64(seconds * 16_000) }
         // A window holding only this chunk needs no timings.
-        if window.origin >= start, end == nil { return (result.text.trimmingCharacters(in: .whitespacesAndNewlines), result.speechPresence) }
+        if window.origin >= start, end == nil {
+            return (result.text.trimmingCharacters(in: .whitespacesAndNewlines), result.speechPresence, speechEnd)
+        }
         guard let words = words(result, origin: window.origin) else { return nil }
         let kept = words.filter { word in word.start >= start - 1_600 && (end.map { word.start < $0 - 1_600 } ?? true) }
-        return (text(kept), result.speechPresence)
+        return (text(kept), result.speechPresence, speechEnd)
     }
 
     /// Call only after capture and its ordered frame consumer have drained.
@@ -315,15 +328,18 @@ public actor LiveTranscriber {
         let runtime = try await engine.value
         try checkCancellation()
         let start = ContinuousClock.now
-        var open: (text: String, presence: SpeechPresence?)?
+        var open: (text: String, presence: SpeechPresence?, speechEnd: Int64)?
         if received > chunkStart, let window = contextWindow(through: received), window.origin <= chunkStart {
             do { open = try await Self.decode(window, from: chunkStart, runtime: runtime, options: options) }
             catch is CancellationError { throw CancellationError() }
             catch { return nil }
-        } else if received == chunkStart { open = ("", nil) }
+        } else if received == chunkStart { open = ("", nil, chunkStart) }
         computeMilliseconds += Self.milliseconds(since: start)
         try checkCancellation()
         guard let open, let closed = await chunkText() else { return nil }
+        // Speech after the closed chunks that gave no words, and the preview that may have heard them was abandoned: only
+        // the recording can tell. The preview window would put the previews' words in place of the closed chunks' own.
+        if open.text.isEmpty, previewAbandoned, open.speechEnd > chunkStart { return LiveEnding(nil) }
         // Previews that heard words the decodes didn't keep leave the take to the other paths rather than drop them.
         if open.text.isEmpty, !openPreviewWords.isEmpty || (committed.isEmpty && previous.isEmpty && !previousText.isEmpty) { return nil }
         let text = Self.join(closed, open.text)
@@ -350,6 +366,14 @@ public actor LiveTranscriber {
         previewStopped = true
         continuation.finish()
         settledContinuation.finish()
+        // The final transcript would wait for the preview under way. A slow engine's is abandoned instead, unless the open
+        // chunk is within a second of a full window, where that preview may still close it.
+        guard inference != nil, received - chunkStart <= Int64(maximumSamples) - 16_000 else { return }
+        Task {
+            guard let runtime = try? await engine.value, !runtime.decodesQuickly, let inference else { return }
+            previewAbandoned = true
+            inference.cancel()
+        }
     }
 
     public func cancel() async {
@@ -518,7 +542,8 @@ public actor LiveTranscriber {
 
     private func decodeFailed(generation snapshotGeneration: Int) {
         inference = nil
-        guard !cancelled, !unavailable else { return }
+        // An abandoned preview isn't a failure.
+        guard !cancelled, !unavailable, !Task.isCancelled else { return }
         if snapshotGeneration == generation {
             consecutiveDecodeFailures += 1
             degrade(consecutiveDecodeFailures < 3 ? .decodeFailed : .decodeUnavailable,

@@ -79,12 +79,17 @@ public struct TranscriptionToken: Sendable, Equatable, Codable {
 /// Ordered 16 kHz mono PCM windows; the session coordinator owns tail retention and text commitment.
 public protocol PCMSpeechEngine: SpeechEngine {
     var maximumWindowSamples: Int { get }
+    /// Whether a window decodes about as fast as the microphone closes. When it doesn't, key-up skips the early decode for
+    /// cleanup and usually abandons the preview under way; see `LiveTranscriber.stopPreview` and `releaseText`.
+    var decodesQuickly: Bool { get }
     func prepare() async throws
     func unload() async
     func transcribe(samples: [Float], options: RecognitionOptions) async throws -> TranscriptionResult
 }
 
 public extension PCMSpeechEngine {
+    var decodesQuickly: Bool { true }
+
     func transcribe(samples: [Float]) async throws -> TranscriptionResult {
         try await transcribe(samples: samples, options: .init())
     }

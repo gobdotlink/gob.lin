@@ -137,17 +137,32 @@ actor WordSequencePCM: PCMSpeechEngine {
 actor GappedWordsPCM: PCMSpeechEngine {
     nonisolated let identifier = "gapped"
     nonisolated let maximumWindowSamples = 240_000
+    nonisolated let decodesQuickly: Bool
     private let frame: Int
     private var muted = false
+    private var lost: Int?
+    private(set) var holding = false
+    private(set) var held = 0
+    private(set) var stopped = 0
+    private(set) var calls = 0
     private(set) var largestWindow = 0
-    init(frame: Int = 1) { self.frame = frame }
+    init(frame: Int = 1, quick: Bool = true) { self.frame = frame; decodesQuickly = quick }
     /// Later decodes hear nothing, as if the last words were lost.
     func mute() { muted = true }
+    /// Later decodes detect speech in this word but don't recognize it.
+    func lose(_ word: Int) { lost = word }
+    /// Whether later decodes wait to be cancelled or let go.
+    func hold(_ holding: Bool) { self.holding = holding }
     func prepare() async throws {}
     func unload() async {}
     func transcribe(_ request: TranscriptionRequest) async throws -> TranscriptionResult { fatalError() }
     func transcribe(samples: [Float], options: RecognitionOptions) async throws -> TranscriptionResult {
         largestWindow = max(largestWindow, samples.count)
+        calls += 1
+        if holding { held += 1 }
+        while holding {
+            do { try await Task.sleep(for: .milliseconds(1)) } catch { stopped += 1; throw error }
+        }
         if muted { return .init(text: "", speechPresence: .notDetected) }
         let snap = { (sample: Int) in Double(Int((Double(sample) / Double(self.frame)).rounded()) * self.frame) / 16_000 }
         var tokens: [TranscriptionToken] = []
@@ -162,14 +177,63 @@ actor GappedWordsPCM: PCMSpeechEngine {
             }
             start = end
         }
+        let presence = tokens.last.map { SpeechPresence.detected(endSeconds: $0.endSeconds) } ?? .notDetected
+        if let lost { tokens.removeAll { $0.text == " word\(lost)" } }
         let text = tokens.map { $0.text }.joined().trimmingCharacters(in: .whitespaces)
-        return .init(text: text, tokens: tokens, speechPresence: tokens.isEmpty ? .notDetected : .detected(endSeconds: tokens.last!.endSeconds))
+        return .init(text: text, tokens: tokens, speechPresence: presence)
+    }
+}
+
+/// A slow engine as Whisper is one: one decode at a time, first come first served, that stops part way when cancelled.
+/// `script` says what each decode hears, nil for one that fails; the last entry repeats. The decode numbered `holding`,
+/// and any after it, waits for `letGo`, so key-up lands inside it however slowly the machine runs.
+actor QueuedPCM: PCMSpeechEngine {
+    nonisolated let identifier = "queued"
+    nonisolated let maximumWindowSamples = 240_000
+    nonisolated let decodesQuickly: Bool
+    private let script: [String?]
+    private var holding: Int
+    private var busy = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private(set) var started = 0
+    private(set) var finished = 0
+    init(_ script: [String?], holding: Int = 0, quick: Bool = false) { self.script = script; self.holding = holding; decodesQuickly = quick }
+    func letGo() { holding = .max }
+    /// Whether the engine is free, or gets free within five seconds.
+    func comesFree() async throws -> Bool {
+        for _ in 0..<1_000 where busy { try await Task.sleep(for: .milliseconds(5)) }
+        return !busy && waiters.isEmpty
+    }
+    func prepare() async throws {}
+    func unload() async {}
+    func transcribe(_ request: TranscriptionRequest) async throws -> TranscriptionResult { fatalError() }
+    func transcribe(samples: [Float], options: RecognitionOptions) async throws -> TranscriptionResult {
+        if busy { await withCheckedContinuation { waiters.append($0) } } else { busy = true }
+        defer { if waiters.isEmpty { busy = false } else { waiters.removeFirst().resume() } }
+        try Task.checkCancellation()
+        let number = started
+        started += 1
+        while number >= holding { try await Task.sleep(for: .milliseconds(1)) }
+        finished += 1
+        guard let text = script[min(number, script.count - 1)] else { throw SignalPCM.CheckError.decode }
+        let tokens = text.split(separator: " ").enumerated().map { index, word in
+            TranscriptionToken(text: " " + word, startSeconds: Double(index) / 10, endSeconds: Double(index + 1) / 10, confidence: 1)
+        }
+        return .init(text: text, tokens: tokens, speechPresence: .detected(endSeconds: Double(samples.count) / 16_000))
     }
 }
 
 @main
 struct LiveTranscriptionCheck {
     static func verify(_ condition: Bool, _ message: String) { precondition(condition, message) }
+    /// Waits up to five seconds, so a check that can't pass fails by name instead of hanging.
+    static func wait(_ message: String, until condition: () async -> Bool) async throws {
+        for _ in 0..<1_000 {
+            if await condition() { return }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        verify(await condition(), message)
+    }
     static func feed(_ signal: Float, seconds: Double, live: LiveTranscriber, position: inout Int64) async throws {
         var remaining = Int(seconds * 16_000)
         while remaining > 0 {
@@ -412,6 +476,99 @@ struct LiveTranscriptionCheck {
         await releaseCollector.value
         verify(await releaseValues.values.isEmpty, "Release replayed pending live previews")
         verify(await releaseRuntime.calls == 2, "Release decoded a queued preview before final recognition")
+
+        // With a slow engine only the final transcript is decoded at key-up: the preview under way is stopped, nothing is
+        // decoded or cleaned up early, and the engine is free afterwards. Previews that failed before don't matter.
+        for earlier in [["first words"], [nil, nil]] as [[String?]] {
+            let slowKeyUp = QueuedPCM(earlier + ["stale", "the final words"], holding: earlier.count)
+            let slowTake = LiveTranscriber(engine: Task<any PCMSpeechEngine, Error> { slowKeyUp })
+            let slowValues = Values()
+            let slowCollector = Task { for await value in slowTake.updates { await slowValues.add(value) } }
+            var slowPosition: Int64 = 0
+            for number in 0...earlier.count {
+                try await feed(0.1, seconds: 0.8, live: slowTake, position: &slowPosition)
+                try await wait("Preview \(number) never started or ended") {
+                    number < earlier.count ? await slowKeyUp.finished > number : await slowKeyUp.started > number
+                }
+            }
+            await slowTake.stopPreview()
+            verify(try await slowKeyUp.comesFree(), "The preview under way at key-up kept the engine")
+            verify(await slowKeyUp.finished == earlier.count, "The preview under way at key-up was decoded to its end")
+            await slowKeyUp.letGo()
+            verify(await slowTake.releaseText() == nil, "A slow engine decoded an early text at key-up")
+            verify(await slowTake.speculativeText().isEmpty, "Words from before an abandoned preview went to cleanup")
+            await slowTake.append([Float](repeating: 0.1, count: 1_600), at: slowPosition)
+            verify(try await slowTake.finish()?.text == "the final words", "An abandoned preview changed the final transcript")
+            await slowCollector.value
+            verify(!(await slowValues.values.contains { $0.tentativeText.contains("stale") }), "An abandoned preview reached the screen")
+            verify(await slowKeyUp.finished == earlier.count + 1, "Key-up decoded more than the final transcript")
+            verify(try await slowKeyUp.comesFree(), "Key-up left the engine held")
+        }
+
+        // Nobody knows what an abandoned preview would have heard, so a final decode without words isn't trusted.
+        let silentKeyUp = QueuedPCM(["yes", ""])
+        let silentTake = LiveTranscriber(engine: Task<any PCMSpeechEngine, Error> { silentKeyUp })
+        await silentTake.append([Float](repeating: 0.1, count: 9_600), at: 0)
+        try await wait("A short take's preview never started") { await silentKeyUp.started > 0 }
+        await silentTake.stopPreview()
+        verify(try await silentKeyUp.comesFree(), "The preview of a short take kept the engine")
+        await silentKeyUp.letGo()
+        verify(try await silentTake.finish() == nil, "A short take whose preview was abandoned ended without its words")
+
+        // After a pause closed a chunk, the window at key-up still holds its speech. When none came after it, the closed chunk
+        // is the take, and an abandoned preview of the quiet since changes nothing. A word spoken since isn't dropped.
+        for word in [nil, 4] as [Int?] {
+            let pausedRuntime = GappedWordsPCM(quick: false)
+            let paused = LiveTranscriber(engine: Task<any PCMSpeechEngine, Error> { pausedRuntime })
+            let settled = Values()
+            let settledCollector = Task {
+                for await text in paused.settledTexts { await settled.add(.init(committedText: text, tentativeText: "", recoveryReason: nil)) }
+            }
+            var pausedPosition: Int64 = 0
+            for word in 1...3 {
+                try await feed(Float(word) / 100, seconds: 0.4, live: paused, position: &pausedPosition)
+                try await feed(0, seconds: 0.2, live: paused, position: &pausedPosition)
+            }
+            for _ in 0..<8 where await paused.chunkDiagnostics().pauses == 0 {
+                let before = await pausedRuntime.calls
+                try await feed(0, seconds: 0.8, live: paused, position: &pausedPosition)
+                try await wait("A preview of the pause never started") { await pausedRuntime.calls > before }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            // The chunk has its text, so the only decode held below is the preview.
+            try await wait("The pause before key-up did not close a chunk") { await !settled.values.isEmpty }
+            await pausedRuntime.hold(true)
+            if let word {
+                await pausedRuntime.lose(word)
+                try await feed(Float(word) / 100, seconds: 0.4, live: paused, position: &pausedPosition)
+            }
+            try await feed(0, seconds: 0.8, live: paused, position: &pausedPosition)
+            try await wait("The preview after the pause never started") { await pausedRuntime.held > 0 }
+            await paused.stopPreview()
+            try await wait("The preview after the pause was not abandoned") { await pausedRuntime.stopped > 0 }
+            verify(await paused.speculativeText().isEmpty, "A slow engine's preview words went to cleanup")
+            let before = await pausedRuntime.calls
+            await pausedRuntime.hold(false)
+            let ending = try await paused.finish()
+            verify(await pausedRuntime.calls == before + 1, "The end of a take after a pause was decoded more than once")
+            if word == nil {
+                verify(ending?.text == "word1 word2 word3", "A quiet end after a pause lost the words before it")
+            } else { verify(ending == nil, "A word after a pause was dropped without going back to the recording") }
+            await settledCollector.value
+        }
+
+        // An open chunk about to fill its window still needs the preview, which may close it. A quick engine's is always kept.
+        for (quick, seconds) in [(false, 14.5), (true, 1)] {
+            let kept = QueuedPCM(["some words"], quick: quick)
+            let keptTake = LiveTranscriber(engine: Task<any PCMSpeechEngine, Error> { kept })
+            await keptTake.append([Float](repeating: 0.1, count: Int(seconds * 16_000)), at: 0)
+            try await wait("A preview to be kept never started") { await kept.started > 0 }
+            await keptTake.stopPreview()
+            try await Task.sleep(for: .milliseconds(20))
+            await kept.letGo()
+            verify(try await keptTake.finish()?.text == "some words", "A kept preview changed the final transcript")
+            verify(await kept.finished == 2, "A preview that should finish was abandoned")
+        }
 
         let discontinuous = LiveTranscriber(engine: Task<any PCMSpeechEngine, Error> { runtime })
         await discontinuous.append([0.1], at: 1)

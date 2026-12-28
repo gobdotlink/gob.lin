@@ -7,6 +7,7 @@ import Foundation
 public actor WhisperSpeechEngine: PCMSpeechEngine {
     public nonisolated let identifier: String
     public nonisolated let maximumWindowSamples = 240_000
+    public nonisolated let decodesQuickly = false
     private let model: SpeechModelDescriptor
     private let directory: URL
     private var runtime: WhisperKit?
