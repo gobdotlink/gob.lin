@@ -495,11 +495,36 @@ import Testing
         let ledgerContents = try String(contentsOf: ledger.ledgerURL, encoding: .utf8)
         #expect(!ledgerContents.contains("Weekly sync"))
 
-        // Tombstones older than 90 days are pruned cleanly on reconcile.
+        // Tombstones older than 90 days are pruned cleanly: cursors predating pruned deletions require resync,
+        // while a paginated fresh backfill across surviving older live items still succeeds!
+        let olderSurvivor = try sandbox.makeReadyMeeting(name: "2027-01-13 080000 Older survivor", title: "Older survivor",
+                                                         turns: [turn("You", "Created before doomed.", at: 1)])
+        let olderSurvivorID = LibraryExportLedger.meetingID(forFolderName: olderSurvivor.lastPathComponent)
+        let newerSurvivor = try sandbox.makeReadyMeeting(name: "2027-01-14 080000 Newer survivor", title: "Newer survivor",
+                                                         turns: [turn("You", "Also stays.", at: 1)])
+        let newerSurvivorID = LibraryExportLedger.meetingID(forFolderName: newerSurvivor.lastPathComponent)
+        let doomed = try sandbox.makeReadyMeeting(name: "2027-01-14 090000 Doomed", title: "Doomed",
+                                                  turns: [turn("You", "Will be deleted.", at: 1)])
+        let beforeDoomedDelete = try self.cursor(from: try ledger.export(since: nil))
+        try await meetingStore.delete(doomed.lastPathComponent)
+        let afterDoomedDelete = try self.cursor(from: try ledger.export(since: beforeDoomedDelete))
+
+        // Advance clock past 90 days so the doomed tombstone (seq > olderSurvivor.seq) is pruned.
         sandbox.clock.withLock { $0 = $0.addingTimeInterval(LibraryExportLedger.tombstoneRetentionSeconds + 60) }
         _ = try ledger.reconcile()
-        let pruned = try ledger.export(since: cursor)
-        #expect(pruned.records.isEmpty)
+
+        // Cursor from before the pruned deletion MUST trigger resync_required.
+        let staleAfterPrune = try ledger.export(since: beforeDoomedDelete)
+        #expect(staleAfterPrune.resyncRequired && staleAfterPrune.records.isEmpty && staleAfterPrune.checkpoint == nil)
+        // Cursor at/after the pruned deletion continues normally without resync_required.
+        let currentAfterPrune = try ledger.export(since: afterDoomedDelete)
+        #expect(!currentAfterPrune.resyncRequired)
+        // Fresh paginated backfill (limit=1) across older surviving items succeeds cleanly without resync_required!
+        let bf1 = try ledger.export(since: nil, limit: 1)
+        try #require(!bf1.resyncRequired && bf1.records.count == 1 && bf1.checkpoint?.more == true)
+        let bf2 = try ledger.export(since: try self.cursor(from: bf1), limit: 1)
+        try #require(!bf2.resyncRequired && bf2.records.count == 1 && bf2.checkpoint?.more == false)
+        #expect(Set([bf1.records[0].id, bf2.records[0].id]) == [olderSurvivorID, newerSurvivorID])
     }
 
     @Test func paginationAcrossFilteredRecordsConsentTogglesConcurrentWritesAndCrashRecovery() async throws {

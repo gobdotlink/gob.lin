@@ -113,14 +113,9 @@ final class AppModel: ObservableObject {
             meetingsRoot: meetingsRoot,
             recordingsRoot: recordingsRoot,
             access: {
-                LibraryExportAccess(
-                    meetings: MCPLibraryAccess.meetingsReadable(
-                        recordMeetings: exportMeetingsFlag.value,
-                        syncMeetings: LibraryExportAccess.meetingsSyncEnabled(in: meetingsRoot),
-                        syncedMeetingsShared: exportSyncedMeetingsFlag.value
-                    ),
-                    recordings: exportRecordingsFlag.value
-                )
+                let meetingsAllowed = exportMeetingsFlag.value
+                    || (exportSyncedMeetingsFlag.value && LibraryExportAccess.meetingsSyncEnabled(in: meetingsRoot))
+                return LibraryExportAccess(meetings: meetingsAllowed, recordings: exportRecordingsFlag.value)
             }
         ) : nil
         self.exportLedger = exportLedger
@@ -394,14 +389,12 @@ final class AppModel: ObservableObject {
 
     private func syncExportAccessIfChanged(force: Bool = false) {
         guard let exportLedger else { return }
-        let meetingsRoot = meetings.library.store.root
-        let syncOn = meetingsSync.isOn || LibraryExportAccess.meetingsSyncEnabled(in: meetingsRoot)
+        let recordOn = defaults.bool(forKey: MeetingsController.enabledKey)
+        let syncedShared = defaults.bool(forKey: MCPLibraryAccess.syncedMeetingsKey)
+        let meetingsAllowed = recordOn || (syncedShared && (meetingsSync.isOn
+            || LibraryExportAccess.meetingsSyncEnabled(in: meetings.library.store.root)))
         let current = LibraryExportAccess(
-            meetings: MCPLibraryAccess.meetingsReadable(
-                recordMeetings: defaults.bool(forKey: MeetingsController.enabledKey),
-                syncMeetings: syncOn,
-                syncedMeetingsShared: defaults.bool(forKey: MCPLibraryAccess.syncedMeetingsKey)
-            ),
+            meetings: meetingsAllowed,
             recordings: defaults.bool(forKey: MCPLibraryAccess.recordingsKey)
         )
         guard force || current != lastExportAccess else { return }

@@ -257,6 +257,8 @@ public final class LibraryExportLedger: Sendable {
         var version = currentVersion
         var epoch: String
         var seq: Int64 = 0
+        /// Highest sequence of an expired deletion tombstone that has been pruned; incremental cursors below this must resync.
+        var minRetainedSeq: Int64 = 0
         var lastMeetingsAllowed = false
         var lastRecordingsAllowed = false
         /// Keyed by `"meeting:<opaque-sha256>"` or `"recording:<uuid>"`. Never retains deleted meeting titles.
@@ -394,7 +396,7 @@ public final class LibraryExportLedger: Sendable {
             try reconcileSources(&doc, access: access, dirty: &dirty, extracted: &extracted,
                                  cacheLimit: boundedLimit, meetingFolders: &meetingFolders)
 
-            if let since, since.epoch != doc.epoch || since.seq > doc.seq {
+            if let since, since.epoch != doc.epoch || since.seq > doc.seq || since.seq < doc.minRetainedSeq {
                 return LibraryExportPage(resyncRequired: true, records: [], checkpoint: nil)
             }
             let startSeq = since?.seq ?? 0
@@ -581,12 +583,25 @@ public final class LibraryExportLedger: Sendable {
 
     private func pruneExpiredTombstones(_ doc: inout Document, dirty: inout Bool) {
         let cutoff = now().timeIntervalSince1970 - Self.tombstoneRetentionSeconds
-        let expired = doc.items.compactMap { key, entry -> String? in
+        let expired = doc.items.compactMap { key, entry -> (String, Int64)? in
             guard entry.state == .delete, let deletedAt = entry.deletedAt, deletedAt <= cutoff else { return nil }
-            return key
+            return (key, entry.seq)
         }
-        for key in expired {
+        guard !expired.isEmpty else { return }
+        for (key, seq) in expired {
             doc.items[key] = nil
+            doc.minRetainedSeq = max(doc.minRetainedSeq, seq)
+            dirty = true
+        }
+        // Keep all remaining live entries at or above minRetainedSeq so paginated fresh backfills always yield valid cursors.
+        let olderEntries = doc.items.values
+            .filter { ($0.state == .upsert || $0.state == .delete) && $0.seq < doc.minRetainedSeq }
+            .sorted { ($0.seq, $0.id) < ($1.seq, $1.id) }
+            .map { Self.itemKey($0.kind, $0.id) }
+        for key in olderEntries {
+            doc.seq += 1
+            doc.items[key]?.seq = doc.seq
+            if doc.items[key]?.state == .delete { doc.items[key]?.revision = "del:\(doc.seq)" }
             dirty = true
         }
     }
@@ -991,9 +1006,11 @@ public final class LibraryExportLedger: Sendable {
 
         // 3. Key pictures with verified trusted imagePath strictly inside `<canonicalRecordingsRoot>/<UUID>/frames/`.
         let framesDir = directory.appendingPathComponent(RecordingStore.framesFolder, isDirectory: true)
-        let expectedFrames = canonicalRoot + "/" + id.uuidString + "/" + RecordingStore.framesFolder
+        let canonicalDirectory = canonicalPath(directory)
+        let expectedFrames = canonicalDirectory + "/" + RecordingStore.framesFolder
         let resolvedFrames = canonicalPath(framesDir)
-        let resolvedFramesPrefix: String? = resolvedFrames.lowercased() == expectedFrames.lowercased() ? (resolvedFrames + "/") : nil
+        let resolvedFramesPrefix: String? = (Self.isRealDirectory(framesDir) && resolvedFrames == expectedFrames)
+            ? (resolvedFrames + "/") : nil
         for moment in moments {
             let ocr = moment.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let verifiedPath = resolvedFramesPrefix.flatMap { Self.verifiedFramePath(moment.file, in: framesDir, resolvedPrefix: $0) }
@@ -1028,14 +1045,28 @@ public final class LibraryExportLedger: Sendable {
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: candidate.path, isDirectory: &isDir), !isDir.boolValue else { return nil }
         let resolved = candidate.resolvingSymlinksInPath().standardizedFileURL.path
-        guard resolved.lowercased().hasPrefix(resolvedPrefix.lowercased()) else { return nil }
+        // Case-preserving prefix check respects case-sensitive volumes while rejecting symlink escapes.
+        guard resolved.hasPrefix(resolvedPrefix) else { return nil }
         return resolved
     }
 
+    private static func isRealDirectory(_ url: URL) -> Bool {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { return false }
+        return (info.st_mode & S_IFMT) == S_IFDIR
+    }
+
     private static func isDirectChild(_ candidate: URL, ofCanonicalRoot canonicalRoot: String, expectedName: String) -> Bool {
-        guard !expectedName.isEmpty, !expectedName.contains("/"), !expectedName.contains("\\") else { return false }
+        guard !expectedName.isEmpty, !expectedName.contains("/"), !expectedName.contains("\\"),
+              isRealDirectory(candidate) else { return false }
+        let resolved = canonicalPath(candidate)
         let expected = canonicalRoot + "/" + expectedName
-        return canonicalPath(candidate).lowercased() == expected.lowercased()
+        if resolved == expected { return true }
+        // On case-insensitive volumes, allow alternate casing of the same directory only when POSIX file identity matches.
+        guard resolved.lowercased() == expected.lowercased() else { return false }
+        var a = stat(), b = stat()
+        guard lstat(candidate.path, &a) == 0, lstat(expected, &b) == 0 else { return false }
+        return a.st_dev == b.st_dev && a.st_ino == b.st_ino
     }
 
     static func canonicalPath(_ url: URL, depth: Int = 0) -> String {
@@ -1080,11 +1111,9 @@ public enum LibraryExportCLI {
         public func bool(forKey key: String) -> Bool { readBool(key) }
 
         public func meetingsAllowed(enabledKey: String) -> Bool {
-            MCPLibraryAccess.meetingsReadable(
-                recordMeetings: readBool(enabledKey),
-                syncMeetings: LibraryExportAccess.meetingsSyncEnabled(in: meetingsRoot),
-                syncedMeetingsShared: readBool(MCPLibraryAccess.syncedMeetingsKey)
-            )
+            if readBool(enabledKey) { return true }
+            guard readBool(MCPLibraryAccess.syncedMeetingsKey) else { return false }
+            return LibraryExportAccess.meetingsSyncEnabled(in: meetingsRoot)
         }
 
         public func exportAccess(meetingsEnabledKey: String) -> LibraryExportAccess {

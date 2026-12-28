@@ -24,11 +24,20 @@ enum GoblinEntryPoint {
             let env = LibraryExportCLI.resolveEnvironment()
             MeetingsMCPServer.serveStandardIO(root: env.meetingsRoot, recordingsRoot: env.recordingsRoot,
                                               automaticImports: ProcessInfo.processInfo.environment["GOBLIN_AUTOMATIC_IMPORTS"] == "1") { source in
-                let syncOn = LibraryExportAccess.meetingsSyncEnabled(in: env.meetingsRoot)
-                return MCPLibraryAccess.refusal(source, meetings: env.meetingsAllowed(enabledKey: meetingsKey),
-                                                recordings: env.bool(forKey: MCPLibraryAccess.recordingsKey),
-                                                imports: env.bool(forKey: MCPLibraryAccess.importsKey),
-                                                syncMeetings: syncOn)
+                switch source {
+                case .meetings:
+                    if env.bool(forKey: meetingsKey) { return nil }
+                    let syncOn = LibraryExportAccess.meetingsSyncEnabled(in: env.meetingsRoot)
+                    let allowed = MCPLibraryAccess.meetingsReadable(recordMeetings: false, syncMeetings: syncOn,
+                                                                    syncedMeetingsShared: env.bool(forKey: MCPLibraryAccess.syncedMeetingsKey))
+                    return MCPLibraryAccess.refusal(.meetings, meetings: allowed, recordings: false, imports: false, syncMeetings: syncOn)
+                case .recordings:
+                    return MCPLibraryAccess.refusal(.recordings, meetings: false,
+                                                    recordings: env.bool(forKey: MCPLibraryAccess.recordingsKey), imports: false)
+                case .imports:
+                    return MCPLibraryAccess.refusal(.imports, meetings: false, recordings: false,
+                                                    imports: env.bool(forKey: MCPLibraryAccess.importsKey))
+                }
             }
         } else {
             GoblinApp.main()
