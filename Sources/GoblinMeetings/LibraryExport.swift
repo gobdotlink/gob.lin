@@ -400,19 +400,27 @@ public final class LibraryExportLedger: Sendable {
                 return LibraryExportPage(resyncRequired: true, records: [], checkpoint: nil)
             }
             let startSeq = since?.seq ?? 0
-            // Fresh backfills (no --since) deliver only live upserts, never historical deletion tombstones.
+            // Fresh backfills (no --since) deliver only live upserts (excluding disabled-source rows below
+            // minRetainedSeq, which access transitions republish when re-enabled), never historical deletes.
             let includeDeletes = since != nil
+            func eligibleForFresh(_ entry: Entry) -> Bool {
+                entry.state == .upsert && entry.seq > 0 && (access.allows(entry.kind) || entry.seq >= doc.minRetainedSeq)
+            }
             var candidates = doc.items.values
-                .filter { ($0.state == .upsert || (includeDeletes && $0.state == .delete)) && $0.seq > startSeq }
+                .filter { entry in
+                    includeDeletes
+                        ? ((entry.state == .upsert || entry.state == .delete) && entry.seq > startSeq)
+                        : eligibleForFresh(entry)
+                }
                 .sorted { $0.seq < $1.seq }
 
             // If a paginated fresh backfill would emit a continuation cursor below minRetainedSeq,
-            // advance older live upserts past the retention floor so page 2+ remain valid cursors
-            // without forcing caught-up consumers to replay unchanged items during normal pruning.
+            // advance older enabled live upserts past the retention floor so page 2+ remain valid cursors
+            // without replaying unchanged items for disabled sources or during normal pruning.
             if since == nil, doc.minRetainedSeq > 0, candidates.count > boundedLimit,
                candidates[boundedLimit - 1].seq < doc.minRetainedSeq {
                 let olderUpserts = doc.items.values
-                    .filter { $0.state == .upsert && $0.seq < doc.minRetainedSeq }
+                    .filter { $0.state == .upsert && access.allows($0.kind) && $0.seq < doc.minRetainedSeq }
                     .sorted { ($0.seq, $0.id) < ($1.seq, $1.id) }
                     .map { Self.itemKey($0.kind, $0.id) }
                 for key in olderUpserts {
@@ -420,9 +428,7 @@ public final class LibraryExportLedger: Sendable {
                     doc.items[key]?.seq = doc.seq
                     dirty = true
                 }
-                candidates = doc.items.values
-                    .filter { $0.state == .upsert && $0.seq > 0 }
-                    .sorted { $0.seq < $1.seq }
+                candidates = doc.items.values.filter(eligibleForFresh).sorted { $0.seq < $1.seq }
             }
 
             let slice = Array(candidates.prefix(boundedLimit))
