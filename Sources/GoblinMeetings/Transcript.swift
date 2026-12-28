@@ -65,6 +65,26 @@ public struct TranscriptTurn: Codable, Sendable, Identifiable, Hashable {
     public var talkSeconds: Double { spoken ?? max(0, end - start) }
 }
 
+/// A turn as transcript.json has it, without its words' times: they're nearly all of the file, and the list and search
+/// need none. It can't be encoded, so a transcript read this way is never saved over the one with the times.
+struct SpokenTurn: Decodable {
+    var id: UUID
+    var speaker: String
+    var label: String?
+    var track: MeetingTrack
+    var start: Double
+    var end: Double
+    var text: String
+    var words: Unread
+    var spoken: Double?
+    var respelled: [TranscriptTurn.Respelling]?
+
+    /// A list that's there, whatever is in it.
+    struct Unread: Decodable {
+        init(from decoder: any Decoder) throws { _ = try decoder.unkeyedContainer() }
+    }
+}
+
 enum WordAssembly {
     /// Lays the recognised text's words over Parakeet's word-piece timings by consuming pieces
     /// until each word's characters are covered, so word boundaries come from the text.

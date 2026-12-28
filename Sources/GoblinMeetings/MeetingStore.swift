@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 public enum MeetingState: String, Codable, Sendable {
     /// Capture is running (this process said so, or the folder's audio was written in the last few seconds).
@@ -198,13 +199,33 @@ public actor MeetingStore {
     public func list() -> [MeetingSummary] {
         let folders = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey],
                                                                     options: [.skipsHiddenFiles])) ?? []
-        let meetings = folders.compactMap { folder -> MeetingSummary? in
-            guard (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true, Self.isMeetingFolder(folder) else { return nil }
-            return summary(at: folder)
-        }
+        let meetings = summaries(folders)
         let found = Set(meetings.map(\.id))
         if known.keys.contains(where: { !found.contains($0) }) { known = known.filter { found.contains($0.key) } }
         return meetings.sorted { ($0.startedAt, $0.id) > ($1.startedAt, $1.id) }
+    }
+
+    /// The meetings among these folders, in no particular order. A few are read at once, each only from its own folder;
+    /// this waits for all of them, so nothing here changes meanwhile.
+    private func summaries(_ folders: [URL]) -> [MeetingSummary] {
+        let lanes = min(MeetingQuery.readsAtOnce, folders.count)
+        let known = known, doing = folders.map { busy($0.lastPathComponent) }
+        let read = Mutex<[(summary: MeetingSummary, known: Known)]>([])
+        DispatchQueue.concurrentPerform(iterations: lanes) { lane in
+            for index in stride(from: lane, to: folders.count, by: lanes) {
+                autoreleasepool {
+                    let folder = folders[index]
+                    guard (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true, Self.isMeetingFolder(folder) else { return }
+                    var known = known[folder.lastPathComponent] ?? Known()
+                    let summary = Self.summary(at: folder, busy: doing[index], &known)
+                    read.withLock { $0.append((summary, known)) }
+                }
+            }
+        }
+        return read.withLock { $0 }.map { summary, known in
+            self.known[summary.id] = known
+            return summary
+        }
     }
 
     public func summary(_ id: String) throws -> MeetingSummary {
@@ -213,9 +234,15 @@ public actor MeetingStore {
 
     public func detail(_ id: String) throws -> MeetingDetail {
         let directory = try directory(for: id)
-        let summary = summary(at: directory)
+        var summary = summary(at: directory)
         let turns = (try? Data(contentsOf: directory.appendingPathComponent(MeetingStorage.transcriptFile)))
-            .flatMap { try? JSONDecoder.meeting.decode([TranscriptTurn].self, from: $0) } ?? []
+            .flatMap { try? JSONDecoder.meeting.decode([TranscriptTurn].self, from: $0) }
+        if turns == nil, summary.state == .ready {
+            // Only its words' times are damaged, which the list doesn't read. Now it knows, and offers Try Again.
+            known[id]?.transcript?.speakers = nil
+            known[id]?.row = nil
+            summary = self.summary(at: directory)
+        }
         let report = (try? Data(contentsOf: directory.appendingPathComponent(MeetingStorage.reportFile)))
             .flatMap { try? JSONDecoder.meeting.decode(PostProcessReport.self, from: $0) }
         func audio(_ track: MeetingTrack) -> URL? {
@@ -226,7 +253,7 @@ public actor MeetingStore {
         let voices = MeetingVoices.read(directory)
         let given = MeetingPostProcessor.givenNames(directory)
         let people = options.voices?.people.people() ?? []
-        return MeetingDetail(summary: summary, turns: turns, participants: MeetingParticipants.read(directory),
+        return MeetingDetail(summary: summary, turns: turns ?? [], participants: MeetingParticipants.read(directory),
                              microphoneAudio: audio(.microphone), systemAudio: audio(.system), report: report,
                              speakerNames: names, marks: MeetingMark.read(directory), typedNotes: MeetingTypedNotes.read(from: directory),
                              namedFromVoice: voices.map { VoiceSuggestions.namedFromVoice($0, given: given) } ?? [],
@@ -893,8 +920,17 @@ public actor MeetingStore {
     /// is doing.
     private func summary(at directory: URL) -> MeetingSummary {
         let id = directory.lastPathComponent
-        let busy: MeetingState? = recording.contains(id) ? .recording : processing.contains(id) ? .processing : nil
-        if busy == nil, let row = known[id]?.row, MeetingFolderFiles.unchanged(row.seen, in: directory) {
+        return Self.summary(at: directory, busy: busy(id), &known[id, default: Known()])
+    }
+
+    /// What this process is doing with the meeting.
+    private func busy(_ id: String) -> MeetingState? {
+        recording.contains(id) ? .recording : processing.contains(id) ? .processing : nil
+    }
+
+    private static func summary(at directory: URL, busy: MeetingState?, _ known: inout Known) -> MeetingSummary {
+        let id = directory.lastPathComponent
+        if busy == nil, let row = known.row, MeetingFolderFiles.unchanged(row.seen, in: directory) {
             var summary = row.summary
             // As asked for this time: the same folder can be spelled more than one way.
             summary.id = id
@@ -902,19 +938,19 @@ public actor MeetingStore {
             return summary
         }
         let files = MeetingFolderFiles(directory)
-        let summary = summary(id, files, busy: busy)
+        let summary = summary(id, files, busy: busy, &known)
         let keeps = busy == nil && files.isKeepable && [.ready, .failed].contains(summary.state)
-        known[id, default: Known()].row = keeps ? (files.seen, summary) : nil
+        known.row = keeps ? (files.seen, summary) : nil
         return summary
     }
 
     /// Reads the folder only through `files`, so a kept row knows everything it depends on.
-    private func summary(_ id: String, _ files: MeetingFolderFiles, busy: MeetingState?) -> MeetingSummary {
+    private static func summary(_ id: String, _ files: MeetingFolderFiles, busy: MeetingState?, _ known: inout Known) -> MeetingSummary {
         let session = Self.session(files.data(MeetingStorage.sessionFile))
         let metadata = MeetingMetadata.read(files.data(MeetingStorage.metadataFile))
         let hasTranscript = files.exists(MeetingStorage.transcriptFile)
         // The state and the speakers both ask: read once, even when it's damaged or can't be kept.
-        lazy var transcript = transcriptSpeakers(id, files)
+        lazy var transcript = transcriptSpeakers(files, &known)
         let state: MeetingState
         var failure = metadata.failure
         if let busy {
@@ -970,15 +1006,15 @@ public actor MeetingStore {
     }
 
     /// Decodes transcript.json once per version of the file, however often the rest of the folder changes.
-    private func transcriptSpeakers(_ id: String, _ files: MeetingFolderFiles) -> [String]? {
+    private static func transcriptSpeakers(_ files: MeetingFolderFiles, _ known: inout Known) -> [String]? {
         let stamp = files.stamp(MeetingStorage.transcriptFile)
-        if let checked = known[id]?.transcript, checked.stamp == stamp { return checked.speakers }
-        let turns = files.data(MeetingStorage.transcriptFile).flatMap { try? JSONDecoder.meeting.decode([TranscriptTurn].self, from: $0) }
+        if let checked = known.transcript, checked.stamp == stamp { return checked.speakers }
+        let turns = files.data(MeetingStorage.transcriptFile).flatMap { try? JSONDecoder.meeting.decode([SpokenTurn].self, from: $0) }
         let speakers = turns.map { turns in
             var seen = Set<String>()
             return turns.compactMap { seen.insert($0.speaker).inserted ? $0.speaker : nil }
         }
-        known[id, default: Known()].transcript = files.isKeepable ? stamp.map { ($0, speakers) } : nil
+        known.transcript = files.isKeepable ? stamp.map { ($0, speakers) } : nil
         return speakers
     }
 

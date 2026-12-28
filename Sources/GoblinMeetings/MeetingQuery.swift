@@ -149,6 +149,8 @@ public actor MeetingQuery {
         }
         var documents: [(meeting: MeetingSummary, content: MeetingContent, index: Int, inTranscript: Bool)] = []
         var contents: [String: MeetingContent] = [:]
+        await readAhead(candidates)
+        try Task.checkCancellation()
         for meeting in candidates {
             let content = content(meeting)
             contents[meeting.id] = content
@@ -318,6 +320,28 @@ public actor MeetingQuery {
         return all
     }
 
+    /// How many meetings are read at once. Never every core: these threads are shared with everything else going on.
+    static let readsAtOnce = max(1, min(6, ProcessInfo.processInfo.activeProcessorCount - 2))
+
+    /// Reads what's new or changed, a few meetings at a time, so `content` has it at hand.
+    private func readAhead(_ meetings: [MeetingSummary]) async {
+        var waiting = meetings.compactMap { meeting -> (meeting: MeetingSummary, stamp: [Stamp])? in
+            let stamp = Self.stamp(meeting)
+            return cache[meeting.id]?.stamp == stamp ? nil : (meeting, stamp)
+        }[...]
+        await withTaskGroup(of: (id: String, stamp: [Stamp], content: MeetingContent).self) { group in
+            func readNext() {
+                guard !Task.isCancelled, let (meeting, stamp) = waiting.popFirst() else { return }
+                group.addTask { (meeting.id, stamp, Self.load(meeting)) }
+            }
+            for _ in 0..<Self.readsAtOnce { readNext() }
+            while let read = await group.next() {
+                cache[read.id] = (read.stamp, read.content)
+                readNext()
+            }
+        }
+    }
+
     // MARK: Meetings
 
     func meetings(since: Date?, until: Date?, includeInProgress: Bool) async -> [MeetingSummary] {
@@ -383,7 +407,7 @@ public actor MeetingQuery {
         // The finished transcript whenever there is one, even while the meeting is processed again; the live lines only
         // while it records or before its first transcript.
         if let data = try? Data(contentsOf: directory.appendingPathComponent(MeetingStorage.transcriptFile)),
-           let decoded = try? JSONDecoder.meeting.decode([TranscriptTurn].self, from: data) {
+           let decoded = try? JSONDecoder.meeting.decode([SpokenTurn].self, from: data) {
             // The post-processor labels the recorder's voice You; a rename keeps the label.
             turns = decoded.map {
                 Passage(source: .transcript, speaker: $0.speaker, start: $0.start, end: $0.end, text: $0.text,
@@ -731,7 +755,51 @@ struct SearchScorer: Sendable {
         }
     }
 
-    static func words(_ text: String) -> [Word] {
+    static func words(_ text: String) -> [Word] { plainWords(text) ?? systemWords(text) }
+
+    /// What `systemWords` finds in a line of plain English, many times quicker; nil for any other text. Words are runs of
+    /// letters, with single apostrophes inside, or of digits. Whatever could join two of them in another way ("5pm",
+    /// "3.14", "e.g.", "10:30") makes it nil, as any other character does, and as a short question, which the system
+    /// has rules of its own for ("ma'am?" is two words, "ma'am" is one).
+    static func plainWords(_ text: String) -> [Word]? {
+        let found = text.utf8.withContiguousStorageIfAvailable { bytes -> [Range<Int>]? in
+            var words: [Range<Int>] = []
+            var start = 0, end = -1, isLetters = false
+            for (at, byte) in bytes.enumerated() {
+                let isLetter: Bool
+                switch byte {
+                case UInt8(ascii: "a")...UInt8(ascii: "z"), UInt8(ascii: "A")...UInt8(ascii: "Z"): isLetter = true
+                case UInt8(ascii: "0")...UInt8(ascii: "9"): isLetter = false
+                case UInt8(ascii: "?"):
+                    guard bytes.count >= 32 else { return nil }
+                    continue
+                case UInt8(ascii: " "), UInt8(ascii: "\n"), UInt8(ascii: "."), UInt8(ascii: ","), UInt8(ascii: "!"), UInt8(ascii: "'"),
+                     UInt8(ascii: "\""), UInt8(ascii: "-"), UInt8(ascii: ":"), UInt8(ascii: ";"), UInt8(ascii: "("), UInt8(ascii: ")"): continue
+                default: return nil
+                }
+                // `end` is where the word before stops; one mark between two can join them.
+                let mark = end >= 0 && at == end + 1 ? bytes[end] : nil
+                if end == at || mark == UInt8(ascii: "'") {
+                    guard isLetter == isLetters, isLetter || end == at else { return nil }
+                } else {
+                    if let mark, ".,:;".utf8.contains(mark) { return nil }
+                    if end >= 0 { words.append(start..<end) }
+                    (start, isLetters) = (at, isLetter)
+                }
+                end = at + 1
+            }
+            if end >= 0 { words.append(start..<end) }
+            return words
+        }
+        guard let found, let found else { return nil }
+        return found.map { word in
+            let lower = text.utf8.index(text.startIndex, offsetBy: word.lowerBound), range = lower..<text.utf8.index(lower, offsetBy: word.count)
+            let normalized = String(decoding: text.utf8[range].filter { $0 != UInt8(ascii: "'") }, as: UTF8.self).lowercased()
+            return Word(normalized: normalized, stem: stem(normalized), range: range)
+        }
+    }
+
+    static func systemWords(_ text: String) -> [Word] {
         var words: [Word] = []
         text.enumerateSubstrings(in: text.startIndex..<text.endIndex, options: [.byWords, .localized]) { substring, range, _, _ in
             guard let substring else { return }
