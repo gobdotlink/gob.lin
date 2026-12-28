@@ -24,23 +24,33 @@ extension MeetingStore {
         let directory = try directory(for: id)
         let draft = try await MeetingNotesWriter.draft(directory: directory, settings: settings, vocabulary: vocabulary, runner: runner,
                                                        proceed: proceed, log: log)
-        return try MeetingNotesWriter.commit(draft, directory: directory)
+        let saved = try MeetingNotesWriter.commit(draft, directory: directory)
+        exportLedger?.noteMeetingChanged(id, directory: directory)
+        return saved
     }
 
     public func dismissFix(_ id: String, heard: String) throws {
-        try MeetingNotesWriter.dismissFix(heard, directory: try directory(for: id))
+        let directory = try directory(for: id)
+        try MeetingNotesWriter.dismissFix(heard, directory: directory)
+        exportLedger?.noteMeetingChanged(id, directory: directory)
     }
 
     public func applyFix(_ id: String, heard: String) throws {
-        try MeetingNotesWriter.applyFix(heard, directory: try directory(for: id))
+        let directory = try directory(for: id)
+        try MeetingNotesWriter.applyFix(heard, directory: directory)
+        exportLedger?.noteMeetingChanged(id, directory: directory)
     }
 
     public func applyFixes(_ id: String, heard: [String]) throws {
-        try MeetingNotesWriter.applyFixes(heard, directory: try directory(for: id))
+        let directory = try directory(for: id)
+        try MeetingNotesWriter.applyFixes(heard, directory: directory)
+        exportLedger?.noteMeetingChanged(id, directory: directory)
     }
 
     public func suggestFixes(_ id: String, heard: [String]) throws {
-        try MeetingNotesWriter.suggestFixes(heard, directory: try directory(for: id))
+        let directory = try directory(for: id)
+        try MeetingNotesWriter.suggestFixes(heard, directory: directory)
+        exportLedger?.noteMeetingChanged(id, directory: directory)
     }
 
     /// Earlier versions of the notes, newest first, each with the id that restores it.
@@ -50,22 +60,31 @@ extension MeetingStore {
 
     /// Back to an earlier version of the notes, by its id; the current ones are kept in its place.
     public func restoreNotes(_ id: String, version: String) throws {
-        try MeetingNotesWriter.restore(version, directory: try directory(for: id))
+        let directory = try directory(for: id)
+        try MeetingNotesWriter.restore(version, directory: directory)
+        exportLedger?.noteMeetingChanged(id, directory: directory)
     }
 
     /// Remove From Notes: the screen leaves every section it was placed under; the notes aren't written again.
     /// Returns where it was, for Undo with `restoreScreenInNotes`.
     @discardableResult
     public func removeScreenFromNotes(_ meetingID: String, screen: Int) throws -> MeetingNotesWriter.ScreenRemoval? {
-        try MeetingNotesWriter.removeScreen(screen, directory: try directory(for: meetingID))
+        let directory = try directory(for: meetingID)
+        let removal = try MeetingNotesWriter.removeScreen(screen, directory: directory)
+        if removal != nil { exportLedger?.noteMeetingChanged(meetingID, directory: directory) }
+        return removal
     }
 
     public func restoreScreenInNotes(_ meetingID: String, _ removal: MeetingNotesWriter.ScreenRemoval) throws {
-        try MeetingNotesWriter.restoreScreen(removal, directory: try directory(for: meetingID))
+        let directory = try directory(for: meetingID)
+        try MeetingNotesWriter.restoreScreen(removal, directory: directory)
+        exportLedger?.noteMeetingChanged(meetingID, directory: directory)
     }
 
     public func setActionItemDone(_ id: String, item index: Int, shown item: MeetingNotes.ActionItem, done: Bool) throws {
-        try MeetingNotesWriter.setDone(done, item: index, shown: item, directory: try directory(for: id))
+        let directory = try directory(for: id)
+        try MeetingNotesWriter.setDone(done, item: index, shown: item, directory: directory)
+        exportLedger?.noteMeetingChanged(id, directory: directory)
     }
 
     /// The person's own fix of a misheard word: every place it was heard takes the new spelling, notes included.
@@ -77,6 +96,7 @@ extension MeetingStore {
         let previous = MeetingCorrections.entry(heard: heard, in: directory)
         try MeetingCorrections.set(heard: heard, meant: meant, in: directory)
         try MeetingPostProcessor.render(directory: directory)
+        exportLedger?.noteMeetingChanged(id, directory: directory)
         return previous
     }
 
@@ -91,6 +111,7 @@ extension MeetingStore {
         guard !processing.contains(id) else { throw MeetingStoreError.busy(id) }
         try MeetingCorrections.replace(heard: heard, with: previous, in: directory)
         try MeetingPostProcessor.render(directory: directory)
+        exportLedger?.noteMeetingChanged(id, directory: directory)
     }
 
     /// Put Back: the word reads as heard. The correction stays, turned down, so it still keeps the notes' own fix
@@ -102,6 +123,7 @@ extension MeetingStore {
         entry.dismissed = true
         try MeetingCorrections.replace(heard: heard, with: entry, in: directory)
         try MeetingPostProcessor.render(directory: directory)
+        exportLedger?.noteMeetingChanged(id, directory: directory)
     }
 
     /// The person's corrections, as kept.
@@ -116,5 +138,6 @@ extension MeetingStore {
         if FileManager.default.fileExists(atPath: directory.appendingPathComponent(MeetingStorage.transcriptFile).path) {
             try MeetingPostProcessor.render(directory: directory)
         }
+        exportLedger?.noteMeetingChanged(id, directory: directory)
     }
 }

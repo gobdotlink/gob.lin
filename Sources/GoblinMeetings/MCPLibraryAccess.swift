@@ -1,9 +1,11 @@
 import Foundation
 
-/// What a connected AI app may use. Meetings follow Record meetings; reading recordings and adding them each take their
-/// own yes, so an app connected before there were recordings to read gains nothing by itself.
+/// What a connected AI app may use. Meetings follow Record meetings, or an explicit opt-in while Sync Meetings is on;
+/// reading synced meetings, reading recordings and adding them each take their own yes, so an app connected earlier
+/// gains nothing by itself.
 public enum MCPLibraryAccess {
-    /// Both in the app's `UserDefaults.standard`, off until someone turns them on.
+    /// Stored in the app's `UserDefaults.standard`, off until someone turns them on.
+    public static let syncedMeetingsKey = "mcpSyncedMeetingsEnabled"
     public static let recordingsKey = "mcpRecordingsEnabled"
     /// Counts only while recordings can be read too.
     public static let importsKey = "mcpImportsEnabled"
@@ -13,15 +15,24 @@ public enum MCPLibraryAccess {
     /// Why a source can't be used right now, for the model to pass on; nil when it can. Asked again for every request.
     public typealias Refusal = @Sendable (Source) -> String?
 
+    /// Whether meetings are currently readable by connected AI apps and local export.
+    public static func meetingsReadable(recordMeetings: Bool, syncMeetings: Bool, syncedMeetingsShared: Bool) -> Bool {
+        recordMeetings || (syncMeetings && syncedMeetingsShared)
+    }
+
     /// The app's answer, from its switches as they are now.
-    public static func refusal(_ source: Source, meetings: Bool, recordings: Bool, imports: Bool) -> String? {
+    public static func refusal(_ source: Source, meetings: Bool, recordings: Bool, imports: Bool, syncMeetings: Bool = false) -> String? {
         switch source {
         case .meetings:
-            meetings ? nil : "Meetings is off in gob.lin, so I can't read meetings. Turn on Record meetings in gob.lin's Settings → Meeting Recording."
+            if meetings { return nil }
+            if syncMeetings {
+                return "Meetings aren't shared with AI apps. Turn on Let AI apps read meetings in gob.lin's Settings → Meeting Recording → AI apps, or turn on Record meetings."
+            }
+            return "Meetings is off in gob.lin, so I can't read meetings. Turn on Record meetings in gob.lin's Settings → Meeting Recording."
         case .recordings:
-            recordings ? nil : "Recordings aren't shared with AI apps. Turn on Let AI apps read recordings in gob.lin's Settings → Meeting Recording → AI apps."
+            return recordings ? nil : "Recordings aren't shared with AI apps. Turn on Let AI apps read recordings in gob.lin's Settings → Meeting Recording → AI apps."
         case .imports:
-            imports ? nil : "AI apps can't add recordings. Turn on Let AI apps add recordings in gob.lin's Settings → Meeting Recording → AI apps."
+            return imports ? nil : "AI apps can't add recordings. Turn on Let AI apps add recordings in gob.lin's Settings → Meeting Recording → AI apps."
         }
     }
 }

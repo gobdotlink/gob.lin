@@ -183,4 +183,167 @@ with tempfile.TemporaryDirectory(prefix="goblin-mcp-smoke-") as temporary:
     for flags in [("--root",), ("--root", "--recordings-root"), ("--root", temporary, "--root", temporary), ("--frob", temporary)]:
         assert json.loads(run("mcp", *flags, status=2).stderr)["error"]["code"] == "usage"
 
-print("CLI smoke passed: JSON/JSONL, recorded replay, isolated history export, ID-aligned eval, structured failures, local-only missing-model result, MCP stdio.")
+# Real GoblinApp executable on isolated synthetic storage (export + mcp).
+app_binary = binary_directory / "GoblinApp"
+ran_app_smoke = app_binary.is_file()
+if ran_app_smoke:
+    import hashlib
+    import plistlib
+
+    def run_app(*arguments, env_dir, status=0, input=None, extra_env=None):
+        env = dict(os.environ)
+        env["GOBLIN_DATA_DIR"] = str(env_dir)
+        if extra_env:
+            env.update(extra_env)
+        result = subprocess.run([str(app_binary), *map(str, arguments)], input=input, env=env, capture_output=True, text=True, timeout=20)
+        assert result.returncode == status, (arguments, result.returncode, result.stdout, result.stderr)
+        return result
+
+    with tempfile.TemporaryDirectory(prefix="goblin-app-export-smoke-") as temporary:
+        data_dir = Path(temporary)
+        meetings_dir = data_dir / "Meetings"
+        recordings_dir = data_dir / "Recordings"
+        meetings_dir.mkdir()
+        recordings_dir.mkdir()
+
+        # Seed a ready synced meeting (Sync Meetings ON, Record meetings OFF).
+        meeting_folder = "2027-01-15 080000 Synced standup"
+        meeting_id = hashlib.sha256(meeting_folder.encode("utf-8")).hexdigest()
+        m_dir = meetings_dir / meeting_folder
+        m_dir.mkdir()
+        (m_dir / "session.json").write_text(json.dumps({
+            "title": "Synced standup", "kind": "call", "source": "Zoom", "target": "Zoom",
+            "startedAt": "2027-01-15T08:00:00Z", "endedAt": "2027-01-15T08:15:00Z",
+            "maximumBacklog": 0, "decodeMilliseconds": []
+        }))
+        (m_dir / "microphone.wav").write_bytes(b"RIFF0000WAVE")
+        (m_dir / "transcript.json").write_text(json.dumps([
+            {"id": "22222222-2222-4222-8222-222222222222", "speaker": "Sam", "label": "Speaker 2", "track": "system", "start": 2.0, "end": 6.0, "text": "Ready for launch.", "words": []}
+        ]))
+        (meetings_dir / ".sync.json").write_text(json.dumps({"enabled": True}))
+
+        # Seed a core-ready X /video/2 recording with a verified frame and summary running.
+        rec_id = "11111111-2222-4333-8444-555555555555"
+        r_dir = recordings_dir / rec_id
+        (r_dir / "frames").mkdir(parents=True)
+        (r_dir / "frames" / "frame1.heic").write_bytes(b"synthetic-heic")
+        (r_dir / "media.mp4").write_bytes(b"synthetic-video")
+        (r_dir / "recording.json").write_text(json.dumps({
+            "id": rec_id, "title": "Clip two", "addedAt": 1800000000, "titled": False,
+            "source": {"name": "x.com", "link": {
+                "identity": "https://x.com/demo/status/777/video/2",
+                "page": "https://x.com/demo/status/777/video/2",
+                "needsFreshLink": False, "automatic": True, "channel": "demo"
+            }},
+            "media": {"duration": 45, "hasAudio": True, "hasVideo": True, "width": 720, "height": 1280},
+            "download": {"status": "done"}, "transcript": {"status": "done"},
+            "pictures": {"status": "done"}, "summary": {"status": "running"}
+        }))
+        (r_dir / "transcript.json").write_text(json.dumps({
+            "turns": [{"id": "33333333-3333-4333-8333-333333333333", "speaker": "Speaker 1", "label": "Speaker 1", "track": "system", "start": 1.0, "end": 4.0, "text": "Clip two speech.", "words": []}],
+            "engine": "test", "hasWordTimes": True, "createdAt": 1800000001
+        }))
+        (r_dir / "moments.json").write_text(json.dumps([
+            {"id": 1, "file": "frame1.heic", "at": 5.0, "spans": [{"start": 5.0, "end": 10.0}], "width": 720, "height": 1280, "reason": "scene", "text": "On slide"}
+        ]))
+
+        # With Sync Meetings ON alone (no opt-in, Record meetings OFF, recordings OFF): nothing is exposed!
+        lines0 = [json.loads(l) for l in run_app("export", env_dir=data_dir).stdout.splitlines()]
+        assert [r["op"] for r in lines0] == ["checkpoint"]
+        assert lines0[0]["sources"] == {"meetings": False, "recordings": False}
+        mcp_denied_reqs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_meetings", "arguments": {}}},
+        ]
+        mcp_denied = [json.loads(l) for l in run_app(
+            "mcp", env_dir=data_dir, input="".join(json.dumps(r) + "\n" for r in mcp_denied_reqs)
+        ).stdout.splitlines()]
+        assert mcp_denied[1]["result"]["isError"] is True
+        assert "Let AI apps read meetings" in mcp_denied[1]["result"]["content"][0]["text"]
+
+        # Opt into synced meetings only: meeting exports with opaque sha256 ID; recordings stay off.
+        with (data_dir / "preferences.plist").open("wb") as handle:
+            plistlib.dump({"mcpSyncedMeetingsEnabled": True}, handle)
+        lines1 = [json.loads(l) for l in run_app("export", "--since", lines0[0]["nextCursor"], env_dir=data_dir).stdout.splitlines()]
+        assert [r["op"] for r in lines1] == ["upsert", "checkpoint"]
+        assert lines1[0]["id"] == meeting_id and lines1[0]["kind"] == "meeting"
+        assert lines1[1]["sources"] == {"meetings": True, "recordings": False}
+        assert not lines1[1]["more"]
+        marker = json.loads((data_dir / "export.rev").read_text())
+        assert f"{marker['epoch']}:{marker['seq']}" == lines1[1]["nextCursor"]
+
+        # Enable recordings + imports in synthetic preferences.plist: recording exports incrementally!
+        with (data_dir / "preferences.plist").open("wb") as handle:
+            plistlib.dump({"mcpSyncedMeetingsEnabled": True, "mcpRecordingsEnabled": True, "mcpImportsEnabled": True}, handle)
+        lines2 = [json.loads(l) for l in run_app("export", "--since", lines1[1]["nextCursor"], env_dir=data_dir).stdout.splitlines()]
+        assert [r["op"] for r in lines2] == ["upsert", "checkpoint"]
+        assert lines2[0]["id"] == rec_id and lines2[0]["kind"] == "recording"
+        assert lines2[0]["url"] == "https://x.com/demo/status/777/video/2"
+        assert any(p.get("imagePath", "").endswith("/frames/frame1.heic") for p in lines2[0]["passages"])
+
+        # Expiring raw meeting audio and recording fetched media causes zero export churn.
+        (m_dir / "microphone.wav").unlink()
+        (r_dir / "media.mp4").unlink()
+        lines_no_churn = [json.loads(l) for l in run_app("export", "--since", lines2[1]["nextCursor"], env_dir=data_dir).stdout.splitlines()]
+        assert lines_no_churn == [lines2[1]], lines_no_churn
+
+        # Foreign cursor returns sole resync_required; bad args exit 2 with empty stdout.
+        resync = [json.loads(l) for l in run_app("export", "--since", "other:0", env_dir=data_dir).stdout.splitlines()]
+        assert resync == [{"op": "resync_required", "v": 1}]
+        bad = run_app("export", "--limit", "0", env_dir=data_dir, status=2)
+        assert bad.stdout == ""
+
+        # Delete meeting & verify opaque delete tombstone on incremental pull, zero deletes on fresh backfill,
+        # zero deleted title stored in export-ledger.json, and automatic repair of missing export.rev.
+        import shutil
+        shutil.rmtree(m_dir)
+        (data_dir / "export.rev").unlink()
+        lines3 = [json.loads(l) for l in run_app("export", "--since", lines2[1]["nextCursor"], env_dir=data_dir).stdout.splitlines()]
+        assert [r["op"] for r in lines3] == ["delete", "checkpoint"]
+        assert lines3[0]["id"] == meeting_id and lines3[0]["kind"] == "meeting"
+        assert "Synced standup" not in (data_dir / "export-ledger.json").read_text()
+        assert (data_dir / "export.rev").is_file()
+        fresh_after_delete = [json.loads(l) for l in run_app("export", env_dir=data_dir).stdout.splitlines()]
+        assert [r["op"] for r in fresh_after_delete] == ["upsert", "checkpoint"] and fresh_after_delete[0]["id"] == rec_id
+
+        # Storage error (Meetings is a file, not a directory) exits nonzero with empty stdout.
+        broken_dir = data_dir / "broken-env"
+        broken_dir.mkdir()
+        (broken_dir / "Meetings").write_text("not a dir")
+        with (broken_dir / "preferences.plist").open("wb") as handle:
+            plistlib.dump({"meetings.enabled": True}, handle)
+        err = run_app("export", env_dir=broken_dir, status=1)
+        assert err.stdout == "" and err.stderr != ""
+
+        # Real GoblinApp mcp honors sync-only opt-in and returns structuredContent on get_import_status & import_automatic_recording!
+        (m_dir).mkdir()
+        (m_dir / "session.json").write_text(json.dumps({
+            "title": "Synced standup", "kind": "call", "source": "Zoom", "target": "Zoom",
+            "startedAt": "2027-01-15T08:00:00Z", "endedAt": "2027-01-15T08:15:00Z",
+            "maximumBacklog": 0, "decodeMilliseconds": []
+        }))
+        (m_dir / "transcript.json").write_text(json.dumps([
+            {"id": "22222222-2222-4222-8222-222222222222", "speaker": "Sam", "label": "Speaker 2", "track": "system", "start": 2.0, "end": 6.0, "text": "Ready for launch.", "words": []}
+        ]))
+        mcp_reqs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_meetings", "arguments": {}}},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "get_import_status", "arguments": {"recording_id": rec_id}}},
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "import_automatic_recording", "arguments": {
+                "job_id": "aaaa0000-0000-4000-8000-000000000001", "url": "https://x.com/demo/status/777/video/2", "signature": "invalid"
+            }}},
+        ]
+        mcp_out = [json.loads(l) for l in run_app(
+            "mcp", env_dir=data_dir, extra_env={"GOBLIN_AUTOMATIC_IMPORTS": "1"},
+            input="".join(json.dumps(r) + "\n" for r in mcp_reqs)
+        ).stdout.splitlines()]
+        assert not mcp_out[1]["result"]["isError"] and "Synced standup" in mcp_out[1]["result"]["content"][0]["text"]
+        status_sc = mcp_out[2]["result"]["structuredContent"]
+        assert status_sc["status"] == "ready" and status_sc["ready"] is True
+        assert status_sc["summary_status"] == "running" and status_sc["url"] == "https://x.com/demo/status/777/video/2"
+        auto_sc = mcp_out[3]["result"]["structuredContent"]
+        assert mcp_out[3]["result"]["isError"] is True and auto_sc["status"] == "app_unavailable"
+        assert auto_sc["failure"] == {"code": "app_not_running", "retryable": True, "stage": "import"}
+
+app_status = "GoblinApp export" if ran_app_smoke else "GoblinApp export skipped (not built)"
+print(f"CLI smoke passed: JSON/JSONL, recorded replay, isolated history export, ID-aligned eval, structured failures, local-only missing-model result, MCP stdio, {app_status}.")

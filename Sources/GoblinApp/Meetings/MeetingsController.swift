@@ -362,7 +362,7 @@ final class MeetingsController: ObservableObject {
     nonisolated static let consentLine = MeetingCopy.consent
 
     init(defaults: UserDefaults, servicesEnabled: Bool, speechModels: SpeechModelService, gate: SpeechPriorityGate,
-         root: URL = MeetingStorage.root) {
+         root: URL = MeetingStorage.root, exportLedger: LibraryExportLedger? = nil) {
         self.defaults = defaults
         aiApps = AIAppsModel(defaults: defaults)
         self.servicesEnabled = servicesEnabled
@@ -375,7 +375,8 @@ final class MeetingsController: ObservableObject {
             try await speechModels.backgroundEngine()
         }, onDownload: speechDownload)
         library = MeetingLibrary(root: root, modelDownload: relay.send, transcribeLater: transcribeLater,
-                                 rememberVoices: { rememberVoices.value }, voiceModelDownload: relay.send)
+                                 rememberVoices: { rememberVoices.value }, voiceModelDownload: relay.send,
+                                 exportLedger: exportLedger)
         let people = library.people
         // Names in People read right in every transcript, even meetings they weren't matched in.
         MeetingVocabulary.peopleNames = { rememberVoices.value ? people.namesFromMeetings() : [] }

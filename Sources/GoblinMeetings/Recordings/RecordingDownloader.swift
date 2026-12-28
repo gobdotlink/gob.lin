@@ -140,35 +140,35 @@ public enum RecordingDownloader {
         let first = bytes.first { !($0 == 0x20 || (0x09...0x0D).contains($0) || [0xEF, 0xBB, 0xBF].contains($0)) }
         let isText = type.hasPrefix("text/") || type.contains("json") || type.contains("xml") || first == UInt8(ascii: "<") || first == UInt8(ascii: "{")
         if isText || bytes.isEmpty {
-            throw RecordingError.download("That address gave me a web page, not a recording. The link may have expired, or need you to be signed in.")
+            throw RecordingError.download("That address gave me a web page, not a recording. The link may have expired, or need you to be signed in.", code: .authRequired)
         }
-        guard type.hasPrefix("audio/") || type.hasPrefix("video/") else { throw RecordingError.download("What's at that address isn't a video or sound I can read.") }
+        guard type.hasPrefix("audio/") || type.hasPrefix("video/") else { throw RecordingError.download("What's at that address isn't a video or sound I can read.", code: .unsupportedMedia) }
         return url.pathExtension.lowercased()
     }
 
     /// Why a request failed, without the address.
     static func reason(_ error: URLError, site: String) -> RecordingError {
         switch error.code {
-        case .notConnectedToInternet, .dataNotAllowed, .internationalRoamingOff: .download("This Mac is offline. Connect it, then try again.")
-        case .cannotFindHost, .dnsLookupFailed: .download("I can't find \(site). Check the link, and that this Mac is online.")
-        case .cannotConnectToHost: .download("\(site) isn't answering. Try again later.")
-        case .timedOut: .download("\(site) stopped sending, so I gave up. Nothing was kept. Try again.")
-        case .networkConnectionLost: .download("The connection dropped partway, so nothing was kept. Try again.")
-        case .httpTooManyRedirects: .download("That link goes round in circles and never reaches a file.")
+        case .notConnectedToInternet, .dataNotAllowed, .internationalRoamingOff: .download("This Mac is offline. Connect it, then try again.", code: .networkError)
+        case .cannotFindHost, .dnsLookupFailed: .download("I can't find \(site). Check the link, and that this Mac is online.", code: .networkError)
+        case .cannotConnectToHost: .download("\(site) isn't answering. Try again later.", code: .networkError)
+        case .timedOut: .download("\(site) stopped sending, so I gave up. Nothing was kept. Try again.", code: .networkError)
+        case .networkConnectionLost: .download("The connection dropped partway, so nothing was kept. Try again.", code: .networkError)
+        case .httpTooManyRedirects: .download("That link goes round in circles and never reaches a file.", code: .unsupportedMedia)
         case .secureConnectionFailed, .serverCertificateUntrusted, .serverCertificateHasBadDate, .serverCertificateHasUnknownRoot,
              .serverCertificateNotYetValid, .appTransportSecurityRequiresSecureConnection:
-            .download("I couldn't make a secure connection to \(site).")
-        default: .download("I couldn't fetch that from \(site). Try again.")
+            .download("I couldn't make a secure connection to \(site).", code: .networkError)
+        default: .download("I couldn't fetch that from \(site). Try again.", code: .networkError)
         }
     }
 
     static func reason(status: Int, site: String) -> RecordingError {
         switch status {
-        case 401, 403: .download("\(site) wouldn't let me have it. The link may have expired, or need you to be signed in.")
-        case 404, 410: .download("There's nothing at that address any more.")
-        case 429: .download("\(site) has had too many requests from here. Wait a while, then try again.")
-        case 500...: .download("\(site) is having trouble (error \(status)). Try again later.")
-        default: .download("\(site) answered with something I didn't expect (\(status)).")
+        case 401, 403: .download("\(site) wouldn't let me have it. The link may have expired, or need you to be signed in.", code: .authRequired)
+        case 404, 410: .download("There's nothing at that address any more.", code: .mediaUnavailable)
+        case 429: .download("\(site) has had too many requests from here. Wait a while, then try again.", code: .rateLimited)
+        case 500...: .download("\(site) is having trouble (error \(status)). Try again later.", code: .networkError)
+        default: .download("\(site) answered with something I didn't expect (\(status)).", code: .downloadFailed)
         }
     }
 }

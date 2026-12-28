@@ -13,13 +13,13 @@ public struct MeetingLibrary: Sendable {
     /// run, and `voiceModelDownload` hears the voice model's.
     public init(root: URL = MeetingStorage.root, modelDownload: (@Sendable (Double?) -> Void)? = nil,
                 transcribeLater: MeetingLateTranscriber? = nil, rememberVoices: @escaping @Sendable () -> Bool = { false },
-                voiceModelDownload: (@Sendable (Double?) -> Void)? = nil) {
+                voiceModelDownload: (@Sendable (Double?) -> Void)? = nil, exportLedger: LibraryExportLedger? = nil) {
         let people = PeopleStore(meetingsRoot: root)
         self.people = people
         var options = MeetingPostProcessOptions(modelDownload: modelDownload, transcribeLater: transcribeLater)
         voices = MeetingVoiceOptions(enabled: rememberVoices, embed: VoiceprintEmbedder.lazy(download: voiceModelDownload), people: people)
         options.voices = voices
-        store = MeetingStore(root: root, options: options)
+        store = MeetingStore(root: root, options: options, exportLedger: exportLedger)
     }
 
     public func list() async -> [MeetingSummary] { await store.list() }

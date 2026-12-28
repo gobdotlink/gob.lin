@@ -82,14 +82,18 @@ public actor MeetingsMCPServer {
         var message: JSONValue
         var readFrom: [MCPLibraryAccess.Source] = []
         var isToolResult = false
+        var toolName: String? = nil
     }
 
     /// The reply as it can be sent now: one read from something switched off since is dropped for the reason.
     private func asOfNow(_ reply: Reply) -> JSONValue {
         guard let reason = reply.readFrom.lazy.compactMap(refusal).first else { return reply.message }
         let id = reply.message["id"] ?? .null
-        return reply.isToolResult ? ["jsonrpc": "2.0", "id": id, "result": Self.textResult(reason, isError: true)]
-            : Self.error(id: id, code: -32002, message: reason)
+        if reply.isToolResult {
+            let structured = reply.toolName.flatMap { MCPIngest.isIngestTool($0) ? MCPIngest.disabledStructured() : nil }
+            return ["jsonrpc": "2.0", "id": id, "result": Self.textResult(reason, isError: true, structuredContent: structured)]
+        }
+        return Self.error(id: id, code: -32002, message: reason)
     }
 
     private func handle(_ message: JSONValue) async -> Reply? {
@@ -101,10 +105,12 @@ public actor MeetingsMCPServer {
         guard let id = message["id"] else { return nil }
         let params = message["params"] ?? .object([:])
         let sources = Self.sources(method, params), open = sources.filter { refusal($0) == nil }
+        let toolName = method == "tools/call" ? params["name"]?.string : nil
         do {
             let result = try await result(method: method, params: params,
                                           refused: open.isEmpty && !sources.isEmpty ? sources.compactMap(refusal).joined(separator: " ") : nil)
-            return Reply(message: ["jsonrpc": "2.0", "id": id, "result": result], readFrom: open, isToolResult: method == "tools/call")
+            return Reply(message: ["jsonrpc": "2.0", "id": id, "result": result], readFrom: open,
+                         isToolResult: method == "tools/call", toolName: toolName)
         } catch let failure as RPCFailure {
             return Reply(message: Self.error(id: id, code: failure.code, message: failure.message), readFrom: open)
         } catch {
@@ -151,17 +157,22 @@ public actor MeetingsMCPServer {
             guard let tool = tools.first(where: { $0["name"]?.string == name }) else {
                 throw RPCFailure(code: -32602, message: "There's no tool called \(name).")
             }
-            if let refused { return Self.textResult(refused, isError: true) }
             let arguments = params["arguments"] ?? .object([:])
+            let requestedID = arguments["recording_id"]?.string.flatMap(UUID.init(uuidString:))
+            if let refused {
+                let structured = MCPIngest.isIngestTool(name) ? MCPIngest.disabledStructured(recordingID: requestedID) : nil
+                return Self.textResult(refused, isError: true, structuredContent: structured)
+            }
             do {
                 try Arguments(arguments, now: now(), timeZone: timeZone).check(against: tool["inputSchema"])
                 if let group = Self.groups.first(where: { $0.has(name) }) {
-                    return ["content": .array(try await group.call(name, arguments, library)), "isError": false]
+                    return try await group.call(name, arguments, library).jsonValue()
                 }
                 return Self.textResult(try await call(name, arguments), isError: false)
             } catch {
                 // A tool's own failure goes back as its result, so the model reads it and can try again.
-                return Self.textResult(Self.words(for: error), isError: true)
+                let structured = MCPIngest.isIngestTool(name) ? MCPIngest.invalidRequestStructured(recordingID: requestedID) : nil
+                return Self.textResult(Self.words(for: error), isError: true, structuredContent: structured)
             }
         case "resources/list":
             let meetings = refused == nil ? await query.meetingList() : []
@@ -371,15 +382,15 @@ public actor MeetingsMCPServer {
     struct ToolGroup: Sendable {
         let tools: [JSONValue]
         let sources: [MCPLibraryAccess.Source]
-        let call: @Sendable (String, JSONValue, MCPLibraryContext) async throws -> [JSONValue]
+        let call: @Sendable (String, JSONValue, MCPLibraryContext) async throws -> MCPToolResult
 
         func has(_ name: String) -> Bool { tools.contains { $0["name"]?.string == name } }
     }
 
     static let groups = [
-        ToolGroup(tools: MCPFind.tools, sources: [.meetings, .recordings]) { try await MCPFind.call($0, $1, context: $2) },
-        ToolGroup(tools: MCPBrowse.tools, sources: [.recordings]) { try await MCPBrowse.call($0, $1, context: $2) },
-        ToolGroup(tools: MCPIngest.tools, sources: [.imports]) { try await MCPIngest.call($0, $1, context: $2) },
+        ToolGroup(tools: MCPFind.tools, sources: [.meetings, .recordings]) { MCPToolResult(content: try await MCPFind.call($0, $1, context: $2)) },
+        ToolGroup(tools: MCPBrowse.tools, sources: [.recordings]) { MCPToolResult(content: try await MCPBrowse.call($0, $1, context: $2)) },
+        ToolGroup(tools: MCPIngest.tools, sources: [.imports]) { await MCPIngest.callStructured($0, $1, context: $2) },
     ]
 
     /// Every tool, whatever is switched on: apps read the list once, and a refusal says what to turn on.
@@ -437,8 +448,8 @@ public actor MeetingsMCPServer {
 
     // MARK: Encoding
 
-    static func textResult(_ text: String, isError: Bool) -> JSONValue {
-        ["content": [["type": "text", "text": .string(text)]], "isError": .bool(isError)]
+    static func textResult(_ text: String, isError: Bool, structuredContent: JSONValue? = nil) -> JSONValue {
+        MCPToolResult(content: [["type": "text", "text": .string(text)]], structuredContent: structuredContent, isError: isError).jsonValue()
     }
 
     static func error(id: JSONValue, code: Int, message: String) -> JSONValue {

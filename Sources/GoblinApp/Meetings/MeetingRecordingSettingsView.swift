@@ -6,6 +6,7 @@ import UserNotifications
 /// Settings → Meeting Recording: the switch, what happens when a call starts, and what's kept.
 struct MeetingRecordingSettingsView: View {
     @ObservedObject var meetings: MeetingsController
+    @ObservedObject var meetingsSync: MeetingsSyncModel
     /// Shows the People page.
     var openPeople: () -> Void = {}
     @ObservedObject private var systemAudio = SystemAudioAccess.shared
@@ -77,7 +78,7 @@ struct MeetingRecordingSettingsView: View {
         // Recordings use the notes model too, and AI apps can read them, with or without meetings.
         if meetings.enabled { recordingOptions } else {
             MeetingNotesSettingsSection(model: meetings.notes)
-            AIAppsSettingsSection(model: meetings.aiApps, meetingsOn: false)
+            AIAppsSettingsSection(model: meetings.aiApps, recordMeetings: false, syncMeetings: meetingsSync.isOn)
         }
     }
 
@@ -148,7 +149,7 @@ struct MeetingRecordingSettingsView: View {
             }
         } header: { CapsHeader("Speakers") }
         MeetingNotesSettingsSection(model: meetings.notes)
-        AIAppsSettingsSection(model: meetings.aiApps, meetingsOn: true)
+        AIAppsSettingsSection(model: meetings.aiApps, recordMeetings: true, syncMeetings: meetingsSync.isOn)
         Section {
             LabeledContent {
                 Text("1 week").foregroundStyle(.secondary)

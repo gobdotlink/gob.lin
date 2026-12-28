@@ -86,10 +86,18 @@ public final class MCPImportDesk {
     }
 
     nonisolated static let off = MCPLibraryAccess.refusal(.imports, meetings: false, recordings: false, imports: false) ?? "AI apps can't add recordings."
-    static let unsigned = "gob.lin couldn't confirm that this request was signed on this Mac, so nothing was added."
-    static let unusable = "gob.lin couldn't add that. Check that it's there, and that it's audio or video macOS can play."
+    nonisolated static let unsigned = "gob.lin couldn't confirm that this request was signed on this Mac, so nothing was added."
+    nonisolated static let unusable = "gob.lin couldn't add that. Check that it's there, and that it's audio or video macOS can play."
     /// Asked for and not in the library yet, at most.
     static let limit = 20
+
+    nonisolated static func refusalClassification(for reason: String) -> (status: String, code: RecordingFailureCode) {
+        if reason == Self.off { return ("disabled", .importsDisabled) }
+        if reason == Self.unsigned { return ("refused", .invalidSignature) }
+        if reason.contains("already waiting") { return ("refused", .queueFull) }
+        if reason == Self.unusable { return ("refused", .unusable) }
+        return ("refused", .invalidRequest)
+    }
 
     public private(set) var asked: [Ask] = []
     /// Since launch, by the ID the AI app was given. Only in memory, as a link can hold a secret.
@@ -249,12 +257,14 @@ final class MCPImportPort {
     /// Waits a few seconds at most.
     nonisolated static func send(_ request: MCPImportRequest, to root: URL) throws -> MCPImportReply {
         guard let port = CFMessagePortCreateRemote(nil, name(root) as CFString) else {
-            throw MCPIngest.Failure("gob.lin isn't open, so nothing can be added. Ask the person to open it, then try again.")
+            throw MCPIngest.Failure("gob.lin isn't open, so nothing can be added. Ask the person to open it, then try again.",
+                                    status: "app_unavailable", code: .appNotRunning, appOpen: false)
         }
         var reply: Unmanaged<CFData>?
         let sent = CFMessagePortSendRequest(port, 0, try JSONEncoder().encode(request) as CFData, 3, 3, CFRunLoopMode.defaultMode.rawValue, &reply)
         guard sent == kCFMessagePortSuccess, let data = reply?.takeRetainedValue() as Data? else {
-            throw MCPIngest.Failure("gob.lin didn't answer in time. Try again in a moment.")
+            throw MCPIngest.Failure("gob.lin didn't answer in time. Try again in a moment.",
+                                    status: "app_unavailable", code: .appTimeout, appOpen: false)
         }
         return try JSONDecoder().decode(MCPImportReply.self, from: data)
     }

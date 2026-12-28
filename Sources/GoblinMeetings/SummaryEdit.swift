@@ -167,7 +167,10 @@ extension MeetingStore {
         let directory = try directory(for: id)
         guard var notes = MeetingNotesFile.stored(directory), version == nil || version == notes.writtenAt else { return SummaryEdit(changes: []) }
         let made = notes.make(edit, reading: try notesReading(id))
-        if !made.changes.isEmpty { try MeetingNotesFile.write(notes, to: directory) }
+        if !made.changes.isEmpty {
+            try MeetingNotesFile.write(notes, to: directory)
+            exportLedger?.noteMeetingChanged(id, directory: directory)
+        }
         return made
     }
 }

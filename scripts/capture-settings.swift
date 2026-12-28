@@ -473,8 +473,9 @@ struct SettingsCapture {
                 if wanted("meetings") || only == "ai-apps" {
                     let aiApps = model.meetings.aiApps
                     let usual: [AIApp: AIAppConnectionState] = [.claudeCode: .connected, .codex: .notConnected, .claudeDesktop: .notInstalled]
-                    // Nobody gets recordings without saying so, and a yes to adding never outlives the yes to reading.
-                    precondition(!aiApps.readsRecordings && !aiApps.addsRecordings, "An app connected earlier must not get recordings")
+                    // Nobody gets synced meetings or recordings without saying so, and a yes to adding never outlives the yes to reading.
+                    precondition(!aiApps.readsSyncedMeetings && !aiApps.readsRecordings && !aiApps.addsRecordings,
+                                 "An app connected earlier must not get synced meetings or recordings")
                     aiApps.addsRecordings = true
                     precondition(!defaults.bool(forKey: MCPLibraryAccess.importsKey), "Adding needs reading")
                     aiApps.readsRecordings = true
@@ -484,9 +485,18 @@ struct SettingsCapture {
                     aiApps.readsRecordings = true
                     precondition(!aiApps.addsRecordings, "Turning reading back on must not bring adding back")
                     aiApps.readsRecordings = false
-                    for (name, meetingsOn, reads, adds) in [("", true, false, false), ("-recordings", true, true, false), ("-adding", true, true, true),
-                                                            ("-meetings-off", false, false, false), ("-meetings-off-recordings", false, true, false),
-                                                            ("-none", false, false, false), ("-failed", true, true, false)] {
+                    for (name, recordOn, syncOn, readsSynced, reads, adds) in [
+                        ("", true, false, false, false, false),
+                        ("-recordings", true, false, false, true, false),
+                        ("-adding", true, false, false, true, true),
+                        ("-meetings-off", false, false, false, false, false),
+                        ("-meetings-off-recordings", false, false, false, true, false),
+                        ("-sync-only-off", false, true, false, false, false),
+                        ("-sync-only-on", false, true, true, false, false),
+                        ("-none", false, false, false, false, false),
+                        ("-failed", true, false, false, true, false),
+                    ] {
+                        aiApps.readsSyncedMeetings = readsSynced
                         aiApps.readsRecordings = reads
                         aiApps.addsRecordings = adds
                         switch name {
@@ -495,22 +505,38 @@ struct SettingsCapture {
                                                           failure: .init(app: .claudeDesktop, connecting: true, message: "claude_desktop_config.json isn't valid JSON, so I left it alone."))
                         default: aiApps.usePreview(usual)
                         }
-                        let section = Form { AIAppsSettingsSection(model: aiApps, meetingsOn: meetingsOn) }.formStyle(PlateFormStyle())
+                        let height: CGFloat = (!recordOn && syncOn) ? 430 : 372
+                        let section = Form {
+                            AIAppsSettingsSection(model: aiApps, recordMeetings: recordOn, syncMeetings: syncOn)
+                        }.formStyle(PlateFormStyle())
                             .frame(width: 760).background(GoblinBrand.caseBackground)
                         for dark in [false, true] {
-                            try await shoot("settings-ai-apps" + name + (dark ? "-dark" : ""), section, size: NSSize(width: 760, height: 372), dark: dark)
+                            try await shoot("settings-ai-apps" + name + (dark ? "-dark" : ""), section, size: NSSize(width: 760, height: height), dark: dark)
                         }
                     }
                     // Back to the ordinary fixture for the captures after this.
+                    aiApps.readsSyncedMeetings = false
                     aiApps.readsRecordings = false
                     aiApps.usePreview(usual)
-                    // The page with Meetings off, where the section still shows.
+                    // The page with Meetings off, where the section still shows (without and with Sync Meetings on).
                     defaults.set(false, forKey: MeetingsController.enabledKey)
                     model.settingsSelection = .meetingRecording
                     for dark in [false, true] {
                         try await shoot("meeting-recording-off-ai-apps" + (dark ? "-dark" : ""), SettingsView(model: model, speechModels: model.speechModels),
                                         size: compactSize ?? NSSize(width: 1040, height: 900), dark: dark)
                     }
+                    model.meetingsSync.preview(.syncing)
+                    for dark in [false, true] {
+                        try await shoot("meeting-recording-sync-only-off" + (dark ? "-dark" : ""), SettingsView(model: model, speechModels: model.speechModels),
+                                        size: compactSize ?? NSSize(width: 1040, height: 960), dark: dark)
+                    }
+                    aiApps.readsSyncedMeetings = true
+                    for dark in [false, true] {
+                        try await shoot("meeting-recording-sync-only-on" + (dark ? "-dark" : ""), SettingsView(model: model, speechModels: model.speechModels),
+                                        size: compactSize ?? NSSize(width: 1040, height: 960), dark: dark)
+                    }
+                    aiApps.readsSyncedMeetings = false
+                    model.meetingsSync.preview(.off)
                     defaults.set(true, forKey: MeetingsController.enabledKey)
                 }
                 if wanted("meetings") || only == "meetings-empty" {

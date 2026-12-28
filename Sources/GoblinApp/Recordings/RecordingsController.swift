@@ -202,7 +202,9 @@ final class RecordingsController: ObservableObject {
         let source = RecordingSource(name: link.site, link: link.saved)
         if let here = await store.existing(source), removals[here.id] == nil {
             // Pasted again because the saved address wasn't enough, or in the hope it works this time.
-            if let stage = wantsLink.removeValue(forKey: here.id) ?? (here.fetchesAgain(askedByPerson: askedByPerson) ? .download : nil) { run(here.id, stage, link: link) }
+            if let stage = wantsLink.removeValue(forKey: here.id) ?? (here.fetchesAgain(askedByPerson: askedByPerson) ? .download : nil) {
+                await startStage(here.id, stage, link: link)
+            }
             return (here.id, false)
         }
         try await store.add(Recording(id: id, title: Self.title(of: link), source: source))
@@ -290,27 +292,31 @@ final class RecordingsController: ObservableObject {
     private func run(_ id: UUID, _ stage: RecordingStage, link: RecordingLink? = nil) {
         // Work being stopped takes anything asked for now with it.
         guard servicesEnabled, !quitting, !stopping.contains(id) else { return }
-        Task {
-            guard let recording = try? await store.recording(id), !recording[stage].isOpen else { return }
-            var stages: Set = [stage]
-            if let source = recording.source.link {
-                // Fetched media goes after a week, so looking at it again starts by fetching it.
-                if source.mediaFile == nil { stages.insert(.download) }
-                if stages.contains(.download), link == nil, source.needsFreshLink, !queue.hasLink(id) {
-                    wantsLink[id] = stage
-                    linkRequest = .again(recording)
-                    return
-                }
+        Task { await startStage(id, stage, link: link) }
+    }
+
+    private func startStage(_ id: UUID, _ stage: RecordingStage, link: RecordingLink? = nil) async {
+        // Work being stopped takes anything asked for now with it.
+        guard servicesEnabled, !quitting, !stopping.contains(id) else { return }
+        guard let recording = try? await store.recording(id), !recording[stage].isOpen else { return }
+        var stages: Set = [stage]
+        if let source = recording.source.link {
+            // Fetched media goes after a week, so looking at it again starts by fetching it.
+            if source.mediaFile == nil { stages.insert(.download) }
+            if stages.contains(.download), link == nil, source.needsFreshLink, !queue.hasLink(id) {
+                wantsLink[id] = stage
+                linkRequest = .again(recording)
+                return
             }
-            if stages.contains(.download) { stages.formUnion([.transcript, .pictures].filter { recording[$0].canRetry }) }
-            do {
-                try await store.update(id) { [stages] in $0.wait(for: stages, link: link) }
-                onlyVoiceprints.remove(id)
-                // Pasting a signed video's link fetches it once without its limit.
-                queue.add(id, link: link, once: recording.source.link?.automatic == true)
-            } catch { problem = error.localizedDescription }
-            await changed(id)
         }
+        if stages.contains(.download) { stages.formUnion([.transcript, .pictures].filter { recording[$0].canRetry }) }
+        do {
+            try await store.update(id) { [stages] in $0.wait(for: stages, link: link) }
+            onlyVoiceprints.remove(id)
+            // Pasting a signed video's link fetches it once without its limit.
+            queue.add(id, link: link, once: recording.source.link?.automatic == true)
+        } catch { problem = error.localizedDescription }
+        await changed(id)
     }
 
     /// Asks for the file again after it moved.

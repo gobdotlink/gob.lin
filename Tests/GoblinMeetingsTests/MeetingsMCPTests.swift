@@ -521,11 +521,18 @@ private final class SharedLibrary: Sendable {
 }
 
 @Test func mcpAppRefusalsNameTheSwitch() {
-    func refusal(_ source: MCPLibraryAccess.Source) -> String? { MCPLibraryAccess.refusal(source, meetings: false, recordings: false, imports: false) }
+    func refusal(_ source: MCPLibraryAccess.Source, syncMeetings: Bool = false) -> String? {
+        MCPLibraryAccess.refusal(source, meetings: false, recordings: false, imports: false, syncMeetings: syncMeetings)
+    }
     #expect(refusal(.meetings)?.contains("Turn on Record meetings") == true)
+    #expect(refusal(.meetings, syncMeetings: true)?.contains("Turn on Let AI apps read meetings") == true)
     #expect(refusal(.recordings)?.contains("Turn on Let AI apps read recordings") == true)
     #expect(refusal(.imports)?.contains("Turn on Let AI apps add recordings") == true)
     #expect(MCPLibraryAccess.Source.allCases.allSatisfy { MCPLibraryAccess.refusal($0, meetings: true, recordings: true, imports: true) == nil })
+    #expect(MCPLibraryAccess.meetingsReadable(recordMeetings: true, syncMeetings: false, syncedMeetingsShared: false))
+    #expect(!MCPLibraryAccess.meetingsReadable(recordMeetings: false, syncMeetings: true, syncedMeetingsShared: false))
+    #expect(MCPLibraryAccess.meetingsReadable(recordMeetings: false, syncMeetings: true, syncedMeetingsShared: true))
+    #expect(!MCPLibraryAccess.meetingsReadable(recordMeetings: false, syncMeetings: false, syncedMeetingsShared: true))
 }
 
 @Test func mcpErrorsNeverNameAPlaceOnThisMac() {
