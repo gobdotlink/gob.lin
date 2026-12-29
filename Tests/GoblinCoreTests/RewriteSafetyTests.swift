@@ -12,6 +12,11 @@ private struct StubReply: Sendable {
 
 private final class RewriteStubState: @unchecked Sendable {
     static let shared = RewriteStubState()
+    /// For a step that runs out of time: its last request can start after the next step was prepared, and must not take that one's reply.
+    static let late = RewriteStubState()
+    static func answering(_ request: URLRequest) -> RewriteStubState {
+        request.value(forHTTPHeaderField: "Authorization") == "Bearer late" ? late : shared
+    }
     private let lock = NSLock()
     private var replies: [StubReply] = []
     private var responder: (@Sendable (URLRequest) -> StubReply)?
@@ -51,7 +56,7 @@ private final class RewriteStubProtocol: URLProtocol, @unchecked Sendable {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
-        let route = RewriteStubState.shared.next(request)
+        let route = RewriteStubState.answering(request).next(request)
         let deliver: @Sendable (StubReply) -> Void = { [weak self] reply in
             guard let self else { return }
             self.lock.withLock {
@@ -136,9 +141,9 @@ struct RewriteSafetyTests {
         #expect(state.received().count == 1)
 
         let schema = #"{"error":{"param":"response_format","message":"Invalid JSON schema"}}"#
-        state.prepare([StubReply(status: 422, body: schema, delay: 0.15), StubReply(status: 200, body: ok.body, delay: 0.2)])
+        RewriteStubState.late.prepare([StubReply(status: 422, body: schema, delay: 0.15), StubReply(status: 200, body: ok.body, delay: 0.2)])
         await #expect(throws: RewriteFailure.timeout) {
-            try await VoiceCommand.apply("uppercase", to: "yes", settings: settings, apiKey: "fixture", session: stubSession(), timeout: 0.28)
+            try await VoiceCommand.apply("uppercase", to: "yes", settings: settings, apiKey: "late", session: stubSession(), timeout: 0.28)
         }
 
         // An explicit model-wide schema refusal stays omitted across subsequent effort retries.

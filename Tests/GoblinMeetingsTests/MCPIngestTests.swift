@@ -35,7 +35,10 @@ private final class Bench {
         }
         holder.bench = self
         desk = MCPImportDesk(automaticKey: folder.appendingPathComponent("key"), allowed: { [unowned self] in on.withLock { $0.recordings && $0.imports } },
-                             enqueue: { [unowned self] work in if held != nil { held?.append(work) } else { Task { await work() } } }) { [unowned self] source, id, approved in
+                             // The work reaches back here, so it keeps the bench until it's through: a test can end before it.
+                             enqueue: { [unowned self] work in
+                                 if held != nil { held?.append(work) } else { Task { [self] in await work(); withExtendedLifetime(self) {} } }
+                             }) { [unowned self] source, id, approved in
             brought.append(source)
             let made: RecordingSource, link: RecordingLink?
             switch source {
