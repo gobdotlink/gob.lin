@@ -216,6 +216,8 @@ Right-clicking or Control-clicking the menu-bar icon opens a native menu instead
 
 ⌃⌥B brings the menu-bar icon back when the notch or a crowd of other icons hides it. It works from any app and moves the icon to the right-hand end, beside macOS's own, where it stays until someone drags it. If it still can't be seen there, General opens instead. Settings lists it as Show in Menu Bar.
 
+Opening gob.lin again while it's running, from Finder or Spotlight, brings its main window forward on the page it was last on, or the setup window while that's open.
+
 ### Sidekick
 
 `Sources/GoblinApp/Meetings/Sidekick*.swift`. Live captions while a meeting records, on by default (Settings › Meeting Recording › Show Sidekick). It is the overlay's dark glass and the overlay's whimsy budget.

@@ -22,6 +22,14 @@ struct HistoryLayoutChecks {
         model.openWindow = { openedWindows.append($0) }
         model.openSettings(.insights)
         precondition(model.settingsSelection == .insights)
+        // Opening gob.lin again brings the window back on the page it was on.
+        let lifecycle = GoblinApplicationDelegate()
+        lifecycle.model = model
+        for visible in [false, true] {
+            openedWindows = []
+            precondition(!lifecycle.applicationShouldHandleReopen(NSApp, hasVisibleWindows: visible))
+            precondition(openedWindows == ["settings"] && model.settingsSelection == .insights)
+        }
         model.openHistory(.withWarnings)
         precondition(model.settingsSelection == .history && model.history.filter == .withWarnings)
         model.history.searchText = "stale search"

@@ -12,9 +12,10 @@ gob.lin needs a Mac with Apple silicon and macOS 26 or later.
 3. Open gob.lin from Applications. macOS asks once whether to open an app
    downloaded from the internet; choose **Open**.
 4. gob.lin lives in the menu bar, with no Dock icon. If the notch or other icons
-   hide it, press Control-Option-B to bring it back. Its first run asks for
-   microphone and Accessibility access. Hold the talk key and read the sample
-   sentence to practice. Practice stays out of History and skips AI cleanup.
+   hide it, press Control-Option-B to bring it back, or open gob.lin again to
+   bring up its main window. Its first run asks for microphone and Accessibility
+   access. Hold the talk key and read the sample sentence to practice. Practice
+   stays out of History and skips AI cleanup.
 
 gob.lin checks for updates at launch and every hour, and installs one when you
 choose **Install & relaunch**. Updates keep your settings, history and permissions.

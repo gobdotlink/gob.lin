@@ -20,6 +20,13 @@ final class GoblinApplicationDelegate: NSObject, NSApplicationDelegate {
         if AppModel.runsFromDiskImage { DispatchQueue.main.async { [weak self] in self?.warnAboutDiskImage() } }
     }
 
+    /// Opening gob.lin while it's running, from Finder or Spotlight. There's no Dock icon and the menu-bar
+    /// one can be hidden, so without this it looks as if nothing happened.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        model?.showMainWindow()
+        return false
+    }
+
     /// Opened from a disk image or a read-only copy macOS made of it, gob.lin can't update, and a disk image's copy stops
     /// working once it's ejected.
     private func warnAboutDiskImage() {

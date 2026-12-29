@@ -172,6 +172,9 @@ final class PermissionModel: NSObject, ObservableObject, NSWindowDelegate {
         NSWorkspace.shared.open(url)
     }
 
+    /// The setup window is open, minimised or behind others included.
+    var isSettingUp: Bool { onboarding != nil }
+
     func showOnboarding() {
         guard monitorSystem else { return }
         if onboarding == nil {

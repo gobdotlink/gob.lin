@@ -40,6 +40,11 @@ extension AppModel {
         }
     }
 
+    /// The main window on the page it was last on, or setup while that's open.
+    func showMainWindow() {
+        if permissions.isSettingUp { permissions.showOnboarding() } else { openWindow?("settings") }
+    }
+
     func openSettings(_ section: SettingsSection) {
         settingsSelection = section
         openWindow?("settings")
