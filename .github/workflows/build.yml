@@ -1,19 +1,15 @@
 name: Build
 
-# Pull requests build on each push; main builds after each merge, and its runs create the caches
-# that pull requests restore.
+# Pull requests build on each push. GitHub often has no Mac free, which left main marked as failed after merges that
+# had already been checked, so main builds once a week and by hand. Those runs create the caches that pull requests
+# restore; GitHub drops one that's gone unused for a week.
 on:
-  push:
-    branches: [main]
-    # A release commit changes only these two files. scripts/release.sh has already built and tested it, and
-    # the Release workflow compiles it again. Pull requests that change them still build.
-    paths-ignore:
-      - Resources/Info.plist
-      - Sources/GoblinCore/GoblinMetadata.swift
   pull_request:
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
 
-# A newer push to a pull request replaces its unfinished run. Each main push gets its own group, so
-# every merge is built. A job saves its cache only when no entry has that key yet.
+# A newer push to a pull request replaces its unfinished run. Other runs each get their own group.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
@@ -93,7 +89,7 @@ jobs:
       # Only main saves, for pull requests to restore. An entry is about 1 GB of the repository's 10 GB.
       # It can't be replaced under the same key, so it is saved only once every check has passed.
       - uses: actions/cache/save@v6
-        if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
         with:
           path: .build
           key: ${{ steps.cache.outputs.cache-primary-key }}
