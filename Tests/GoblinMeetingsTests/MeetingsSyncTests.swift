@@ -355,6 +355,31 @@ private actor Cloud {
     #expect(await mac.folders == [first])
 }
 
+/// The engine fetches a page again when applying it throws, so the error has to reach it, and the second try has to end
+/// where an unbroken one would.
+@Test func aPageStoppedByABusyMeetingArrivesWholeTheNextTime() async throws {
+    let base = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: base) }
+    let mac = Device(base, "mac"), phone = Device(base, "phone"), cloud = Cloud()
+    let first = try await mac.record("2027-02-01 090000 First").id, busy = try await mac.record("2027-02-02 090000 Busy").id
+    let last = try await mac.record("2027-02-03 090000 Last").id
+    try await cloud.push(mac)
+    try await cloud.pull(phone)
+    for id in [first, busy, last] { try await mac.store.rename(id, title: "Renamed") }
+    try await cloud.push(mac)
+    let page = await cloud.records(of: MeetingSyncRecord.type).sorted { String(decoding: $0.body, as: UTF8.self) < String(decoding: $1.body, as: UTF8.self) }
+    let damaged = SyncedRemoteRecord(name: UUID().uuidString, type: MeetingSyncRecord.type, body: Data("{\"folder\":".utf8),
+                                     formatVersion: 1, serverFields: Data())
+
+    await phone.store.setRecording(busy, true)
+    await #expect(throws: MeetingStoreError.self) { try await phone.sync.applyRemote(saves: [damaged] + page, deletions: []) }
+    await phone.store.setRecording(busy, false)
+    try await phone.sync.applyRemote(saves: [damaged] + page, deletions: [])
+
+    #expect(await phone.store.list().map(\.title) == ["Renamed", "Renamed", "Renamed"])
+    #expect(try await phone.sync.pendingChanges() == SyncedLibraryPending())
+}
+
 @Test func aCopiedFolderGetsItsOwnRecordAndDeletingFindsTheRecordByFolder() async throws {
     let base = try Fixtures.temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: base) }

@@ -232,7 +232,8 @@ extension MeetingStore {
                 _ = try? removeMeeting(id, &ledger)
                 continue
             }
-            look(at: meeting.directory, &row)
+            // The parsed files are autoreleased: without a pool every meeting's stay in memory until the last one is read.
+            autoreleasepool { look(at: meeting.directory, &row) }
             ledger.meetings[id] = row
         }
     }

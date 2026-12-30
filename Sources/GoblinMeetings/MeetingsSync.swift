@@ -302,7 +302,7 @@ extension MeetingStore {
                 if try removeMeeting(name, &ledger) { changed.meetings = true }
             }
             for record in saves where record.type == MeetingSyncRecord.type {
-                if try applyMeeting(record, &ledger) { changed.meetings = true }
+                if try autoreleasepool(invoking: { try applyMeeting(record, &ledger) }) { changed.meetings = true }
             }
             let people = saves.filter { $0.type == PeopleSync.personType || $0.type == PeopleSync.declinedType }
             let gone = deletions.filter { ledger.people[$0] != nil }
