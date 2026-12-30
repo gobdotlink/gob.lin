@@ -71,6 +71,8 @@ public actor HistoryStore {
     // The same actor commits retention changes and command writes. A finishing command
     // cannot submit a stale preference while Save and Apply is awaiting the database.
     private var retention: HistoryRetention
+    /// Saved recordings being made smaller, by dictation.
+    private var shrinking: [UUID: Task<Void, Never>] = [:]
 
     public static func defaultDirectory() throws -> URL {
         try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
@@ -94,7 +96,10 @@ public actor HistoryStore {
         self.deviceID = database.deviceID
         try database.trimCommands(retention, now: now)
         // An existing History may lack the indexes. Building them reads all of it, so opening doesn't wait for that.
-        Task(priority: .utility) { [weak self] in await self?.buildIndexes() }
+        Task(priority: .utility) { [weak self] in
+            await self?.buildIndexes()
+            await self?.removeSpareRecordings()
+        }
     }
 
     /// Adds the indexes a History from an older gob.lin lacks, letting anything waiting go first after each one. One
@@ -216,10 +221,58 @@ public actor HistoryStore {
             // Counted for the Hoard as it's saved, so nothing that removes it later can take it back. A failure here
             // never fails the save: the next count picks it up.
             try? database.transaction { try countForHoardQuietly() }
+            if let copiedAudio, copiedAudio.pathExtension == "wav" { shrink(copiedAudio, of: saved.id) }
             return saved
         } catch {
             if let copiedAudio { try? FileManager.default.removeItem(at: copiedAudio) }
             throw error
+        }
+    }
+
+    /// Replaces a saved WAV with a FLAC of the same samples, usually under half its size. The dictation keeps its WAV until the
+    /// FLAC has been read back and compared, and for good if anything fails. Only the swap runs on this actor.
+    private func shrink(_ wav: URL, of id: UUID) {
+        let flac = wav.deletingPathExtension().appendingPathExtension("flac")
+        shrinking[id] = Task(priority: .utility) {
+            let swapped = await LosslessAudio.write(wav, to: flac) && (try? swap(wav, for: flac, of: id)) == true
+            try? FileManager.default.removeItem(at: swapped ? wav : flac)
+            shrinking[id] = nil
+        }
+    }
+
+    /// False if the dictation was deleted meanwhile.
+    private func swap(_ wav: URL, for flac: URL, of id: UUID) throws -> Bool {
+        defer {
+            try? database.run("PRAGMA fullfsync = OFF")
+            try? database.run("PRAGMA synchronous = NORMAL")
+        }
+        // The WAV is deleted next, so wait for this to reach the disk itself, which macOS's SQLite otherwise puts off.
+        try database.run("PRAGMA synchronous = FULL")
+        try database.run("PRAGMA fullfsync = ON")
+        var swapped = false
+        try database.transaction {
+            guard FileManager.default.fileExists(atPath: flac.path) else { return }
+            swapped = try !database.query("""
+                UPDATE entries SET audio_filename = ?1, metadata = json_set(metadata, '$.audioFilename', ?1)
+                WHERE id = ?2 AND audio_filename = ?3 RETURNING id
+                """, [.text(flac.lastPathComponent), .text(id.uuidString), .text(wav.lastPathComponent)]).isEmpty
+        }
+        return swapped
+    }
+
+    /// Quitting during `shrink` can leave a recording as both WAV and FLAC. Only the one its dictation names stays,
+    /// settled in a transaction because another process may be swapping them.
+    func removeSpareRecordings() {
+        let folder = directory.appendingPathComponent("audio", isDirectory: true)
+        let names = Set((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [])
+        for flac in names where flac.hasSuffix(".flac") {
+            let wav = String(flac.dropLast(4)) + "wav"
+            guard names.contains(wav) else { continue }
+            try? database.transaction {
+                let kept = try database.query("SELECT audio_filename FROM entries WHERE audio_filename IN (?, ?)", [.text(flac), .text(wav)])
+                guard kept.count == 1 else { return }
+                try FileManager.default.removeItem(at: audioURL(filename: kept[0][0] == flac ? wav : flac))
+            }
         }
     }
 
@@ -488,7 +541,9 @@ public actor HistoryStore {
         try recordChange(id, change)
     }
 
-    public func audioFileURL(for id: UUID) throws -> URL? {
+    /// Waits for `shrink`, so the file is still there when the caller opens it.
+    public func audioFileURL(for id: UUID) async throws -> URL? {
+        await shrinking[id]?.value
         guard let filename = try entry(id: id).audioFilename else { return nil }
         return try audioURL(filename: filename)
     }
@@ -896,6 +951,10 @@ public actor HistoryStore {
     private func date(_ value: String?) -> Date? { value.flatMap(Double.init).map(Date.init(timeIntervalSince1970:)) }
 
     private func removeAudioIfPresent(_ audio: URL) throws {
+        // `shrink` may be writing a FLAC of it, or have been stopped before deleting the WAV.
+        if let other = ["wav": "flac", "flac": "wav"][audio.pathExtension] {
+            try? FileManager.default.removeItem(at: audio.deletingPathExtension().appendingPathExtension(other))
+        }
         do { try FileManager.default.removeItem(at: audio) }
         catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile { }
     }

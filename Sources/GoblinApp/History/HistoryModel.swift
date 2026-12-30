@@ -68,6 +68,7 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published var rewriteAction: ReprocessAction?
     @Published private(set) var retention: HistoryRetention
     @Published private(set) var playingEntryID: UUID?
+    private var playRequest: UUID?
     @Published private(set) var lastFailure: DiagnosticFailure?
     var onRecorded: ((HistoryEntry) -> Void)?
     /// Told about every write here, so iCloud hears about it.
@@ -303,8 +304,13 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     func play(_ entry: HistoryEntry) async {
         if playingEntryID == entry.id { stopAudio(); return }
+        let request = UUID()
+        playRequest = request
         do {
-            guard let audio = try await store?.audioFileURL(for: entry.id) else {
+            let file = try await store?.audioFileURL(for: entry.id)
+            // Another Play, or Stop, while a just-saved recording was being made smaller.
+            guard playRequest == request else { return }
+            guard let audio = file else {
                 errorMessage = "This dictation has no saved audio."
                 lastFailure = .historyOperationFailed
                 return
@@ -350,6 +356,7 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     func stopAudio() {
+        playRequest = nil
         player?.stop()
         player = nil
         playingEntryID = nil
@@ -359,7 +366,10 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
         let playerID = ObjectIdentifier(player)
         Task { @MainActor [weak self] in
             guard self?.player.map(ObjectIdentifier.init) == playerID else { return }
+            // A Play still waiting for its file goes on.
+            let waiting = self?.playRequest
             self?.stopAudio()
+            self?.playRequest = waiting
             if !flag { self?.lastFailure = .historyOperationFailed; self?.errorMessage = "Playback of the saved audio failed." }
         }
     }
