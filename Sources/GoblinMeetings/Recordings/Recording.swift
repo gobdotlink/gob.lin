@@ -291,6 +291,17 @@ public struct RecordingTranscript: Codable, Sendable, Equatable {
     var showsSpeakers: Bool { labels.count > 1 || turns.contains { $0.speaker != $0.label ?? $0.speaker } }
 }
 
+/// A recording's transcript without its words' times, as `SpokenTurn` is a meeting's turn: it can't be encoded either. What
+/// `RecordingTranscript` can't read, this can't, but for what is in the lists of words.
+struct SpokenRecording: Decodable {
+    var turns: [SpokenTurn]
+    var engine: String
+    var hasWordTimes: Bool
+    var speakersNote: String?
+    var missingNote: String?
+    var createdAt: Date
+}
+
 /// A picture kept from a video, with every stretch it was showing.
 public struct RecordingMoment: Codable, Sendable, Equatable, Hashable, Identifiable {
     /// 1, 2, 3… Never reused within a recording: summaries cite a picture by it.

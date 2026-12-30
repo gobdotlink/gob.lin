@@ -75,6 +75,10 @@ public actor RecordingStore {
         return transcript
     }
 
+    /// What was said and by which label, for search. Read outside the actor, so several go at once: a save replaces the
+    /// whole file, so this has the one before or the one after.
+    nonisolated func spoken(_ id: UUID) -> SpokenRecording? { read(SpokenRecording.self, Self.transcriptFile, id) }
+
     /// Voice label → the name it's shown by: the one the person gave it, or whose voice it is for sure.
     public func speakerNames(_ id: UUID) -> [String: String] { namesAndGuesses(id).names }
     /// `speakerNames`, and which of them nobody gave.
@@ -689,7 +693,7 @@ public actor RecordingStore {
         return decoder
     }
 
-    private func read<Value: Decodable>(_ type: Value.Type, _ file: String, _ id: UUID) -> Value? {
+    private nonisolated func read<Value: Decodable>(_ type: Value.Type, _ file: String, _ id: UUID) -> Value? {
         (try? Data(contentsOf: directory(id).appendingPathComponent(file))).flatMap { try? Self.decoder.decode(type, from: $0) }
     }
 

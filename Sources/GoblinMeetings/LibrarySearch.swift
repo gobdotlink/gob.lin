@@ -169,7 +169,7 @@ public actor LibrarySearch {
         await withTaskGroup(of: Read.self) { group in
             // A few at a time: text waiting to be numbered takes far more memory than it does after.
             var waiting = changed[...]
-            for _ in 0..<6 { if let read = waiting.popFirst() { group.addTask(operation: read) } }
+            for _ in 0..<MeetingQuery.readsAtOnce { if let read = waiting.popFirst() { group.addTask(operation: read) } }
             while let read = await group.next() {
                 current[read.item.id] = entry(read)
                 if let next = waiting.popFirst(), !Task.isCancelled { group.addTask(operation: next) }
@@ -231,16 +231,16 @@ public actor LibrarySearch {
     }
 
     private static func passages(_ recording: Recording, _ moments: [RecordingMoment], names: [String: String], forAIApps: Bool, in store: RecordingStore) async -> [MeetingQuery.Passage] {
-        let transcript = await store.transcript(recording.id), notVoices = await store.notVoices(recording.id)
+        let turns = store.spoken(recording.id)?.turns ?? [], notVoices = await store.notVoices(recording.id)
         // One voice nobody named has nothing to say about who spoke.
-        let named = !names.isEmpty || (transcript?.labels.count ?? 0) > 1
-        // By `names`, which the entry is known by: the transcript's own can have changed since.
-        var found = (transcript?.turns ?? []).map { turn in
+        let named = !names.isEmpty || Set(turns.map { $0.label ?? $0.speaker }).count > 1
+        // By `names`, which the entry is known by: they can have changed since.
+        var found = turns.map { turn in
             let label = turn.label ?? turn.speaker
             return MeetingQuery.Passage(source: .transcript, speaker: named && !notVoices.contains(label) ? names[label] ?? label : nil, start: turn.start, end: turn.end, text: turn.text)
         }
         if var summary = await store.summary(recording.id) {
-            if forAIApps { summary = MCPBrowse.shared(summary, of: recording, transcript, names: names) }
+            if forAIApps { summary = MCPBrowse.shared(summary, of: recording, said: turns.map(\.text), names: names) }
             func add(_ text: String, at: Double?, picture: Int? = nil) {
                 guard !text.isEmpty else { return }
                 found.append(.init(source: .summary, speaker: nil, start: at, end: nil, text: summary.resolve(text, names: names), picture: picture))

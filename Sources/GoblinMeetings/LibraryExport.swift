@@ -982,7 +982,7 @@ public final class LibraryExportLedger: Sendable {
 
         // 1. AI Summary (if written), redacted for private link filenames.
         if let rawSummary = read(RecordingSummary.self, RecordingStore.summaryFile) {
-            let summary = MCPBrowse.shared(rawSummary, of: recording, transcript, names: names)
+            let summary = MCPBrowse.shared(rawSummary, of: recording, said: transcript?.turns.map(\.text) ?? [], names: names)
             func resolve(_ text: String) -> String { summary.resolve(text, names: names).trimmingCharacters(in: .whitespacesAndNewlines) }
             let overview = resolve(summary.overview)
             if !overview.isEmpty { passages.append(LibraryExportPassage(text: overview)) }
