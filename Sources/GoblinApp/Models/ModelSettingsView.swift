@@ -465,8 +465,10 @@ struct RecordingModelSection: View {
 
     private var parakeetRow: some View {
         let current = model.active == .parakeet, here = downloaded.contains(parakeet.id)
-        return ModelRowLayout(name: parakeet.name, summary: dictation.servesMeetings ? "The default. Shared with dictation."
-                                : "The default. Dictation uses \(dictation.name) instead.", current: current, grows: true) {
+        let summary = dictation.servesMeetings ? "The default. Shared with dictation."
+            : dictation != SpeechModelCatalog.cohereNano ? "The default. Dictation uses \(dictation.name) instead."
+            : current ? "Dictation uses \(dictation.name) instead." : "Also knows Russian, Ukrainian and Czech."
+        return ModelRowLayout(name: parakeet.name, summary: summary, current: current, grows: true) {
             recordingModelDetails(modelSize(parakeet), name: parakeet.name, codes: parakeet.capabilities.languageCodes)
         } action: {
             if current {
@@ -532,6 +534,7 @@ private struct OptionalModelRow: View {
         case .downloading: "New recordings use \(inUse) until this is ready."
         case .preparing where choice == .cohere: "Downloaded. Checking it can take a few minutes, after any call or dictation ends."
         case .preparing: "Downloaded. Checking that it works here, after any call or dictation ends."
+        case .ready where shared && model.active == choice: "Shared with dictation. Faster than the full model."
         case .notInstalled, .ready: choice == .cohere ? "Best for accuracy. Takes longer than Nano." : "Faster than the full model, with a smaller download."
         }
     }

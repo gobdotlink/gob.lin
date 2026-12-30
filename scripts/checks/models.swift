@@ -316,6 +316,28 @@ private final class DownloadFixtureProtocol: URLProtocol, @unchecked Sendable {
         for _ in 0..<200 where !both.sharesNano { try await Task.sleep(for: .milliseconds(20)) }
         let stays = try FileManager.default.contentsOfDirectory(atPath: nano.path)
         try expect(stays == ["model-q8q4"], "Deleting the first Nano took the smaller one too")
+        // Where nobody has chosen, recordings start with the Nano that dictation has, if it knows this Mac's languages and works here.
+        try FileManager.default.removeItem(at: nano)
+        func start(_ languages: [String], saved: String? = nil) async throws -> RecordingSpeechModel {
+            defaults.removeObject(forKey: RecordingSpeechModel.choiceKey)
+            if let saved { defaults.set(saved, forKey: RecordingSpeechModel.choiceKey) }
+            let model = open(helpers: helpers)
+            model.startWithNano(languages: languages)
+            for _ in 0..<500 where model.pending != nil { try await Task.sleep(for: .milliseconds(20)) }
+            return model
+        }
+        func saved() -> String? { defaults.string(forKey: RecordingSpeechModel.choiceKey) }
+        try expect(try await start(["en-GB"])[.nano].state == .notInstalled && saved() == nil, "Recordings downloaded Nano without being asked")
+        try pretend("cohere-transcribe-2-nano", ["cohere-transcribe-2-nano"], record: nil)
+        let refused = try await start(["en-GB"])
+        guard case .failed = refused[.nano].state else { throw CheckFailure(message: "Recordings started with a Nano that wasn't checked") }
+        try expect(refused.active == .parakeet && saved() == nil, "Recordings started with a Nano that doesn't work")
+        refused.startWithNano(languages: ["en-GB"])
+        try expect(refused.pending == nil, "A Nano that doesn't work is tried each time dictation loads its model")
+        try pretend("cohere-transcribe-2-nano", ["cohere-transcribe-2-nano"], record: "prepared-q8q4.json")
+        try expect(try await start(["uk-UA", "en-US"]).active == .parakeet, "Recordings started with a model that doesn't know this Mac's languages")
+        try expect(try await start(["en-GB"], saved: "parakeet").active == .parakeet, "Parakeet was chosen for recordings and replaced")
+        try expect(try await start(["en-GB"]).active == .nano && saved() == "cohere-nano", "Recordings didn't start with dictation's Nano")
         // Dictation's files went away while recordings used them: the next recording gets Parakeet instead of failing.
         try pretend("cohere-transcribe-2-nano", ["cohere-transcribe-2-nano"], record: "prepared-q8q4.json")
         defaults.set("cohere-nano", forKey: RecordingSpeechModel.choiceKey)
@@ -347,7 +369,7 @@ private final class DownloadFixtureProtocol: URLProtocol, @unchecked Sendable {
                    "A build without the helper left its files or compiled cache behind")
         let folders = ["Apple M1", "Apple M3 Max", "Apple M4 Pro", "Apple M5", "Apple M6", ""].map { RecordingSpeechModel.encoder(for: $0)?.folder }
         try expect(folders == ["encoder-fp16", "encoder-fp16", "encoder", "encoder", nil, nil], "A chip got another chip's Neural Engine files")
-        print("PASS recordings start with Parakeet, go on with the model in use until another is ready, and fail where someone sees it")
+        print("PASS recordings start with Parakeet or dictation's Nano, go on with the model in use until another is ready, and fail where someone sees it")
     }
 
     @MainActor private static func settle(_ service: SpeechModelService) async throws {

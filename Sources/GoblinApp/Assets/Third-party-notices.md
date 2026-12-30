@@ -30,7 +30,7 @@ The original goblin sprites come from the owner's gob.lin brand kit. Only visual
 
 ## Recordings transcribers
 
-Two separate programs inside the app run Cohere Transcribe: for dictation, and for recordings when someone chooses it for them. `scripts/build-transcriber.sh` builds both. `goblin-transcriber` is for the larger model, from our `Helpers/Transcriber` and these pinned dependencies:
+Two separate programs inside the app run Cohere Transcribe: for dictation and for recordings. `scripts/build-transcriber.sh` builds both. `goblin-transcriber` is for the larger model, from our `Helpers/Transcriber` and these pinned dependencies:
 
 - Vein's speech engine by Aiden Kim — commit `a6f04d70388ec2e7551e43423f87e11fca3e6cf2`, MIT. [Pinned source](https://github.com/AidenGeunGeun/Vein/tree/a6f04d70388ec2e7551e43423f87e11fca3e6cf2). Only its engine and Metal kernels are built, unmodified; its app, fonts and updater are not. The part that finds each word in the sound is rewritten from Hugging Face Transformers (Cohere, Hugging Face; Apache License 2.0).
 - Blood's standard library — version 0.0.26, Copyright (c) 2026 Anomaly, MIT. [Source](https://github.com/anomalyco/blood/tree/v0.0.26). It is compiled into the program, with Żmij (MIT), a step of Dragonbox (Apache License 2.0 with LLVM Exceptions), constants from FDLIBM and tables from Unicode (Unicode License V3). The compiler is used while building only and isn't distributed.

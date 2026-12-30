@@ -113,6 +113,7 @@ final class RecordingsController: ObservableObject {
     private var quitting = false
     private var watching: AnyCancellable?
     private var watchingAccess: AnyCancellable?
+    private var startingWithNano: AnyCancellable?
     private var cleanup: AnyCancellable?
 
     private struct SummaryRequest {
@@ -137,6 +138,11 @@ final class RecordingsController: ObservableObject {
         speechModel.dictationUsesNano = { [weak speechModels] in
             guard let speechModels else { return false }
             return [speechModels.selectedModel, speechModels.pendingModel].contains(SpeechModelCatalog.cohereNano)
+        }
+        if servicesEnabled {
+            startingWithNano = speechModels?.$state.filter { $0 == .ready }.sink { [weak self, weak speechModels] _ in
+                Task { @MainActor in if speechModels?.selectedModel == SpeechModelCatalog.cohereNano { self?.speechModel.startWithNano() } }
+            }
         }
         // It tells before it changes, so this looks right after.
         watching = notes.objectWillChange.sink { [weak self] in

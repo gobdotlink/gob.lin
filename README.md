@@ -200,10 +200,11 @@ apart, and keeps the pictures from a video that show something new, with their t
 searchable. **Write Summary** turns it into illustrated notes with your own Codex or
 Claude Code; points play from their place in the original. It works with Meetings off.
 
-Parakeet transcribes them unless you choose another model in Settings → Advanced → Speech Models.
+They start with Nano where dictation has it and it knows your Mac's languages, and with Parakeet otherwise;
+choose another in Settings → Advanced → Speech Models.
 **Cohere Transcribe 2.0 Nano** is a 486 MB download, and **Cohere Transcribe 2.0** is 3.8 GB, slower and more
 accurate. Both know 14 languages. Dictation on a new install starts with Nano and shares its
-download; Parakeet is another 483 MB, fetched the first time a meeting or recording uses it.
+download; Parakeet is another 483 MB, fetched the first time a meeting, an offer to record one, or a recording needs it.
 
 Direct links to media files work as they are. YouTube and other video pages need
 [yt-dlp](https://github.com/yt-dlp/yt-dlp), which gob.lin doesn't include:

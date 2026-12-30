@@ -1023,6 +1023,7 @@ struct SettingsCapture {
             try await page("dictation-differs", dictation: whisper, size: size, dark: dark)
             try await page("shared-nano", [.nano: .ready], dictation: nano, size: size, dark: dark)
             try await page("small-window-shared-nano", [.nano: .ready], dictation: nano, size: small, dark: dark)
+            try await page("starts-with-nano", [.nano: .ready], active: .nano, dictation: nano, size: size, dark: dark)
             try await page("downloading-nano", [.nano: .downloading(0.41)], pending: .nano, size: size, dark: dark)
             // From one downloaded model to the other: the first goes on until the second is ready.
             try await page("downloading-full", [.nano: .ready, .cohere: .downloading(0.41)], active: .nano, pending: .cohere, size: size, dark: dark)

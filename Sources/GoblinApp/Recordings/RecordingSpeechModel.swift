@@ -234,6 +234,15 @@ final class RecordingSpeechModel: ObservableObject {
         }
     }
 
+    /// Where nobody has chosen, recordings start with Nano too once dictation has it, unless this Mac has a language that only
+    /// Parakeet knows. Nothing is downloaded for that, and Parakeet stays if Nano doesn't work here.
+    func startWithNano(languages: [String] = Locale.preferredLanguages) {
+        guard !isPreview, defaults.string(forKey: Self.choiceKey) == nil, pending == nil, smallNano.isDownloaded,
+              [.ready, .notInstalled].contains(self[.nano].state),
+              SpeechModelCatalog.firstModel(languages: languages, runsNano: smallNano.helper != nil) == SpeechModelCatalog.cohereNano else { return }
+        choose(.nano)
+    }
+
     /// Stops getting one. What has come stays, and the next try goes on from there.
     func cancel() {
         guard !isPreview, let choice = pending else { return }
@@ -245,7 +254,7 @@ final class RecordingSpeechModel: ObservableObject {
     /// Deletes a model's files, those of an unfinished download too.
     func remove(_ choice: Choice) {
         guard !isPreview, let place = places[choice] else { return }
-        let couldBeInUse = self[choice].state == .ready
+        let couldBeInUse = self[choice].state == .ready, isFirst = choice == .nano && !sharesNano
         if pending == choice { cancel() }
         if active == choice { active = .parakeet }
         if case .unavailable = self[choice].state {} else { models[choice]?.state = .notInstalled }
@@ -260,7 +269,7 @@ final class RecordingSpeechModel: ObservableObject {
             if couldBeInUse { try await self?.transcriptEnds() }
             // Someone may have chosen it for dictation meanwhile, or have the smaller one beside the first. What only recordings had
             // goes all the same.
-            let shared = choice == .nano && (self?.dictationUsesNano() == true || self?.sharesNano == false)
+            let shared = choice == .nano && (isFirst || self?.dictationUsesNano() == true)
             try await Task.detached {
                 for old in shared ? Self.firstNano(in: place.root) : [place.root] where FileManager.default.fileExists(atPath: old.path) {
                     try FileManager.default.removeItem(at: old)
