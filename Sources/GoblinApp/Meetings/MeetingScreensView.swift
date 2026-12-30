@@ -94,8 +94,15 @@ struct MeetingScreensContext {
 /// Screen images drawn at the size they're shown: read off the main thread and downsampled with ImageIO, since a
 /// meeting can have dozens of screens at full resolution.
 enum ScreenImages {
+    /// Aims for 128 MB, about what the longest recording's page draws; NSCache decides when to let go of pictures and
+    /// which. Without a limit, every recording and meeting opened kept its pictures until the app quit. A view holds on
+    /// to the one it shows.
     // NSCache is safe to use from any thread.
-    nonisolated(unsafe) private static let cache = NSCache<NSString, CGImage>()
+    nonisolated(unsafe) private static let cache = {
+        let cache = NSCache<NSString, CGImage>()
+        cache.totalCostLimit = 128 << 20
+        return cache
+    }()
 
     @MainActor static func cached(_ url: URL, pixels: Int, revision: Int = 0) -> CGImage? {
         cache.object(forKey: key(url, pixels, revision))
@@ -110,7 +117,7 @@ enum ScreenImages {
                                             kCGImageSourceThumbnailMaxPixelSize: pixels, kCGImageSourceShouldCacheImmediately: true]
             return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
         }.value
-        if let image { cache.setObject(image, forKey: key) }
+        if let image { cache.setObject(image, forKey: key, cost: image.bytesPerRow * image.height) }
         return image
     }
 
