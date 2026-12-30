@@ -21,7 +21,7 @@ public struct ExcerptPart: Sendable, Equatable {
 public actor MeetingQuery {
     public let store: MeetingStore
     private let timeZone: TimeZone
-    private var cache: [String: (stamp: [Stamp], content: MeetingContent)] = [:]
+    private(set) var cache: [String: (stamp: [Stamp], content: MeetingContent)] = [:]
 
     public init(root: URL = MeetingStorage.root, timeZone: TimeZone = .current) {
         store = MeetingStore(root: root)
@@ -304,11 +304,12 @@ public actor MeetingQuery {
 
     public func meetingList() async -> [MeetingSummary] { await allMeetings() }
 
-    /// Reads every meeting once, so the first search doesn't wait for it.
+    /// Reads every meeting once, so the first search doesn't wait for it. Whatever is asked meanwhile goes first.
     public func warm() async {
         for meeting in await allMeetings() {
             if Task.isCancelled { return }
             _ = content(meeting)
+            await Task.yield()
         }
     }
 

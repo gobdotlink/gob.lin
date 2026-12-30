@@ -108,6 +108,47 @@ func aDamagedTranscriptIsStillDamaged(_ json: String) async throws {
     #expect(try await query.search(.init(query: "kestrel")).hasPrefix("12 passages in 12 meetings"))
 }
 
+@Test func meetingsReadBeforeAnythingIsAskedLetACallGoFirst() async throws {
+    let root = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    for number in 100..<200 { try write(transcript("kestrel"), try Fixtures.meeting(in: root, name: "2027-01-15 080000 Meeting \(number)", seconds: 1)) }
+    // A few tries, as a busy Mac can keep this test waiting until everything is read.
+    for _ in 0..<20 {
+        let query = MeetingQuery(root: root)
+        async let warming: Void = query.warm()
+        var read = 0
+        while read == 0 { read = await query.cache.count }
+        await warming
+        #expect(await query.cache.count == 100)
+        if read < 100 { return }
+    }
+    Issue.record("Every call waited for all the meetings to be read.")
+}
+
+@Test func whatChangesWhileMeetingsAreReadAheadIsSeen() async throws {
+    let root = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    var folders: [URL] = []
+    for number in 100..<160 {
+        folders.append(try Fixtures.meeting(in: root, name: "2027-01-15 080000 Meeting \(number)", seconds: 1))
+        try write(transcript("kestrel \(number)"), folders[number - 100])
+    }
+    let query = MeetingQuery(root: root)
+    async let warming: Void = query.warm()
+    for round in 0..<10 {
+        try FileManager.default.removeItem(at: folders.remove(at: round * 3))
+        try write(transcript("osprey number \(round)"), folders[round * 4])
+        folders.append(try Fixtures.meeting(in: root, name: "2027-01-16 080000 Added \(round)", seconds: 1))
+        try write(transcript("kestrel added"), folders[folders.count - 1])
+        let fresh = MeetingQuery(root: root)
+        #expect(await query.listMeetings(.init()) == fresh.listMeetings(.init()))
+        for word in ["kestrel", "osprey"] { #expect(try await query.search(.init(query: word)) == fresh.search(.init(query: word))) }
+    }
+    await warming
+    #expect(await query.listMeetings(.init()) == MeetingQuery(root: root).listMeetings(.init()))
+    #expect(await Set(query.cache.keys) == Set(folders.map(\.lastPathComponent)))
+}
+
 // Recordings: the same, read beside the store while it saves.
 
 private func recordingTurn(_ index: Int, _ text: String, _ label: String? = nil) -> TranscriptTurn {
