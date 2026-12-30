@@ -65,7 +65,8 @@ PY
 # Validate before committing/publishing. A failure restores the version files.
 swift build --build-tests --disable-index-store
 GOBLIN_PREBUILT=1 scripts/smoke.sh
-swift test --skip-build
+# One at a time, as on GitHub: many tests reading audio at once can leave no thread for any of them to finish on.
+swift test --skip-build --no-parallel
 GOBLIN_PREBUILT=1 scripts/check-updates.sh
 python3 scripts/check-repository.py
 git add Resources/Info.plist Sources/GoblinCore/GoblinMetadata.swift
