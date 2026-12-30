@@ -39,10 +39,10 @@ if [ "$(cat "$nano/stamp" 2>/dev/null)" != "$stamp" ]; then
 fi
 
 engine=https://github.com/AidenGeunGeun/Vein.git
-engine_commit=d1266a626fa3879c56c73dcfeb9b379786b5c2b6
-compiler_version=0.0.24
+engine_commit=a6f04d70388ec2e7551e43423f87e11fca3e6cf2
+compiler_version=0.0.26
 compiler=https://github.com/anomalyco/blood/releases/download/v$compiler_version/blood-$compiler_version-macos-arm64.tar.gz
-compiler_sha256=092cfc0b1a1b47b59e237d0ccf419a0c39ccc57e2f88b348fea947490574fac7
+compiler_sha256=d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028
 
 output=.build/transcriber
 stamp=$(cat scripts/build-transcriber.sh Helpers/Transcriber/* | shasum -a 256 | cut -d' ' -f1)

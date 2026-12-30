@@ -64,12 +64,16 @@ priv fn kernels() -> str needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno 
 
 /// The encoder for the Neural Engine as far as this Mac runs it. Where it doesn't, the GPU works alone, and the second value says why.
 priv fn open_neural(gpu: metal.Gpu, folder: Option<str>, layers: u64) -> (Option<neural.Encoder>, str)
-    needs { neural.Sys, metal.Sys, std.sys.Fs, std.Unsafe } fails { metal.Error }
+    needs { neural.Sys, metal.Sys, std.sys.Clock, std.sys.Fs, std.Unsafe } fails { metal.Error }
 {
     let .Some(sections) = folder else { return (.None, "no encoder for it") }
     if !neural.allowed(gpu) { return (.None, "not used on ${gpu.name()}") }
     if layers == 0 { return (.None, "the GPU alone is faster here") }
-    let encoder = neural.Encoder.open(gpu, sections, layers, { _ => {} }) catch { neural.Error { what } => return (.None, what), _ => ? }
+    // It takes busy threads for a Neural Engine that isn't used. The sound may still be coming in, so it looks again a moment later.
+    let encoder = neural.Encoder.open(gpu, sections, layers, { _ => {} }, || std.sys.Clock.sleep(std.time.millis(100))) catch {
+        neural.Error { what } => return (.None, what)
+        _ => ?
+    }
     let note = encoder.refused.clone() ?? ""
     (.Some(encoder), note)
 }
@@ -340,7 +344,7 @@ priv fn write_all(r: Request, gpu: metal.Gpu, wanted: std.sync.Channel<()>, open
     let m = model.Model.open(r.folder)?
     defer model.Model.close(move m)?
     let prompt = m.prompt(r.language, r.mode)?
-    let work = Work { engine: vein.Engine.load(gpu, m, r.folder, r.settings.multiply)?, settings: r.settings, encoder: .None, prompt, last: .None, missing: 0 }
+    let work = Work { engine: vein.Engine.load(gpu, m, r.folder, r.settings)?, settings: r.settings, encoder: .None, prompt, last: .None, missing: 0 }
     defer Work.close(move work)
 
     let samples: Vec<f32> = []
@@ -401,7 +405,7 @@ priv fn prepare(folder: str, encoder: Option<str>)
 
 /// Opens what [[transcribe]] opens and nothing else, so that macOS has its copy the next time.
 priv fn restore(encoder: str, settings: schedule.Settings)
-    needs { neural.Sys, metal.Sys, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.Unsafe } fails { neural.Error, metal.Error, std.os.Errno, std.sys.IoError }
+    needs { neural.Sys, metal.Sys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.Unsafe } fails { neural.Error, metal.Error, std.os.Errno, std.sys.IoError }
 {
     say(Loading {})?
     let pool = metal.Pool.open()
