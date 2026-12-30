@@ -97,7 +97,9 @@ enum MeetingSyncRecord {
             recorded["stopReason"] = session.stopReason
             recorded["language"] = session.language
         }
-        if MeetingMetadata.read(directory).interrupted { recorded["interrupted"] = true }
+        let metadata = MeetingMetadata.read(directory)
+        if metadata.interrupted { recorded["interrupted"] = true }
+        recorded["sharedHash"] = metadata.sharedHash
         let participants = MeetingParticipants.read(directory)
         if !participants.all.isEmpty { recorded["participants"] = participants.all }
         recorded["me"] = participants.me
@@ -159,6 +161,7 @@ enum MeetingSyncRecord {
         var metadata = MeetingMetadata()
         metadata.syncID = id
         metadata.interrupted = recorded["interrupted"] as? Bool ?? false
+        metadata.sharedHash = recorded["sharedHash"] as? String
         metadata.audioDeletedAt = Date()
         try metadata.write(directory)
     }

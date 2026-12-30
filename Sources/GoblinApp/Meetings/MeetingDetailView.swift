@@ -493,8 +493,9 @@ struct MeetingDetailView: View {
     /// Two voices become one. When someone on the call has no voice yet, the line saying so offers to name the merged
     /// voice after them instead: two voices the diarizer kept apart are more likely that person than the same one twice.
     private func merge(_ lane: MeetingLane, into other: MeetingLane) {
-        // A voice heard beside you didn't come through the call, so it isn't anyone the call listed.
-        let unmatched = inPerson || lane.isOnMicrophoneOnly ? []
+        // A voice heard beside you didn't come through the call, so it isn't anyone the call listed. Nor may one be in a
+        // meeting someone shared, which doesn't say.
+        let unmatched = inPerson || meeting.isShared || lane.isOnMicrophoneOnly ? []
             : SpeakerSuggestions.unmatched(lanes: lanes, participants: detail?.participants ?? MeetingParticipants())
         let missing = unmatched.count == 1 ? unmatched[0] : nil
         let warning = unmatched.isEmpty ? nil

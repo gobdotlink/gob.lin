@@ -48,6 +48,9 @@ public struct MeetingSummary: Codable, Sendable, Identifiable, Hashable {
     /// The meeting came from another device and was never recorded on this one. Its recording stayed there, so there
     /// is nothing here to play or to process again; `hasAudio` is false for another reason than deleted audio.
     public var recordedElsewhere = false
+    /// Someone sent it in a file (`SharedMeeting`), which doesn't say which voices came through the call and which were in
+    /// the room, nor whether the person here was there.
+    public var isShared = false
 }
 
 public struct MeetingDetail: Codable, Sendable {
@@ -116,6 +119,8 @@ struct MeetingMetadata: Codable, Sendable, Equatable {
     /// The meeting's name in iCloud, the same on every device, given when Sync Meetings first sees it. The folder's
     /// name can't be one: it can hold any text.
     var syncID: UUID?
+    /// SHA-256 of the file someone shared this meeting in, so opening the file again finds it (see `SharedMeeting`).
+    var sharedHash: String?
 
     init() {}
 
@@ -128,6 +133,7 @@ struct MeetingMetadata: Codable, Sendable, Equatable {
         audioDeletedAt = try container.decodeIfPresent(Date.self, forKey: .audioDeletedAt)
         pending = try container.decodeIfPresent(Bool.self, forKey: .pending) ?? false
         syncID = try container.decodeIfPresent(UUID.self, forKey: .syncID)
+        sharedHash = try container.decodeIfPresent(String.self, forKey: .sharedHash)
     }
 
     static func read(_ directory: URL) -> MeetingMetadata {
@@ -1055,7 +1061,8 @@ public actor MeetingStore {
                               hasAudio: audioBytes.contains { $0 > 44 },
                               starred: metadata.starred, failure: failure, directory: files.directory,
                               stopReason: session?.stopReason, kind: session?.kind ?? .call,
-                              screens: screenCount > 0 ? screenCount : nil, recordedElsewhere: !Self.wasRecordedHere(files.exists))
+                              screens: screenCount > 0 ? screenCount : nil, recordedElsewhere: !Self.wasRecordedHere(files.exists),
+                              isShared: metadata.sharedHash != nil)
     }
 
     /// Whether the folder holds anything a recording wrote: its live lines, or a track's audio. A meeting that arrived

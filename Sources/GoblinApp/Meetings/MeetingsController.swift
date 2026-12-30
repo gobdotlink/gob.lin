@@ -759,9 +759,10 @@ final class MeetingsController: ObservableObject {
         NSWorkspace.shared.open(NotificationAccess.settingsURL(bundleID: Bundle.main.bundleIdentifier))
     }
 
-    func refreshList() {
+    @discardableResult
+    func refreshList() -> Task<Void, Never> {
         let library = library
-        Task {
+        return Task {
             let list = await library.list()
             if list != meetings { meetings = list }
             if hasMeetings == list.isEmpty { hasMeetings.toggle() }
@@ -821,6 +822,7 @@ final class MeetingsController: ObservableObject {
         }
         // Launch repair can take long, or wait for a model; what's finished needn't. It runs this again for what it repairs.
         cleanup.run()
+        MeetingShareCopy.removeOld()
     }
 
     // MARK: Remember voices

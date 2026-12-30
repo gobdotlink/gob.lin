@@ -64,7 +64,12 @@ final class AppModel: ObservableObject {
     /// A dictation History should select when it opens, e.g. from a popover row.
     @Published var historyFocus: UUID?
     /// Set by the app scene: opens a window by id and brings gob.lin forward.
-    var openWindow: ((String) -> Void)?
+    var openWindow: ((String) -> Void)? {
+        didSet { if !sharedMeetingsToOpen.isEmpty { openSharedMeetings([]) } }
+    }
+    /// Files opened before there was a window to show them in: opening one launches gob.lin.
+    var sharedMeetingsToOpen: [URL] = []
+    var openingSharedMeetings = false
     /// Set by the popover while it's open, so the right-click menu can close it first.
     var closePopover: (() -> Void)?
     weak var practice: DictationPractice?

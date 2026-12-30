@@ -96,8 +96,10 @@ public enum MeetingStorage {
     }
 
     /// Creates a fresh folder, never reusing one: a second meeting with the same title in the same
-    /// second gets " 2" appended.
-    static func newDirectory(title: String, date: Date, in root: URL) throws -> URL {
+    /// second gets " 2" appended. `make` puts the folder there, and throws `fileWriteFileExists` when the name is taken.
+    static func newDirectory(title: String, date: Date, in root: URL, make: (URL) throws -> Void = {
+        try FileManager.default.createDirectory(at: $0, withIntermediateDirectories: false)
+    }) throws -> URL {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = folderDateFormat
@@ -108,7 +110,7 @@ public enum MeetingStorage {
         while true {
             let url = root.appendingPathComponent(name, isDirectory: true)
             do {
-                try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+                try make(url)
                 return url
             } catch CocoaError.fileWriteFileExists {
                 name = "\(base) \(suffix)"
@@ -117,11 +119,12 @@ public enum MeetingStorage {
         }
     }
 
-    /// A title made safe as one path component.
+    /// A title made safe as one path component, with room in the 255 bytes a name can have for a date or an extension.
     static func safeName(_ title: String) -> String {
         let cleaned = title.components(separatedBy: CharacterSet(charactersIn: "/:\\").union(.newlines).union(.controlCharacters))
             .joined(separator: "-").trimmingCharacters(in: .whitespaces)
-        let trimmed = String(cleaned.drop { $0 == "." }.prefix(80))
+        var trimmed = String(cleaned.drop { $0 == "." }.prefix(80))
+        while trimmed.utf8.count > 200 { trimmed.removeLast() }
         return trimmed.isEmpty ? "Meeting" : trimmed
     }
 

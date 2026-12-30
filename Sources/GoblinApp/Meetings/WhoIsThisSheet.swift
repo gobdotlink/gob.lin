@@ -6,7 +6,8 @@ import SwiftUI
 /// everyone it could be. With more than one voice to name it walks through them ("1 of 3"), longest talker first. Renaming
 /// a named voice uses the same view with the field ready. On a call that listed fewer people than I heard, the
 /// shared-laptop case waits behind a disclosure. In person there's no participant list, so it offers That's Me first, as it
-/// does for someone heard beside you on a call's mic.
+/// does for someone heard beside you on a call's mic. In a meeting someone shared, nothing says where a voice was, so only
+/// who it sounds like is offered.
 struct WhoIsThisView: View {
     /// Nil for a voice in a recording, which came through no call and has no list of who was there.
     let meeting: StoredMeeting?
@@ -53,24 +54,25 @@ struct WhoIsThisView: View {
     @FocusState private var fieldFocused: Bool
 
     private var inPerson: Bool { meeting?.kind == .inPerson }
+    private var isShared: Bool { meeting?.isShared == true }
     /// The call's app, or what stands in for it.
     private var source: String? { meeting.flatMap { $0.source.isEmpty ? nil : $0.source } }
     /// On a call, a voice from this Mac's mic that isn't you: someone in the room, who the call never listed.
-    private var besideYou: Bool { !inPerson && lane.isOnMicrophoneOnly }
+    private var besideYou: Bool { !inPerson && !isShared && lane.isOnMicrophoneOnly }
     private var clips: [TranscriptTurn] { MeetingTimeline.clips(of: lane.name, in: turns) }
     private var suggestions: [SpeakerSuggestion] {
         guard !renaming else { return [] }
-        let listed = inPerson || besideYou ? []
+        let listed = inPerson || isShared || besideYou ? []
             : SpeakerSuggestions.suggestions(lanes: lanes, participants: participants, limit: participants.all.count)
         return SpeakerSuggestions.ordered(heard: voiceSuggestions.filter { $0.name != lane.name }, listed: listed,
                                           participants: participants, known: people, sharedRoom: extraVoices > 0)
     }
     private var extraVoices: Int {
-        renaming || inPerson || besideYou ? 0 : SpeakerSuggestions.extraVoices(lanes: lanes, participants: participants)
+        renaming || inPerson || isShared || besideYou ? 0 : SpeakerSuggestions.extraVoices(lanes: lanes, participants: participants)
     }
     /// In person, nobody is You until someone says so; nor on a shared mic when I couldn't tell which voice was yours.
     private var offerMe: Bool {
-        !renaming && (inPerson || besideYou) && !lanes.contains(where: \.isYou)
+        !renaming && !isShared && (inPerson || besideYou) && !lanes.contains(where: \.isYou)
             && !voiceSuggestions.contains { $0.name == MeetingPostProcessor.microphoneLabel }
     }
     /// Whose laptop a second voice could have come through: named people heard through the call, not beside you.
@@ -175,7 +177,7 @@ struct WhoIsThisView: View {
         if onIsVoice != nil { return "Heard for \(talked). I won't ask for a name or suggest one for this sound." }
         // A lane someone merged from both tracks came through neither alone.
         let mixed = Set(lane.stretches.map(\.track)).count > 1
-        return meeting == nil || inPerson || mixed ? "\(lane.name) talked for \(talked)."
+        return meeting == nil || inPerson || isShared || mixed ? "\(lane.name) talked for \(talked)."
             : besideYou ? "\(lane.name) talked for \(talked), through your mic."
             : "\(lane.name) talked for \(talked), through the \(source ?? "call") audio."
     }

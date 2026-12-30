@@ -78,6 +78,34 @@ extension AppModel {
         openSettings(.meetings)
     }
 
+    /// Adds the meetings in files someone shared, from Finder, Mail or AirDrop, one after the other, and shows the last.
+    func openSharedMeetings(_ files: [URL]) {
+        sharedMeetingsToOpen += files
+        guard openWindow != nil, !openingSharedMeetings else { return }
+        openingSharedMeetings = true
+        Task {
+            defer { openingSharedMeetings = false }
+            var added: String?
+            while !sharedMeetingsToOpen.isEmpty {
+                let file = sharedMeetingsToOpen.removeFirst()
+                do { added = try await meetings.library.store.openSharedMeeting(file) } catch {
+                    NSApp.activate()
+                    let alert = NSAlert()
+                    alert.alertStyle = .warning
+                    alert.messageText = "I couldn't open “\(file.deletingPathExtension().lastPathComponent)”"
+                    alert.informativeText = error.localizedDescription
+                    alert.runModal()
+                }
+                // The first meeting is what puts Meetings in the Library, so there's a page to show it on only after this.
+                // More files can arrive meanwhile, so it's inside the loop.
+                if sharedMeetingsToOpen.isEmpty, added != nil { await meetings.refreshList().value }
+            }
+            guard let added else { return }
+            NotificationCenter.default.post(name: .meetingsEdited, object: nil)
+            openMeeting(added)
+        }
+    }
+
     /// The Recordings page, on `id` when given.
     func openRecording(_ id: UUID? = nil) {
         if let id { recordings.focusedID = id }

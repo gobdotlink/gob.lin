@@ -24,6 +24,9 @@ struct MeetingsView: View {
     @State private var deletingInICloud = false
     /// Why the last delete didn't go through, until it's dismissed.
     @State private var editFailure: String?
+    @State private var sharer = MeetingSharer()
+    /// Why the last share didn't go through, until it's dismissed.
+    @State private var shareFailure: String?
     /// The transcript beside the selected meeting, remembered like an inspector.
     @AppStorage(MeetingsView.showsTranscriptKey) private var showsTranscript = false
     static let showsTranscriptKey = "meetings.showsTranscript"
@@ -92,6 +95,13 @@ struct MeetingsView: View {
                         .menuIndicator(.hidden)
                         .disabled(meeting.state != .ready && meeting.state != .failed)
                         .help("Copy the notes, the transcript, or both as Markdown")
+                        Menu("Share", systemImage: "square.and.arrow.up") {
+                            MeetingShareItems(onShare: { share(meeting, $0) }, onSave: { saveCopy(meeting, $0) })
+                        }
+                        .menuIndicator(.hidden)
+                        .disabled(!Self.canShare(meeting))
+                        .help("Send someone the notes, the transcript, or a gob.lin meeting file")
+                        .background(MeetingShareAnchor(sharer: sharer))
                         Menu("Delete", systemImage: "trash") {
                             // A rewrite still running would write the notes again once it lands.
                             Button("Delete Notes…") { deleting = .notes(meeting) }.disabled(meetings.notes.writing.contains(meeting.id))
@@ -126,6 +136,11 @@ struct MeetingsView: View {
                 Button("OK") { editFailure = nil }
             } message: {
                 Text(editFailure ?? "")
+            }
+            .alert("I couldn't share that", isPresented: Binding(get: { shareFailure != nil }, set: { if !$0 { shareFailure = nil } })) {
+                Button("OK") { shareFailure = nil }
+            } message: {
+                Text(shareFailure ?? "")
             }
             .alert(deletionTitle, isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), presenting: deleting) { deletion in
                 switch deletion {
@@ -291,6 +306,11 @@ struct MeetingsView: View {
                                 .accessibilityAction { selectedID = meeting.id }
                                 .contextMenu {
                                     Button("Copy All") { copy(meeting) }.disabled(meeting.state != .ready)
+                                    Menu("Share") {
+                                        // The share menu opens from the toolbar, which is about the meeting on show.
+                                        MeetingShareItems(onShare: { selectedID = meeting.id; share(meeting, $0) })
+                                    }
+                                    .disabled(!Self.canShare(meeting))
                                     Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([meeting.directory]) }
                                     // Only with audio here to keep, as on the meeting's page.
                                     if meeting.hasAudio {
@@ -385,6 +405,40 @@ struct MeetingsView: View {
             copied = true
             try? await Task.sleep(for: .seconds(1.6))
             copied = false
+        }
+    }
+
+    // MARK: Share
+
+    private static func canShare(_ meeting: StoredMeeting) -> Bool { meeting.state == .ready && !meeting.speakers.isEmpty }
+
+    private func copy(_ meeting: StoredMeeting, for choice: MeetingShareChoice) async throws -> MeetingShareCopy {
+        let me = meetings.people.first(where: \.isMe)?.name
+        switch choice {
+        case .meeting: return try await store.sharedMeeting(meeting.id, me: me)
+        case .pdf(let part):
+            let document = try await store.shareDocument(meeting.id, part, me: me)
+            return try await Task.detached { try MeetingSharePDF.copy(document) }.value
+        }
+    }
+
+    private func share(_ meeting: StoredMeeting, _ choice: MeetingShareChoice) {
+        guard let window = sharer.window else { return }
+        Task {
+            do {
+                let copy = try await copy(meeting, for: choice)
+                // Closed meanwhile: there's nowhere left to ask where it goes.
+                if window.isVisible { sharer.share(try copy.temporaryFile(), in: window) }
+            } catch { shareFailure = error.localizedDescription }
+        }
+    }
+
+    private func saveCopy(_ meeting: StoredMeeting, _ choice: MeetingShareChoice) {
+        Task {
+            do {
+                let copy = try await copy(meeting, for: choice)
+                if let url = MeetingSharer.destination(named: copy.fileName) { try copy.write(to: url) }
+            } catch { shareFailure = error.localizedDescription }
         }
     }
 

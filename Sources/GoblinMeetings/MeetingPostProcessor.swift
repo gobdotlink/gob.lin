@@ -491,17 +491,21 @@ public enum MeetingPostProcessor {
         }
         let names = speakerNames(directory)
         let participants = MeetingParticipants.read(directory)
-        let vocabulary = MeetingVocabulary(dictionary: MeetingVocabulary.dictionary(),
-                                           names: participants.all + names.values + MeetingVocabulary.peopleNames(),
-                                           protecting: ((MeetingNotesFile.stored(directory)?.fixes ?? []) + MeetingCorrections.read(directory))
-                                            .flatMap { $0.dismissed ? [$0.heard] : [$0.heard, $0.meant] })
-        // Joined into paragraphs first, then corrected: a phrase the notes protect can span two lines.
-        let named = merge(base.map { turn in
+        var named = base.map { turn in
             var turn = turn
             let label = turn.label ?? turn.speaker
             turn.speaker = names[label] ?? label
             return turn
-        }, by: \.speaker, joining: .paragraphs).map(vocabulary.correct)
+        }
+        // One someone shared is in paragraphs and corrected with their words already, and their notes quote it.
+        if MeetingMetadata.read(directory).sharedHash == nil {
+            let vocabulary = MeetingVocabulary(dictionary: MeetingVocabulary.dictionary(),
+                                               names: participants.all + names.values + MeetingVocabulary.peopleNames(),
+                                               protecting: ((MeetingNotesFile.stored(directory)?.fixes ?? []) + MeetingCorrections.read(directory))
+                                                .flatMap { $0.dismissed ? [$0.heard] : [$0.heard, $0.meant] })
+            // Joined into paragraphs first, then corrected: a phrase the notes protect can span two lines.
+            named = merge(named, by: \.speaker, joining: .paragraphs).map(vocabulary.correct)
+        }
         // The notes' spelling fixes, applied last.
         let turns = MeetingNotesFile.rendered(named, directory: directory)
         try JSONEncoder.pretty.encode(turns).write(to: transcriptURL, options: .atomic)

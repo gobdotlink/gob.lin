@@ -20,6 +20,11 @@ final class GoblinApplicationDelegate: NSObject, NSApplicationDelegate {
         if AppModel.runsFromDiskImage { DispatchQueue.main.async { [weak self] in self?.warnAboutDiskImage() } }
     }
 
+    /// A meeting someone shared, the only kind of file gob.lin opens (Resources/Info.plist).
+    func application(_ application: NSApplication, open urls: [URL]) {
+        model?.openSharedMeetings(urls.filter(\.isFileURL))
+    }
+
     /// Opening gob.lin while it's running, from Finder or Spotlight. There's no Dock icon and the menu-bar
     /// one can be hidden, so without this it looks as if nothing happened.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {

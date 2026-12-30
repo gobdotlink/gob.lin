@@ -221,8 +221,11 @@ and lets you name each voice. Record Conversation in the menu bar records people
 the room from the microphone alone. Meetings appear in the Library, and saved ones stay
 there with Record meetings off. Audio is deleted after a week by default; choose from a day to
 forever in Settings → Meeting Recording → Storage, or turn on Keep audio forever on a
-meeting's page to keep that one. It needs System Audio Recording and Notifications; see
-[permissions](docs/permissions.md#meetings) and [privacy](PRIVACY.md#meetings).
+meeting's page to keep that one. Share on a meeting's page sends someone its notes,
+transcript or both as a PDF, or a gob.lin meeting file (`.goblinmeeting`) that opens in their
+gob.lin with the transcript and any notes, without audio or shared screens. Recording a call
+needs System Audio Recording, and Notifications bring the offers to record; opening a shared
+meeting needs neither. See [permissions](docs/permissions.md#meetings) and [privacy](PRIVACY.md#meetings).
 
 ## AI apps
 
