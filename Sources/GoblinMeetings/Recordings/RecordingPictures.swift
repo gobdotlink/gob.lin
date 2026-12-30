@@ -36,10 +36,11 @@ public enum RecordingPictures {
         let picks = selector.finish(at: read.end)
         let scanned = clock.now
 
-        // Reading one takes about half a second and hardly slows the others down, so a few go at once.
+        // A few at once: getting one out of the video and saving it hardly slows the others down. As many as can have their
+        // text read, so none is left waiting for that when `pause` begins.
         let next = OSAllocatedUnfairLock(initialState: 0), done = OSAllocatedUnfairLock(initialState: 0)
         let found = try await withThrowingTaskGroup(of: [(index: Int, picture: Found)].self) { group in
-            for _ in 0..<min(6, max(2, ProcessInfo.processInfo.activeProcessorCount / 2)) {
+            for _ in 0..<(ScreenText.helperCount ?? min(6, max(2, ProcessInfo.processInfo.activeProcessorCount / 2))) {
                 group.addTask {
                     let generator = generator(asset, longSide: longSide)
                     var mine: [(index: Int, picture: Found)] = []
@@ -235,7 +236,9 @@ public enum RecordingPictures {
     /// Its text; nil when it couldn't be read, which never costs the picture.
     private static func text(of file: URL, log: (String) -> Void = { _ in }) async throws -> String? {
         do {
-            return try await ScreenText.recognize(file)
+            let text = try await ScreenText.recognize(file)
+            try Task.checkCancellation()
+            return text
         } catch {
             try Task.checkCancellation()
             log("pictures: couldn't read a picture's text: \(type(of: error))")

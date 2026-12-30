@@ -10,7 +10,10 @@ final class RecordingLanes: Sendable {
         var waiting: [(ticket: UUID, ahead: Bool, turn: CheckedContinuation<Void, any Error>)] = []
     }
 
-    private let lanes: Mutex<[RecordingStage: Lane]> = Mutex([.download: Lane(free: 3)])
+    private let lanes: Mutex<[RecordingStage: Lane]>
+
+    /// A stage that isn't in `places` has one.
+    init(places: [RecordingStage: Int] = [.download: 3]) { lanes = Mutex(places.mapValues { Lane(free: $0) }) }
 
     /// Takes a place when there's one now.
     func enter(_ stage: RecordingStage) -> Bool {

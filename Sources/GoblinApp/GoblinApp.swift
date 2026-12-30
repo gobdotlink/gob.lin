@@ -8,6 +8,8 @@ enum GoblinEntryPoint {
     @MainActor static func main() {
         if CommandLine.arguments.dropFirst() == ["--mute-output-while-dictating"] {
             runOutputMuteHelper()
+        } else if CommandLine.arguments.dropFirst() == [ScreenTextHelper.argument] {
+            ScreenTextHelper.serveStandardIO()
         } else if CommandLine.arguments.dropFirst().first == "export" {
             LibraryExportCLI.serveStandardIO(arguments: Array(CommandLine.arguments.dropFirst(2)),
                                              meetingsEnabledKey: MeetingsController.enabledKey)
@@ -40,6 +42,7 @@ enum GoblinEntryPoint {
                 }
             }
         } else {
+            if let executable = Bundle.main.executableURL { ScreenTextHelper.use(executable) }
             GoblinApp.main()
         }
     }
