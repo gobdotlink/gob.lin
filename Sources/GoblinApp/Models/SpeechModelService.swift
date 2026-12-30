@@ -89,13 +89,16 @@ final class SpeechModelService: ObservableObject {
     private var stopping = false
     private var repairing = false
 
-    init(defaults: UserDefaults = .standard, holdsTwoModels: Bool = ProcessInfo.processInfo.physicalMemory >= 16 << 30,
+    /// `first` is the model for a Mac where none has been saved. A saved one always stays, whatever the default is by then.
+    init(defaults: UserDefaults = .standard, first: SpeechModelDescriptor = SpeechModelCatalog.firstModel(
+            languages: Locale.preferredLanguages, runsNano: FileManager.default.isExecutableFile(atPath: CohereSpeechEngine.program.path)),
+         holdsTwoModels: Bool = ProcessInfo.processInfo.physicalMemory >= 16 << 30,
          makeRuntime: @escaping @Sendable (SpeechModelDescriptor) -> SpeechModelRuntime = { SpeechRuntimeFactory.make($0) }) {
         self.defaults = defaults
         self.makeRuntime = makeRuntime
         self.holdsTwoModels = holdsTwoModels
         let selected = SpeechModelCatalog.supported.first { $0.id == defaults.string(forKey: "speechModelID") }
-            ?? SpeechModelCatalog.defaultModel
+            ?? first
         selectedModel = selected
         let runtime = makeRuntime(selected)
         precondition(runtime.engine.identifier == selected.id)
@@ -249,6 +252,7 @@ final class SpeechModelService: ObservableObject {
                 let fallback: SwitchFallback = error is CancellationError ? .cancelled : .failed(modelID: descriptor.id)
                 if !self.stopping, unloadedPrevious {
                     // Restoration runs outside the cancelled switch so the previous model can recover.
+                    self.selectionProgress = .init(phase: .loading, component: self.selectedModel.name)
                     let restore = Task { try await previous.engine.prepare() }
                     do {
                         try await restore.value
@@ -453,8 +457,9 @@ final class SpeechModelService: ObservableObject {
         let cache: SpeechModelCacheUse
         if let acquired { cache = acquired } else { cache = try await acquire(runtime.store, id: id) }
         try Task.checkCancellation()
-        if !loaded { state = .preparing(.init(phase: .compiling, component: "Core ML")) }
-        if pendingModel != nil { selectionProgress = .init(phase: .compiling, component: "Core ML") }
+        let runs = (pendingModel ?? selectedModel).runtime
+        if !loaded { state = .preparing(.init(phase: .compiling, component: runs)) }
+        if pendingModel != nil { selectionProgress = .init(phase: .compiling, component: runs) }
         let loadStart = ContinuousClock.now
         try await runtime.engine.prepare()
         try Task.checkCancellation()

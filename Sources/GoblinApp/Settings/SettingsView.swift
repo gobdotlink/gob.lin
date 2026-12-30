@@ -709,13 +709,15 @@ private struct AboutSettingsView: View {
             .padding(.vertical, 3)
             .task(id: history.revision) { totalWords = try? await history.store?.insights().totalWords }
             .task(id: speechModels.selectedModel.id) {
-                let directory = speechModels.directory
+                // Recordings may keep files beside Nano's.
+                let directory = speechModels.selectedModel == SpeechModelCatalog.cohereNano
+                    ? speechModels.directory.appendingPathComponent(SpeechModelCatalog.cohereNanoWeights) : speechModels.directory
                 modelSize = await Task.detached(priority: .utility) { Self.measure(directory) }.value
             }
         }
         Section {
             spec("Recognition", "\(speechModels.selectedModel.name), on this Mac")
-            spec("Runs on", "Core ML")
+            spec("Runs on", speechModels.selectedModel.kind == .cohere ? "Metal" : "Core ML")
             spec("Model size", modelSize ?? "—")
             spec("Languages", languages)
             spec("Network", "Not needed. Cleanup is opt-in.")

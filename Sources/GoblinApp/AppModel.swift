@@ -264,7 +264,7 @@ final class AppModel: ObservableObject {
             self?.overlay.model.talkKey = shortcut
         }.store(in: &subscriptions)
         speechModels.$selectedModel.sink { [weak self] model in
-            self?.overlay.model.modelName = model.name
+            self?.overlay.model.modelName = model.shortName
         }.store(in: &subscriptions)
         if servicesEnabled {
             microphones.onNewMicrophone = { [weak self] device in

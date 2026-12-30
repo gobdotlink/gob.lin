@@ -142,9 +142,10 @@ disk image. See
 - `Resources`: app metadata and hardened-runtime entitlements.
 
 The engine protocol accepts a local audio file and returns recognized text.
-Parakeet TDT v3 is the default runtime; the [17-model catalog](docs/models.md)
-offers four recommended choices plus intermediate and English-only Whisper sizes,
-Parakeet derivatives, SenseVoice and Nemotron.
+On a new install dictation starts with Cohere Transcribe 2.0 Nano, or with Parakeet TDT v3 when
+one of the Mac's languages is one that only Parakeet knows; an update keeps the model you have. The [18-model catalog](docs/models.md)
+offers five recommended choices plus intermediate and English-only Whisper sizes,
+Parakeet models, SenseVoice and Nemotron.
 The PCM boundary accepts bounded
 16 kHz mono windows and returns token timings for live-session text handling.
 See [runtime measurements and limits](docs/speech-runtime.md).
@@ -200,8 +201,9 @@ searchable. **Write Summary** turns it into illustrated notes with your own Code
 Claude Code; points play from their place in the original. It works with Meetings off.
 
 Parakeet transcribes them unless you choose another model in Settings → Advanced → Speech Models.
-**Cohere Transcribe 2.0 Nano** is a 914 MB download, and **Cohere Transcribe 2.0** is 3.8 GB, slower and more
-accurate. Both know 14 languages and are used for recordings only.
+**Cohere Transcribe 2.0 Nano** is a 486 MB download, and **Cohere Transcribe 2.0** is 3.8 GB, slower and more
+accurate. Both know 14 languages. Dictation on a new install starts with Nano and shares its
+download; Parakeet is another 483 MB, fetched the first time a meeting or recording uses it.
 
 Direct links to media files work as they are. YouTube and other video pages need
 [yt-dlp](https://github.com/yt-dlp/yt-dlp), which gob.lin doesn't include:

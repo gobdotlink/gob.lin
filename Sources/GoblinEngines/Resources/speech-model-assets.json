@@ -4600,6 +4600,66 @@
         "repository": "CohereLabs/cohere-transcribe-2.0-nano",
         "revision": "d99838e261282b5198596c33d7a106ca66230ff0",
         "path": "tests/audio/en_us-1671__row_000110.wav",
+        "destination": "model-q8q4/check.wav",
+        "size": 320684,
+        "sha256": "5463a41f2bee3e2283d053153f07f411d9c81f6c80528781a53027400e180afb"
+      },
+      {
+        "repository": "Muesli-HQ/cohere-transcribe-2.0-nano-metal-q8q4",
+        "revision": "042544cad3afbb6f2a87b1b892d0ca0bb5d420c8",
+        "path": "alignment.json",
+        "destination": "model-q8q4/alignment.json",
+        "size": 599106,
+        "sha256": "8d9588869cf05c4244e33fd797fafb38677d30ff9fc18f27f50a805d228551f3"
+      },
+      {
+        "repository": "Muesli-HQ/cohere-transcribe-2.0-nano-metal-q8q4",
+        "revision": "042544cad3afbb6f2a87b1b892d0ca0bb5d420c8",
+        "path": "index.json",
+        "destination": "model-q8q4/index.json",
+        "size": 93690,
+        "sha256": "de8e0889760a76b8f28f29ce78341ef1bde7f123b2ca338f1ef4935d7de87bb3"
+      },
+      {
+        "repository": "Muesli-HQ/cohere-transcribe-2.0-nano-metal-q8q4",
+        "revision": "042544cad3afbb6f2a87b1b892d0ca0bb5d420c8",
+        "path": "vocab.json",
+        "destination": "model-q8q4/vocab.json",
+        "size": 170589,
+        "sha256": "71fdbd5e26b07d5310d59ab46e3dda6e2bc9f143e9ed21a4c47b14ab1604517e"
+      },
+      {
+        "repository": "Muesli-HQ/cohere-transcribe-2.0-nano-metal-q8q4",
+        "revision": "042544cad3afbb6f2a87b1b892d0ca0bb5d420c8",
+        "path": "weights.bin",
+        "destination": "model-q8q4/weights.bin",
+        "size": 484884480,
+        "sha256": "c32f944353bd0b442c26bc0d7d7488d3707e336854e6038283236fb64047bd91"
+      }
+    ]
+  },
+  "cohere-transcribe-2-nano-fp16": {
+    "languages": [
+      "ar",
+      "zh",
+      "nl",
+      "en",
+      "fr",
+      "de",
+      "el",
+      "it",
+      "ja",
+      "ko",
+      "pl",
+      "pt",
+      "es",
+      "vi"
+    ],
+    "files": [
+      {
+        "repository": "CohereLabs/cohere-transcribe-2.0-nano",
+        "revision": "d99838e261282b5198596c33d7a106ca66230ff0",
+        "path": "tests/audio/en_us-1671__row_000110.wav",
         "destination": "model/check.wav",
         "size": 320684,
         "sha256": "5463a41f2bee3e2283d053153f07f411d9c81f6c80528781a53027400e180afb"

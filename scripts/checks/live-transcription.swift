@@ -709,6 +709,24 @@ struct LiveTranscriptionCheck {
             verify(changed.decodes == 0 || start >= 56, "A take that changed to a language without spaces was decoded before it went to the recording")
         }
 
+        // A quick engine closes chunks at pauses too, and joining those would put spaces into the text.
+        for (count, unspaced) in [(20, 1..<91), (60, 1..<11), (60, 12..<14)] {
+            let quick = GappedWordsPCM(), quickTake = LiveTranscriber(engine: Task<any PCMSpeechEngine, Error> { quick })
+            // In the longer ones only the first piece is without spaces, long closed by key-up, or a few characters amid words.
+            await quick.unspace(unspaced)
+            var position: Int64 = 0
+            for word in 1...count {
+                try await speak([word], to: quickTake, position: &position)
+                if word % 10 == 0, word < count { for _ in 0..<2 { try await feed(0, seconds: 0.8, live: quickTake, position: &position); try await idle(quick) } }
+            }
+            try await idle(quick)
+            await quickTake.stopPreview()
+            verify(await quickTake.chunkDiagnostics().chunks > 0, "No chunk of a quick engine's take closed")
+            verify(await quickTake.chunkDiagnostics().chunking, "A quick engine's take gave up its chunks")
+            let ending = try await quickTake.finishWithDraft()
+            verify(ending.result == nil && ending.draft == nil, "A quick engine's take without spaces was put together from chunks")
+        }
+
         // Previews that disagree leave a draft to decode, which would come first.
         let disagreeing = try await take(45, unspaced: 8..<91, mishearing: 24, times: 4)
         verify(disagreeing.text == nil && disagreeing.decodes == 0, "A draft of a take without spaces was decoded before the recording")

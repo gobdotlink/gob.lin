@@ -168,3 +168,75 @@ func gapRetryKeepsOnlySpeechBeforeAKnownLoop(retry: String, kept: [String], miss
     #expect(!isRight(Reading(text: "Congress the the the the the the", timed: timed, ranOn: true)))
     #expect(!isRight(Reading(text: said, timed: [], ranOn: false)))
 }
+
+private func sent(_ request: String, _ sound: [Float]) -> Data { Data((request + "\n").utf8) + sound.withUnsafeBytes { Data($0) } }
+
+@Test(arguments: [1, 7, 4096, 1 << 20])
+func requestsAreReadHoweverTheyArrive(chunk: Int) throws {
+    var bytes = sent(#"{"samples":3,"language":"de","whole":false}"#, [0.5, .nan, -0.5]) + sent(#"{"samples":0,"language":"auto","whole":true}"#, [])
+        + sent(#"{"samples":1,"language":"auto","whole":true}"#, [0.25])
+    var requests = Requests {
+        defer { bytes = Data(bytes.dropFirst(chunk)) }
+        return Data(bytes.prefix(chunk))
+    }
+    let first = try #require(try requests.next())
+    #expect(first.request == Request(samples: 3, language: "de", whole: false) && first.sound == [0.5, 0, -0.5])
+    #expect(try requests.next()?.sound == [])
+    #expect(try requests.next()?.sound == [0.25])
+    #expect(try requests.next() == nil)
+}
+
+@Test(arguments: [(#"{"samples":4,"language":"en","whole":false}"#, "audio"), (#"{"samples":-1,"language":"en","whole":true}"#, "request"),
+                  (#"{"samples":560001,"language":"en","whole":false}"#, "request"), ("nonsense", "request")])
+func aRequestThatIsWrongIsRefused(line: String, code: String) {
+    var chunks = [sent(line, [0.5, 0.5])]
+    var requests = Requests { chunks.isEmpty ? Data() : chunks.removeFirst() }
+    #expect { try requests.next() } throws: { ($0 as? Refused)?.code == code }
+}
+
+@Test func aWindowIsReadOnceUnlessSomethingWasLeftOut() throws {
+    var reads = 0
+    var hears = listener { samples in reads += 1; return counting(samples) }
+    let all = try hears.answer(Request(samples: 12 * rate, language: "en", whole: false), voice(12))
+    #expect(!all.isEmpty && reads == 1)
+    reads = 0
+    // Each second is louder than the one before and called by its number. It gives words for the first two seconds of what it hears.
+    let sound = (0..<12).flatMap { second in voice(1).map { $0 * (1 + 0.1 * Float(second)) } }
+    var listener = listener { samples in
+        reads += 1
+        let words = (0..<2).map { i in
+            let loudest = samples[i * rate..<(i + 1) * rate].map(abs).max()!
+            return Spoken(text: (i == 0 ? "" : " ") + "\(Int(((loudest / 0.3 - 1) * 10).rounded()))", start: Double(i), end: Double(i) + 0.9)
+        }
+        return Reading(text: words.map(\.text).joined(), timed: words, ranOn: false)
+    }
+    #expect(try listener.answer(Request(samples: sound.count, language: "en", whole: false), sound).map(\.text).joined() == "0 1 2 3" && reads == 2)
+    #expect(try listener.answer(Request(samples: sound.count, language: "en", whole: true), sound).count > 2 && reads > 2)
+}
+
+@Test func wordsFoundLaterGoWhereTheyWereSaid() throws {
+    var reads = 0
+    var listener = listener { samples in
+        reads += 1
+        let words = reads == 1 ? [Spoken(text: "first", start: 0, end: 0.9), Spoken(text: " last.", start: 11, end: 11.9)]
+            : (1..<10).map { Spoken(text: $0 == 1 ? "\($0)" : " \($0)", start: Double($0), end: Double($0) + 0.9) }
+        return Reading(text: words.map(\.text).joined(), timed: words, ranOn: false)
+    }
+    let words = try listener.answer(Request(samples: 12 * rate, language: "en", whole: false), voice(12))
+    #expect(words.map(\.text).joined() == "first 1 2 3 4 5 6 7 8 9 last." && reads == 2)
+}
+
+@Test func aLongDictationIsHeardToTheEnd() throws {
+    var listener = listener(counting)
+    let sound = voice(700), words = try listener.answer(Request(samples: sound.count, language: "en", whole: true), sound)
+    #expect(words.count >= 640 && words.last!.end > 695)
+    #expect(zip(words, words.dropFirst()).allSatisfy { $0.start <= $1.start })
+    #expect(words.dropFirst().allSatisfy { $0.text.hasPrefix(" ") })
+}
+
+@Test func passagesAreJoinedAsTheirLanguageIsWritten() {
+    func text(_ passages: [String]) -> String { Spoken.joined(passages.map { $0.isEmpty ? [] : [Spoken(text: $0, start: 0, end: 1)] }).map(\.text).joined() }
+    #expect(text(["Hello.", "", "How are you?"]) == "Hello. How are you?")
+    #expect(text(["今日は。", "明日。"]) == "今日は。明日。")
+    #expect(text(["안녕하세요.", "네."]) == "안녕하세요. 네.")
+}

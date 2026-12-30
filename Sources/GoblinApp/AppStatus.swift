@@ -10,8 +10,8 @@ struct AppStatus {
 
 extension AppModel {
     var status: AppStatus {
-        // "Parakeet v3" fits the sidebar foot; the full name is on the Model page.
-        let model = speechModels.selectedModel.name.replacingOccurrences(of: " TDT", with: "")
+        // "Cohere Nano" fits the sidebar foot; the full name is on the Model page.
+        let model = speechModels.selectedModel.shortName
         if diagnostics.hasWarning {
             let count = diagnostics.warnings.count
             return AppStatus(light: .waiting, title: "Needs attention", detail: count == 1 ? "1 thing" : "\(count) things")

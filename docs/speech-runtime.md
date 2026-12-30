@@ -1,6 +1,6 @@
 # Local speech runtime and measurements
 
-Parakeet TDT v3 is the first/default model, using FluidAudio **0.17.7**, pinned to
+Parakeet TDT v3 is the command-line tool’s default, and the app’s where a new install can’t [start with Cohere Transcribe 2.0 Nano](models.md). It uses FluidAudio **0.17.7**, pinned to
 `503b4bd1bbf7220882de39fe8ae6716aae4132da`. The adapter uses the int8 Core ML
 encoder with the SDK's CPU/Neural Engine placement. The [model catalog](models.md)
 also offers Whisper, SenseVoice and Nemotron runtimes; the measurements below cover Parakeet unless they name Whisper.

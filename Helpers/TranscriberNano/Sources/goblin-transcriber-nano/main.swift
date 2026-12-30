@@ -1,12 +1,14 @@
 import CohereMetal
 import Foundation
 
-/// Turns a recording into timed words with Cohere Transcribe Nano, on the GPU. It speaks as Helpers/Transcriber does: the app sends the
-/// sound on standard input and reads a line of JSON for each thing that happened. Nothing is written to disk or sent
-/// anywhere, and standard error never has any of the text.
+/// Turns a recording or a dictation into timed words with Cohere Transcribe Nano, on the GPU. It speaks as Helpers/Transcriber does:
+/// the app sends the sound on standard input and reads a line of JSON for each thing that happened. Nothing is written to disk or
+/// sent anywhere, and standard error never has any of the text.
 let usage = """
 goblin-transcriber-nano transcribe --model FOLDER [--language auto] [--words clean|verbatim]
     Read mono 32-bit float samples at 16 kHz from standard input until it ends, and print the words.
+goblin-transcriber-nano dictate --model FOLDER
+    Stay ready, and answer each request on standard input: a line {"samples":N,"language":"auto","whole":false}, then N such samples.
 goblin-transcriber-nano prepare --model FOLDER
     Set the model up for this Mac and check that it writes what was said.
 """
@@ -93,6 +95,7 @@ let folder = URL(filePath: model, directoryHint: .isDirectory)
 do {
     switch command {
     case "transcribe": try transcribe(folder: folder, language: options["--language"] ?? "auto", mode: mode)
+    case "dictate": try dictate(folder: folder)
     case "prepare": try prepare(folder: folder)
     default: note(usage); exit(2)
     }

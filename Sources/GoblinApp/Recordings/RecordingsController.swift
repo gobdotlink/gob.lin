@@ -134,6 +134,10 @@ final class RecordingsController: ObservableObject {
         speechModel.whenQuiet = { [weak self] in
             while self?.mustYield == true { try await Task.sleep(for: .milliseconds(500)) }
         }
+        speechModel.dictationUsesNano = { [weak speechModels] in
+            guard let speechModels else { return false }
+            return [speechModels.selectedModel, speechModels.pendingModel].contains(SpeechModelCatalog.cohereNano)
+        }
         // It tells before it changes, so this looks right after.
         watching = notes.objectWillChange.sink { [weak self] in
             Task { @MainActor in

@@ -499,6 +499,13 @@ public actor LiveTranscriber {
         } else if received == chunkStart { open = Piece(start: chunkStart) }
         computeMilliseconds += Self.milliseconds(since: start)
         try checkCancellation()
+        // Chunks are joined with spaces, and a word in a script without any may be a whole sentence, which one chunk's times can't
+        // place, even one between words in another script. A quick engine hears all of the recording again nearly as soon.
+        if !slow, !chunks.isEmpty {
+            var pieces = [open].compactMap { $0 }
+            for chunk in chunks { if let piece = await chunk.piece.value { pieces.append(piece) } }
+            if pieces.contains(where: { Self.unspacedCharacters($0.windowText) > 0 }) { return LiveEnding(nil) }
+        }
         guard let open, let text = await chunkText(then: open) else { return slow ? LiveEnding(nil) : nil }
         // A slow engine's chunks already took what the previews heard into account.
         if slow {

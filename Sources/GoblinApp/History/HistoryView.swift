@@ -565,7 +565,8 @@ private struct EntryDetail: View {
             fact("Cleanup", entry.polished ? "Cleaned up" : "As spoken")
             Divider()
             fact("Speech model", entry.model.isEmpty ? "—" : entry.model.hasPrefix("parakeet-tdt-v3") ? "Parakeet v3"
-                 : entry.model == SpeechModelCatalog.builtInRecognizerID ? SpeechModelCatalog.builtInRecognizerName : entry.model)
+                 : entry.model == SpeechModelCatalog.builtInRecognizerID ? SpeechModelCatalog.builtInRecognizerName
+                 : SpeechModelCatalog.model(id: entry.model)?.shortName ?? entry.model)
         }
         .fixedSize(horizontal: false, vertical: true)
         .background(GoblinBrand.caseBackground.opacity(0.5), in: RoundedRectangle(cornerRadius: Radius.plate, style: .continuous))

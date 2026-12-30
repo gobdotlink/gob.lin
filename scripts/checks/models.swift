@@ -157,7 +157,7 @@ private final class DownloadFixtureProtocol: URLProtocol, @unchecked Sendable {
             RecordingSpeechModel(defaults: defaults, servicesEnabled: true, root: root, helpers: helpers, chip: "Apple M4 Pro", caches: folder, freeSpace: { free })
         }
         /// Files at the right sizes with nothing in them, as if they had been checked before.
-        func pretend(_ model: String, _ manifests: [String]) throws {
+        func pretend(_ model: String, _ manifests: [String], record: String? = "prepared.json") throws {
             let home = root.appendingPathComponent(model, isDirectory: true)
             for file in manifests.flatMap({ SpeechModelAssets.manifest(for: $0).files }) {
                 let url = home.appendingPathComponent(file.destination)
@@ -167,7 +167,7 @@ private final class DownloadFixtureProtocol: URLProtocol, @unchecked Sendable {
                 try handle.truncate(atOffset: UInt64(file.size))
                 try handle.close()
             }
-            try Data(#"{"system":"\#(ProcessInfo.processInfo.operatingSystemVersionString)","prepared":{"settings":"s","usesNeuralEngine":true}}"#.utf8).write(to: home.appendingPathComponent("prepared.json"))
+            if let record { try Data(#"{"system":"\#(ProcessInfo.processInfo.operatingSystemVersionString)","prepared":{"settings":"s","usesNeuralEngine":true}}"#.utf8).write(to: home.appendingPathComponent(record)) }
         }
         defaults.set("cohere", forKey: RecordingSpeechModel.choiceKey)
         let without = open(helpers: root)
@@ -236,7 +236,7 @@ private final class DownloadFixtureProtocol: URLProtocol, @unchecked Sendable {
         FileManager.default.createFile(atPath: fails.path, contents: nil)
         next.ended(transcriber, used: false, compiling: true)
         try expect(try await tries() == 4 && !next.offersNeuralEngine && next[.cohere].state == .ready, "A repair that failed didn't leave the work to the GPU")
-        try pretend("cohere-transcribe-2-nano", ["cohere-transcribe-2-nano"])
+        try pretend("cohere-transcribe-2-nano", ["cohere-transcribe-2-nano"], record: "prepared-q8q4.json")
         // What's in use goes on while another is fetched, and after that is stopped.
         let model = open(helpers: helpers)
         model.choose(.nano)
@@ -260,7 +260,7 @@ private final class DownloadFixtureProtocol: URLProtocol, @unchecked Sendable {
         for _ in 0..<200 where FileManager.default.fileExists(atPath: nano.path) { try await Task.sleep(for: .milliseconds(20)) }
         try expect(!FileManager.default.fileExists(atPath: nano.path) && deleted[.nano].state == .notInstalled, "A deleted model came back")
         defaults.set("cohere-nano", forKey: RecordingSpeechModel.choiceKey)
-        try pretend("cohere-transcribe-2-nano", ["cohere-transcribe-2-nano"])
+        try pretend("cohere-transcribe-2-nano", ["cohere-transcribe-2-nano"], record: "prepared-q8q4.json")
 
         // Files at the right sizes aren't enough: the first check of their contents finds these out.
         let damaged = open(helpers: helpers)
@@ -269,6 +269,73 @@ private final class DownloadFixtureProtocol: URLProtocol, @unchecked Sendable {
         try expect(used == nil, "A damaged model was used")
         guard case .failed = damaged[.nano].state else { throw CheckFailure(message: "A model that can't start stayed ready") }
         try expect(damaged.active == .parakeet && open(helpers: helpers).active == .parakeet, "A model that can't start was used again")
+        damaged.remove(.nano)
+        for _ in 0..<200 where FileManager.default.fileExists(atPath: nano.path) { try await Task.sleep(for: .milliseconds(20)) }
+
+        try expect(!FileManager.default.fileExists(atPath: nano.path), "A damaged model wasn't deleted")
+
+        // The first Nano that's here is used until dictation has fetched the smaller one, and after that if that one doesn't work.
+        try pretend("cohere-transcribe-2-nano", ["cohere-transcribe-2-nano-fp16"])
+        defaults.set("cohere-nano", forKey: RecordingSpeechModel.choiceKey)
+        let first = open(helpers: helpers), size = SpeechModelAssets.manifest(for: "cohere-transcribe-2-nano-fp16").files.reduce(Int64(0)) { $0 + $1.size }
+        try expect(first.active == .nano && first[.nano].downloadBytes == size, "The first Nano wasn't found again")
+        try pretend("cohere-transcribe-2-nano", ["cohere-transcribe-2-nano"], record: nil)
+        try expect(open(helpers: helpers)[.nano].downloadBytes == size, "The smaller Nano was used before it was checked")
+        try pretend("cohere-transcribe-2-nano", [], record: "prepared-q8q4.json")
+        try expect(open(helpers: helpers)[.nano].downloadBytes < size, "The smaller Nano wasn't used once it was checked")
+        try FileManager.default.removeItem(at: nano.appendingPathComponent("prepared-q8q4.json"))
+        // These stand-ins don't have the right contents, so the smaller one is refused.
+        _ = try? await first.transcriber()
+        try expect(FileManager.default.fileExists(atPath: nano.appendingPathComponent("model/weights.bin").path), "The first Nano was deleted for one that doesn't work")
+        // After the first one failed, trying again takes the smaller one.
+        try expect(!first.sharesNano, "The first Nano's files aren't dictation's")
+        if case .failed = first[.nano].state {} else { throw CheckFailure(message: "A damaged first Nano stayed ready") }
+        first.choose(.nano)
+        try expect(first.sharesNano && first[.nano].downloadBytes < size, "Trying again took the damaged first Nano instead of the smaller one")
+        first.cancel()
+        await first.shutdown()
+        // Dictation chooses it while the deletion waits for a transcript, so only the first one's files go.
+        try pretend("cohere-transcribe-2-nano", ["cohere-transcribe-2-nano-fp16"])
+        let older = open(helpers: helpers)
+        try expect(older[.nano].state == .ready && !older.sharesNano, "The first Nano wasn't found again")
+        var transcribing = true, waits = false
+        older.isTranscribing = { waits = true; return transcribing }
+        older.remove(.nano)
+        for _ in 0..<200 where !waits { try await Task.sleep(for: .milliseconds(20)) }
+        try expect(waits, "A model was deleted during a transcript")
+        older.dictationUsesNano = { true }
+        transcribing = false
+        for _ in 0..<200 where !older.sharesNano { try await Task.sleep(for: .milliseconds(20)) }
+        try expect(older[.nano].downloadBytes < size, "The first Nano is still offered after it was deleted")
+        let kept = try FileManager.default.contentsOfDirectory(atPath: nano.path)
+        try expect(kept == ["model-q8q4"], "Deleting it for recordings took dictation's files, or left the first Nano's")
+        // Dictation has the smaller one and uses another model now. It's the dictation list's, so it stays too.
+        try pretend("cohere-transcribe-2-nano", ["cohere-transcribe-2-nano-fp16"])
+        let both = open(helpers: helpers)
+        both.remove(.nano)
+        for _ in 0..<200 where !both.sharesNano { try await Task.sleep(for: .milliseconds(20)) }
+        let stays = try FileManager.default.contentsOfDirectory(atPath: nano.path)
+        try expect(stays == ["model-q8q4"], "Deleting the first Nano took the smaller one too")
+        // Dictation's files went away while recordings used them: the next recording gets Parakeet instead of failing.
+        try pretend("cohere-transcribe-2-nano", ["cohere-transcribe-2-nano"], record: "prepared-q8q4.json")
+        defaults.set("cohere-nano", forKey: RecordingSpeechModel.choiceKey)
+        let shared = open(helpers: helpers)
+        try expect(shared.active == .nano, "A prepared model wasn't found again")
+        try FileManager.default.removeItem(at: nano.appendingPathComponent("model-q8q4"))
+        // While dictation is getting them again, the choice stays.
+        shared.dictationUsesNano = { true }
+        shared.refresh()
+        try expect(try await shared.transcriber() == nil && shared.active == .nano && shared.isNanoGone, "Nano was dropped while dictation was downloading it again")
+        // gob.lin is opened again before they're here: that recording gets Parakeet, and the ones after they came get Nano.
+        let reopened = open(helpers: helpers)
+        reopened.dictationUsesNano = { true }
+        try expect(try await reopened.transcriber() == nil && reopened.active == .parakeet, "A recording waited for files that weren't here")
+        try pretend("cohere-transcribe-2-nano", ["cohere-transcribe-2-nano"], record: "prepared-q8q4.json")
+        reopened.refresh()
+        try expect(reopened.active == .nano && reopened[.nano].state == .ready, "The chosen Nano wasn't used again once its files were back")
+        try FileManager.default.removeItem(at: nano.appendingPathComponent("model-q8q4"))
+        shared.dictationUsesNano = { false }
+        try expect(try await shared.transcriber() == nil && shared.active == .parakeet && shared[.nano].state == .notInstalled, "A recording failed because dictation's files were gone")
         let cache = folder.appendingPathComponent("goblin-transcriber")
         let files = root.appendingPathComponent("cohere-transcribe-2")
         try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
@@ -391,8 +458,8 @@ private final class DownloadFixtureProtocol: URLProtocol, @unchecked Sendable {
         let factory: @Sendable (SpeechModelDescriptor) -> SpeechModelRuntime = {
             SpeechModelRuntime(engine: engines[$0.id]!, store: stores[$0.id]!)
         }
-        let service = SpeechModelService(defaults: defaults, holdsTwoModels: holdsTwoModels, makeRuntime: factory)
-        try expect(service.selectedModel == SpeechModelCatalog.defaultModel, "Default model was not selected")
+        let service = SpeechModelService(defaults: defaults, first: SpeechModelCatalog.parakeet, holdsTwoModels: holdsTwoModels, makeRuntime: factory)
+        try expect(service.selectedModel == SpeechModelCatalog.parakeet, "Default model was not selected")
         let initial = try service.beginSession(vocabulary: ["Parakeet"])
         try expect(initial.options.vocabulary.isEmpty, "Parakeet received recognition terms; only Whisper's decoder takes them")
         _ = try await service.readyEngine(for: initial)
@@ -474,7 +541,7 @@ private final class DownloadFixtureProtocol: URLProtocol, @unchecked Sendable {
         let batchOnly = try service.beginSession()
         try expect(batchOnly.options.language == nil && !batchOnly.livePreview && service.preferredLanguage == "auto", "Batch model lost automatic recognition or invented preview")
         service.endSession(batchOnly)
-        let relaunched = SpeechModelService(defaults: defaults, makeRuntime: factory)
+        let relaunched = SpeechModelService(defaults: defaults, first: SpeechModelCatalog.cohereNano, makeRuntime: factory)
         try expect(relaunched.selectedModel.id == SpeechModelCatalog.senseVoice.id && relaunched.recognitionOptions.language == nil, "Restart ignored selected backend")
         await stores[SpeechModelCatalog.whisperLarge.id]!.failOnce()
         do { try await relaunched.selectModel(id: SpeechModelCatalog.whisperLarge.id); throw CheckFailure(message: "Unloaded switch failure was swallowed") }
@@ -487,9 +554,9 @@ private final class DownloadFixtureProtocol: URLProtocol, @unchecked Sendable {
                    "Retrying selected model erased failed candidate diagnostics for Advanced")
         await relaunched.shutdown()
         defaults.set("cohere-transcribe", forKey: "speechModelID")
-        let excluded = SpeechModelService(defaults: defaults, makeRuntime: factory)
-        try expect(excluded.selectedModel == SpeechModelCatalog.defaultModel
-                   && defaults.string(forKey: "speechModelID") == SpeechModelCatalog.defaultModel.id,
+        let excluded = SpeechModelService(defaults: defaults, first: SpeechModelCatalog.cohereNano, makeRuntime: factory)
+        try expect(excluded.selectedModel == SpeechModelCatalog.cohereNano
+                   && defaults.string(forKey: "speechModelID") == SpeechModelCatalog.cohereNano.id,
                    "An excluded saved model did not recover to the default")
         await excluded.shutdown()
         let shutdownSwitch = Task { try await service.selectModel(id: SpeechModelCatalog.whisperTiny.id) }
@@ -970,8 +1037,8 @@ private final class DownloadFixtureProtocol: URLProtocol, @unchecked Sendable {
 
     private static func expandedCatalog() async throws {
         let all = SpeechModelCatalog.supported
-        try expect(all.count == 17 && Set(all.map(\.id)).count == 17, "Expanded catalog contains missing or duplicate models")
-        try expect(SpeechModelCatalog.recommended.count == 4, "Recommendation shortlist expanded with the full catalog")
+        try expect(all.count == 18 && Set(all.map(\.id)).count == 18, "Expanded catalog contains missing or duplicate models")
+        try expect(SpeechModelCatalog.recommended.count == 5, "Recommendation shortlist expanded with the full catalog")
         let japanese = SpeechModelCatalog.matching(language: "ja-JP", livePreviewOnly: true)
         try expect(japanese.contains(SpeechModelCatalog.nemotron) && !japanese.contains(SpeechModelCatalog.senseVoice)
                    && !japanese.contains(SpeechModelCatalog.whisperTinyEnglish), "Language/preview filters admit incompatible models")

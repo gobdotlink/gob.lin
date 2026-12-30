@@ -21,9 +21,15 @@ public actor PinnedSpeechModelStore: SpeechModelAcquiring {
     private let detector: SpeechArtifactCache
     private var acquiring = false
     private let cacheFolder: String
+    /// The program that runs the model, where one does.
+    private let program: URL?
+    /// The part of its folder that's the model's, where recordings keep files of their own beside it.
+    private let part: String?
 
-    public init(model: SpeechModelDescriptor, directory: URL) {
+    public init(model: SpeechModelDescriptor, directory: URL, program: URL? = nil, part: String? = nil) {
         self.directory = directory.standardizedFileURL
+        self.program = program
+        self.part = part
         cacheFolder = model.cacheFolder
         cache = SpeechArtifactCache(directory: directory, manifest: SpeechModelAssets.manifest(for: model.id))
         detector = SpeechArtifactCache(directory: directory.deletingLastPathComponent()
@@ -34,6 +40,7 @@ public actor PinnedSpeechModelStore: SpeechModelAcquiring {
     public func ensureAvailable(progress: @escaping @Sendable (SpeechModelPreparationProgress) -> Void) async throws -> SpeechModelCacheUse {
         guard !acquiring else { throw SpeechModelStoreError.busy }
         guard directory.lastPathComponent == cacheFolder else { throw SpeechModelStoreError.invalidDirectory }
+        try checkProgram()
         acquiring = true
         defer { acquiring = false }
         let modelUse = try await cache.ensureAvailable(progress: progress)
@@ -46,10 +53,16 @@ public actor PinnedSpeechModelStore: SpeechModelAcquiring {
     public func removeCachedModel() async throws {
         guard !acquiring else { throw SpeechModelStoreError.busy }
         guard directory.lastPathComponent == cacheFolder else { throw SpeechModelStoreError.invalidDirectory }
+        // This is for a download that repairs it, which would be refused.
+        try checkProgram()
         acquiring = true
         defer { acquiring = false }
-        try await cache.remove()
+        try await cache.remove(part: part)
         try await detector.remove()
+    }
+
+    private func checkProgram() throws {
+        if let program, !FileManager.default.isExecutableFile(atPath: program.path) { throw SpeechRuntimeError.notIncluded }
     }
 
     public nonisolated static func isDownloaded(model: SpeechModelDescriptor, directory: URL) -> Bool {
@@ -87,13 +100,25 @@ actor SpeechArtifactCache {
     /// By path and expected digest, shared by every cache in the process: dictation, a meeting and the setup screens
     /// each make their own for the same files.
     private static let verified = Mutex<[String: FileStamp]>([:])
+    /// The folders being filled or deleted now. Dictation and recordings can want the same model at the same time, and two
+    /// downloads into one file would spoil it.
+    private static let filling = Mutex<Set<String>>([])
+    /// All of the model's folder, or the one in it that holds all of its files, as another version may have one beside it.
+    private let place: String
     private var acquiring = false
 
     init(directory: URL, manifest: SpeechModelManifest, configuration: URLSessionConfiguration = .ephemeral) {
         self.directory = directory.standardizedFileURL
         self.manifest = manifest
         self.configuration = configuration
+        let folders = Set(manifest.files.map { $0.destination.split(separator: "/").dropLast().first.map(String.init) ?? "" })
+        place = directory.standardizedFileURL.appendingPathComponent(folders.count == 1 ? folders.first! : "").path
     }
+
+    private func turn() async throws {
+        while !Self.filling.withLock({ $0.insert(place).inserted }) { try await Task.sleep(for: .milliseconds(200)) }
+    }
+    private func turnEnds() { _ = Self.filling.withLock { $0.remove(place) } }
 
     func ensureAvailable(progress: @escaping @Sendable (SpeechModelPreparationProgress) -> Void) async throws -> SpeechModelCacheUse {
         guard !acquiring else { throw SpeechModelStoreError.busy }
@@ -102,6 +127,8 @@ actor SpeechArtifactCache {
         try Task.checkCancellation()
         guard directory.isFileURL, !manifest.files.isEmpty else { throw SpeechModelStoreError.invalidDirectory }
         progress(.init(phase: .checkingCache))
+        try await turn()
+        defer { turnEnds() }
         let total = manifest.files.reduce(Int64(0)) { $0 + $1.size }
         var complete: Int64 = 0
         var downloaded = false
@@ -136,13 +163,19 @@ actor SpeechArtifactCache {
         return downloaded ? .installed : .cached
     }
 
-    func remove() throws {
+    /// Deletes the model's folder, or only that part of it.
+    func remove(part: String? = nil) async throws {
         guard !acquiring else { throw SpeechModelStoreError.busy }
+        acquiring = true
+        defer { acquiring = false }
+        try await turn()
+        defer { turnEnds() }
         guard directory.isFileURL, directory.pathComponents.count > 2,
               (try? directory.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true else {
             throw SpeechModelStoreError.invalidDirectory
         }
-        if FileManager.default.fileExists(atPath: directory.path) { try FileManager.default.removeItem(at: directory) }
+        let folder = part.map { directory.appendingPathComponent($0, isDirectory: true) } ?? directory
+        if FileManager.default.fileExists(atPath: folder.path) { try FileManager.default.removeItem(at: folder) }
     }
 
     private func safeDestination(_ file: SpeechModelAsset) throws -> URL {

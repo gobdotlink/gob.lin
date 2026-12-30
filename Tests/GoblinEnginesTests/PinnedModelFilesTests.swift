@@ -43,6 +43,17 @@ func theMeetingSpeakerModelIsPinnedLikeTheSpeechModels(preset: String) throws {
     #expect(!SpeechModelCatalog.phonon.servesMeetings)
     #expect(!SpeechModelCatalog.parakeetCompact.servesMeetings)
     #expect(!SpeechModelCatalog.whisperLarge.servesMeetings)
+    #expect(!SpeechModelCatalog.cohereNano.servesMeetings)
+}
+
+@Test func bothNanosArePinnedToFoldersOfTheirOwn() throws {
+    let small = SpeechModelAssets.manifest(for: SpeechModelCatalog.cohereNano.id), first = SpeechModelAssets.manifest(for: "cohere-transcribe-2-nano-fp16")
+    // They share a parent, and the first one is deleted by its folder.
+    for (manifest, folder) in [(small, SpeechModelCatalog.cohereNanoWeights), (first, "model")] {
+        #expect(manifest.files.map(\.destination).sorted() == ["alignment.json", "check.wav", "index.json", "vocab.json", "weights.bin"].map { "\(folder)/\($0)" })
+        #expect(manifest.files.allSatisfy { $0.revision.count == 40 && $0.sha256.count == 64 && $0.size > 0 })
+        #expect(Set(manifest.languages) == Set(SpeechModelCatalog.cohereNano.capabilities.languageCodes))
+    }
 }
 
 @Test func theVoiceModelIsPinnedToTheV2Conversion() throws {
@@ -66,6 +77,25 @@ func theMeetingSpeakerModelIsPinnedLikeTheSpeechModels(preset: String) throws {
     #expect(manifest.files.allSatisfy { $0.repository == "FluidInference/localvqe-coreml" && $0.path == $0.destination })
     #expect(Set(manifest.files.map(\.revision)).count == 1)
     #expect(manifest.files.allSatisfy { $0.revision.count == 40 && $0.sha256.count == 64 && $0.size > 0 })
+}
+
+@Test func downloadingNanoAgainForDictationLeavesWhatRecordingsKeepBesideIt() async throws {
+    let model = SpeechModelCatalog.cohereNano, root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let folder = root.appendingPathComponent(model.cacheFolder)
+    for file in ["model/weights.bin", "prepared.json", "\(SpeechModelCatalog.cohereNanoWeights)/weights.bin", "prepared-q8q4.json"] {
+        let url = folder.appendingPathComponent(file)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: url)
+    }
+    func store(program: String) -> PinnedSpeechModelStore {
+        PinnedSpeechModelStore(model: model, directory: folder, program: URL(fileURLWithPath: program), part: SpeechModelCatalog.cohereNanoWeights)
+    }
+    // Without the program it couldn't be downloaded again.
+    await #expect(throws: SpeechRuntimeError.self) { try await store(program: "/nowhere").removeCachedModel() }
+    #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).count == 4)
+    try await store(program: "/usr/bin/true").removeCachedModel()
+    #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted() == ["model", "prepared-q8q4.json", "prepared.json"])
 }
 
 @Test func aVerifiedModelIsCheckedAgainAfterASameSizeChange() async throws {
@@ -427,4 +457,16 @@ private final class DroppingServer: URLProtocol, @unchecked Sendable {
         tasks[1].cancel()
         await #expect(throws: CancellationError.self) { try await tasks[1].value }
     }
+}
+
+@Test(arguments: [(["en-GB"], true), (["de-DE", "en-US"], true), (["ja-JP"], true), ([], true), (["hi-IN", "en-IN"], true),
+                  (["uk-UA"], false), (["en-US", "cs-CZ"], false), (["sv-SE", "en-SE"], false)])
+func dictationStartsWithNanoWhereItKnowsTheLanguages(languages: [String], nano: Bool) {
+    #expect(SpeechModelCatalog.firstModel(languages: languages, runsNano: true) == (nano ? SpeechModelCatalog.cohereNano : SpeechModelCatalog.parakeet))
+    #expect(SpeechModelCatalog.firstModel(languages: languages, runsNano: false) == SpeechModelCatalog.parakeet)
+}
+
+@Test func aLineWithLittleRoomNamesTheModelShortly() {
+    #expect(SpeechModelCatalog.cohereNano.shortName == "Cohere Nano" && SpeechModelCatalog.parakeet.shortName == "Parakeet v3")
+    #expect(SpeechModelCatalog.whisperTurbo.shortName == "Whisper Large v3 Turbo" && SpeechModelCatalog.parakeetCompact.shortName == "Parakeet TDT-CTC 110M")
 }

@@ -109,7 +109,10 @@ struct ModelSettingsView: View {
                 }
             }
             .containerValue(\.plateless, true)
-            if let recordings { RecordingModelSection(model: recordings, dictation: service.selectedModel, downloaded: downloadedModelIDs) }
+            if let recordings { RecordingModelSection(model: recordings, dictation: service.selectedModel, next: service.pendingModel, preparing: service.isPreparing,
+                                                              downloaded: downloadedModelIDs) {
+                Task { await refreshDownloads() }
+            } }
             Section {
                 LabeledContent {
                     Picker("Unload after idle", selection: $service.idleTimeout) {
@@ -396,12 +399,18 @@ private func status(_ light: LightState, _ text: String) -> some View {
 }
 
 /// Which model transcribes new recordings: the Parakeet they've always had, or one that's fetched only when someone asks
-/// for it. Dictation and meetings never use this choice.
+/// for it. Dictation has a choice of its own, and meetings never use this one.
 struct RecordingModelSection: View {
     @ObservedObject var model: RecordingSpeechModel
     let dictation: SpeechModelDescriptor
+    /// The one dictation is changing to.
+    var next: SpeechModelDescriptor?
+    /// Dictation is getting a model, which may leave part of a download when it's stopped.
+    let preparing: Bool
     /// The models from the catalog that are on this Mac.
     let downloaded: Set<String>
+    /// Nano was fetched or deleted here, and the catalog has it too.
+    let changed: () -> Void
 
     /// Where Recordings › Add › Transcription Model… opens the page.
     static let place = "recording-model"
@@ -433,7 +442,8 @@ struct RecordingModelSection: View {
                     VStack(spacing: 2) {
                         ForEach(RecordingSpeechModel.Choice.allCases) { choice in
                             if choice == .parakeet { parakeetRow } else {
-                                OptionalModelRow(model: model, choice: choice, parakeet: parakeet, inUse: Self.name(of: model.active, dictation: dictation))
+                                OptionalModelRow(model: model, choice: choice, parakeet: parakeet, inUse: Self.name(of: model.active, dictation: dictation),
+                                                 shared: choice == .nano && model.sharesNano && [dictation, next].contains(SpeechModelCatalog.cohereNano))
                             }
                         }
                     }.padding(4)
@@ -442,6 +452,10 @@ struct RecordingModelSection: View {
             .id(Self.place)
         }
         .containerValue(\.plateless, true)
+        .onChange(of: downloaded, initial: true) { model.refresh() }
+        .onChange(of: preparing) { if !preparing { model.refresh() } }
+        .onChange(of: model[.nano]) { changed() }
+        .onChange(of: model.changes) { changed() }
     }
 
     /// The languages of an optional model, as its row opens them.
@@ -474,6 +488,8 @@ private struct OptionalModelRow: View {
     let parakeet: SpeechModelDescriptor
     /// The name of the model new recordings get now.
     let inUse: String
+    /// Dictation uses its files, so they can't be deleted here.
+    let shared: Bool
     @State private var confirmingDelete = false
 
     private var name: String { choice.name }
@@ -503,7 +519,9 @@ private struct OptionalModelRow: View {
             Button("Delete Download", role: .destructive) { model.remove(choice) }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("New recordings keep using \(inUse). Your transcripts stay. To use \(name) again, I'd have to download it again (\(size)).")
+            Text("New recordings keep using \(inUse). Your transcripts stay. "
+                 + (choice == .nano && !model.sharesNano ? "To use \(name) again, I'd get its newer version, which is half the size."
+                    : "To use \(name) again, I'd have to download it again (\(size))."))
         }
     }
 
@@ -522,10 +540,10 @@ private struct OptionalModelRow: View {
         switch mine.state {
         case .unavailable:
             status(.off, "Not available")
-            if mine.keptBytes > 0 { delete }
+            if mine.keptBytes > 0, !shared { delete }
         case .notInstalled:
             choose(isWhole ? "Use Model" : "Download & Use", label: "\(isWhole ? "Use" : "Download and use") \(name) for new recordings, \(download)")
-            if mine.keptBytes > 0 { delete } else { Text("Download required").font(.meta).foregroundStyle(.secondary) }
+            if shared, isWhole { note("Shared with dictation") } else if mine.keptBytes > 0, !shared { delete } else { note("Download required") }
         case .downloading(let fraction):
             HStack(spacing: 4) {
                 Text("Downloading…")
@@ -541,16 +559,22 @@ private struct OptionalModelRow: View {
             cancel
         case .ready where model.active == choice:
             currentLabel
-            status(.ready, "Ready offline")
+            // Dictation, which shares them, says above how getting them again goes.
+            if isGone { filesMissing } else { status(.ready, "Ready offline") }
+        case .ready where isGone: filesMissing
         case .ready:
             choose("Use Model", label: "Use \(name) for new recordings")
-            delete
+            if shared { note("Shared with dictation") } else { delete }
         case .failed:
             status(.problem, "Couldn't finish")
             choose("Try Again", label: "Try \(name) again")
-            if mine.keptBytes > 0 { delete }
+            if mine.keptBytes > 0, !shared { delete }
         }
     }
+
+    private var isGone: Bool { choice == .nano && model.isNanoGone }
+    private var filesMissing: some View { status(.waiting, "Files missing") }
+    private func note(_ text: String) -> some View { Text(text).font(.meta).foregroundStyle(.secondary) }
 
     private func choose(_ title: String, label: String) -> some View {
         wideButton(title) { model.choose(choice) }.disabled(model.pending != nil).accessibilityLabel(label)

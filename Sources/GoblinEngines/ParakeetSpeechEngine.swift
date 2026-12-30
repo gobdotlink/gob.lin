@@ -10,6 +10,7 @@ public enum SpeechRuntimeError: Error, LocalizedError {
     case languageRequired
     case unsupportedLanguage(String)
     case decoderLimit
+    case notIncluded
 
     public var errorDescription: String? {
         switch self {
@@ -20,6 +21,7 @@ public enum SpeechRuntimeError: Error, LocalizedError {
         case .languageRequired: "This model requires an explicit recognition language."
         case .unsupportedLanguage(let code): "This model does not support the recognition language \(code)."
         case .decoderLimit: "The model could not finish decoding this audio. The recording is kept; try another speech model."
+        case .notIncluded: "This build of gob.lin doesn't include the program that runs this model."
         }
     }
 }

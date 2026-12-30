@@ -91,6 +91,21 @@ struct Listener {
         return passages
     }
 
+    /// The words of a piece the model takes. Where there is sound but no word it listens once more, as `hear` does.
+    func glance(_ sound: [Float]) throws -> [Spoken] {
+        var all = try hear(0..<sound.count, of: sound)
+        for piece in gaps(all, sound) { all += try hear(piece, of: sound).filter { !$0.words.isEmpty && (!$0.lost || $0.cutLoop) } }
+        // Words found later go between those around them. Each run from one hearing is a passage of its own.
+        let words = all.enumerated().flatMap { i, said in said.words.map { (said: i, word: $0) } }.enumerated()
+            .sorted { ($0.element.word.start, $0.offset) < ($1.element.word.start, $1.offset) }.map(\.element)
+        var passages: [[Spoken]] = [], current: Int?
+        for (said, word) in words {
+            if said == current { passages[passages.count - 1].append(word) } else { passages.append([word]) }
+            current = said
+        }
+        return Spoken.joined(passages)
+    }
+
     private func thousandths(_ second: Double) -> Double { (second * 1000).rounded() / 1000 }
     private func seconds(_ samples: Int) -> Double { Double(samples) / Double(Sound.rate) }
 

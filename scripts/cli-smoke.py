@@ -27,8 +27,8 @@ assert report["b"]["ordinaryWordFalseCorrections"] == 2
 assert "-like +lisa" in run("eval", fixtures / "A.jsonl", fixtures / "B.jsonl").stdout
 
 catalog = json.loads(run("models").stdout)
-assert len(catalog) == 17 and len({model["id"] for model in catalog}) == 17
-assert sum(model["recommended"] for model in catalog) == 4
+assert len(catalog) == 18 and len({model["id"] for model in catalog}) == 18
+assert sum(model["recommended"] for model in catalog) == 5
 assert sum(model["default"] for model in catalog) == 1
 assert all(model["downloadBytes"] > 0 and model["languages"] for model in catalog)
 assert all(model["id"] != "cohere-transcribe" for model in catalog)

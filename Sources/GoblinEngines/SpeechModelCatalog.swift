@@ -1,7 +1,7 @@
 import Foundation
 
 public enum SpeechLanguageControl: Sendable, Equatable { case fixed, scriptHint, hint, explicit }
-public enum SpeechRuntimeKind: Sendable, Equatable { case parakeet, whisper, senseVoice, nemotron }
+public enum SpeechRuntimeKind: Sendable, Equatable { case parakeet, whisper, senseVoice, nemotron, cohere }
 
 public struct SpeechModelCapabilities: Sendable, Equatable {
     public let sampleRate = 16_000
@@ -36,10 +36,21 @@ public struct SpeechModelDescriptor: Sendable, Equatable, Identifiable {
     /// Mid-month of the month the upstream model was published, so time zone shifts never change the month.
     public let released: Date
     public var downloadBytes: Int64 { SpeechModelAssets.manifest(for: id).files.reduce(0) { $0 + $1.size } }
-    public var runtime: String { kind == .whisper ? "WhisperKit · Core ML" : "FluidAudio · Core ML" }
+    public var runtime: String {
+        switch kind {
+        case .whisper: "WhisperKit · Core ML"
+        case .cohere: "cohere-metal · Metal"
+        case .parakeet, .senseVoice, .nemotron: "FluidAudio · Core ML"
+        }
+    }
+    /// For a line with little room.
+    public var shortName: String {
+        name.replacingOccurrences(of: " TDT v3", with: " v3").replacingOccurrences(of: " Transcribe 2.0", with: "")
+    }
     public var selectionSummary: String {
         switch id {
         case "parakeet-tdt-v3": "Efficient everyday dictation in European languages."
+        case "cohere-transcribe-2-nano": "Accurate dictation in 14 languages, Asian ones included."
         case "whisper-tiny": "Small download; lower accuracy on difficult speech."
         case "whisper-large-v3-turbo": "100 languages; a smaller download than full Large v3."
         case "whisper-large-v3": "Full-size multilingual. More memory and processing time."
@@ -68,9 +79,16 @@ extension SpeechModelDescriptor {
 }
 
 public enum SpeechModelCatalog {
-    public static let parakeet = model("parakeet-tdt-v3", "Parakeet TDT v3", purpose: "Everyday default",
+    public static let parakeet = model("parakeet-tdt-v3", "Parakeet TDT v3", purpose: "Everyday European languages",
         detail: "Efficient dictation across 25 European languages. A preferred language guides the writing script; it cannot force one language over another using the same script.",
         kind: .parakeet, released: (2025, 8), folder: "parakeet-tdt-0.6b-v3", control: .scriptHint)
+    #if os(macOS)
+    public static let cohereNano = model("cohere-transcribe-2-nano", "Cohere Transcribe 2.0 Nano", purpose: "Everyday default",
+        detail: "Accurate dictation in 14 languages, among them Arabic, Chinese, Japanese, Korean and Vietnamese. Supports automatic or explicit language selection, runs on the GPU and shares its download with recordings.",
+        kind: .cohere, released: (2026, 12))
+    /// Where its weights are in its folder. Recordings use the same ones.
+    public static let cohereNanoWeights = "model-q8q4"
+    #endif
     public static let whisperTiny = model("whisper-tiny", "Whisper Tiny", purpose: "Compact multilingual",
         detail: "A compact multilingual model for short, simple speech when download size matters more than accuracy.", kind: .whisper, released: (2022, 9))
     public static let whisperTurbo = model("whisper-large-v3-turbo", "Whisper Large v3 Turbo", purpose: "Broad language coverage",
@@ -102,7 +120,12 @@ public enum SpeechModelCatalog {
     public static let nemotron = model("nemotron-3.5", "Nemotron 3.5", purpose: "Streaming-trained multilingual alternative",
         detail: "A cache-aware 2026 recognizer with automatic detection or language hints. Offers 28 languages that support transcription without further training. The app uses bounded live-preview windows.",
         kind: .nemotron, released: (2026, 6), recommended: false, control: .hint)
-    public static let supported = [parakeet, whisperTiny, whisperTurbo, whisperLarge,
+    #if os(macOS)
+    public static let supported = [cohereNano, parakeet] + others
+    #else
+    public static let supported = [parakeet] + others
+    #endif
+    private static let others = [whisperTiny, whisperTurbo, whisperLarge,
         parakeetRedux, parakeetUltra, phonon, parakeetCompact, senseVoice, nemotron,
         whisperTinyEnglish, whisperBase, whisperBaseEnglish, whisperSmall, whisperSmallEnglish, whisperMedium, whisperMediumEnglish]
     /// The recogniser built into iOS, as an iPhone records it in an entry's model. It downloads nothing, so it isn't
@@ -110,7 +133,18 @@ public enum SpeechModelCatalog {
     public static let builtInRecognizerID = "apple-speech-transcriber"
     public static let builtInRecognizerName = "Built into iPhone"
     public static var recommended: [SpeechModelDescriptor] { supported.filter(\.recommended) }
+    /// What the command-line tool uses unless told otherwise. It needs no program of its own, as Nano does.
     public static let defaultModel = parakeet
+    #if os(macOS)
+    /// What dictation starts with on a Mac where nobody has chosen: Nano, unless this build can't run it or one of the
+    /// Mac's languages is one that only Parakeet knows.
+    public static func firstModel(languages: [String], runsNano: Bool) -> SpeechModelDescriptor {
+        func knows(_ model: SpeechModelDescriptor, _ language: String) -> Bool {
+            model.capabilities.languageCodes.contains { canonicalLanguage($0) == canonicalLanguage(language) }
+        }
+        return runsNano && !languages.contains { knows(parakeet, $0) && !knows(cohereNano, $0) } ? cohereNano : parakeet
+    }
+    #endif
     /// The speech runtimes' and models' licences and model cards: folders of text files that ship with the app.
     public static var noticesDirectory: URL? { SpeechModelAssets.bundle.url(forResource: "Notices", withExtension: nil) }
 

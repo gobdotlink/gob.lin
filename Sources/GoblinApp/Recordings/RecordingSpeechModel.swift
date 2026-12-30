@@ -4,7 +4,7 @@ import GoblinMeetings
 import os
 
 /// The speech model recordings use: Parakeet, or one of the two Cohere Transcribe models once the person has chosen it,
-/// it's on this Mac and it has shown that it works here. Dictation and meetings never use those.
+/// it's on this Mac and it has shown that it works here. Dictation can use Nano too, by a choice of its own, and shares its files.
 @MainActor
 final class RecordingSpeechModel: ObservableObject {
     enum Choice: String, CaseIterable, Identifiable {
@@ -55,10 +55,14 @@ final class RecordingSpeechModel: ObservableObject {
     @Published private(set) var pending: Choice?
     @Published private var models: [Choice: Model]
     subscript(_ choice: Choice) -> Model { models[choice]! }
+    /// Counts what was fetched or deleted, since a model can look the same before its files go and after.
+    @Published private(set) var changes = 0
     static let choiceKey = "recordings.speechModel"
 
     /// A transcript is being made with one of them, so their files stay until that ends. Set by the recordings controller.
     var isTranscribing: @MainActor () -> Bool = { false }
+    /// Dictation uses Nano or is changing to it, so its files stay. Set by the recordings controller.
+    var dictationUsesNano: @MainActor () -> Bool = { false }
     /// Returns once no dictation runs and no meeting records. Set by the recordings controller.
     var whenQuiet: @MainActor () async throws -> Void = {}
 
@@ -70,13 +74,19 @@ final class RecordingSpeechModel: ObservableObject {
         var helper: URL? { FileManager.default.isExecutableFile(atPath: helperURL.path) ? helperURL : nil }
         let parts: [PinnedModelFiles]
         let neural: URL?
-        var model: URL { root.appendingPathComponent("model", isDirectory: true) }
-        var record: URL { root.appendingPathComponent("prepared.json") }
+        let model: URL
+        let record: URL
+        var isDownloaded: Bool { parts.allSatisfy(\.isDownloaded) }
     }
 
     private let caches: URL
     private let defaults: UserDefaults
-    private let places: [Choice: Place]
+    private var places: [Choice: Place]
+    /// The first Nano that gob.lin offered was twice the size and no more accurate. One that's here is used until the smaller one is
+    /// too, which nobody has to download again for: it comes with choosing Nano for dictation.
+    private let smallNano: Place
+    /// When the copy was made that has been tried. One that dictation downloads again gets another try.
+    private var triedSmallNano: Date?
     private let logger = Logger(subsystem: "app.goblin.dictation", category: "recordings")
     /// Getting a model, or deleting it. Each waits for the one before on the same model, so two never touch the same files.
     private var work: [Choice: Task<Void, Never>] = [:]
@@ -119,24 +129,27 @@ final class RecordingSpeechModel: ObservableObject {
         self.defaults = defaults
         self.freeSpace = freeSpace
         let encoder = Self.encoder(for: chip)
-        func place(_ identifier: String, helper: String, encoder: (folder: String, manifest: String)? = nil) -> Place {
+        func place(_ identifier: String, manifest: String? = nil, model: String = "model", record: String = "prepared.json", helper: String,
+                   encoder: (folder: String, manifest: String)? = nil) -> Place {
             let root = root.appendingPathComponent(identifier, isDirectory: true), helper = helpers.appendingPathComponent(helper)
             return Place(identifier: identifier, root: root, helperURL: helper,
-                         parts: [identifier, encoder?.manifest].compactMap { $0 }.map { PinnedModelFiles(manifestID: $0, directory: root) },
-                         neural: encoder.map { root.appendingPathComponent($0.folder, isDirectory: true) })
+                         parts: [manifest ?? identifier, encoder?.manifest].compactMap { $0 }.map { PinnedModelFiles(manifestID: $0, directory: root) },
+                         neural: encoder.map { root.appendingPathComponent($0.folder, isDirectory: true) },
+                         model: root.appendingPathComponent(model, isDirectory: true), record: root.appendingPathComponent(record))
         }
-        places = [.nano: place("cohere-transcribe-2-nano", helper: "goblin-transcriber-nano"),
+        let nano = SpeechModelCatalog.cohereNano, program = "goblin-transcriber-nano"
+        smallNano = place(nano.id, model: SpeechModelCatalog.cohereNanoWeights, record: "prepared-q8q4.json", helper: program)
+        let firstNano = place(nano.id, manifest: "cohere-transcribe-2-nano-fp16", helper: program)
+        let keepsFirst = !(smallNano.isDownloaded && Self.record(smallNano) != nil) && firstNano.isDownloaded && Self.record(firstNano) != nil
+        places = [.nano: keepsFirst ? firstNano : smallNano,
                   .cohere: place("cohere-transcribe-2", helper: "goblin-transcriber", encoder: encoder)]
-        models = places.mapValues {
-            Model(downloadBytes: $0.parts.reduce(0) { $0 + $1.downloadBytes }, languages: $0.parts[0].languages,
-                  headroom: $0.neural == nil ? 500_000_000 : Self.compiling)
-        }
+        models = places.mapValues(Self.model)
         models[.parakeet] = Model(state: .ready, downloadBytes: 0, languages: [], headroom: 0)
         guard servicesEnabled else { return }
         for (choice, place) in places {
             if place.helper == nil {
                 models[choice]?.state = .unavailable("This build of gob.lin doesn't include it.")
-            } else if place.parts.allSatisfy(\.isDownloaded), let data = try? Data(contentsOf: place.record), let record = try? JSONDecoder().decode(Record.self, from: data) {
+            } else if place.isDownloaded, let record = Self.record(place) {
                 records[choice] = record
                 models[choice]?.state = .ready
             }
@@ -144,6 +157,32 @@ final class RecordingSpeechModel: ObservableObject {
         }
         // One that was never finished, or deleted by hand, isn't used: a big download starts only when someone asks for it.
         if let saved = defaults.string(forKey: Self.choiceKey).flatMap(Choice.init), self[saved].state == .ready { active = saved }
+    }
+
+    private static func model(_ place: Place) -> Model {
+        Model(downloadBytes: place.parts.reduce(0) { $0 + $1.downloadBytes }, languages: place.parts[0].languages,
+              headroom: place.neural == nil ? 500_000_000 : compiling)
+    }
+
+    private static func record(_ place: Place) -> Record? {
+        (try? Data(contentsOf: place.record)).flatMap { try? JSONDecoder().decode(Record.self, from: $0) }
+    }
+
+    /// Looks again at what's on disk: dictation may have fetched Nano, or deleted it to download it again.
+    func refresh() {
+        guard !isPreview, pending != .nano else { return }
+        takeBackNano()
+        if isNanoGone, !dictationUsesNano() { forgetNano() } else { measure(.nano) }
+    }
+
+    /// gob.lin was opened while Nano's files were away for dictation to download them again. The choice was kept, so once they're
+    /// here it counts again.
+    private func takeBackNano() {
+        guard active == .parakeet, pending == nil, self[.nano].state == .notInstalled, defaults.string(forKey: Self.choiceKey) == Choice.nano.rawValue,
+              let place = places[.nano], place.isDownloaded, let record = Self.record(place) else { return }
+        records[.nano] = record
+        models[.nano]?.state = .ready
+        active = .nano
     }
 
     private func measure(_ choice: Choice) {
@@ -186,6 +225,8 @@ final class RecordingSpeechModel: ObservableObject {
         switch self[choice].state {
         case .ready: active = choice
         case .notInstalled, .failed:
+            // If the first Nano failed, the smaller one may be here by now.
+            if smallNano.isDownloaded { forgetFirstNano(choice) }
             pending = choice
             models[choice]?.state = .downloading(0)
             start(choice) { [weak self] in try await self?.install(choice) }
@@ -217,11 +258,64 @@ final class RecordingSpeechModel: ObservableObject {
         start(choice) { [weak self] in
             await repair?.value
             if couldBeInUse { try await self?.transcriptEnds() }
+            // Someone may have chosen it for dictation meanwhile, or have the smaller one beside the first. What only recordings had
+            // goes all the same.
+            let shared = choice == .nano && (self?.dictationUsesNano() == true || self?.sharesNano == false)
             try await Task.detached {
-                if FileManager.default.fileExists(atPath: place.root.path) { try FileManager.default.removeItem(at: place.root) }
+                for old in shared ? Self.firstNano(in: place.root) : [place.root] where FileManager.default.fileExists(atPath: old.path) {
+                    try FileManager.default.removeItem(at: old)
+                }
                 try? FileManager.default.removeItem(at: CohereTranscriber.cache(of: place.helperURL, in: caches))
             }.value
+            self?.forgetFirstNano(choice)
         }
+    }
+
+    /// What the first Nano had in the folder that the smaller one is in too.
+    private nonisolated static func firstNano(in root: URL) -> [URL] { ["prepared.json", "model"].map { root.appendingPathComponent($0) } }
+
+    /// The next download is of the smaller one.
+    private func forgetFirstNano(_ choice: Choice) {
+        guard choice == .nano, !sharesNano else { return }
+        let state = self[.nano].state
+        places[.nano] = smallNano
+        models[.nano] = Self.model(smallNano)
+        models[.nano]?.state = state
+    }
+
+    /// It was ready, and its files are gone: dictation is downloading them again or was stopped doing that, or somebody deleted them.
+    var isNanoGone: Bool { !isPreview && self[.nano].state == .ready && places[.nano]?.isDownloaded == false }
+
+    /// Nano's files here are the ones dictation uses, not the first one's, which only recordings had.
+    var sharesNano: Bool { places[.nano]?.record == smallNano.record }
+
+    private func forgetNano() {
+        if active == .nano { active = .parakeet }
+        models[.nano]?.state = .notInstalled
+        forgetFirstNano(.nano)
+        measure(.nano)
+    }
+
+    /// Takes the smaller Nano once dictation has fetched it, and deletes the first one. If it doesn't work here, the first one stays.
+    private func takeSmallNano() async throws {
+        guard let first = places[.nano], first.record != smallNano.record, smallNano.isDownloaded else { return }
+        let made = try? FileManager.default.attributesOfItem(atPath: smallNano.model.path)[.creationDate] as? Date
+        guard let made, made != triedSmallNano else { return }
+        triedSmallNano = made
+        do {
+            // Its files are here at the right sizes. This checks what's in them.
+            try await fetch(smallNano)
+            try await prepare(.nano, smallNano)
+        } catch {
+            if Task.isCancelled { triedSmallNano = nil }
+            try Task.checkCancellation()
+            logger.error("The smaller Nano wasn't taken: \("\(error)", privacy: .private)")
+            return
+        }
+        guard self[.nano].state == .ready, FileManager.default.fileExists(atPath: smallNano.record.path) else { return }
+        forgetFirstNano(.nano)
+        for old in Self.firstNano(in: first.root) { try? FileManager.default.removeItem(at: old) }
+        measure(.nano)
     }
 
     /// Captures show the page in a state without getting there.
@@ -247,21 +341,23 @@ final class RecordingSpeechModel: ObservableObject {
         work[choice] = Task {
             await before?.value
             guard !Task.isCancelled else { return }
-            defer { measure(choice) }
+            defer { measure(choice); changes += 1 }
             do { try await body() } catch {
                 // Whoever cancelled has said what comes next.
                 guard !Task.isCancelled else { return }
                 logger.error("\(choice.name, privacy: .public): \("\(error)", privacy: .private)")
                 if pending == choice { pending = nil }
-                models[choice]?.state = .failed(Self.sentence(for: error))
+                models[choice]?.state = .failed(sentence(for: error, choice))
             }
         }
     }
 
-    private static func sentence(for error: any Error) -> String {
+    private func sentence(for error: any Error, _ choice: Choice) -> String {
         switch error {
         case is NoRoom, is FilesGone: error.localizedDescription
         case is CohereTranscriber.Failure: "It didn't work on this Mac, so recordings use the model marked Current."
+        case SpeechModelStoreError.invalidCache where choice == .nano && sharesNano && dictationUsesNano():
+            "A file that dictation uses too was damaged. Choose another model for dictation, delete this download, then try again."
         case SpeechModelStoreError.invalidCache: "A file was damaged. Delete the download, then try again."
         case let error as CocoaError where error.code == .fileWriteOutOfSpace: "This Mac ran out of space. What's downloaded so far is kept."
         default: "The download stopped. Check your connection and try again. What's here so far is kept."
@@ -298,6 +394,8 @@ final class RecordingSpeechModel: ObservableObject {
         try Task.checkCancellation()
         models[choice]?.state = .ready
         (active, pending) = (choice, nil)
+        // One may be left that was downloaded and never used.
+        if choice == .nano, sharesNano { for old in Self.firstNano(in: place.root) { try? FileManager.default.removeItem(at: old) } }
     }
 
     /// Gets what isn't here and checks every file that is. `progress` hears how much of all of it is there.
@@ -324,6 +422,8 @@ final class RecordingSpeechModel: ObservableObject {
         await repair?.value
         try await whenQuiet()
         let record = Record(system: Self.system, prepared: try await CohereTranscriber(identifier: place.identifier, executable: helper, model: place.model, neural: place.neural, caches: caches).prepare())
+        // It read them before dictation began to download them again.
+        guard place.isDownloaded else { throw FilesGone() }
         // Deleted meanwhile, it has nothing to remember.
         guard [.preparing, .ready].contains(self[choice].state) else { return }
         try JSONEncoder().encode(record).write(to: place.record, options: .atomic)
@@ -351,11 +451,19 @@ final class RecordingSpeechModel: ObservableObject {
             try await Task.sleep(for: .milliseconds(500))
             begun += 1
         }
+        takeBackNano()
         let choice = active
+        if choice == .nano { try await takeSmallNano() }
         guard let place = places[choice], let helper = place.helper else { return nil }
+        if choice == .nano, isNanoGone {
+            // Dictation is downloading them again, so the ones after this get Nano again.
+            if dictationUsesNano() { return nil }
+            forgetNano()
+            return nil
+        }
         do {
             // Fetching gigabytes again is for the person to ask for.
-            guard place.parts.allSatisfy(\.isDownloaded) else { throw FilesGone() }
+            guard place.isDownloaded else { throw FilesGone() }
             try await fetch(place)
             if self[choice].state == .ready, records[choice]?.system != Self.system { try await prepare(choice, place) }
             // Deleted meanwhile: this one is made with what's in use now.
@@ -372,11 +480,13 @@ final class RecordingSpeechModel: ObservableObject {
         } catch {
             try Task.checkCancellation()
             guard self[choice].state == .ready else { return try await transcriber() }
+            // Dictation began to download them again meanwhile.
+            if choice == .nano, isNanoGone, dictationUsesNano() { return nil }
             logger.error("\(choice.name, privacy: .public): \("\(error)", privacy: .private)")
             records[choice] = nil
             try? FileManager.default.removeItem(at: place.record)
             if active == choice { active = .parakeet }
-            models[choice]?.state = .failed(Self.sentence(for: error))
+            models[choice]?.state = .failed(sentence(for: error, choice))
             measure(choice)
             throw CannotUse()
         }

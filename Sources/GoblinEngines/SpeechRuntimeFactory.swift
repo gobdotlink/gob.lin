@@ -24,6 +24,15 @@ public enum SpeechRuntimeFactory {
         case .whisper: engine = WhisperSpeechEngine(model: model, directory: directory)
         case .senseVoice: engine = SenseVoiceSpeechEngine(directory: directory)
         case .nemotron: engine = NemotronSpeechEngine(directory: directory)
+        case .cohere:
+            #if os(macOS)
+            engine = CohereSpeechEngine(directory: directory)
+            // Nothing is downloaded for a build that can't use it.
+            return SpeechModelRuntime(engine: engine, store: PinnedSpeechModelStore(model: model, directory: directory, program: CohereSpeechEngine.program,
+                                                                                    part: SpeechModelCatalog.cohereNanoWeights))
+            #else
+            preconditionFailure("Cohere Transcribe runs on the Mac only")
+            #endif
         }
         return SpeechModelRuntime(engine: engine, store: PinnedSpeechModelStore(model: model, directory: directory))
     }
