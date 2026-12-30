@@ -433,25 +433,14 @@ public actor HistoryStore {
     public func spokenWords(now: Date = Date(), calendar: Calendar = .current, period: InsightPeriod = .week, limit: Int = 40,
                             device: String? = nil) async throws -> InsightWordCloud {
         let scope = insightScope(now: now, since: period.start(now: now, calendar: calendar), device: device)
-        let query = "SELECT final_text FROM entries WHERE \(scope.sql)"
-        // Word classes are settled before any tagging: a tagger that ran before they loaded gave every word OtherWord.
-        var languages: Set<NLLanguage> = []
-        try database.forEachRow(query, scope.values) { row in
+        // Every text is read first and counted off the actor, so saving a dictation never waits for the count.
+        var texts: [String] = []
+        try database.forEachRow("SELECT final_text FROM entries WHERE \(scope.sql)", scope.values) { row in
             try Task.checkCancellation()
-            languages.formUnion(SpokenWordCounter.paragraphs(of: row[0] ?? "").compactMap(\.language))
+            if let text = row[0], !text.isEmpty { texts.append(text) }
         }
-        let counter = SpokenWordCounter(classified: await SpokenWordCounter.classified(languages))
-        var counts: [String: Int] = [:], cloud = InsightWordCloud()
-        try database.forEachRow(query, scope.values) { row in
-            try Task.checkCancellation()
-            guard let text = row[0], !text.isEmpty else { return }
-            cloud.entryCount += 1
-            for word in counter.nouns(in: text) {
-                counts[word, default: 0] += 1
-            }
-        }
-        cloud.words = SpokenWordCounter.top(counts, limit: limit)
-        return cloud
+        let counts = try await SpokenWordCounter.counts(in: texts)
+        return InsightWordCloud(words: SpokenWordCounter.top(counts, limit: limit), entryCount: texts.count)
     }
 
     /// The device that made an entry, binding this device's ID for entries saved before devices were recorded.

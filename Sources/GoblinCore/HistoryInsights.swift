@@ -233,17 +233,19 @@ public struct InsightWordCloud: Sendable {
 
 /// Picks the nouns out of dictated text, by dictionary form, so "chart" and "charts" count as one word.
 struct SpokenWordCounter {
+    // Making a tagger or a character set takes longer than reading a dictation with it, so each is made once.
     private let tagger = NLTagger(tagSchemes: [.lexicalClass, .lemma])
+    private let languageTagger = NLTagger(tagSchemes: [.language])
+    private static let edges = CharacterSet.punctuationCharacters.union(.symbols)
     /// Languages whose request for word classes answered that they're here. Text in them keeps only its nouns, even
     /// when the tagger finds none.
     let classified: Set<NLLanguage>
 
     /// Each paragraph of `text` and the language the tagger reads it in. Word classes come a paragraph at a time, in
     /// that language, so a Japanese paragraph has none beside an English one that has them.
-    static func paragraphs(of text: String) -> [(range: Range<String.Index>, language: NLLanguage?)] {
-        let tagger = NLTagger(tagSchemes: [.language])
-        tagger.string = text
-        return tagger.tags(in: text.startIndex..<text.endIndex, unit: .paragraph, scheme: .language).map {
+    func paragraphs(of text: String) -> [(range: Range<String.Index>, language: NLLanguage?)] {
+        languageTagger.string = text
+        return languageTagger.tags(in: text.startIndex..<text.endIndex, unit: .paragraph, scheme: .language).map {
             (range: $0.1, language: $0.0.map { NLLanguage($0.rawValue) })
         }
     }
@@ -251,7 +253,7 @@ struct SpokenWordCounter {
     func nouns(in text: String) -> [String] {
         tagger.string = text
         var words: [String] = []
-        for paragraph in Self.paragraphs(of: text) {
+        for paragraph in paragraphs(of: text) {
             var tokens: [(tag: NLTag?, range: Range<String.Index>)] = []
             tagger.enumerateTags(in: paragraph.range, unit: .word, scheme: .lexicalClass,
                                  options: [.omitWhitespace, .omitPunctuation, .omitOther]) { tag, range in
@@ -266,13 +268,45 @@ struct SpokenWordCounter {
                 let lemma = tagger.tag(at: range.lowerBound, unit: .word, scheme: .lemma).0?.rawValue
                 // Abbreviation-style tokens keep their full stop ("Dia."); the cloud wants the word alone.
                 let word = (lemma.flatMap { $0.isEmpty ? nil : $0 } ?? String(text[range])).lowercased()
-                    .trimmingCharacters(in: .punctuationCharacters.union(.symbols))
+                    .trimmingCharacters(in: Self.edges)
                 // One letter of an alphabet is noise, but one Chinese or Japanese character is often a whole noun (书, 車).
                 let ideograph = word.count == 1 && word.unicodeScalars.allSatisfy(\.properties.isIdeographic)
                 return (word.count > 1 || ideograph) && word.contains(where: \.isLetter) ? word : nil
             }
         }
         return words
+    }
+
+    /// How often each noun comes up in `texts`.
+    static func counts(in texts: [String]) async throws -> [String: Int] {
+        // Word classes are settled before any tagging: a tagger that ran before they loaded gave every word OtherWord.
+        let languages = try await shared(texts, classified: [], into: Set<NLLanguage>()) { languages, counter, text in
+            languages.formUnion(counter.paragraphs(of: text).compactMap(\.language))
+        }.reduce(into: Set()) { $0.formUnion($1) }
+        return try await shared(texts, classified: classified(languages), into: [String: Int]()) { counts, counter, text in
+            for word in counter.nouns(in: text) { counts[word, default: 0] += 1 }
+        }.reduce(into: [:]) { $0.merge($1, uniquingKeysWith: +) }
+    }
+
+    /// Shares `texts` between a few tasks, each with a counter of its own, and returns what each one found. Never
+    /// every core: they run at the priority of whoever waits for them, and a dictation may need the rest.
+    private static func shared<Found: Sendable>(_ texts: [String], classified: Set<NLLanguage>, into empty: Found,
+                                                _ read: @escaping @Sendable (inout Found, SpokenWordCounter, String) -> Void) async throws -> [Found] {
+        let tasks = min(4, texts.count)
+        return try await withThrowingTaskGroup(of: Found.self) { group in
+            for first in 0..<tasks {
+                group.addTask {
+                    let counter = SpokenWordCounter(classified: classified)
+                    var found = empty
+                    for index in stride(from: first, to: texts.count, by: tasks) {
+                        try Task.checkCancellation()
+                        read(&found, counter, texts[index])
+                    }
+                    return found
+                }
+            }
+            return try await group.reduce(into: []) { $0.append($1) }
+        }
     }
 
     /// What each language's request for word classes answered this launch.

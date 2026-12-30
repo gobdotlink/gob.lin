@@ -180,6 +180,30 @@ struct HistoryInsightsTests {
         #expect(counter.nouns(in: "本と車が好きです。\nThe charts look great.").sorted() == ["chart", "です", "好き", "本", "車"])
     }
 
+    /// The counter reads one text after another with the same taggers, so nothing may carry over from the last one.
+    @Test func eachTextCountsAsIfItWereAlone() async throws {
+        let texts = ["The charts look great.", "Der Zug fährt morgen früh vom Bahnhof ab.", "本と車が好きです。", "", "The goblin made two charts in Dia.",
+                     "👩‍👩‍👧 🚆", "Le jardin est derrière la maison.\n请把会议记录发给图书馆的老师。", "x", "let x = foo.bar(baz: 3)",
+                     "Поезд отправляется завтра утром.", "a\u{0}b", "القطار يغادر صباح الغد", String(repeating: "The train left the station. ", count: 500), "Train"]
+        let together = try await SpokenWordCounter.counts(in: texts + texts.reversed())
+        var alone: [String: Int] = [:]
+        for text in texts + texts.reversed() {
+            for (word, count) in try await SpokenWordCounter.counts(in: [text]) { alone[word, default: 0] += count }
+        }
+        #expect(together == alone)
+        #expect(together["chart"] == 4 && together["station"] == 1000)
+        #expect(try await SpokenWordCounter.counts(in: []).isEmpty)
+    }
+
+    @Test func aCancelledWordCountStopsWithoutAnAnswer() async {
+        let texts = Array(repeating: "The goblin made two charts.", count: 100)
+        let count = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await SpokenWordCounter.counts(in: texts)
+        }
+        await #expect(throws: CancellationError.self) { try await count.value }
+    }
+
     @Test func selectedPeriodsKeepAppSharesAndCloudWithinTheSameDates() async throws {
         let directory = try directory()
         defer { try? FileManager.default.removeItem(at: directory) }
