@@ -16,15 +16,22 @@ struct SpeechActivityDetector: Sendable {
     }
 
     func presence(in samples: [Float]) async throws -> SpeechPresence {
+        try await speech(in: samples).last.map { .detected(endSeconds: $0.upperBound) } ?? .notDetected
+    }
+
+    /// The stretches someone speaks in, in seconds.
+    func speech(in samples: [Float]) async throws -> [Range<Double>] {
         var state = VadStreamState.initial()
-        var speechEnd: Int?
+        var speech: [Range<Double>] = []
         for start in stride(from: 0, to: samples.count, by: VadManager.chunkSize) {
             try Task.checkCancellation()
             let end = min(samples.count, start + VadManager.chunkSize)
             let activity = try await manager.processStreamingChunk(Array(samples[start..<end]), state: state)
             state = activity.state
-            if activity.probability >= 0.5 { speechEnd = end }
+            guard activity.probability >= 0.5 else { continue }
+            let from = Double(start) / 16_000, to = Double(end) / 16_000
+            if let last = speech.last, last.upperBound == from { speech[speech.count - 1] = last.lowerBound..<to } else { speech.append(from..<to) }
         }
-        return speechEnd.map { .detected(endSeconds: Double($0) / 16_000) } ?? .notDetected
+        return speech
     }
 }

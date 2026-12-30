@@ -141,6 +141,15 @@ actor GappedWordsPCM: PCMSpeechEngine {
     private let frame: Int
     private var muted = false
     private var lost: Int?
+    private var skipped: (words: ClosedRange<Int>, beside: Int, instead: String?)?
+    private var overrun = 0.0
+    private var collapsing: Int?
+    private var inventing = false
+    private var needed: Int?
+    private var wavering = false
+    private var mistimed = 0
+    private var unspaced = 0..<0
+    private(set) var misheard = 0
     private(set) var holding = false
     private(set) var held = 0
     private(set) var stopped = 0
@@ -151,6 +160,28 @@ actor GappedWordsPCM: PCMSpeechEngine {
     func mute() { muted = true }
     /// Later decodes detect speech in this word but don't recognize it.
     func lose(_ word: Int) { lost = word }
+    /// Later decodes that also hear the word `beside` miss `words`, as Whisper can skip a stretch in one window and not in
+    /// another. Or they have `instead` for each, as when it takes the audio for another language, unless told which it is.
+    func skip(_ words: ClosedRange<Int>, beside: Int, instead: String? = nil) { skipped = (words, beside, instead) }
+    /// Later decodes time the end of their last word this many seconds late, even past the end of the audio.
+    func overrun(by seconds: Double) { overrun = seconds }
+    /// Later decodes that also hear this word write any word said again only once.
+    func collapse(beside word: Int) { collapsing = word }
+    /// Later decodes make up five words in the middle of any silence of three seconds or more.
+    func invent() { inventing = true }
+    /// A sound taken for speech. Each decode makes up a dozen words around it.
+    static let click: Float = 0.99
+    /// Later decodes that don't hear this word never end, unless cancelled.
+    func hold(without word: Int) { needed = word }
+    /// Every other decode ends its words 0.3 seconds late, so no two in a row agree.
+    func waver() { wavering = true }
+    /// The next decodes, this many, time every word two seconds late.
+    func mistime(_ count: Int) { mistimed = count }
+    /// Later decodes write these words as two Chinese characters each, without spaces, or translate them when told it's English.
+    func unspace(_ words: Range<Int>) { unspaced = words }
+    static func unspaced(_ word: Int) -> String { String(repeating: Character(UnicodeScalar(0x4E00 + word)!), count: 2) }
+    /// The next decodes, this many, take the other language for the one spoken, all along.
+    func mishear(_ count: Int) { misheard = count }
     /// Whether later decodes wait to be cancelled or let go.
     func hold(_ holding: Bool) { self.holding = holding }
     func prepare() async throws {}
@@ -165,22 +196,63 @@ actor GappedWordsPCM: PCMSpeechEngine {
         }
         if muted { return .init(text: "", speechPresence: .notDetected) }
         let snap = { (sample: Int) in Double(Int((Double(sample) / Double(self.frame)).rounded()) * self.frame) / 16_000 }
-        var tokens: [TranscriptionToken] = []
+        var tokens: [TranscriptionToken] = [], sounds: [Range<Double>] = []
+        func makeUp(_ count: Int, from start: Double) {
+            for index in 0..<count {
+                tokens.append(.init(text: " invented", startSeconds: start + Double(index) / 10, endSeconds: start + Double(index + 1) / 10, confidence: 1))
+            }
+        }
         var start = 0
         while start < samples.count {
             let marker = samples[start]
             var end = start + 1
             while end < samples.count && samples[end] == marker { end += 1 }
-            if marker != 0 {
+            if marker == 0, inventing, end - start >= 48_000 { makeUp(5, from: Double(start + end) / 32_000) }
+            if marker != 0 { sounds.append(Double(start) / 16_000..<Double(end) / 16_000) }
+            if marker == Self.click { makeUp(12, from: max(0, Double(start) / 16_000 - 0.5)) } else if marker != 0 {
                 tokens.append(.init(text: " word" + String(Int((marker * 100).rounded())), startSeconds: snap(start),
-                                    endSeconds: max(snap(start), snap(end)), confidence: 1))
+                                    endSeconds: max(snap(start), snap(end)) + (wavering && calls % 2 == 0 ? 0.3 : 0), confidence: 1))
             }
             start = end
         }
-        let presence = tokens.last.map { SpeechPresence.detected(endSeconds: $0.endSeconds) } ?? .notDetected
+        let presence = sounds.last.map { SpeechPresence.detected(endSeconds: $0.upperBound) } ?? .notDetected
+        if presence == .notDetected { return .init(text: "", speechPresence: .notDetected) }
+        if let needed, !tokens.contains(where: { $0.text == " word\(needed)" }) { while true { try await Task.sleep(for: .milliseconds(1)) } }
+        func hears(_ word: Int) -> Bool { tokens.contains { $0.text == " word\(word)" } }
+        if let skipped, hears(skipped.beside), skipped.instead == nil || options.language == nil {
+            tokens = tokens.compactMap { token in
+                guard skipped.words.contains(where: { token.text == " word\($0)" }) else { return token }
+                return skipped.instead.map { .init(text: " " + $0, startSeconds: token.startSeconds, endSeconds: token.endSeconds, confidence: 1) }
+            }
+        }
+        if let collapsing, hears(collapsing) {
+            var said: Set<String> = []
+            tokens.removeAll { !said.insert($0.text).inserted }
+        }
+        if overrun > 0, let last = tokens.popLast() {
+            tokens.append(.init(text: last.text, startSeconds: last.startSeconds, endSeconds: last.endSeconds + overrun, confidence: 1))
+        }
+        if mistimed > 0 {
+            mistimed -= 1
+            tokens = tokens.map { .init(text: $0.text, startSeconds: $0.startSeconds + 2, endSeconds: $0.endSeconds + 2, confidence: 1) }
+        }
         if let lost { tokens.removeAll { $0.text == " word\(lost)" } }
+        if misheard > 0 || !unspaced.isEmpty {
+            var spaced = true
+            var end = 0.0
+            tokens = tokens.map { token in
+                if token.startSeconds > end + 0.2 { spaced = true }
+                end = token.endSeconds
+                guard let word = Int(token.text.drop { !$0.isNumber }), misheard > 0 ? unspaced.isEmpty : unspaced.contains(word) else { spaced = true; return token }
+                defer { spaced = options.language == "en" }
+                return .init(text: options.language == "en" ? " translated" : (spaced ? " " : "") + Self.unspaced(word), startSeconds: token.startSeconds, endSeconds: token.endSeconds, confidence: 1)
+            }
+            misheard = max(0, misheard - 1)
+        }
+        let chinese = tokens.count { $0.text.unicodeScalars.contains { $0.value >= 0x4E00 } } * 2 > tokens.count
         let text = tokens.map { $0.text }.joined().trimmingCharacters(in: .whitespaces)
-        return .init(text: text, tokens: tokens, speechPresence: presence)
+        return .init(text: text, tokens: tokens, speechPresence: presence, speech: decodesQuickly ? nil : sounds,
+                     language: decodesQuickly ? nil : chinese ? "zh" : "en")
     }
 }
 
@@ -219,7 +291,8 @@ actor QueuedPCM: PCMSpeechEngine {
         let tokens = text.split(separator: " ").enumerated().map { index, word in
             TranscriptionToken(text: " " + word, startSeconds: Double(index) / 10, endSeconds: Double(index + 1) / 10, confidence: 1)
         }
-        return .init(text: text, tokens: tokens, speechPresence: .detected(endSeconds: Double(samples.count) / 16_000))
+        let end = Double(samples.count) / 16_000
+        return .init(text: text, tokens: tokens, speechPresence: .detected(endSeconds: end), speech: decodesQuickly ? nil : [0..<end])
     }
 }
 
@@ -516,8 +589,9 @@ struct LiveTranscriptionCheck {
         verify(try await silentTake.finish() == nil, "A short take whose preview was abandoned ended without its words")
 
         // After a pause closed a chunk, the window at key-up still holds its speech. When none came after it, the closed chunk
-        // is the take, and an abandoned preview of the quiet since changes nothing. A word spoken since isn't dropped.
-        for word in [nil, 4] as [Int?] {
+        // is the take, and an abandoned preview of the quiet since changes nothing. When a word came since but wasn't
+        // recognized, only what follows the pause is decoded again, and the words before it stay whatever that hears.
+        for (word, again) in [(nil, false), (4, true), (4, false)] as [(Int?, Bool)] {
             let pausedRuntime = GappedWordsPCM(quick: false)
             let paused = LiveTranscriber(engine: Task<any PCMSpeechEngine, Error> { pausedRuntime })
             let settled = Values()
@@ -539,7 +613,7 @@ struct LiveTranscriptionCheck {
             try await wait("The pause before key-up did not close a chunk") { await !settled.values.isEmpty }
             await pausedRuntime.hold(true)
             if let word {
-                await pausedRuntime.lose(word)
+                if again { await pausedRuntime.skip(word...word, beside: 3) } else { await pausedRuntime.lose(word) }
                 try await feed(Float(word) / 100, seconds: 0.4, live: paused, position: &pausedPosition)
             }
             try await feed(0, seconds: 0.8, live: paused, position: &pausedPosition)
@@ -550,16 +624,14 @@ struct LiveTranscriptionCheck {
             let before = await pausedRuntime.calls
             await pausedRuntime.hold(false)
             let ending = try await paused.finish()
-            verify(await pausedRuntime.calls == before + 1, "The end of a take after a pause was decoded more than once")
-            if word == nil {
-                verify(ending?.text == "word1 word2 word3", "A quiet end after a pause lost the words before it")
-            } else { verify(ending == nil, "A word after a pause was dropped without going back to the recording") }
+            verify(await pausedRuntime.calls == before + (word == nil ? 1 : 2), "The end of a take after a pause was decoded too often")
+            verify(ending?.text == "word1 word2 word3" + (again ? " word4" : ""), "The end of a take after a pause cost the words before it, or its own")
             await settledCollector.value
         }
 
-        // An open chunk about to fill its window still needs the preview, which may close it. A quick engine's is always kept.
-        for (quick, seconds) in [(false, 14.5), (true, 1)] {
-            let kept = QueuedPCM(["some words"], quick: quick)
+        // A quick engine's preview is kept: it is about to end, and may still close the open chunk.
+        for seconds in [1, 14.5] {
+            let kept = QueuedPCM(["some words"], quick: true)
             let keptTake = LiveTranscriber(engine: Task<any PCMSpeechEngine, Error> { kept })
             await keptTake.append([Float](repeating: 0.1, count: Int(seconds * 16_000)), at: 0)
             try await wait("A preview to be kept never started") { await kept.started > 0 }
@@ -569,6 +641,9 @@ struct LiveTranscriptionCheck {
             verify(try await keptTake.finish()?.text == "some words", "A kept preview changed the final transcript")
             verify(await kept.finished == 2, "A preview that should finish was abandoned")
         }
+
+        try await checkSlowChunks()
+        try await checkUnspacedText()
 
         let discontinuous = LiveTranscriber(engine: Task<any PCMSpeechEngine, Error> { runtime })
         await discontinuous.append([0.1], at: 1)
@@ -580,6 +655,364 @@ struct LiveTranscriptionCheck {
         await cancelled.cancel()
         do { _ = try await cancelled.finish(); preconditionFailure("Cancelled stream produced text") }
         catch is CancellationError {}
-        print("Live regression checks passed: long pauses, continuous speech, slow untimed overflow progress, terminal ceiling/failure, overlap/punctuation/fragments, whole segments at key-up, chunks between words, drafts, reset, ordering and cancellation.")
+        print("Live regression checks passed: long pauses, continuous speech, slow untimed overflow progress, terminal ceiling/failure, overlap/punctuation/fragments, whole segments at key-up, chunks between words, a slow engine's chunks, drafts, reset, ordering and cancellation.")
+    }
+
+    /// Words of 0.4 s with nothing between them, as Whisper times speech, each louder than the one before. A full window
+    /// (word 37 or 38) closes at its quietest second half, 7.6 s after the chunk starts: for the first one, after word 19.
+    static func speak(_ words: some Sequence<Int>, to live: LiveTranscriber, position: inout Int64) async throws {
+        for word in words { try await feed(Float(word) / 100, seconds: 0.4, live: live, position: &position) }
+    }
+    /// Waits until the engine has had nothing new to decode for a moment.
+    static func idle(_ runtime: GappedWordsPCM) async throws {
+        var calls = -1
+        while await runtime.calls != calls { calls = await runtime.calls; try await Task.sleep(for: .milliseconds(50)) }
+    }
+    static func text(_ words: some Sequence<Int>) -> String { words.map { "word\($0)" }.joined(separator: " ") }
+
+    /// Text without spaces can't be put together from chunks, so a long take of it goes to the recording, and at key-up nothing
+    /// is decoded first. Anything else keeps its chunks.
+    static func checkUnspacedText() async throws {
+        func take(_ count: Int, unspaced: Range<Int>, mishearing misheard: Int? = nil, times: Int = 1, until: Int? = nil, pausing pause: Int? = nil,
+                  mistimed: Bool = false) async throws -> (text: String?, chunking: Bool, decodes: Int) {
+            let runtime = GappedWordsPCM(quick: false), live = LiveTranscriber(engine: Task<any PCMSpeechEngine, Error> { runtime })
+            await runtime.unspace(unspaced)
+            if mistimed { await runtime.mistime(.max) }
+            var position: Int64 = 0
+            for word in 1...count {
+                if word == misheard { try await idle(runtime); await runtime.mishear(times) }
+                try await speak([word], to: live, position: &position)
+                // Every preview there is time for comes back, so the first ones are the ones misheard.
+                if times > 1, await runtime.misheard > 0 { try await idle(runtime) }
+                // The chunks closed by now are decoded before the take ends.
+                if word == 80 { try await idle(runtime) }
+                if word == until { await runtime.mishear(0) }
+                if word == pause {
+                    for _ in 0..<4 { try await feed(0, seconds: 0.8, live: live, position: &position); try await idle(runtime) }
+                }
+            }
+            try await idle(runtime)
+            verify(await runtime.misheard == 0, "No preview was misheard")
+            await live.stopPreview()
+            let calls = await runtime.calls, chunking = await live.chunkDiagnostics().chunking
+            return (try await live.finish()?.text, chunking, await runtime.calls - calls)
+        }
+        func unspaced(_ words: ClosedRange<Int>) -> String { words.map(GappedWordsPCM.unspaced).joined() }
+
+        let long = try await take(90, unspaced: 1..<91)
+        verify(long.text == nil, "A long take without spaces was put together from chunks")
+        verify(long.decodes == 0, "A long take without spaces was decoded before it went to the recording")
+        // A chunk closes after word 38, inside the first text without spaces. From 56 on, only the open chunk has enough of it.
+        for start in [37, 50, 56, 74] {
+            let changed = try await take(90, unspaced: start..<91)
+            verify(changed.text == nil, "A take that changed to a language without spaces was put together from chunks")
+            verify(changed.decodes == 0 || start >= 56, "A take that changed to a language without spaces was decoded before it went to the recording")
+        }
+
+        // Previews that disagree leave a draft to decode, which would come first.
+        let disagreeing = try await take(45, unspaced: 8..<91, mishearing: 24, times: 4)
+        verify(disagreeing.text == nil && disagreeing.decodes == 0, "A draft of a take without spaces was decoded before the recording")
+        verify(!(try await take(90, unspaced: 38..<57, mishearing: 39, times: 99, until: 75).chunking), "Previews that translated what was said were believed")
+        // Right after the window fills, no chunk has been decoded yet, but the previews know.
+        let early = GappedWordsPCM(quick: false), earlyTake = LiveTranscriber(engine: Task<any PCMSpeechEngine, Error> { early })
+        await early.unspace(1..<91)
+        var earlyPosition: Int64 = 0
+        try await speak(1...36, to: earlyTake, position: &earlyPosition)
+        try await idle(early)
+        await early.hold(true)
+        try await speak(37...42, to: earlyTake, position: &earlyPosition)
+        await earlyTake.stopPreview()
+        let ended = Values()
+        let ending = Task { await ended.add(.init(committedText: try await earlyTake.finish()?.text ?? "recording", tentativeText: "", recoveryReason: nil)) }
+        try await wait("A take without spaces just over a window waited for a decode before it went to the recording") { await !ended.values.isEmpty }
+        try await ending.value
+        verify(await ended.values.first?.committedText == "recording", "A take without spaces just over a window was put together from chunks")
+
+        for misheard in [5, 30, 60] {
+            let stray = try await take(90, unspaced: 0..<0, mishearing: misheard)
+            verify(stray.text == text(1...90) && stray.chunking, "A preview in the wrong language cost a take its chunks")
+        }
+        // Nor do the first ones, once the rest are right. The other way round, the take still goes to the recording.
+        let start = try await take(90, unspaced: 0..<0, mishearing: 1, times: 12)
+        verify(start.text == text(1...90) && start.chunking, "First previews in the wrong language cost a take its chunks")
+        for times in [6, 20] {
+            verify(try await take(90, unspaced: 1..<91, mishearing: 1, times: times).text == nil, "A long take without spaces that started out misheard was put together from chunks")
+        }
+        // Not even when it is the only one before the window is full.
+        let only = GappedWordsPCM(quick: false), onlyTake = LiveTranscriber(engine: Task<any PCMSpeechEngine, Error> { only })
+        await only.mishear(1)
+        let words = (1...8).flatMap { [Float](repeating: Float($0) / 100, count: 6_400) }
+        await onlyTake.append(words, at: 0)
+        try await wait("The only preview never came back") { await only.misheard == 0 }
+        try await idle(only)
+        await only.hold(true)
+        var onlyPosition = Int64(words.count)
+        try await speak(9...40, to: onlyTake, position: &onlyPosition)
+        await only.hold(false)
+        try await speak(41...60, to: onlyTake, position: &onlyPosition)
+        verify(await onlyTake.chunkDiagnostics().chunking, "One preview in the wrong language decided")
+        verify(try await onlyTake.finish()?.text == text(1...60), "One preview in the wrong language cost words")
+
+        let name = try await take(90, unspaced: 40..<42)
+        verify(name.text == "\(text(1...39)) \(unspaced(40...41)) \(text(42...90))" && name.chunking, "A name without spaces cost a take its chunks")
+
+        // In one window, the text is the window's own, whatever the previews heard and however its characters are timed.
+        for (misheard, pause, mistimed) in [(nil, nil, false), (29, nil, false), (nil, 10, false), (nil, nil, true)] as [(Int?, Int?, Bool)] {
+            let short = try await take(30 - (pause == nil ? 0 : 10), unspaced: 1..<31, mishearing: misheard, pausing: pause, mistimed: mistimed)
+            verify(short.text == (pause == nil ? unspaced(1...30) : "\(unspaced(1...10)) \(unspaced(11...20))"), "A short take without spaces lost its window's text")
+            verify(short.decodes == 1, "A short take without spaces was decoded more than once")
+        }
+    }
+
+    /// A slow engine's long takes: each chunk still closes, and every word comes out once, or the take goes to the recording.
+    static func checkSlowChunks() async throws {
+        func take(quick: Bool = false, frame: Int = 5_600) -> (GappedWordsPCM, LiveTranscriber) {
+            let runtime = GappedWordsPCM(frame: frame, quick: quick)
+            return (runtime, LiveTranscriber(engine: Task<any PCMSpeechEngine, Error> { runtime }))
+        }
+
+        // Without a gap to close at, a full window closes at its quietest moment, inside a word that each decode times
+        // differently. A quick engine's previews carry such speech.
+        for (quick, frame) in [(false, 5_200), (false, 5_600), (true, 5_200)] {
+            let (runtime, live) = take(quick: quick, frame: frame)
+            var position: Int64 = 0
+            try await speak(1...90, to: live, position: &position)
+            let final = try await live.finish(), chunks = await live.chunkDiagnostics()
+            verify(final?.text == text(1...90), "Speech without gaps lost or repeated words")
+            verify(chunks.chunking != quick && (chunks.chunks >= 3) != quick, "A full window without gaps was not split for a slow engine only")
+            verify(await runtime.largestWindow <= 240_000, "A split chunk's decode exceeded one window")
+        }
+
+        // A take that just fills one window isn't split.
+        let (_, full) = take()
+        var fullPosition: Int64 = 0
+        try await speak(1...37, to: full, position: &fullPosition)
+        try await feed(0.38, seconds: 0.2, live: full, position: &fullPosition)
+        verify(fullPosition == 240_000, "The take doesn't fill one window")
+        verify(await full.chunkDiagnostics().chunks == 0, "A take that fits one window was split")
+        verify(try await full.finish()?.text == text(1...38), "A take that fills one window lost words")
+
+        // When the second chunk's decode skips the words on both sides of the boundary, the first keeps the ones it heard.
+        let (skipping, skippingTake) = take(frame: 1)
+        var skippingPosition: Int64 = 0
+        try await speak(1...38, to: skippingTake, position: &skippingPosition)
+        try await idle(skipping)
+        await skipping.skip(15...21, beside: 30)
+        try await speak(39...50, to: skippingTake, position: &skippingPosition)
+        verify(try await skippingTake.finish()?.text == "\(text(1...19)) \(text(22...50))", "Words skipped after a boundary took the ones before it along")
+
+        // Times past the end of the audio are cut to it.
+        let (late, lateTake) = take()
+        await late.overrun(by: 15)
+        var latePosition: Int64 = 0
+        try await speak(1...90, to: lateTake, position: &latePosition)
+        try await idle(late)
+        let lateCalls = await late.calls
+        verify(try await lateTake.finish()?.text == text(1...90), "A word timed past the audio's end was lost")
+        verify(!(await lateTake.requiresFinalRecovery), "Previews lost their place over a word timed past the audio's end")
+        verify(await late.calls == lateCalls + 1, "A word timed past the audio's end made key-up decode more than the open chunk")
+
+        // Previews that fall behind start over; chunks keep the whole take.
+        let (behind, behindTake) = take()
+        var behindPosition: Int64 = 0
+        try await speak(1...10, to: behindTake, position: &behindPosition)
+        try await wait("No preview came back") { await behind.calls > 1 }
+        await behind.hold(true)
+        try await speak(11...80, to: behindTake, position: &behindPosition)
+        await behind.hold(false)
+        try await speak(81...90, to: behindTake, position: &behindPosition)
+        verify(try await behindTake.finish()?.text == text(1...90), "Previews that fell behind lost the live chunks")
+
+        // A word said twice where two chunks meet comes out twice. The slightly louder one is the same word to the engine.
+        let (_, twiceTake) = take(frame: 1)
+        var twicePosition: Int64 = 0
+        try await speak(1...19, to: twiceTake, position: &twicePosition)
+        try await feed(0.191, seconds: 0.4, live: twiceTake, position: &twicePosition)
+        try await speak(21...50, to: twiceTake, position: &twicePosition)
+        verify(try await twiceTake.finish()?.text == "\(text(1...19)) word19 \(text(21...50))", "A word said twice at a seam was repeated or lost")
+
+        // A seam moves two words at most, so a chunk keeps its own words however the next one's decode heard them.
+        let (rewording, rewordingTake) = take(frame: 1)
+        let previews = Values(), previewing = Task { for await update in rewordingTake.updates { await previews.add(update) } }
+        var rewordingPosition: Int64 = 0
+        try await speak(1...38, to: rewordingTake, position: &rewordingPosition)
+        try await idle(rewording)
+        await rewording.skip(15...22, beside: 30, instead: "other")
+        try await speak(39...50, to: rewordingTake, position: &rewordingPosition)
+        // Three other words are few enough only once the previews heard thirty.
+        try await wait("The previews never heard the end of the take") { await previews.values.last?.tentativeText.contains("word49") == true }
+        verify(try await rewordingTake.finish()?.text == "\(text(1...19)) other other other \(text(23...50))", "A chunk's words gave way to the next one's context")
+        previewing.cancel()
+
+        // One doubtful chunk is settled by itself, whatever is wrong with it, and never costs the recording. Skipped or
+        // translated only beside later speech, it is decoded alone. Skipped alone too, the previews' words are kept.
+        for (words, beside, instead) in [(1...19, 21, nil), (4...16, 21, nil), (1...19, 21, "other"), (4...16, 1, nil), (1...19, 1, nil),
+                                         (1...19, 1, "other")] as [(ClosedRange<Int>, Int, String?)] {
+            let (runtime, live) = take(frame: 1)
+            var position: Int64 = 0
+            try await speak(1...37, to: live, position: &position)
+            try await idle(runtime)
+            await runtime.skip(words, beside: beside, instead: instead)
+            try await speak(38...90, to: live, position: &position)
+            verify(await live.chunkDiagnostics().chunks > 1, "The doubtful chunk was not in the middle")
+            verify(try await live.finish()?.text == text(1...90), "A doubtful chunk lost words, or cost the whole take")
+        }
+
+        // The same for the last chunk, still open at key-up: one more decode of it, and no more.
+        for words in [39...48, 42...47] {
+            let (runtime, live) = take(frame: 1)
+            var position: Int64 = 0
+            try await speak(1...49, to: live, position: &position)
+            try await idle(runtime)
+            await runtime.skip(words, beside: 15)
+            let calls = await runtime.calls
+            verify(try await live.finish()?.text == text(1...49), "Words missing at key-up were lost, or cost the whole take")
+            verify(await runtime.calls <= calls + 2, "Key-up decoded more than the open chunk")
+        }
+
+        // A chunk that closed just before key-up is decoded with the open one, not first by itself. Words the previews heard in
+        // either are still missed.
+        let (closing, closingTake) = take(frame: 1)
+        var closingPosition: Int64 = 0
+        try await speak(1...20, to: closingTake, position: &closingPosition)
+        try await feed(0, seconds: 0.3, live: closingTake, position: &closingPosition)
+        try await speak(21...23, to: closingTake, position: &closingPosition)
+        try await idle(closing)
+        await closing.hold(without: 24)
+        try await speak(24...30, to: closingTake, position: &closingPosition)
+        try await wait("The chunk before key-up never closed") { await closingTake.chunkDiagnostics().chunks == 1 }
+        await closing.skip(2...14, beside: 1)
+        await closingTake.stopPreview()
+        let ended = Values()
+        let ending = Task {
+            let text = try await closingTake.finish()?.text
+            await ended.add(.init(committedText: text ?? "", tentativeText: "", recoveryReason: nil))
+        }
+        try await wait("Key-up waited for the chunk before the open one") { await !ended.values.isEmpty }
+        try await ending.value
+        verify(await ended.values.first?.committedText == text(1...30), "Chunks joined at key-up lost words")
+
+        // A last chunk that gives no words leaves the ones before it alone.
+        let (quietEnd, quietEndTake) = take(frame: 1)
+        var quietEndPosition: Int64 = 0
+        try await speak(1...38, to: quietEndTake, position: &quietEndPosition)
+        try await idle(quietEnd)
+        await quietEndTake.stopPreview()
+        await quietEnd.skip(20...50, beside: 38)
+        let endCalls = await quietEnd.calls
+        verify(try await quietEndTake.finish()?.text.hasPrefix(text(1...19)) == true, "An empty last chunk cost the whole take")
+        verify(await quietEnd.calls <= endCalls + 2, "An empty last chunk was decoded too often")
+
+        // Said again is not said once: "turn left, turn left" isn't "turn left".
+        let (repeating, repeatingTake) = take(frame: 1)
+        let refrain = Array(1...4) + [5, 6, 5, 6, 5, 6, 5, 6, 5, 6] + Array(7...60)
+        var repeatingPosition: Int64 = 0
+        try await speak(refrain.prefix(37), to: repeatingTake, position: &repeatingPosition)
+        try await idle(repeating)
+        await repeating.collapse(beside: 14)
+        try await speak(refrain.dropFirst(37), to: repeatingTake, position: &repeatingPosition)
+        verify(try await repeatingTake.finish()?.text == text(refrain), "Words said again were lost")
+
+        // What previews heard before they started over still tells that a chunk lacks it. These never settle on a word, so
+        // they start over once with a chunk open, whose first words only the ones before that heard.
+        let (restarted, restartedTake) = take(frame: 1)
+        await restarted.waver()
+        var restartedPosition: Int64 = 0
+        for word in 1...55 {
+            // Audio that comes in no faster than it is spoken; see `scheduleIfNeeded`.
+            if word == 38 || word == 53 { try await Task.sleep(for: .milliseconds(600)) }
+            try await speak([word], to: restartedTake, position: &restartedPosition)
+            try await idle(restarted)
+        }
+        await restarted.skip(20...24, beside: 40)
+        try await speak(56...70, to: restartedTake, position: &restartedPosition)
+        verify(try await restartedTake.finish()?.text == text(1...70), "Words only an earlier preview heard were lost")
+
+        // Nothing is made up out of silence, or out of a sound that isn't speech.
+        for click in [false, true] {
+            let (runtime, live) = take(frame: 1)
+            var position: Int64 = 0
+            await runtime.invent()
+            try await speak(1...30, to: live, position: &position)
+            for _ in 0..<3 {
+                try await feed(0, seconds: 9, live: live, position: &position)
+                if click { try await feed(GappedWordsPCM.click, seconds: 0.2, live: live, position: &position) }
+            }
+            try await feed(0, seconds: 4, live: live, position: &position)
+            verify(try await live.finish()?.text == text(1...30), "Words were made up while nobody spoke")
+        }
+
+        // Someone talking fast isn't making them up.
+        let (_, hurried) = take(frame: 1)
+        var hurriedPosition: Int64 = 0
+        for word in 1...60 { try await feed(Float(word) / 100, seconds: 0.15, live: hurried, position: &hurriedPosition) }
+        verify(try await hurried.finish()?.text == text(1...60), "Fast speech was dropped")
+
+        // Nor does the recording get to make them up when there was nothing else.
+        let (_, clickOnly) = take(frame: 1)
+        var clickPosition: Int64 = 0
+        for sound in [0, GappedWordsPCM.click, 0] { try await feed(sound, seconds: sound == 0 ? 2 : 0.2, live: clickOnly, position: &clickPosition) }
+        verify(try await clickOnly.finish()?.text == "", "A click was sent to the recording for its words")
+
+        // A word timed far from where it was said still was said: it is decoded again, and then left to the recording.
+        for (count, expected) in [(1, "word1"), (100, nil)] as [(Int, String?)] {
+            let (runtime, live) = take(frame: 1)
+            var position: Int64 = 0
+            if expected == nil { await runtime.mistime(count) }
+            for sound in [0, 0.01, 0] as [Float] { try await feed(sound, seconds: sound == 0 ? 1 : 0.4, live: live, position: &position) }
+            try await idle(runtime)
+            await live.stopPreview()
+            await runtime.mistime(count)
+            verify(try await live.finish()?.text == expected, "A word timed away from the speech was lost")
+        }
+
+        // When no decode of a short take gives any words, it has the previews' words, unless they heard only the start of it.
+        for (previewed, expected) in [(5, text(1...5)), (1, nil)] as [(Int, String?)] {
+            let (runtime, live) = take(frame: 1)
+            var position: Int64 = 0
+            try await speak(1...previewed, to: live, position: &position)
+            try await idle(runtime)
+            await live.stopPreview()
+            await runtime.skip(1...9, beside: 1)
+            try await speak((previewed + 1)..<6, to: live, position: &position)
+            verify(try await live.finish()?.text == expected, "A short take without decoded words lost what the previews heard, or most of the rest")
+        }
+
+        // An engine that stops working leaves the take to the recording.
+        let broken = QueuedPCM(["some words", nil])
+        let brokenTake = LiveTranscriber(engine: Task<any PCMSpeechEngine, Error> { broken })
+        await broken.letGo()
+        var brokenPosition: Int64 = 0
+        try await speak(1...45, to: brokenTake, position: &brokenPosition)
+        verify(try await brokenTake.finish() == nil, "A take whose engine failed was trusted")
+
+        // A few samples past full scale are cut to it. Samples that aren't numbers, and missing ones, go to the recording.
+        for (sample, skippedSamples, quick) in [(Float(1.02), 0, false), (1.02, 0, true), (.nan, 0, false), (.infinity, 0, false),
+                                                (0.9, 1_600, false)] as [(Float, Int64, Bool)] {
+            let (runtime, live) = take(quick: quick)
+            var position: Int64 = 0
+            try await speak(1...10, to: live, position: &position)
+            try await wait("No preview came back") { await runtime.calls > 1 }
+            position += skippedSamples
+            try await feed(sample, seconds: 0.4, live: live, position: &position)
+            try await speak(11...60, to: live, position: &position)
+            let final = try await live.finish()
+            verify(final?.text == (sample == 1.02 && !quick ? "\(text(1...10)) word100 \(text(11...60))" : nil), "Damaged audio was trusted, or a loud moment was not")
+        }
+
+        // Silence closes chunks without words, and cancelling midway ends the take.
+        let (_, silent) = take()
+        var silentPosition: Int64 = 0
+        try await feed(0, seconds: 40, live: silent, position: &silentPosition)
+        let silence = try await silent.finish()
+        verify(silence?.text == "" && silence?.speechPresence == .notDetected, "A long silence was not recognized as one")
+        let (stopping, stopped) = take()
+        var stoppedPosition: Int64 = 0
+        try await speak(1...37, to: stopped, position: &stoppedPosition)
+        await stopping.hold(true)
+        try await speak(38...45, to: stopped, position: &stoppedPosition)
+        await stopped.cancel()
+        do { _ = try await stopped.finish(); preconditionFailure("A cancelled long take produced text") }
+        catch is CancellationError {}
     }
 }

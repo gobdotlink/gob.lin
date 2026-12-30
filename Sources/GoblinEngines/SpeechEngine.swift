@@ -39,13 +39,18 @@ public struct TranscriptionResult: Sendable, Equatable {
     public let tokens: [TranscriptionToken]
     public let speechPresence: SpeechPresence?
     public let dictionaryUsage: SpeechDictionaryUsage?
+    /// Where in the audio someone spoke, in seconds, and the language heard. Only Whisper says.
+    public let speech: [Range<Double>]?
+    public let language: String?
 
     public init(text: String, tokens: [TranscriptionToken] = [], speechPresence: SpeechPresence? = nil,
-                dictionaryUsage: SpeechDictionaryUsage? = nil) {
+                dictionaryUsage: SpeechDictionaryUsage? = nil, speech: [Range<Double>]? = nil, language: String? = nil) {
         self.text = text
         self.tokens = tokens
         self.speechPresence = speechPresence
         self.dictionaryUsage = dictionaryUsage
+        self.speech = speech
+        self.language = language
     }
 }
 

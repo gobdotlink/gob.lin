@@ -131,8 +131,8 @@ public actor WhisperSpeechEngine: PCMSpeechEngine {
         let prompt = try WhisperDictionary.prompt(terms: options.vocabulary) {
             tokenizer.encode(text: $0).filter { $0 < tokenizer.specialTokens.specialTokenBegin }
         }
-        let presence = try await detector.presence(in: samples)
-        guard presence != .notDetected else { return .init(text: "", speechPresence: .notDetected, dictionaryUsage: prompt.usage) }
+        let speech = try await detector.speech(in: samples)
+        guard let speechEnd = speech.last?.upperBound else { return .init(text: "", speechPresence: .notDetected, dictionaryUsage: prompt.usage) }
         decodeOptions.language = language
         decodeOptions.detectLanguage = language == nil && runtime.textDecoder.isModelMultilingual
         decodeOptions.windowClipTime = samples.count <= WhisperKit.sampleRate ? 0 : 1
@@ -144,11 +144,12 @@ public actor WhisperSpeechEngine: PCMSpeechEngine {
             decoded = try await decode(samples, prompt: [], options: decodeOptions, runtime: runtime, tokenizer: tokenizer)
         }
         try Task.checkCancellation()
-        return .init(text: decoded.text, tokens: decoded.tokens, speechPresence: presence, dictionaryUsage: prompt.usage)
+        return .init(text: decoded.text, tokens: decoded.tokens, speechPresence: .detected(endSeconds: speechEnd),
+                     dictionaryUsage: prompt.usage, speech: speech, language: decoded.language)
     }
 
     private func decode(_ samples: [Float], prompt: [Int], options: DecodingOptions, runtime: WhisperKit,
-                        tokenizer: any WhisperTokenizer) async throws -> (text: String, tokens: [TranscriptionToken]) {
+                        tokenizer: any WhisperTokenizer) async throws -> (text: String, tokens: [TranscriptionToken], language: String?) {
         let sampleBegin = (runtime.textDecoder.isModelMultilingual ? 4 : 2) + (prompt.isEmpty ? 0 : prompt.count + 1)
         runtime.textDecoder.logitsFilters = [WhisperBeginSuppressionFilter(tokens: beginSuppressTokens, sampleBegin: sampleBegin)]
         if !prompt.isEmpty {
@@ -161,7 +162,7 @@ public actor WhisperSpeechEngine: PCMSpeechEngine {
         let tokens = results.flatMap(\.allWords).map {
             TranscriptionToken(text: $0.word, startSeconds: Double($0.start), endSeconds: Double($0.end), confidence: $0.probability)
         }
-        return (results.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines), tokens)
+        return (results.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines), tokens, results.first?.language)
     }
 
     private func acquire() async {
