@@ -73,6 +73,8 @@ final class SpeechModelService: ObservableObject {
     private var engine: any PCMSpeechEngine
     private var store: any SpeechModelAcquiring
     private let makeRuntime: @Sendable (SpeechModelDescriptor) -> SpeechModelRuntime
+    /// Whether this Mac has room for two loaded models while it changes from one to the other.
+    private let holdsTwoModels: Bool
     private var switchTask: Task<Void, Error>?
     private var switchingRuntime = false
     private var leaseDrain: AsyncStream<Void>.Continuation?
@@ -87,10 +89,11 @@ final class SpeechModelService: ObservableObject {
     private var stopping = false
     private var repairing = false
 
-    init(defaults: UserDefaults = .standard,
+    init(defaults: UserDefaults = .standard, holdsTwoModels: Bool = ProcessInfo.processInfo.physicalMemory >= 16 << 30,
          makeRuntime: @escaping @Sendable (SpeechModelDescriptor) -> SpeechModelRuntime = { SpeechRuntimeFactory.make($0) }) {
         self.defaults = defaults
         self.makeRuntime = makeRuntime
+        self.holdsTwoModels = holdsTwoModels
         let selected = SpeechModelCatalog.supported.first { $0.id == defaults.string(forKey: "speechModelID") }
             ?? SpeechModelCatalog.defaultModel
         selectedModel = selected
@@ -189,7 +192,6 @@ final class SpeechModelService: ObservableObject {
         precondition(candidate.engine.identifier == descriptor.id)
         let previous = SpeechModelRuntime(engine: engine, store: store)
         let previousState = state
-        let wasLoaded = loaded
         let preparationID = UUID()
         self.preparationID = preparationID
         pendingModel = descriptor
@@ -203,16 +205,32 @@ final class SpeechModelService: ObservableObject {
             let start = ContinuousClock.now
             var unloadedPrevious = false
             do {
+                // Unloaded as idle, the current model couldn't take a dictation until the change is over.
+                if previousState == .unloaded, (try? await previous.engine.prepare()) != nil {
+                    self.loaded = true
+                    self.state = .ready
+                }
                 let cache = try await self.acquire(candidate.store, id: preparationID)
-                self.switchingRuntime = true
-                self.selectionProgress = .init(phase: .loading, component: "Waiting for current dictations to finish")
-                try await self.waitForSessions()
-                self.state = .preparing(.init(phase: .loading, component: "Switching speech model"))
-                await previous.engine.unload()
-                unloadedPrevious = true
-                self.loaded = false
-                try Task.checkCancellation()
-                let timing = try await self.prepare(candidate, id: preparationID, acquired: cache, start: start)
+                let timing: SpeechModelLoadTiming
+                if self.loaded, self.holdsTwoModels {
+                    // macOS can take a minute to compile a model it hasn't seen. The current one takes dictations until then.
+                    timing = try await self.prepare(candidate, id: preparationID, acquired: cache, start: start)
+                    while !self.leases.isEmpty {
+                        self.selectionProgress = .init(phase: .loading, component: "Waiting for current dictations to finish")
+                        try await self.waitForSessions()
+                    }
+                } else {
+                    self.switchingRuntime = true
+                    self.selectionProgress = .init(phase: .loading, component: "Waiting for current dictations to finish")
+                    try await self.waitForSessions()
+                    self.state = .preparing(.init(phase: .loading, component: "Switching speech model"))
+                    unloadedPrevious = self.loaded
+                    await previous.engine.unload()
+                    self.loaded = false
+                    try Task.checkCancellation()
+                    timing = try await self.prepare(candidate, id: preparationID, acquired: cache, start: start)
+                }
+                // No await from here until the new model is in place, so no dictation starts in between.
                 try Task.checkCancellation()
                 self.engine = candidate.engine
                 self.store = candidate.store
@@ -222,13 +240,14 @@ final class SpeechModelService: ObservableObject {
                 self.lastLoadTiming = timing
                 self.lastActivity = .now
                 self.state = .ready
+                if !unloadedPrevious { await previous.engine.unload() }
             } catch {
                 self.acquisitionID = nil
                 await candidate.engine.unload()
                 self.selectionFailure = error is CancellationError ? "Model switch cancelled. Previous selection kept." : error.localizedDescription
                 self.selectionFailureModelID = error is CancellationError ? nil : descriptor.id
                 let fallback: SwitchFallback = error is CancellationError ? .cancelled : .failed(modelID: descriptor.id)
-                if !self.stopping, wasLoaded, unloadedPrevious {
+                if !self.stopping, unloadedPrevious {
                     // Restoration runs outside the cancelled switch so the previous model can recover.
                     let restore = Task { try await previous.engine.prepare() }
                     do {
@@ -241,7 +260,7 @@ final class SpeechModelService: ObservableObject {
                         self.switchFallback = fallback
                     }
                 } else {
-                    self.state = self.stopping ? .stopped : previousState
+                    self.state = self.stopping ? .stopped : self.loaded ? .ready : previousState
                     self.switchFallback = (self.state == .ready || self.state == .stopped) ? nil : fallback
                 }
                 self.finishSwitch()
@@ -434,7 +453,7 @@ final class SpeechModelService: ObservableObject {
         let cache: SpeechModelCacheUse
         if let acquired { cache = acquired } else { cache = try await acquire(runtime.store, id: id) }
         try Task.checkCancellation()
-        state = .preparing(.init(phase: .compiling, component: "Core ML"))
+        if !loaded { state = .preparing(.init(phase: .compiling, component: "Core ML")) }
         if pendingModel != nil { selectionProgress = .init(phase: .compiling, component: "Core ML") }
         let loadStart = ContinuousClock.now
         try await runtime.engine.prepare()

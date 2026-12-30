@@ -25,11 +25,19 @@ private actor CheckEngine: PCMSpeechEngine {
     var events: [String] = []
     var optionsUsed: [RecognitionOptions] = []
     var failNext = false
+    private var compiles = false
+    private var compiled: CheckedContinuation<Void, Never>?
     init(_ identifier: String = SpeechModelCatalog.parakeet.id) { self.identifier = identifier }
     func failOnce() { failNext = true }
+    /// The next load goes on until `finishCompiling`, whatever is cancelled, as Core ML's does.
+    func compileOnce() { compiles = true }
+    func finishCompiling() { compiled?.resume(); compiled = nil }
     func prepare() async throws {
         events.append("prepare")
-        try await Task.sleep(for: .milliseconds(40))
+        if compiles {
+            compiles = false
+            await withCheckedContinuation { compiled = $0 }
+        } else { try await Task.sleep(for: .milliseconds(40)) }
         if failNext { failNext = false; throw CheckFailure(message: "Simulated model load failure") }
         events.append("ready")
     }
@@ -121,7 +129,8 @@ private final class DownloadFixtureProtocol: URLProtocol, @unchecked Sendable {
             try await capture(to: URL(fileURLWithPath: CommandLine.arguments[index + 1]), real: true); return
         }
         try await lifecycle()
-        try await switching()
+        for holdsTwoModels in [true, false] { try await switching(holdsTwoModels: holdsTwoModels) }
+        try await switchingWhileCompiling()
         try await integrity()
         try downloadProgress()
         try await tokenizerBoundary()
@@ -373,7 +382,7 @@ private final class DownloadFixtureProtocol: URLProtocol, @unchecked Sendable {
         await hotkeyRace.shutdown()
     }
 
-    @MainActor private static func switching() async throws {
+    @MainActor private static func switching(holdsTwoModels: Bool) async throws {
         let suite = "app.goblin.model-switch-check.\(UUID())"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -382,7 +391,7 @@ private final class DownloadFixtureProtocol: URLProtocol, @unchecked Sendable {
         let factory: @Sendable (SpeechModelDescriptor) -> SpeechModelRuntime = {
             SpeechModelRuntime(engine: engines[$0.id]!, store: stores[$0.id]!)
         }
-        let service = SpeechModelService(defaults: defaults, makeRuntime: factory)
+        let service = SpeechModelService(defaults: defaults, holdsTwoModels: holdsTwoModels, makeRuntime: factory)
         try expect(service.selectedModel == SpeechModelCatalog.defaultModel, "Default model was not selected")
         let initial = try service.beginSession(vocabulary: ["Parakeet"])
         try expect(initial.options.vocabulary.isEmpty, "Parakeet received recognition terms; only Whisper's decoder takes them")
@@ -504,6 +513,123 @@ private final class DownloadFixtureProtocol: URLProtocol, @unchecked Sendable {
         try expect(SpeechModelCatalog.whisperTiny.capabilities.options(for: "nb-NO").language == "no", "Norwegian alias was lost")
         try expect(SpeechModelCatalog.whisperTiny.capabilities.options(for: "fil").language == "tl", "Filipino alias was lost")
         print("PASS actual backend switching, rollback, cancellation, shutdown, immutable language leases, aliases and pinned catalog")
+    }
+
+    /// macOS takes up to a minute to compile a model it hasn't seen, and that can't be stopped.
+    @MainActor private static func switchingWhileCompiling() async throws {
+        let suite = "app.goblin.model-compile-check.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let old = SpeechModelCatalog.parakeet, new = SpeechModelCatalog.whisperTurbo
+        @MainActor func open(holdsTwoModels: Bool = true, preload: Bool = true) async throws -> (SpeechModelService, CheckEngine, CheckEngine, CheckStore) {
+            defaults.set(old.id, forKey: "speechModelID")
+            let current = CheckEngine(old.id), candidate = CheckEngine(new.id), download = CheckStore()
+            let service = SpeechModelService(defaults: defaults, holdsTwoModels: holdsTwoModels) {
+                $0.id == old.id ? SpeechModelRuntime(engine: current, store: CheckStore()) : SpeechModelRuntime(engine: candidate, store: download)
+            }
+            if preload { service.preload(); try await settle(service) }
+            await candidate.compileOnce()
+            return (service, current, candidate, download)
+        }
+        func reached(_ event: String, _ engine: CheckEngine) async throws {
+            for _ in 0..<400 where await !engine.events.contains(event) { try await Task.sleep(for: .milliseconds(5)) }
+            try expect(await engine.events.contains(event), "The model never got to \(event)")
+        }
+        @MainActor func dictate(_ service: SpeechModelService, with model: String) async throws {
+            let lease = try service.beginSession(), engine = try await service.readyEngine(for: lease)
+            try expect(lease.modelID == model && engine.identifier == model, "A dictation got another model than the one it began with")
+            try expect(try await engine.transcribe(samples: [0], options: lease.options).text == "recognized", "A dictation lost its text")
+            service.endSession(lease)
+        }
+        @MainActor func refuses(_ service: SpeechModelService) throws {
+            do { _ = try service.beginSession(); throw CheckFailure(message: "A dictation began without a model to serve it") }
+            catch SpeechModelServiceError.modelInUse { }
+        }
+
+        // Dictation goes on through the compile, and the change waits for the last take without refusing the next.
+        var (service, current, candidate, _) = try await open()
+        let change = Task { [service] in try await service.selectModel(id: new.id) }
+        try await reached("prepare", candidate)
+        try await dictate(service, with: old.id)
+        service.unloadIfIdle(now: .now.advanced(by: .seconds(7_200)))
+        try expect(service.state == .ready, "The model in use was unloaded as idle, or stopped being ready, during the change")
+        let first = try service.beginSession()
+        await candidate.finishCompiling()
+        try await reached("ready", candidate)
+        try await Task.sleep(for: .milliseconds(20))
+        let second = try service.beginSession()
+        service.endSession(first)
+        try await Task.sleep(for: .milliseconds(20))
+        try expect(service.selectedModel.id == old.id && service.pendingModel?.id == new.id, "The model changed during a dictation")
+        try expect(try await service.readyEngine(for: second).identifier == old.id, "A dictation lost the model it began with")
+        try expect(await current.events == ["prepare", "ready"], "The model in use was let go during a dictation")
+        service.endSession(second)
+        try await change.value
+        try expect(await current.events == ["prepare", "ready", "unload", "unloaded"], "The old model stayed in memory")
+        try await dictate(service, with: new.id)
+        await service.shutdown()
+
+        // Cancelled: the compile goes on, and nothing else changes models until it's over.
+        (service, current, candidate, _) = try await open()
+        let cancelled = Task { [service] in try await service.selectModel(id: new.id) }
+        try await reached("prepare", candidate)
+        service.cancelPreparation()
+        try await dictate(service, with: old.id)
+        do { try await service.selectModel(id: SpeechModelCatalog.whisperTiny.id); throw CheckFailure(message: "Two model switches overlapped") }
+        catch SpeechModelServiceError.modelInUse { }
+        await service.repair()
+        try expect(service.state == .ready && service.pendingModel?.id == new.id, "A repair ran beside a change")
+        await candidate.finishCompiling()
+        do { try await cancelled.value; throw CheckFailure(message: "A cancelled change went through") } catch is CancellationError { }
+        try expect(await [candidate.events.suffix(1), current.events[...]] == [["unloaded"], ["prepare", "ready"]], "Cancelling kept the new model or let go of the old one")
+        try expect(service.state == .ready && service.canChangeModel && service.selectedModel.id == old.id && service.switchFallback == nil, "Cancelling didn't end in the old model")
+        try await dictate(service, with: old.id)
+        // Failed, then quit during the compile.
+        await candidate.failOnce()
+        do { try await service.selectModel(id: new.id); throw CheckFailure(message: "A failed change went through") }
+        catch let error as CheckFailure { try expect(error.message == "Simulated model load failure", error.message) }
+        try expect(await [candidate.events.suffix(1), current.events[...]] == [["unloaded"], ["prepare", "ready"]], "A failure kept the new model or let go of the old one")
+        try expect(service.state == .ready && service.selectionFailureModelID == new.id, "A failure didn't end in the old model")
+        let seen = await candidate.events.count
+        await candidate.compileOnce()
+        let quit = Task { [service] in try await service.selectModel(id: new.id) }
+        for _ in 0..<400 where await candidate.events.count == seen { try await Task.sleep(for: .milliseconds(5)) }
+        let shutdown = Task { [service] in await service.shutdown() }
+        try await Task.sleep(for: .milliseconds(20))
+        await candidate.finishCompiling()
+        await shutdown.value
+        _ = try? await quit.value
+        try expect(await [candidate.events.last, current.events.last] == ["unloaded", "unloaded"] && service.state == .stopped, "Quitting left a model loaded")
+
+        // Unloaded as idle, the current model comes back for the change, also while the new one downloads.
+        var download: CheckStore
+        (service, current, candidate, download) = try await open()
+        service.unloadIfIdle(now: .now.advanced(by: .seconds(7_200)))
+        for _ in 0..<400 where service.state != .unloaded { try await Task.sleep(for: .milliseconds(5)) }
+        let woken = Task { [service] in try await service.selectModel(id: new.id) }
+        for _ in 0..<400 where await download.attempts == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        try await dictate(service, with: old.id)
+        try await reached("prepare", candidate)
+        try await dictate(service, with: old.id)
+        await candidate.finishCompiling()
+        try await woken.value
+        try expect(await current.events.last == "unloaded" && service.selectedModel.id == new.id, "The old model stayed in memory")
+        await service.shutdown()
+
+        // With little memory the old model goes first, as it does when none has worked yet.
+        for loaded in [true, false] {
+            (service, current, candidate, _) = try await open(holdsTwoModels: !loaded, preload: loaded)
+            let change = Task { [service] in try await service.selectModel(id: new.id) }
+            try await reached("prepare", candidate)
+            try expect(await current.events == (loaded ? ["prepare", "ready", "unload", "unloaded"] : ["unload", "unloaded"]), "Two models were in memory")
+            if case .preparing = service.state { } else { throw CheckFailure(message: "Settings doesn't show that no model is ready") }
+            try refuses(service)
+            await candidate.finishCompiling()
+            try await change.value
+            try await dictate(service, with: new.id)
+            await service.shutdown()
+        }
+        print("PASS dictation goes on while a new model downloads and compiles, through cancelling, failing, quitting and an idle unload")
     }
 
     @MainActor private static func waitForSwitch(_ service: SpeechModelService) async throws {
