@@ -102,6 +102,7 @@ final class AppModel: ObservableObject {
 
     init(dataDirectory: URL? = nil, defaults: UserDefaults = .standard, servicesEnabled: Bool = true,
          diagnosticEnvironment: DiagnosticEnvironment? = nil) {
+        let launch = Date()
         self.defaults = defaults
         self.servicesEnabled = servicesEnabled
         profileRouter = ProfileRouter(defaults: defaults)
@@ -379,7 +380,13 @@ final class AppModel: ObservableObject {
         Task { [weak self] in
             guard let self else { return }
             await self.history.reload()
-            if self.lastTranscript == nil { self.lastTranscript = self.history.entries.first?.finalText }
+            if self.lastTranscript == nil {
+                // The newest can be one that failed, or that a crash cut off, with no text.
+                self.lastTranscript = self.history.entries.first { !$0.finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }?.finalText
+            }
+            if servicesEnabled, let captures = try? self.captureDirectory ?? AudioCaptureService.defaultDirectory() {
+                await self.history.recoverDictations(in: captures, before: launch)
+            }
         }
         // The first count files everything already in History, Meetings, People and the dictionary quietly; after it,
         // every change counts as it happens, and a treasure waits for the next dictation's moment.
@@ -974,7 +981,9 @@ final class AppModel: ObservableObject {
                     }
                 }
                 active.captureID = try await self.capture.start(ranking: self.microphones.ranking,
-                    directory: session.practiceDirectory ?? self.captureDirectory, feedback: self.feedback, feedbackSessionID: session.id, onEvent: active.onEvent)
+                    directory: session.practiceDirectory ?? self.captureDirectory, feedback: self.feedback, feedbackSessionID: session.id,
+                    note: session.practice == nil && session.commandSettings == nil ? Self.untranscribed(session, model: lease.modelID) : nil,
+                    onEvent: active.onEvent)
                 active.captureReadyAt = .now
                 active.eventTask = Task { @MainActor [weak self] in
                     for await event in active.events { await self?.consume(event, for: active) }
@@ -1311,6 +1320,7 @@ final class AppModel: ObservableObject {
             } else if active.session.cancelled, !active.session.audioOwnedByHistory, let audio = active.audio {
                 try? FileManager.default.removeItem(at: audio.fileURL)
             }
+            active.audio?.unlock()
             self.speechModels.endSession(active.lease)
             self.meetings.dictationEnded(active.session.id)
             self.liveSessions[active.session.id] = nil
@@ -1329,6 +1339,9 @@ final class AppModel: ObservableObject {
         if let practice = active.session.practice, practice.state.busy { practice.state = .idle }
         hotkeys.commandFinished(active.session.id)
         processingQueue.cancel(active.session)
+        if let id = active.captureID, let directory = try? active.session.practiceDirectory ?? captureDirectory ?? AudioCaptureService.defaultDirectory() {
+            AudioCaptureService.discardRecording(id, in: directory)
+        }
         active.startTask?.cancel()
         // A close already under way is settled by the capture service's cancel below; its transcript isn't needed.
         active.finalTranscript?.cancel()
@@ -1381,16 +1394,21 @@ final class AppModel: ObservableObject {
         // Retranscribing from History should still use project terms detected while recording.
         await session.resolveProject()
         let duration = (try? AVAudioFile(forReading: url)).map { Double($0.length) / $0.processingFormat.sampleRate } ?? 0
-        let entry = HistoryEntry(id: session.id, rawText: "", finalText: "", targetBundleIdentifier: session.target?.bundleIdentifier,
-            targetApplicationName: session.target?.localizedName, dictionaryBundleIdentifier: session.dictionaryScope,
-            dictionaryProject: session.dictionaryProject?.name, createdAt: session.createdAt,
-            audioDuration: active.audio?.duration ?? duration, model: active.lease.modelID,
-            latencies: DictationTimings(captureMilliseconds: active.captureMilliseconds,
-                                       asrMilliseconds: await active.live.computeMilliseconds),
-            processingWarning: failure.message)
+        var entry = Self.untranscribed(session, model: active.lease.modelID)
+        entry.audioDuration = active.audio?.duration ?? duration
+        entry.latencies = DictationTimings(captureMilliseconds: active.captureMilliseconds,
+                                           asrMilliseconds: await active.live.computeMilliseconds)
+        entry.processingWarning = failure.message
         let saved = await history.record(entry, untrimmedAudioURL: url, ownsAudioSource: true)
         session.audioOwnedByHistory = true
         if saved { try? FileManager.default.removeItem(at: url) }
+    }
+
+    /// A dictation with no text yet, as History keeps one that fails and as its recording is noted from the start.
+    private static func untranscribed(_ session: DictationSession, model: String) -> HistoryEntry {
+        HistoryEntry(id: session.id, rawText: "", finalText: "", targetBundleIdentifier: session.target?.bundleIdentifier,
+                     targetApplicationName: session.target?.localizedName, dictionaryBundleIdentifier: session.dictionaryScope,
+                     dictionaryProject: session.dictionaryProject?.name, createdAt: session.createdAt, model: model)
     }
 
     /// Applied in order on the capture thread: opening a device can block.

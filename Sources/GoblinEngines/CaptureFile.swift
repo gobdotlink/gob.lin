@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import GoblinCore
 
 // The fixed-size header is checkpointed while recording, so recovery never requires an in-memory recording.
 final class CaptureFile {
@@ -10,7 +11,7 @@ final class CaptureFile {
     private(set) var sampleCount: Int64 = 0
     private var checkpointTime = ContinuousClock.now
 
-    init(sessionID: UUID, directory: URL) throws {
+    init(sessionID: UUID, directory: URL, note entry: HistoryEntry? = nil) throws {
         guard directory.isFileURL else { throw AudioCaptureFailure(.storageFailed) }
         self.sessionID = sessionID
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
@@ -24,6 +25,8 @@ final class CaptureFile {
             throw AudioCaptureFailure(.storageFailed)
         }
         handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        let note = [UInt8](entry.flatMap { try? JSONEncoder().encode($0) } ?? Data())
+        fsetxattr(fd, Self.noteName, note, note.count, 0, 0)
         do { try handle!.write(contentsOf: Self.header(samples: 0)); try handle!.synchronize(); try Self.syncDirectory(directory) }
         catch { try? handle?.close(); handle = nil; try? FileManager.default.removeItem(at: partialURL); throw error }
     }
@@ -54,12 +57,12 @@ final class CaptureFile {
             // Keep the writer lock through the rename so recovery cannot race finalization.
             try FileManager.default.moveItem(at: partialURL, to: finalURL)
             try Self.syncDirectory(finalURL.deletingLastPathComponent())
-            try handle?.close(); handle = nil
         } catch {
             let recovery = FileManager.default.fileExists(atPath: finalURL.path) ? finalURL : partialURL
             throw AudioCaptureFailure(.storageFailed, recoveryURL: recovery)
         }
-        return CapturedAudio(sessionID: sessionID, fileURL: finalURL, sampleCount: sampleCount, preRollSampleCount: preRoll)
+        defer { handle = nil }
+        return CapturedAudio(sessionID: sessionID, fileURL: finalURL, sampleCount: sampleCount, preRollSampleCount: preRoll, lock: handle)
     }
 
     func cancel() throws {
@@ -76,41 +79,59 @@ final class CaptureFile {
         try? handle?.close(); handle = nil
     }
 
-    static func recover(in directory: URL) throws -> [URL] {
-        guard directory.isFileURL else { throw AudioCaptureFailure(.storageFailed) }
-        guard FileManager.default.fileExists(atPath: directory.path) else { return [] }
-        var recovered: [URL] = []
-        for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]) where url.lastPathComponent.hasSuffix(".partial.wav") {
-            let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-            guard values.isRegularFile == true, values.isSymbolicLink != true else { continue }
+    /// Takes a crash or force-quit cut off, each given to `save` with its recording, which goes once `save` returns. Returns
+    /// how many `save` added. A take another copy of gob.lin still has open, or one begun after `launch`, is left alone.
+    static func recover(in directory: URL, before launch: Date, save: @Sendable (HistoryEntry, URL) async throws -> Bool) async -> Int {
+        var added = 0
+        for url in (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+            where url.pathExtension == "wav" {
+            // Without a note it's from an earlier version, which didn't say what it was, or made this instant: locking
+            // that one would stop its dictation.
+            guard getxattr(url.path, noteName, nil, 0, 0, XATTR_NOFOLLOW) >= 0 else { continue }
             let fd = open(url.path, O_RDWR | O_NOFOLLOW)
-            guard fd >= 0 else { throw AudioCaptureFailure(.storageFailed, recoveryURL: url) }
-            guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { close(fd); continue }
+            guard fd >= 0 else { continue }
             let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-            do {
-                let header = try handle.read(upToCount: 44) ?? Data()
-                // An earlier version's recording, cut short before an update, holds float samples.
-                guard header.count == 44, let bits = [16, 32].first(where: {
-                    let expected = Self.header(samples: 0, bits: $0)
-                    return header[0..<4] == expected[0..<4] && header[8..<40] == expected[8..<40]
-                }) else {
-                    try handle.close(); continue
+            defer { try? handle.close() }
+            guard flock(fd, LOCK_EX | LOCK_NB) == 0, let note = note(of: fd) else { continue }
+            if !note.isEmpty {
+                guard var entry = try? JSONDecoder().decode(HistoryEntry.self, from: note), entry.createdAt < launch,
+                      let bytes = try? handle.seekToEnd() else { continue }
+                let samples = min((Int64(bytes) - 44) / 2, Int64((UInt32.max - 36) / 2))
+                // A microphone kept ready gives a take up to half a second from before it began.
+                if samples > 8_000 {
+                    entry.audioDuration = Double(samples) / 16_000
+                    entry.completedAt = entry.createdAt.addingTimeInterval(entry.audioDuration)
+                    do {
+                        try handle.seek(toOffset: 0)
+                        try handle.write(contentsOf: header(samples: samples))
+                        try handle.truncate(atOffset: UInt64(44 + samples * 2))
+                        try handle.synchronize()
+                        if try await save(entry, url) { added += 1 }
+                    } catch { continue }
                 }
-                let bytes = try handle.seekToEnd()
-                guard bytes >= 44, bytes - 44 <= UInt64(UInt32.max - 36) else { try handle.close(); continue }
-                let samples = Int64(bytes - 44) / Int64(bits / 8)
-                try handle.seek(toOffset: 0)
-                try handle.write(contentsOf: Self.header(samples: samples, bits: bits))
-                try handle.truncate(atOffset: UInt64(44 + samples * Int64(bits / 8)))
-                try handle.synchronize()
-                let final = url.deletingLastPathComponent().appendingPathComponent(url.lastPathComponent.replacingOccurrences(of: ".partial.wav", with: ".wav"))
-                try FileManager.default.moveItem(at: url, to: final)
-                try handle.close()
-                recovered.append(final)
-            } catch { try? handle.close(); throw AudioCaptureFailure(.storageFailed, recoveryURL: url) }
+            }
+            try? FileManager.default.removeItem(at: url)
         }
-        if !recovered.isEmpty { try syncDirectory(directory) }
-        return recovered
+        return added
+    }
+
+    /// From now on a crash loses this take, as its person cancelled it.
+    static func discard(_ sessionID: UUID, in directory: URL) {
+        // In this order, a take renamed meanwhile is still found.
+        for name in [".partial.wav", ".wav"] {
+            setxattr(directory.appendingPathComponent(sessionID.uuidString + name).path, noteName, nil, 0, 0, XATTR_NOFOLLOW)
+        }
+    }
+
+    /// What History would keep of the take, so the next launch can if this one never does. Empty for a take nobody meant to
+    /// keep. It's on the file itself, so the two can't come apart.
+    private static let noteName = "app.goblin.dictation"
+
+    private static func note(of fd: Int32) -> Data? {
+        let size = fgetxattr(fd, noteName, nil, 0, 0, 0)
+        guard size >= 0 else { return nil }
+        var note = Data(count: size)
+        return note.withUnsafeMutableBytes { fgetxattr(fd, noteName, $0.baseAddress, size, 0, 0) } == size ? note : nil
     }
 
     private static func syncDirectory(_ directory: URL) throws {
@@ -120,14 +141,14 @@ final class CaptureFile {
         guard fsync(fd) == 0 else { throw AudioCaptureFailure(.storageFailed) }
     }
 
-    private static func header(samples: Int64, bits: Int = 16) -> Data {
+    private static func header(samples: Int64) -> Data {
         var bytes = Data()
         func ascii(_ string: String) { bytes.append(contentsOf: string.utf8) }
         func u16(_ value: UInt16) { var value = value.littleEndian; withUnsafeBytes(of: &value) { bytes.append(contentsOf: $0) } }
         func u32(_ value: UInt32) { var value = value.littleEndian; withUnsafeBytes(of: &value) { bytes.append(contentsOf: $0) } }
-        let bytesPerSample = bits / 8, size = UInt32(samples * Int64(bytesPerSample))
+        let size = UInt32(samples * 2)
         ascii("RIFF"); u32(36 + size); ascii("WAVEfmt "); u32(16)
-        u16(bits == 32 ? 3 : 1); u16(1); u32(16_000); u32(UInt32(16_000 * bytesPerSample)); u16(UInt16(bytesPerSample)); u16(UInt16(bits))
+        u16(1); u16(1); u32(16_000); u32(32_000); u16(2); u16(16)
         ascii("data"); u32(size)
         return bytes
     }

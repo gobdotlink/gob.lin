@@ -41,7 +41,7 @@ enum LosslessAudio {
     }
 
     /// `fsync` alone leaves writes in the drive's own cache on macOS.
-    private static func reachedTheDisk(_ url: URL) -> Bool {
+    static func reachedTheDisk(_ url: URL) -> Bool {
         let descriptor = open(url.path, O_RDONLY | O_CLOEXEC)
         guard descriptor >= 0 else { return false }
         defer { close(descriptor) }

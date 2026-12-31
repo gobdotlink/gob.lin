@@ -108,9 +108,28 @@ struct LiveDeliveryCheck {
             precondition(session.audioOwnedByHistory && !FileManager.default.fileExists(atPath: audio.path), "Capture ownership was not transferred")
         }
         print("Empty cleanup completion passed: no insertion or failure; original text/audio retained; missing ASR and provider errors still warn.")
+        try await checkCutOffDictation(model, directory: directory)
         try await checkCommandRecovery(model)
         await model.shutdown()
         precondition(model.unsavedCommandID == nil, "Quitting retained a command result")
+    }
+
+    /// A recording a crash left behind shows in History as a dictation to transcribe again, and nothing else happens.
+    @MainActor private static func checkCutOffDictation(_ model: AppModel, directory: URL) async throws {
+        let captures = directory.appendingPathComponent("Captures", isDirectory: true)
+        try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+        let taken = HistoryEntry(rawText: "", finalText: "", targetApplicationName: "Notes", createdAt: Date(timeIntervalSinceNow: 1))
+        let left = captures.appendingPathComponent(UUID().uuidString + ".partial.wav"), note = [UInt8](try JSONEncoder().encode(taken))
+        try Data(count: 44 + 64_000).write(to: left)
+        precondition(setxattr(left.path, "app.goblin.dictation", note, note.count, 0, 0) == 0)
+        await model.history.recoverDictations(in: captures, before: Date(timeIntervalSinceNow: 2))
+        let entry = model.history.entries.first
+        precondition(entry?.id == taken.id && entry?.createdAt == taken.createdAt && entry?.audioDuration == 2 && entry?.audioFilename != nil,
+                     "A cut-off dictation didn't come back")
+        precondition(entry?.processingWarning == "I quit before I finished this dictation, so I kept the recording.")
+        precondition(model.lastTranscript == "Previous transcript." && model.insertion.outcome == .idle && model.history.pending.isEmpty)
+        precondition(!FileManager.default.fileExists(atPath: left.path), "The recovered recording was left behind")
+        print("Cut-off dictation recovery passed: listed once with its time, length, audio and warning; nothing pasted.")
     }
 
     @MainActor private static func checkCommandRecovery(_ model: AppModel) async throws {

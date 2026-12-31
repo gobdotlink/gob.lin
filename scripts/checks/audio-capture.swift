@@ -223,30 +223,19 @@ struct AudioCaptureCheck {
             catch let failure as AudioCaptureFailure { precondition(failure.kind == .configurationChanged) }
             _ = try await looping.finish(sessionID: loopingID, cancel: true)
         }
-        let file = try CaptureFile(sessionID: UUID(), directory: directory)
-        try file.append([0.125, 0.25, -0.5])
-        let whileWriting = try CaptureFile.recover(in: directory)
-        precondition(whileWriting.isEmpty && FileManager.default.fileExists(atPath: file.partialURL.path))
+        let left = directory.appendingPathComponent("left", isDirectory: true)
+        let file = try CaptureFile(sessionID: UUID(), directory: left, note: HistoryEntry(rawText: "", finalText: ""))
+        try file.append([Float](repeating: 0.25, count: 9_000))
+        let whileWriting = await CaptureFile.recover(in: left, before: Date()) { _, _ in true }
+        precondition(whileWriting == 0 && FileManager.default.fileExists(atPath: file.partialURL.path))
         file.preserve()
         let brokenTail = try FileHandle(forWritingTo: file.partialURL)
         try brokenTail.seekToEnd()
         var uncheckpointedSample: Int16 = 24_576
         try withUnsafeBytes(of: &uncheckpointedSample) { try brokenTail.write(contentsOf: Data($0)) }
         try brokenTail.write(contentsOf: Data([1])); try brokenTail.close()
-        let recovered = try CaptureFile.recover(in: directory)
-        precondition(recovered.count == 1)
-        let recoveredFile = try AVAudioFile(forReading: recovered[0])
-        precondition(recoveredFile.length == 4)
-        // A recording an earlier version left behind: 32-bit float samples, the last one cut short.
-        var old = Data("RIFF\0\0\0\0WAVEfmt ".utf8)
-        for value in [16, 3 | 1 << 16, 16_000, 64_000, 4 | 32 << 16] as [UInt32] { withUnsafeBytes(of: value.littleEndian) { old.append(contentsOf: $0) } }
-        old.append(contentsOf: Data("data\0\0\0\0".utf8))
-        for value in [0.125, 0.25, -0.5] as [Float] { withUnsafeBytes(of: value) { old.append(contentsOf: $0) } }
-        try (old + [1, 2]).write(to: directory.appendingPathComponent(UUID().uuidString + ".partial.wav"))
-        let oldFile = try AVAudioFile(forReading: CaptureFile.recover(in: directory)[0])
-        let oldSamples = AVAudioPCMBuffer(pcmFormat: oldFile.processingFormat, frameCapacity: 8)!
-        try oldFile.read(into: oldSamples)
-        precondition(oldFile.length == 3 && oldSamples.floatChannelData![0][2] == -0.5)
+        let recovered = await CaptureFile.recover(in: left, before: Date()) { _, url in try AVAudioFile(forReading: url).length == 9_001 }
+        precondition(recovered == 1 && !FileManager.default.fileExists(atPath: file.partialURL.path))
         let cancelled = try CaptureFile(sessionID: UUID(), directory: directory)
         try cancelled.append([1, 2, 3]); try cancelled.cancel()
         precondition(!FileManager.default.fileExists(atPath: cancelled.partialURL.path))
@@ -261,9 +250,7 @@ struct AudioCaptureCheck {
         do { _ = try await processor.finish(sessionID: id, cancel: false); preconditionFailure("Device interruption must fail") }
         catch let error as AudioCaptureFailure {
             precondition(error.kind == .configurationChanged && error.recoveryURL != nil)
-            let files = try CaptureFile.recover(in: directory)
-            precondition(files.count == 1)
-            let restored = try AVAudioFile(forReading: files[0])
+            let restored = try AVAudioFile(forReading: error.recoveryURL!)
             precondition(restored.length == 1600)
         }
         let warm = try CaptureProcessor(format: format, resolution: device, preview: { _ in }, onFailure: { _ in })

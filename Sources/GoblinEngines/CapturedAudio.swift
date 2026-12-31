@@ -11,11 +11,16 @@ public struct CapturedAudio: Sendable {
     public let fileURL: URL
     public let sampleCount: Int64
     public let preRollSampleCount: Int
+    /// Still locked, so another copy of gob.lin opening now doesn't take it for one a crash left behind.
+    let lock: FileHandle?
     /// Where stopping went, for the development log.
     public var stopTiming: CaptureStopTiming?
     /// When capture established its audio cutoff, for checking command release latency.
     public var cutoffAt: ContinuousClock.Instant?
     public var duration: TimeInterval { Double(sampleCount) / 16_000 }
+
+    /// Once the take is saved or deleted.
+    public func unlock() { try? lock?.close() }
 }
 
 /// Milliseconds spent closing a take: waiting for the input buffer that covers the stop, then finishing the file.

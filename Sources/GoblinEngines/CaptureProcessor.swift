@@ -3,6 +3,7 @@
 import AVFoundation
 import Darwin
 import Foundation
+import GoblinCore
 import Synchronization
 
 // Audio callbacks only copy into a bounded ingress. Converter, ring, file and event handler belong to queue.
@@ -76,13 +77,14 @@ final class CaptureProcessor: @unchecked Sendable {
     func begin(sessionID: UUID, directory: URL, resolution: AudioInputResolution,
                feedback: FeedbackSounds? = nil,
                feedbackSessionID: UUID? = nil,
+               note: HistoryEntry? = nil,
                handler: @escaping @Sendable (AudioCaptureEvent) -> Void) throws {
         lock.withLock { recordingSince = .now; hasNonzeroInput = false; zeroSince = nil; inputHostRange = nil; stoppedWithoutClock = false }
         try queue.sync {
             guard file == nil else { throw AudioCaptureFailure(.alreadyRecording) }
             if let failure { throw failure }
             self.resolution = resolution
-            do { file = try CaptureFile(sessionID: sessionID, directory: directory) }
+            do { file = try CaptureFile(sessionID: sessionID, directory: directory, note: note) }
             catch { throw AudioCaptureFailure(.storageFailed) }
             self.handler = handler; ready = false
             if let feedback { self.feedback = feedback }

@@ -1,5 +1,6 @@
 import AVFoundation
 import GoblinCore
+import GoblinEngines
 import SwiftUI
 
 struct HistoryReprocessResult {
@@ -129,6 +130,22 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
             lastFailure = .historySaveFailed
             return false
         }
+    }
+
+    /// Dictations a crash or force-quit cut off join History like failed ones, to transcribe again from their recording.
+    func recoverDictations(in captures: URL, before launch: Date) async {
+        guard let store else { return }
+        let added = await Task.detached(priority: .utility) {
+            await AudioCaptureService.recoverRecordings(in: captures, before: launch) { entry, audio in
+                var entry = entry
+                entry.processingWarning = "I quit before I finished this dictation, so I kept the recording."
+                return try await store.recover(entry, untrimmedAudioURL: audio)
+            }
+        }.value
+        guard added > 0 else { return }
+        sync?.historyChanged()
+        revision += 1
+        await reload()
     }
 
     func retryPending() async {

@@ -229,6 +229,34 @@ public actor HistoryStore {
         }
     }
 
+    /// Saves a dictation from the recording a crash left behind, on the disk itself, as that recording is deleted next.
+    /// False if History has it, or had it until it was deleted or trimmed.
+    public func recover(_ entry: HistoryEntry, untrimmedAudioURL: URL) throws -> Bool {
+        guard try database.query("""
+            SELECT 1 FROM entries WHERE id = ?1 UNION ALL SELECT 1 FROM hoard_counted WHERE id = ?1
+            UNION ALL SELECT 1 FROM sync WHERE id = ?1 LIMIT 1
+            """, [.text(entry.id.uuidString)]).isEmpty else { return false }
+        var saved = entry
+        try durably { saved = try insert(entry, untrimmedAudioURL: untrimmedAudioURL) }
+        let audio = try audioURL(filename: saved.audioFilename ?? "")
+        guard LosslessAudio.reachedTheDisk(audio), LosslessAudio.reachedTheDisk(audio.deletingLastPathComponent()) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        _ = try? applyRetention()
+        return true
+    }
+
+    /// Waits for what `change` writes to reach the disk itself, which macOS's SQLite otherwise puts off.
+    private func durably(_ change: () throws -> Void) throws {
+        defer {
+            try? database.run("PRAGMA fullfsync = OFF")
+            try? database.run("PRAGMA synchronous = NORMAL")
+        }
+        try database.run("PRAGMA synchronous = FULL")
+        try database.run("PRAGMA fullfsync = ON")
+        try change()
+    }
+
     /// Replaces a saved WAV with a FLAC of the same samples, usually under half its size. The dictation keeps its WAV until the
     /// FLAC has been read back and compared, and for good if anything fails. Only the swap runs on this actor.
     private func shrink(_ wav: URL, of id: UUID) {
@@ -242,27 +270,25 @@ public actor HistoryStore {
 
     /// False if the dictation was deleted meanwhile.
     private func swap(_ wav: URL, for flac: URL, of id: UUID) throws -> Bool {
-        defer {
-            try? database.run("PRAGMA fullfsync = OFF")
-            try? database.run("PRAGMA synchronous = NORMAL")
-        }
-        // The WAV is deleted next, so wait for this to reach the disk itself, which macOS's SQLite otherwise puts off.
-        try database.run("PRAGMA synchronous = FULL")
-        try database.run("PRAGMA fullfsync = ON")
         var swapped = false
-        try database.transaction {
-            guard FileManager.default.fileExists(atPath: flac.path) else { return }
-            swapped = try !database.query("""
-                UPDATE entries SET audio_filename = ?1, metadata = json_set(metadata, '$.audioFilename', ?1)
-                WHERE id = ?2 AND audio_filename = ?3 RETURNING id
-                """, [.text(flac.lastPathComponent), .text(id.uuidString), .text(wav.lastPathComponent)]).isEmpty
+        // The WAV is deleted next.
+        try durably {
+            try database.transaction {
+                guard FileManager.default.fileExists(atPath: flac.path) else { return }
+                swapped = try !database.query("""
+                    UPDATE entries SET audio_filename = ?1, metadata = json_set(metadata, '$.audioFilename', ?1)
+                    WHERE id = ?2 AND audio_filename = ?3 RETURNING id
+                    """, [.text(flac.lastPathComponent), .text(id.uuidString), .text(wav.lastPathComponent)]).isEmpty
+            }
         }
         return swapped
     }
 
     /// Quitting during `shrink` can leave a recording as both WAV and FLAC. Only the one its dictation names stays,
-    /// settled in a transaction because another process may be swapping them.
+    /// settled in a transaction because another process may be swapping them. Waits for the next launch if a dictation was
+    /// saved before this ran, as the FLAC being written for it would look like a spare.
     func removeSpareRecordings() {
+        guard shrinking.isEmpty else { return }
         let folder = directory.appendingPathComponent("audio", isDirectory: true)
         let names = Set((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [])
         for flac in names where flac.hasSuffix(".flac") {

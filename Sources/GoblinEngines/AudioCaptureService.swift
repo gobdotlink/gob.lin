@@ -64,17 +64,27 @@ public final class AudioCaptureService {
         }
     }
 
-    public static func defaultDirectory() throws -> URL {
+    public nonisolated static func defaultDirectory() throws -> URL {
         try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
             .appendingPathComponent("gob.lin/Captures", isDirectory: true)
     }
 
-    public static func recoverRecordings(in directory: URL) throws -> [URL] { try CaptureFile.recover(in: directory) }
+    /// See `CaptureFile.recover`.
+    public nonisolated static func recoverRecordings(in directory: URL, before launch: Date,
+                                                     save: @Sendable (HistoryEntry, URL) async throws -> Bool) async -> Int {
+        await CaptureFile.recover(in: directory, before: launch, save: save)
+    }
 
+    /// A cancelled take's recording can outlast it, while a model loads. If gob.lin quits then, it isn't recovered.
+    public nonisolated static func discardRecording(_ sessionID: UUID, in directory: URL) {
+        CaptureFile.discard(sessionID, in: directory)
+    }
+
+    /// `note` is what to keep in History if gob.lin quits before the take is saved, or nil to delete its recording then.
     @discardableResult
     public func start(ranking: MicrophoneRanking, directory: URL? = nil,
                       feedback: FeedbackSounds? = nil,
-                      feedbackSessionID: UUID? = nil,
+                      feedbackSessionID: UUID? = nil, note: HistoryEntry? = nil,
                       onEvent: @escaping @Sendable (AudioCaptureEvent) -> Void) throws -> UUID {
         guard activeSessionID == nil else { throw AudioCaptureFailure(.alreadyRecording) }
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { throw AudioCaptureFailure(.permissionMissing) }
@@ -83,7 +93,7 @@ public final class AudioCaptureService {
         let id = UUID()
         do {
             try processor!.begin(sessionID: id, directory: try directory ?? Self.defaultDirectory(), resolution: inputResolution!,
-                                 feedback: feedback, feedbackSessionID: feedbackSessionID, handler: onEvent)
+                                 feedback: feedback, feedbackSessionID: feedbackSessionID, note: note, handler: onEvent)
             activeSessionID = id; prepared = nil; eventHandler = onEvent; cancellationRequested = false; terminalCommitted = false; cancellationError = nil; silenceCause = nil
             notifyPreviews(.silence(nil))
             try startInput()
