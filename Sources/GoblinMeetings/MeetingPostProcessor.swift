@@ -127,6 +127,14 @@ public enum MeetingSpeakerModel {
         #endif
     }
 
+    /// Whether the after-call model can run beside other work, such as a recording or Cohere Transcribe. With 8 GB of
+    /// memory both at once would fill it. And it isn't downloaded for that: its download has a progress of its own and
+    /// doesn't stop when asked, so the first time it comes after the words, which then don't wait for it, whether they
+    /// fail, are stopped or there are none.
+    static var fitsAlongside: Bool {
+        ProcessInfo.processInfo.physicalMemory >= 16 << 30 && files(preset: MeetingPostProcessOptions.defaultPreset).isDownloaded
+    }
+
     /// The compiled bundle FluidAudio loads for a preset, which the pinned files must hold.
     static func bundleName(preset: String) -> String { config(preset: preset).modelFileName }
 }
@@ -197,33 +205,14 @@ public struct MeetingPostProcessOptions: Sendable {
                                 pause: @escaping RecordingPause = {}) -> MeetingDiarizer {
         let files = MeetingSpeakerModel.files(preset: preset)
         return { samples, log in
-            let config = MeetingSpeakerModel.config(preset: preset)
             let loadStart = Date()
             try await acquire(files, named: "the speaker model", modelDownload: modelDownload, log: log)
             log("loading Nemotron 3 (\(preset))")
-            let models = try await Nemotron3Models.load(config: config, directory: files.directory,
-                                                        computeUnits: MeetingSpeakerModel.computeUnits)
+            let pass = try await SpeakerPass.load(preset: preset)
             let loadSeconds = Date().timeIntervalSince(loadStart)
-            let diarizer = Nemotron3Diarizer(config: config, models: models)
             let start = Date()
             log("telling voices apart in \(Int(Double(samples.count) / MeetingAudio.sampleRate)) s of audio")
-            // A minute at a time: `processComplete` gives the same spans, but holds the whole track's features, a third
-            // of a gigabyte per recorded hour.
-            var probabilities: [Float] = [], frames = 0
-            func take(_ results: [Nemotron3ChunkResult]) {
-                for result in results {
-                    probabilities += result.probabilities
-                    frames += result.frameCount
-                }
-            }
-            for start in stride(from: 0, to: samples.count, by: 960_000) {
-                try await pause()
-                diarizer.appendAudio(Array(samples[start..<min(start + 960_000, samples.count)]))
-                take(try diarizer.processBufferedAudio())
-            }
-            take(try diarizer.finishStream())
-            let spans = Nemotron3Diarizer.segments(probabilities: probabilities, frameCount: frames)
-                .map { DiarizedSpan(speaker: $0.speakerIndex, start: Double($0.startSeconds), end: Double($0.endSeconds)) }
+            let spans = try await pass.finish(samples, pause: pause)
             return DiarizationResult(spans: spans, modelLoadSeconds: loadSeconds, diarizeSeconds: Date().timeIntervalSince(start))
         }
     }

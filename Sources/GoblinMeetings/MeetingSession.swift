@@ -102,6 +102,8 @@ public final class MeetingSession: @unchecked Sendable {
     private let onSegment: @Sendable (TranscriptSegment) -> Void
     private let liveSpeakers: LiveSpeakers?
     private let microphoneSpeakers: LiveSpeakers?
+    /// Hears the tracks for processing while they record; after `stop`, processing takes what it has heard.
+    public let speakerPass: EarlySpeakerPass?
     private let onEvent: @Sendable (String) -> Void
     private let onProblem: @Sendable (MeetingSessionProblem) -> Void
 
@@ -115,7 +117,7 @@ public final class MeetingSession: @unchecked Sendable {
                             cancelsEchoLive: Bool = false,
                             engine: any PCMSpeechEngine, recognition: RecognitionOptions = .init(language: "en"),
                             root: URL = MeetingStorage.root, defaults: UserDefaults = .standard, liveSpeakers: LiveSpeakers? = nil,
-                            microphoneSpeakers: LiveSpeakers? = nil,
+                            microphoneSpeakers: LiveSpeakers? = nil, speakerPass: EarlySpeakerPass? = nil,
                             onSegment: @escaping @Sendable (TranscriptSegment) -> Void,
                             onEvent: @escaping @Sendable (String) -> Void,
                             onProblem: @escaping @Sendable (MeetingSessionProblem) -> Void = { _ in }) throws {
@@ -125,7 +127,7 @@ public final class MeetingSession: @unchecked Sendable {
         try self.init(title: title, source: source, target: target.description, microphone: microphone, system: system,
                       recordMicrophone: recordMicrophone, cancelsEchoLive: cancelsEchoLive, engine: engine,
                       recognition: recognition, root: root, liveSpeakers: liveSpeakers, microphoneSpeakers: microphoneSpeakers,
-                      onSegment: onSegment, onEvent: onEvent, onProblem: onProblem)
+                      speakerPass: speakerPass, onSegment: onSegment, onEvent: onEvent, onProblem: onProblem)
     }
     #endif
 
@@ -139,7 +141,8 @@ public final class MeetingSession: @unchecked Sendable {
                             onProblem: @escaping @Sendable (MeetingSessionProblem) -> Void = { _ in }) throws {
         try self.init(title: title, source: source, target: Self.microphoneOnly, microphone: { microphone }, system: nil,
                       recordMicrophone: true, cancelsEchoLive: false, engine: engine, recognition: recognition, root: root,
-                      liveSpeakers: nil, microphoneSpeakers: nil, onSegment: onSegment, onEvent: onEvent, onProblem: onProblem)
+                      liveSpeakers: nil, microphoneSpeakers: nil, speakerPass: nil, onSegment: onSegment, onEvent: onEvent,
+                      onProblem: onProblem)
     }
 
     /// What session.json says an in-person recording heard.
@@ -150,7 +153,7 @@ public final class MeetingSession: @unchecked Sendable {
                  microphone: @escaping () -> any MeetingAudioSource,
                  system: (() -> any MeetingAudioSource)?, recordMicrophone: Bool, cancelsEchoLive: Bool,
                  engine: any PCMSpeechEngine, recognition: RecognitionOptions, root: URL, liveSpeakers: LiveSpeakers?,
-                 microphoneSpeakers: LiveSpeakers?,
+                 microphoneSpeakers: LiveSpeakers?, speakerPass: EarlySpeakerPass?,
                  onSegment: @escaping @Sendable (TranscriptSegment) -> Void,
                  onEvent: @escaping @Sendable (String) -> Void,
                  onProblem: @escaping @Sendable (MeetingSessionProblem) -> Void) throws {
@@ -166,6 +169,7 @@ public final class MeetingSession: @unchecked Sendable {
         self.onSegment = onSegment
         self.liveSpeakers = system == nil ? nil : liveSpeakers
         self.microphoneSpeakers = system == nil ? nil : microphoneSpeakers
+        self.speakerPass = speakerPass
         self.onEvent = onEvent
         self.onProblem = onProblem
         info = MeetingSessionInfo(title: title, source: source, target: target, startedAt: now)
@@ -276,17 +280,26 @@ public final class MeetingSession: @unchecked Sendable {
         // The microphone's voices are told apart from what the live transcript hears: without the call's sound when
         // that's being taken out, so the call's own voices on the loudspeakers aren't taken for people in the room.
         var toSpeakers: (@Sendable ([Float]) -> Void)?
-        if let microphoneSpeakers { toSpeakers = { samples in microphoneSpeakers.append(samples) } }
+        if let microphoneSpeakers {
+            toSpeakers = { [speakerPass] samples in
+                microphoneSpeakers.append(samples)
+                speakerPass?.append(samples, to: .microphone)
+            }
+        }
+        // Processing reads a track from its file, so the speaker pass hears it as the file stores it.
+        let stored: @Sendable ([Float]) -> [Float] = { $0.map { WAVFile.sample(WAVFile.stored($0)) } }
         let echo = cancelsEchoLive && !inPerson
             ? LiveEchoCanceller(load: LiveEchoCanceller.localVQE, keepingIn: directory, log: event, onSamples: toSpeakers, onChunk: submit) : nil
-        let microphoneSamples: @Sendable ([Float]) -> Void = { [toSpeakers] samples in
+        let microphoneSamples: @Sendable ([Float]) -> Void = { [toSpeakers, speakerPass, inPerson] samples in
             if let echo { echo.microphone(samples) } else { toSpeakers?(samples) }
+            if inPerson { speakerPass?.append(stored(samples), to: .microphone) }
         }
         let microphone = try TrackRecorder(track: .microphone, directory: directory, sessionStart: hostStart,
                                            onChunk: echo == nil ? submit : nil, onSamples: microphoneSamples,
                                            onEvent: event, onWriteFailure: writeFailed)
-        let onSystemSamples: @Sendable ([Float]) -> Void = { [liveSpeakers] samples in
+        let onSystemSamples: @Sendable ([Float]) -> Void = { [liveSpeakers, speakerPass] samples in
             liveSpeakers?.append(samples)
+            speakerPass?.append(stored(samples), to: .system)
             echo?.system(samples)
         }
         let system = inPerson ? nil : try TrackRecorder(track: .system, directory: directory, sessionStart: hostStart,
@@ -370,6 +383,7 @@ public final class MeetingSession: @unchecked Sendable {
         // The last lines have their captions; the after-call pass decides who said them, with its own model.
         liveSpeakers?.stop()
         microphoneSpeakers?.stop()
+        speakerPass?.stop()
         // Every chunk is in segments.jsonl or deferred.jsonl now, unless a write failed: then processing cuts what the
         // transcript never saved from the audio again.
         lock.withLock { if writeFailure == nil { info.transcriptOpen = nil } }

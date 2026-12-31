@@ -52,13 +52,6 @@ public enum RecordingTranscriber {
     }
 
     #if os(macOS)
-    /// Whether the voices can be told apart while Cohere Transcribe works. With 8 GB of memory both at once would fill it.
-    /// And their model's download has a progress of its own and doesn't stop when asked, so the first time it comes after
-    /// the words, which then don't wait for it, whether they fail, are stopped or there are none.
-    private static var fitsVoicesAlongside: Bool {
-        ProcessInfo.processInfo.physicalMemory >= 16 << 30 && MeetingSpeakerModel.files(preset: MeetingPostProcessOptions.defaultPreset).isDownloaded
-    }
-
     /// The same with Cohere Transcribe, which finds the speech and cuts the sound by itself. It runs outside gob.lin, so
     /// the voices can be told apart meanwhile instead of after it (`together`; nil decides by what fits).
     static func transcribe(_ url: URL, facts: RecordingMediaFacts, cohere: CohereTranscriber, diarizer: MeetingDiarizer?,
@@ -69,7 +62,7 @@ public enum RecordingTranscriber {
         let started = Date()
         // One that may be too long waits until its sound has been measured. Leaving here early, for a stop or because there
         // are no words, stops this too.
-        let early = (together ?? fitsVoicesAlongside) && facts.duration > 0 && facts.duration <= longestForVoices
+        let early = (together ?? MeetingSpeakerModel.fitsAlongside) && facts.duration > 0 && facts.duration <= longestForVoices
         async let alongside: Voices? = early ? voices(url, seconds: facts.duration, diarizer: diarizer, pause: pause, log: log) : nil
         let heard: CohereTranscriber.Heard, seconds: Double
         do { (heard, seconds) = try await listen(to: url, facts: facts, with: cohere, pause: pause, progress: progress, log: log) } catch let failure as CohereTranscriber.Failure {
