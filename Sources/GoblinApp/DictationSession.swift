@@ -74,6 +74,8 @@ final class DictationSession {
     let id = UUID()
     let createdAt = Date()
     let captureStarted = ContinuousClock.now
+    /// What a dictation's key-down found out about its cleanup provider.
+    var probe: RewriteProbe?
     let target: NSRunningApplication?
     let originalText: FocusedText?
     let destination: DictationDestination

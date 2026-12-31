@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import Synchronization
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -535,6 +536,56 @@ struct RewriteEffort {
     }
 }
 
+/// What one dictation's key-down found out about its cleanup provider. The dictation holds it, so nothing of it reaches
+/// the next one.
+public final class RewriteProbe: Sendable {
+    fileprivate struct State {
+        /// Until it answers.
+        var endpoint: URL?
+        /// Set while no connection has opened since key-down: how long that counts without a newer try.
+        var unreachableUntil: ContinuousClock.Instant?
+        var recording = true
+        var attemptedContext = false
+        var unreachable: Bool { unreachableUntil.map { .now < $0 } ?? false }
+    }
+    fileprivate let state = Mutex(State())
+
+    public init() {}
+
+    /// No connection has opened, so a cleanup started now wouldn't be sent.
+    public var unreachable: Bool { state.withLock { $0.unreachable } }
+
+    /// Key-up, or a key-down that became no dictation: no further request goes out for it.
+    public func end() { state.withLock { $0.recording = false } }
+
+    fileprivate func settle(_ endpoint: URL) {
+        state.withLock { if $0.endpoint == endpoint { $0.endpoint = nil; $0.unreachableUntil = nil } }
+    }
+}
+
+/// What became of a HEAD, which opens a provider's connection with no key and no text.
+enum RewriteHead {
+    /// `unopened`: it ran out of time and no connection had opened to send it on. `failed`: anything else, such as an
+    /// open connection that stayed silent, or a network that says at once that it's down.
+    case answered, unopened, failed
+
+    static func send(_ request: URLRequest, on session: URLSession) async -> Self {
+        let watch = Watch()
+        do { _ = try await session.data(for: request, delegate: watch); return .answered } catch {
+            return (error as? URLError)?.code == .timedOut && !watch.opened.withLock { $0 } ? .unopened : .failed
+        }
+    }
+
+    private final class Watch: NSObject, URLSessionTaskDelegate, Sendable {
+        let opened = Mutex(false)
+        /// Arrives before the request's result. A connection still opening has no times at all.
+        func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+            let any = metrics.transactionMetrics.contains { $0.isReusedConnection || $0.connectEndDate != nil || $0.requestStartDate != nil }
+            if any { opened.withLock { $0 = true } }
+        }
+    }
+}
+
 /// A session and its pooled connections. Everyone sending on it holds it, so one that is replaced finishes what it has
 /// in flight, then closes: a session left open is never freed.
 private final class RewriteConnection: Sendable {
@@ -548,6 +599,11 @@ private final class RewriteConnection: Sendable {
         // Closing before the task exists would be an exception, not an error.
         defer { withExtendedLifetime(self) {} }
         return try await session.data(for: request)
+    }
+
+    func head(_ request: URLRequest) async -> RewriteHead {
+        defer { withExtendedLifetime(self) {} }
+        return await RewriteHead.send(request, on: session)
     }
 }
 
@@ -611,16 +667,37 @@ public actor RewriteClient {
     }
 
     /// Opens the provider's connection while the user is still speaking, so the cleanup sent at key-up skips the
-    /// TLS handshake. Sends no key and no text: an address-only HEAD whose answer is ignored.
-    public func prewarm(_ settings: RewriteSettings) {
+    /// TLS handshake. Sends no key and no text: an address-only HEAD.
+    ///
+    /// When no connection opens within the HEAD's four seconds, a cleanup started then wouldn't be answered in its own
+    /// four either. From then on this dictation's cleanups fail at once instead of waiting, until one opens or six
+    /// seconds pass without a newer try. Another HEAD goes out as each gives up while recording lasts, so a network that
+    /// comes back is noticed.
+    public func prewarm(_ settings: RewriteSettings, probe: RewriteProbe) {
         // The level belongs to the take's profile, which isn't known yet at key-down.
         guard settings.enabled, !settings.provider.runsOnDevice, let endpoint = try? settings.endpoint() else { return }
         let now = ContinuousClock.now
-        // A connection opened moments ago is still open.
+        // A connection that answered moments ago is still open.
         if let last = lastConnectionUse, last.endpoint == endpoint, last.at.duration(to: now) < .seconds(10) { return }
-        lastConnectionUse = (endpoint, now)
-        let connection = connection, request = Self.head(endpoint)
-        Task.detached(priority: .userInitiated) { _ = try? await connection.data(for: request) }
+        probe.state.withLock { $0.endpoint = endpoint }
+        Task(priority: .userInitiated) { await open(endpoint, probe) }
+    }
+
+    private func open(_ endpoint: URL, _ probe: RewriteProbe) async {
+        // A hands-free dictation left running stops asking after a minute.
+        for _ in 1...15 {
+            let used = connection, sent = ContinuousClock.now, head = await used.head(Self.head(endpoint))
+            // A connection replaced meanwhile warms nothing for the next take.
+            if case .answered = head, used === connection { lastConnectionUse = (endpoint, sent) }
+            guard case .unopened = head else { return probe.settle(endpoint) }
+            let again = probe.state.withLock {
+                guard $0.endpoint != nil else { return false }
+                // Long enough for the next HEAD to run out of time too.
+                $0.unreachableUntil = .now.advanced(by: .seconds(6))
+                return $0.recording
+            }
+            guard again else { return }
+        }
     }
 
     /// A pooled connection can die unnoticed (sleep, another network, a router that forgot it), and the session would
@@ -639,9 +716,10 @@ public actor RewriteClient {
     }
 
     /// `context` is sent only when the settings allow it for their provider; see `RewriteSettings.usesScreenContext`.
-    /// `customPrompt` replaces gob.lin's instructions; see `RewritePrompt.messages`.
+    /// `customPrompt` replaces gob.lin's instructions; see `RewritePrompt.messages`. `probe` is the
+    /// dictation's, if this is a dictation's cleanup; see `prewarm`.
     public func rewrite(_ rawText: String, settings: RewriteSettings, apiKey: String, tone: DictationTone = .formal, preferredSpellings: [String] = [],
-                        context: DictationContext? = nil, customPrompt: String? = nil,
+                        context: DictationContext? = nil, customPrompt: String? = nil, probe: RewriteProbe? = nil,
                         allowsContext: (@Sendable () -> Bool)? = nil) async -> RewriteResult {
         guard settings.enabled, settings.cleanup != .none, !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return RewriteResult(rawText: rawText)
@@ -686,17 +764,26 @@ public actor RewriteClient {
                 if context != nil, allowsContext?() == false {
                     throw RewriteFailure.configuration("Screen context permission changed.")
                 }
+                if let known = probe?.state.withLock({ $0 }), known.endpoint == endpoint, known.unreachable {
+                    // An earlier cleanup of the same dictation may have taken the context with it.
+                    if context != nil, known.attemptedContext { delivery = .attempted }
+                    throw RewriteFailure.transport
+                }
                 if systemPromptDigest == nil, let system = messages.first?["content"] {
                     systemPromptDigest = Data(SHA256.hash(data: Data(system.utf8)))
                 }
                 // Even an HTTP rejection confirms a request. A transport error leaves delivery uncertain.
-                if context != nil, delivery == .local { delivery = .attempted }
+                if context != nil, delivery == .local {
+                    delivery = .attempted
+                    probe?.state.withLock { $0.attemptedContext = true }
+                }
                 let (data, response) = try await fetch(request, deadline: deadline)
                 if context != nil, response is HTTPURLResponse { delivery = .sent }
                 guard ContinuousClock.now < deadline else { throw RewriteFailure.timeout }
                 guard let response = response as? HTTPURLResponse else { throw RewriteFailure.invalidResponse }
                 // The POST itself also warmed this connection for the next take.
                 lastConnectionUse = (endpoint, .now)
+                probe?.settle(endpoint)
                 if !(200..<300).contains(response.statusCode) {
                     if effort.retry(status: response.statusCode, data: data) {
                         rejectedEfforts[scope, default: []].formUnion(effort.rejected)
