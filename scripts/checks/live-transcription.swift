@@ -1004,18 +1004,28 @@ struct LiveTranscriptionCheck {
         try await speak(1...45, to: brokenTake, position: &brokenPosition)
         verify(try await brokenTake.finish() == nil, "A take whose engine failed was trusted")
 
-        // A few samples past full scale are cut to it. Samples that aren't numbers, and missing ones, go to the recording.
-        for (sample, skippedSamples, quick) in [(Float(1.02), 0, false), (1.02, 0, true), (.nan, 0, false), (.infinity, 0, false),
-                                                (0.9, 1_600, false)] as [(Float, Int64, Bool)] {
-            let (runtime, live) = take(quick: quick)
-            var position: Int64 = 0
-            try await speak(1...10, to: live, position: &position)
-            try await wait("No preview came back") { await runtime.calls > 1 }
-            position += skippedSamples
-            try await feed(sample, seconds: 0.4, live: live, position: &position)
-            try await speak(11...60, to: live, position: &position)
-            let final = try await live.finish()
-            verify(final?.text == (sample == 1.02 && !quick ? "\(text(1...10)) word100 \(text(11...60))" : nil), "Damaged audio was trusted, or a loud moment was not")
+        // Samples past full scale are cut to it, for every engine. Those that aren't numbers, and missing ones, go to the recording.
+        for quick in [false, true] {
+            for (sample, skippedSamples, heard) in [(Float(1.02), 0, "word100"), (-30, 0, "word-100"), (.nan, 0, nil), (.infinity, 0, nil),
+                                                    (0.9, 1_600, nil)] as [(Float, Int64, String?)] {
+                let (runtime, live) = take(quick: quick)
+                var position: Int64 = 0
+                // A quick engine's chunks close at gaps between words.
+                func say(_ words: ClosedRange<Int>) async throws {
+                    for word in words {
+                        if quick { try await feed(0, seconds: 0.2, live: live, position: &position) }
+                        try await speak([word], to: live, position: &position)
+                    }
+                }
+                try await say(1...10)
+                try await wait("No preview came back") { await runtime.calls > 1 }
+                position += skippedSamples
+                try await feed(sample, seconds: 0.4, live: live, position: &position)
+                try await say(11...60)
+                let final = try await live.finish(), chunks = await live.chunkDiagnostics()
+                verify(final?.text == heard.map { "\(text(1...10)) \($0) \(text(11...60))" }, "Damaged audio was trusted, or a loud moment was not")
+                verify(chunks.chunking == (heard != nil), "A loud moment ended chunking, or damaged audio didn't")
+            }
         }
 
         // Silence closes chunks without words, and cancelling midway ends the take.

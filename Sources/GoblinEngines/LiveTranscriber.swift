@@ -128,9 +128,9 @@ public actor LiveTranscriber {
             previousText = ""
             degrade(.inputDiscontinuity, needsOriginal: true)
         }
-        // A loud moment can overshoot full scale by a few samples.
-        let frame = slow ? frame.map { $0.isFinite ? max(-1, min(1, $0)) : $0 } : frame
-        guard frame.allSatisfy({ $0.isFinite && abs($0) <= 1 }) else {
+        // A loud moment can overshoot full scale. Such samples are cut to it, as `CaptureFile` does in the recording.
+        let frame = frame.map { $0.isFinite ? max(-1, min(1, $0)) : $0 }
+        guard frame.allSatisfy(\.isFinite) else {
             draftable = false
             chunking = false
             received += Int64(frame.count)
