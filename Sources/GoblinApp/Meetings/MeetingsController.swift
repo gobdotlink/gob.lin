@@ -280,6 +280,11 @@ final class MeetingsController: ObservableObject {
     /// The speech model already said in this recording's events.log, so the offer's announcement isn't said twice.
     private var notedSpeechSource: String?
     private var session: MeetingSession?
+    /// What the speech model answers during the call being recorded, for processing it after Stop; nil in person, where
+    /// nothing is decoded twice.
+    private var liveDecodes: LiveDecodes?
+    /// Transcribes after a call, all but what the call's decodes remember.
+    private let transcribeLater: @Sendable (LiveDecodes?) -> MeetingLateTranscriber
     private var probe: AccessibilityProbe?
     /// Keeps what's shared on a recorded call, made on the first tick with Keep shared screens on and Screen Recording
     /// allowed, so turning either on mid-call works; and the call app's process, whose window it watches.
@@ -378,10 +383,11 @@ final class MeetingsController: ObservableObject {
         let relay = DownloadRelay()
         let speechDownload: @Sendable (Double?) -> Void = relay.sendSpeech
         let rememberVoices = DefaultsFlag(defaults, key: Self.rememberVoicesKey)
-        let transcribeLater = MeetingSpeechEngine.lateTranscriber(gate: gate, dictationEngine: { [speechModels] in
-            try await speechModels.backgroundEngine()
-        }, onDownload: speechDownload)
-        library = MeetingLibrary(root: root, modelDownload: relay.send, transcribeLater: transcribeLater,
+        transcribeLater = { [speechModels] decodes in
+            MeetingSpeechEngine.lateTranscriber(gate: gate, dictationEngine: { try await speechModels.backgroundEngine() },
+                                                decodes: decodes, onDownload: speechDownload)
+        }
+        library = MeetingLibrary(root: root, modelDownload: relay.send, transcribeLater: transcribeLater(nil),
                                  rememberVoices: { rememberVoices.value }, voiceModelDownload: relay.send,
                                  exportLedger: exportLedger)
         let people = library.people
@@ -1311,11 +1317,13 @@ final class MeetingsController: ObservableObject {
         microphoneSpeakersOn = besideYou != nil
         live?.start()
         besideYou?.start()
+        let decodes = target == .none ? nil : LiveDecodes()
         let session: MeetingSession
         // Dictation's language, as the meeting's Parakeet takes it; one it doesn't know falls back to detection.
         let recognition = MeetingSpeechEngine.recognition(language: speechModels.preferredLanguage)
         do {
-            session = try MeetingSession(title: title, source: appName, target: target, cancelsEchoLive: true, engine: engine,
+            session = try MeetingSession(title: title, source: appName, target: target, cancelsEchoLive: true,
+                engine: decodes.map(engine.remembering) ?? engine,
                 recognition: recognition, defaults: defaults, liveSpeakers: live, microphoneSpeakers: besideYou,
                 onSegment: { [weak self] segment in Task { @MainActor in self?.append(segment) } },
                 onEvent: { _ in },
@@ -1349,6 +1357,7 @@ final class MeetingsController: ObservableObject {
             return
         }
         self.session = session
+        liveDecodes = decodes
         live?.record(in: session.directory)
         besideYou?.record(in: session.directory)
         // A take that ran through the last meeting's Stop is left out of this one too, when it ends.
@@ -1817,10 +1826,12 @@ final class MeetingsController: ObservableObject {
             await marks?.value
             await typedNotesWrite?.value
             await self.engine?.unload()
+            let decodes = self.liveDecodes
             self.session = nil
+            self.liveDecodes = nil
             self.stopping = nil
             self.refreshList()
-            self.process(session.directory)
+            self.process(session.directory, remembering: decodes)
         }
     }
 
@@ -1872,10 +1883,12 @@ final class MeetingsController: ObservableObject {
     // MARK: Processing
 
     /// Speakers and echo, after Stop. It waits until no dictation take is running before it starts; diarization
-    /// itself runs to the end once started (well under a second per minute of call).
-    private func process(_ directory: URL) {
+    /// itself runs to the end once started (well under a second per minute of call). `decodes` is what the speech model
+    /// answered during the call; it goes when this ends.
+    private func process(_ directory: URL, remembering decodes: LiveDecodes?) {
         guard !shuttingDown else { return }
         let gate = gate, previous = processing, store = library.store
+        let transcribeLater = transcribeLater(decodes)
         let id = directory.lastPathComponent
         processing = Task {
             await previous?.value
@@ -1883,7 +1896,7 @@ final class MeetingsController: ObservableObject {
             let work = Task.detached(priority: .utility) { () -> String? in
                 do {
                     try await gate.waitForQuiet()
-                    _ = try await store.process(id)
+                    _ = try await store.process(id, transcribeLater: transcribeLater)
                     return nil
                 } catch { return error.localizedDescription }
             }
