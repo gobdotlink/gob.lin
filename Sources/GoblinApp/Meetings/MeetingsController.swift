@@ -1325,6 +1325,7 @@ final class MeetingsController: ObservableObject {
             session = try MeetingSession(title: title, source: appName, target: target, cancelsEchoLive: true,
                 engine: decodes.map(engine.remembering) ?? engine,
                 recognition: recognition, defaults: defaults, liveSpeakers: live, microphoneSpeakers: besideYou,
+                speakerPass: EarlySpeakerPass(gate: gate),
                 onSegment: { [weak self] segment in Task { @MainActor in self?.append(segment) } },
                 onEvent: { _ in },
                 onProblem: { [weak self] problem in Task { @MainActor in self?.sessionReported(problem) } })
@@ -1831,7 +1832,7 @@ final class MeetingsController: ObservableObject {
             self.liveDecodes = nil
             self.stopping = nil
             self.refreshList()
-            self.process(session.directory, remembering: decodes)
+            self.process(session.directory, remembering: decodes, speakerPass: session.speakerPass)
         }
     }
 
@@ -1884,8 +1885,8 @@ final class MeetingsController: ObservableObject {
 
     /// Speakers and echo, after Stop. It waits until no dictation take is running before it starts; diarization
     /// itself runs to the end once started (well under a second per minute of call). `decodes` is what the speech model
-    /// answered during the call; it goes when this ends.
-    private func process(_ directory: URL, remembering decodes: LiveDecodes?) {
+    /// answered during the call, and `speakerPass` what the speaker model heard; they go when this ends.
+    private func process(_ directory: URL, remembering decodes: LiveDecodes?, speakerPass: EarlySpeakerPass?) {
         guard !shuttingDown else { return }
         let gate = gate, previous = processing, store = library.store
         let transcribeLater = transcribeLater(decodes)
@@ -1896,7 +1897,7 @@ final class MeetingsController: ObservableObject {
             let work = Task.detached(priority: .utility) { () -> String? in
                 do {
                     try await gate.waitForQuiet()
-                    _ = try await store.process(id, transcribeLater: transcribeLater)
+                    _ = try await store.process(id, transcribeLater: transcribeLater, speakerPass: speakerPass)
                     return nil
                 } catch { return error.localizedDescription }
             }
