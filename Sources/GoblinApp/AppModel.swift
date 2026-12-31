@@ -94,6 +94,8 @@ final class AppModel: ObservableObject {
     private var warmTask: Task<Void, Never>?
     /// When the talk key went down for a take that hasn't begun yet; the take's audio can start from here.
     private var keyDownAt: Date?
+    /// That take's, if it's a dictation.
+    private var probe: RewriteProbe?
     /// The microphone the last take opened, kept across launches so the next take can say when it changes.
     private var lastMicrophoneUID: String? {
         get { defaults.string(forKey: "audio.lastMicrophoneUID") }
@@ -570,7 +572,7 @@ final class AppModel: ObservableObject {
     /// `scope` is the app and project dictated into; it selects their dictionary terms. `context` is where the text lands.
     /// `reportsOutcome: false` leaves a provider failure unshown, for a draft cleanup that may be discarded.
     /// `inputs` are the take's profile applied to the saved settings; see `processingInputs(_:dictation:)`.
-    func processTranscript(_ raw: String, scope: DictionaryScope, context: DictationContext? = nil,
+    func processTranscript(_ raw: String, scope: DictionaryScope, context: DictationContext? = nil, probe: RewriteProbe? = nil,
                            savedContext: Bool = false, reportsOutcome: Bool = true, inputs: ProcessingInputs) async -> TranscriptProcessingResult {
         let operation = UUID()
         diagnostics.developmentLog.record(.processingStarted, area: .application, operation: operation)
@@ -596,7 +598,7 @@ final class AppModel: ObservableObject {
         nonisolated(unsafe) let preferences = defaults
         let result = await processor.process(raw, dictionaryEntries: inputs.entries.active(in: scope), tone: tone,
                                              rewriteSettings: settings, apiKey: key, context: context,
-                                             customPrompt: inputs.profile.prompt, formatsTone: inputs.profile.formatsTone,
+                                             customPrompt: inputs.profile.prompt, formatsTone: inputs.profile.formatsTone, probe: probe,
                                              allowsContext: {
             let current = RewriteSettingsStore.load(defaults: preferences)
             return current.authorizesContext(for: settings, saved: savedContext)
@@ -706,7 +708,7 @@ final class AppModel: ObservableObject {
         case .finishRecording:
             diagnostics.developmentLog.record(.hotkeyFinish, area: .hotkeys)
             if let active = activeCapture { finishDictation(active, counted: true) }
-            else { hotkeys.processingCompleted() }
+            else { endPreparation(); hotkeys.processingCompleted() }
         case .cancelRecording:
             diagnostics.developmentLog.record(.hotkeyCancel, area: .hotkeys)
             if let active = activeCapture {
@@ -737,10 +739,7 @@ final class AppModel: ObservableObject {
     /// microphone open now; the overlay, sounds, media and the session itself still wait for `beginRecording`.
     private func prepareDictation(command: Bool) {
         guard servicesEnabled, activeCapture == nil else { return }
-        if !command && !pressedInSetup {
-            let cleanup = RewriteSettingsStore.load(defaults: defaults)
-            Task { [processor] in await processor.prewarm(cleanup) }
-        }
+        if !command && !pressedInSetup { probe = prewarmCleanup() }
         // Without the grants the take is refused, and opening would only blink the microphone indicator. The same while
         // Secure Input is on, when the take is usually refused at a password field: it opens the microphone itself if not.
         guard permissions.snapshot.microphone == .authorized, permissions.snapshot.accessibility, !hotkeys.secureInput else { return }
@@ -754,8 +753,16 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private func prewarmCleanup() -> RewriteProbe {
+        let cleanup = RewriteSettingsStore.load(defaults: defaults), probe = RewriteProbe()
+        Task { [processor] in await processor.prewarm(cleanup, probe: probe) }
+        return probe
+    }
+
     /// The key-down ended without a take. Warm mode and the settings preview keep the input they own.
     private func endPreparation() {
+        probe?.end()
+        probe = nil
         guard servicesEnabled else { return }
         warmTask = Task { [previous = warmTask, capture] in
             await previous?.value
@@ -877,8 +884,8 @@ final class AppModel: ObservableObject {
         if practice == nil { session.route = profileRouter.route(session.target) }
         session.routedProcess = session.target?.processIdentifier
         let cleanup = RewriteSettingsStore.load(defaults: defaults)
-        // Normally opened at key-down already; one opened in the last 10 s is skipped.
-        if practice == nil, servicesEnabled { Task { [processor] in await processor.prewarm(cleanup) } }
+        // Normally opened at key-down already.
+        if practice == nil, servicesEnabled { session.probe = probe ?? prewarmCleanup() }
         if let target = session.target, quirks?.credentialManager == false, cleanup.enabled, cleanup.usesScreenContext {
             let pid = target.processIdentifier
             session.nearbyReading = Task.detached(priority: .userInitiated) {
@@ -908,6 +915,7 @@ final class AppModel: ObservableObject {
         // start at key-down, from the microphone opened then, so that's where its span in a meeting starts.
         meetings.dictationBegan(session.id, at: keyDownAt ?? Date())
         keyDownAt = nil
+        probe = nil
         let readiness = Task<any PCMSpeechEngine, Error> { [speechModels] in
             try await speechModels.readyEngine(for: lease)
         }
@@ -955,7 +963,7 @@ final class AppModel: ObservableObject {
                     guard let self, let active, !session.cancelled, !active.stopping else { break }
                     if let current = active.earlyCleanup, DraftTranscriptMatch(draft: current.text, final: text) == .same { continue }
                     active.earlyCleanup?.cancel()
-                    active.earlyCleanup = self.draftCleanup(text, session: session, showsProgress: false)
+                    active.earlyCleanup = session.probe?.unreachable == true ? nil : self.draftCleanup(text, session: session, showsProgress: false)
                 }
             }
         }
@@ -1194,6 +1202,7 @@ final class AppModel: ObservableObject {
     private func enqueueDictation(_ active: ActiveDictation) {
         guard !active.enqueued else { return }
         active.enqueued = true
+        active.session.probe?.end()
         processingQueue.enqueue(active.session, operation: { [weak self] in
             guard let self else { return }
             var drafts: [DraftCleanup] = []
@@ -1689,7 +1698,7 @@ final class AppModel: ObservableObject {
             overlay.update(.polishing, committed: raw, tentative: "", session: overlayID)
         }
         let context = await completionContext(for: session)
-        return await processTranscript(raw, scope: session.dictionaryContext, context: context, reportsOutcome: reportsOutcome, inputs: inputs)
+        return await processTranscript(raw, scope: session.dictionaryContext, context: context, probe: session.probe, reportsOutcome: reportsOutcome, inputs: inputs)
     }
 
     /// "Light · Cerebras" for Everywhere, "Code · Light · Cerebras" for a profile, "Code · Custom · Cerebras" for its own prompt.

@@ -225,10 +225,10 @@ struct RewriteSafetyTests {
         let client = client()
         let raw = "See https://example.org/a/b"
         _ = await client.rewrite(raw, settings: settings, apiKey: "fixture-key")
-        await client.prewarm(settings)
+        await client.prewarm(settings, probe: RewriteProbe())
         var other = settings
         other.baseURL = "https://other.invalid/v1"
-        await client.prewarm(other)
+        await client.prewarm(other, probe: RewriteProbe())
         let deadline = ContinuousClock.now.advanced(by: .seconds(2))
         while RewriteStubState.shared.received().count < 2, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         let requests = RewriteStubState.shared.received()
@@ -240,12 +240,10 @@ struct RewriteSafetyTests {
     @Test func prewarmOpensTheConnectionWithoutKeyOrText() async throws {
         RewriteStubState.shared.prepare([StubReply(status: 405, body: "")])
         let client = client()
-        await client.prewarm(settings)
-        // A take started moments later reuses the connection already opened.
-        await client.prewarm(settings)
+        await client.prewarm(settings, probe: RewriteProbe())
         var off = settings
         off.enabled = false
-        await client.prewarm(off)
+        await client.prewarm(off, probe: RewriteProbe())
         let deadline = ContinuousClock.now.advanced(by: .seconds(2))
         while RewriteStubState.shared.received().isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         try await Task.sleep(for: .milliseconds(100))
@@ -315,7 +313,7 @@ struct RewriteSafetyTests {
         let client = RewriteClient { sessions.open() }
         #expect(await client.rewrite("Raw dictation", settings: settings, apiKey: "fixture-key").failure == .timeout)
         #expect(await sessions.closes(1, within: 30))
-        await client.prewarm(settings)
+        await client.prewarm(settings, probe: RewriteProbe())
         try await waitForRequests(3)
         #expect(await client.rewrite("Next take", settings: settings, apiKey: "fixture-key").failure == nil)
         #expect(sent == ["POST 1", "HEAD 1", "HEAD 2", "POST 2"] && sessions.count == 2)
@@ -401,6 +399,140 @@ struct RewriteSafetyTests {
         #expect(await client.rewrite("Raw dictation", settings: settings, apiKey: "fixture-key").failure == .timeout)
         #expect(await client.rewrite("Raw dictation", settings: settings, apiKey: "fixture-key").failure == nil)
         #expect(sent == ["POST 1", "POST 1"])
+    }
+
+    @Test func nothingIsSentWhileNoConnectionOpens() async throws {
+        let ok = success, client = client(), probe = RewriteProbe()
+        RewriteStubState.shared.prepare { $0.httpMethod == "HEAD" ? Self.timedOut : StubReply(status: 200, body: ok) }
+        await client.prewarm(settings, probe: probe)
+        try await wait { probe.unreachable }
+        #expect(await client.rewrite("Raw dictation", settings: settings, apiKey: "fixture-key", probe: probe).failure == .transport)
+        #expect(sent.allSatisfy { $0.hasPrefix("HEAD") })
+        // Another provider's connection is not in question, and a cleanup from History goes by no dictation's. Neither
+        // answer says anything about this dictation's connection.
+        var other = settings
+        other.baseURL = "https://other.invalid/v1"
+        #expect(await client.rewrite("Raw dictation", settings: other, apiKey: "fixture-key", probe: probe).failure == nil)
+        #expect(await client.rewrite("Raw dictation", settings: settings, apiKey: "fixture-key").failure == nil)
+        #expect(await client.rewrite("Raw dictation", settings: settings, apiKey: "fixture-key", probe: probe).failure == .transport)
+        probe.end()
+    }
+
+    @Test func oneDictationsAnswerSaysNothingAboutTheNextOnes() async throws {
+        let ok = success, fail = DispatchSemaphore(value: 0)
+        defer { fail.signal() }
+        RewriteStubState.shared.prepare { request in
+            guard request.httpMethod == "HEAD" else { return StubReply(status: 200, body: ok) }
+            _ = fail.wait(timeout: .now() + 60)
+            return Self.timedOut
+        }
+        let client = client(), first = RewriteProbe(), second = RewriteProbe()
+        await client.prewarm(settings, probe: first)
+        await client.prewarm(settings, probe: second)
+        try await waitForRequests(2)
+        #expect(await client.rewrite("First take", settings: settings, apiKey: "fixture-key", probe: first).failure == nil)
+        first.end()
+        second.end()
+        fail.signal()
+        fail.signal()
+        try await wait { second.unreachable }
+        #expect(!first.unreachable)
+    }
+
+    @Test func anAnsweredRetryEndsTheOutage() async throws {
+        let ok = success, back = DispatchSemaphore(value: 0)
+        defer { back.signal() }
+        RewriteStubState.shared.prepare { _ in
+            if RewriteStubState.shared.received().count == 1 { return Self.timedOut }
+            // The second HEAD is answered, if only with an error.
+            _ = back.wait(timeout: .now() + 60)
+            return StubReply(status: 200, body: ok)
+        }
+        let client = client(), probe = RewriteProbe()
+        await client.prewarm(settings, probe: probe)
+        try await wait { probe.unreachable }
+        back.signal()
+        // Well within the six seconds after which the first HEAD's result would stop counting by itself.
+        let limit = ContinuousClock.now.advanced(by: .seconds(3))
+        while probe.unreachable, ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(!probe.unreachable)
+    }
+
+    @Test func headsStopAtKeyUp() async throws {
+        let third = DispatchSemaphore(value: 0)
+        defer { third.signal() }
+        RewriteStubState.shared.prepare { _ in
+            if RewriteStubState.shared.received().count == 3 { _ = third.wait(timeout: .now() + 60) }
+            return Self.timedOut
+        }
+        let probe = RewriteProbe()
+        await client().prewarm(settings, probe: probe)
+        try await waitForRequests(3)
+        probe.end()
+        third.signal()
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(sent.count == 3)
+    }
+
+    @Test func aCleanupHeldBackAfterOneThatMayHaveTakenTheContextDoesNotCallItLocal() async throws {
+        let fail = DispatchSemaphore(value: 0)
+        defer { fail.signal() }
+        RewriteStubState.shared.prepare { request in
+            guard request.httpMethod == "HEAD" else { return StubReply(status: 0, body: "", error: .networkConnectionLost) }
+            _ = fail.wait(timeout: .now() + 60)
+            return Self.timedOut
+        }
+        var consented = settings
+        consented.usesScreenContext = true
+        let client = client(), context = DictationContext(application: "Mail", windowTitle: nil)
+        for sendsDraft in [true, false] {
+            let probe = RewriteProbe()
+            await client.prewarm(consented, probe: probe)
+            if sendsDraft {
+                #expect(await client.rewrite("Draft", settings: consented, apiKey: "fixture-key", context: context, probe: probe).contextDelivery == .attempted)
+            }
+            probe.end()
+            fail.signal()
+            try await wait { probe.unreachable }
+            let held = await client.rewrite("Draft and more", settings: consented, apiKey: "fixture-key", context: context, probe: probe)
+            #expect(held.failure == .transport && held.contextDelivery == (sendsDraft ? .attempted : .local))
+        }
+        #expect(sent.filter { $0.hasPrefix("POST") }.count == 1)
+    }
+
+    @Test func cleanupSucceedsWhateverElseTheHeadRunsInto() async throws {
+        let ok = success
+        let answers = [429, 500].map { StubReply(status: $0, body: "") }
+            + [URLError.Code.networkConnectionLost, .notConnectedToInternet, .cannotConnectToHost].map { StubReply(status: 0, body: "", error: $0) }
+        for head in answers {
+            RewriteStubState.shared.prepare { $0.httpMethod == "HEAD" ? head : StubReply(status: 200, body: ok, delay: 0.1) }
+            let client = client(), probe = RewriteProbe()
+            await client.prewarm(settings, probe: probe)
+            try await waitForRequests(1)
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(await client.rewrite("Raw dictation", settings: settings, apiKey: "fixture-key", probe: probe).failure == nil)
+            #expect(sent.count == 2)
+        }
+    }
+
+    @Test func anOpenConnectionThatStaysSilentIsNotAMissingOne() async throws {
+        // Its queue accepts the connection; nothing ever reads from it.
+        let listener = socket(AF_INET, SOCK_STREAM, 0)
+        defer { close(listener) }
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var size = socklen_t(MemoryLayout<sockaddr_in>.size)
+        try withUnsafeMutablePointer(to: &address) {
+            try $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                try #require(bind(listener, $0, size) == 0 && listen(listener, 8) == 0 && getsockname(listener, $0, &size) == 0)
+            }
+        }
+        var head = RewriteClient.head(try #require(URL(string: "http://127.0.0.1:\(UInt16(bigEndian: address.sin_port))/v1")))
+        head.timeoutInterval = 1
+        let session = RewriteClient.session(timeout: 60)
+        defer { session.finishTasksAndInvalidate() }
+        #expect(await RewriteHead.send(head, on: session) == .failed)
     }
 
     private let commandSuccess = #"{"choices":[{"message":{"content":"{\"replacement\":\"YES\"}"}}]}"#

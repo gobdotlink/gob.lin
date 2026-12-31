@@ -143,14 +143,14 @@ public actor TranscriptPostprocessor {
     public init(rewriteClient: RewriteClient = RewriteClient()) { self.rewriteClient = rewriteClient }
 
     /// Opens the cleanup provider's connection ahead of `process`; see `RewriteClient.prewarm`.
-    public func prewarm(_ settings: RewriteSettings) async { await rewriteClient.prewarm(settings) }
+    public func prewarm(_ settings: RewriteSettings, probe: RewriteProbe) async { await rewriteClient.prewarm(settings, probe: probe) }
 
     /// `context` fits the text to where it lands. It leaves the Mac only when the settings allow it for their provider.
     /// `customPrompt` replaces gob.lin's cleanup instructions; `formatsTone: false` then types cleanup's text as written,
-    /// without the tone's own pass.
+    /// without the tone's own pass. `probe` is the dictation's that `prewarm` was called with; nil for any other text.
     public func process(_ rawText: String, dictionaryEntries: [DictionaryEntry], tone: DictationTone,
                         rewriteSettings: RewriteSettings, apiKey: String = "", context: DictationContext? = nil,
-                        customPrompt: String? = nil, formatsTone: Bool = true,
+                        customPrompt: String? = nil, formatsTone: Bool = true, probe: RewriteProbe? = nil,
                         allowsContext: (@Sendable () -> Bool)? = nil) async -> TranscriptProcessingResult {
         let start = ContinuousClock.now
         var digest: Data?
@@ -177,7 +177,7 @@ public actor TranscriptPostprocessor {
             // Callers pass the active terms most important first; the prompt gets the same limit as recognition.
             let rewritten = await rewriteClient.rewrite(corrected, settings: rewriteSettings, apiKey: apiKey, tone: tone,
                                                         preferredSpellings: Array(preferred.prefix(DictionaryScope.activeLimit)), context: context,
-                                                        customPrompt: customPrompt, allowsContext: allowsContext)
+                                                        customPrompt: customPrompt, probe: probe, allowsContext: allowsContext)
             digest = rewritten.systemPromptDigest
             delivery = rewritten.contextDelivery
             if let failure = rewritten.failure {
