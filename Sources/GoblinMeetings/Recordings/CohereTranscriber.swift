@@ -126,18 +126,22 @@ public struct CohereTranscriber: Sendable {
         process.standardError = errors
 
         let state = OSAllocatedUnfairLock(initialState: State()), ended = LineQueue(), lines = LockedData()
-        // Read as they come: it stops working once its output has nowhere to go.
+        // Read as they come: it stops working once its output has nowhere to go. Left open at the end, each run would hold on
+        // to two of the app's files for minutes.
         output.fileHandleForReading.readabilityHandler = { handle in
             let chunk = handle.availableData
             if chunk.isEmpty {
                 handle.readabilityHandler = nil
+                try? handle.close()
                 ended.finish()
             }
             for line in lines.appendLines(chunk) { Self.take(line, into: state, progress: progress, log: log) }
         }
         errors.fileHandleForReading.readabilityHandler = { handle in
             let chunk = handle.availableData
-            if chunk.isEmpty { handle.readabilityHandler = nil } else { log("Cohere Transcribe: " + String(decoding: chunk, as: UTF8.self)) }
+            guard chunk.isEmpty else { return log("Cohere Transcribe: " + String(decoding: chunk, as: UTF8.self)) }
+            handle.readabilityHandler = nil
+            try? handle.close()
         }
         do { try process.run() } catch {
             // Nobody is there to end the reads.

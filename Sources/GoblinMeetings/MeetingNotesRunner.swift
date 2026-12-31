@@ -569,6 +569,7 @@ enum CodexAppServer {
                 let chunk = handle.availableData
                 if chunk.isEmpty {
                     handle.readabilityHandler = nil
+                    try? handle.close()
                     queue.finish()
                     return
                 }
@@ -578,7 +579,9 @@ enum CodexAppServer {
             ToolProcess.surviveExit(whileWritingTo: connection.input)
             stderr.fileHandleForReading.readabilityHandler = { [weak connection] handle in
                 let chunk = handle.availableData
-                if chunk.isEmpty { handle.readabilityHandler = nil } else { connection?.stderr.append(chunk) }
+                guard chunk.isEmpty else { connection?.stderr.append(chunk); return }
+                handle.readabilityHandler = nil
+                try? handle.close()
             }
             do { try process.run() } catch { throw MeetingNotesError.failed(.codex, "it wouldn't start: \(error.localizedDescription)") }
             do {
@@ -787,6 +790,8 @@ enum ToolProcess {
                     sink.append(chunk)
                     heard?(chunk)
                 }
+                // The timeout below holds on to the process, and its pipes with it, long after it has ended.
+                try? handle.close()
                 drained.leave()
             }
         }
