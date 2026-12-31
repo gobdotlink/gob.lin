@@ -38,14 +38,17 @@ public actor MeetingSpeechEngine: PCMSpeechEngine {
     }
 
     /// Transcribes what a live transcript left for after Stop, with an engine of its own for the job: dictation's
-    /// when that's Parakeet, else a Parakeet loaded and unloaded here.
+    /// when that's Parakeet, else a Parakeet loaded and unloaded here. What `decodes` remembers from the call isn't
+    /// decoded again.
     public static func lateTranscriber(gate: SpeechPriorityGate,
                                        dictationEngine: @escaping @Sendable () async throws -> (any PCMSpeechEngine)?,
+                                       decodes: LiveDecodes? = nil,
                                        onDownload: @escaping @Sendable (Double?) -> Void = { _ in }) -> MeetingLateTranscriber {
         { chunks, options in
             let engine = MeetingSpeechEngine(gate: gate, dictationEngine: dictationEngine, onDownload: onDownload)
             do {
-                let segments = try await MeetingTranscriber.transcribeAll(chunks, engine: engine, options: options)
+                let segments = try await MeetingTranscriber.transcribeAll(chunks, engine: decodes.map(engine.remembering) ?? engine,
+                                                                          options: options)
                 await engine.unload()
                 return segments
             } catch {
@@ -53,6 +56,11 @@ public actor MeetingSpeechEngine: PCMSpeechEngine {
                 throw error
             }
         }
+    }
+
+    /// This engine for one call, keeping what it hears in `decodes`.
+    public nonisolated func remembering(_ decodes: LiveDecodes) -> any PCMSpeechEngine {
+        RememberingSpeechEngine(engine: self, decodes: decodes)
     }
 
     public func prepare() async throws { _ = try await resolve() }
@@ -77,25 +85,38 @@ public actor MeetingSpeechEngine: PCMSpeechEngine {
     }
 
     public func transcribe(samples: [Float], options: RecognitionOptions) async throws -> TranscriptionResult {
+        try await transcribe(samples: samples, options: options, remembering: nil)
+    }
+
+    func transcribe(samples: [Float], options: RecognitionOptions, remembering decodes: LiveDecodes?) async throws -> TranscriptionResult {
+        if let decodes, !decodes.isEmpty {
+            // The model `resolve` would answer with, without loading the meeting's own for what was already heard.
+            let model = try await dictationEngine()?.identifier ?? SpeechModelCatalog.parakeet.id
+            if let result = decodes.result(for: samples, model: model, options: options) { return result }
+        }
         // The engine is found before waiting for a turn, so loading a model never counts as time dictation waited.
         let engine = try await resolve()
         do {
-            return try await decode(engine, samples, options)
+            return try await decode(engine, samples, options, decodes)
         } catch SpeechRuntimeError.modelNotInstalled {
             // Dictation's model was unloaded or switched while this chunk waited; look it up once more.
             let engine = try await resolve()
-            return try await decode(engine, samples, options)
+            return try await decode(engine, samples, options, decodes)
         }
     }
 
-    private func decode(_ engine: any PCMSpeechEngine, _ samples: [Float], _ options: RecognitionOptions) async throws -> TranscriptionResult {
+    private func decode(_ engine: any PCMSpeechEngine, _ samples: [Float], _ options: RecognitionOptions,
+                        _ decodes: LiveDecodes?) async throws -> TranscriptionResult {
         while true {
             let result: TranscriptionResult? = try await gate.runBackground {
                 // A meeting can begin while an import is loading its model or waiting for the gate.
                 if await shouldYield() { return nil }
                 return try await engine.transcribe(samples: samples, options: options)
             }
-            if let result { return result }
+            if let result {
+                decodes?.keep(result, for: samples, model: engine.identifier, options: options)
+                return result
+            }
             repeat { try await Task.sleep(for: .milliseconds(500)) } while await shouldYield()
         }
     }

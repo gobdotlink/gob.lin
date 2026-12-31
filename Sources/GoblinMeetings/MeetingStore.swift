@@ -793,10 +793,11 @@ public actor MeetingStore {
     // MARK: Processing and repair
 
     /// Runs post-processing (diarization, echo and dictation removal, transcript) and records failure.
-    /// `preset` swaps in Nemotron with that preset; nil keeps the store's options.
+    /// `preset` swaps in Nemotron with that preset; nil keeps the store's options. `transcribeLater` stands in for the
+    /// options' for this run, such as one that remembers what this call's live transcript heard.
     @discardableResult
-    public func process(_ id: String, preset: String? = nil,
-                        log: @escaping @Sendable (String) -> Void = { _ in }) async throws -> [TranscriptTurn] {
+    public func process(_ id: String, preset: String? = nil, log: @escaping @Sendable (String) -> Void = { _ in },
+                        transcribeLater: MeetingLateTranscriber? = nil) async throws -> [TranscriptTurn] {
         let directory = try directory(for: id)
         recording.remove(id)
         // Still being written, by this app or another process: processing now would read half a recording.
@@ -820,6 +821,7 @@ public actor MeetingStore {
             options.echoCanceller = previous.echoCanceller
             options.cancelsEcho = previous.cancelsEcho
         }
+        if let transcribeLater { options.transcribeLater = transcribeLater }
         // What processing did goes in the meeting's events.log too, after the recording's own lines, so one file
         // says how the whole meeting went.
         let logged: @Sendable (String) -> Void = { message in
