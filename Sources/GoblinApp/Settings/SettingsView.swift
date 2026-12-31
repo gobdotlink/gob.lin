@@ -161,7 +161,7 @@ struct SettingsView: View {
         case .search, .history, .insights, .hoard, .meetings, .recordings: EmptyView()
         case .privacy: PrivacySettingsView(model: model)
         case .meetingRecording: MeetingRecordingSettingsView(meetings: model.meetings,
-                                                             meetingsSync: model.meetingsSync,
+                                                             meetingsSync: model.meetingsSync, speechModels: model.speechModels,
                                                              openPeople: { model.settingsSelection = .people })
         case .people:
             PeopleSettingsView(meetings: model.meetings, recordings: model.recordings, syncs: model.meetingsSync.isOn, openMeeting: { id in

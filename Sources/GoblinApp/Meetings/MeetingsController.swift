@@ -224,6 +224,8 @@ final class MeetingsController: ObservableObject {
     /// How far the meeting's own speech model has downloaded (0...1), the first time a meeting needs it because
     /// dictation uses another model; nil otherwise.
     @Published private(set) var speechModelDownload: Double?
+    /// How far what a first call needs has come, while it downloads ahead of one; nil otherwise.
+    @Published private(set) var modelsAheadDownload: MeetingModelsAhead.Progress?
 
     /// Remember voices was just turned on and I'm making voiceprints from the meetings already recorded.
     @Published private(set) var learningVoices = false
@@ -270,6 +272,12 @@ final class MeetingsController: ObservableObject {
     /// deleting can't take away what the new learning writes.
     private var voiceCleanup: Task<Void, Never>?
     private var engine: MeetingSpeechEngine?
+    /// Getting the models for a first call before there is one. Stays once it ended, so one that failed is tried again at
+    /// the next launch, or by the call itself.
+    private var modelsAhead: Task<Void, Never>?
+    /// Which run may show how far it is: one that was stopped still hears of a download someone else keeps going.
+    private var modelsAheadRun = 0
+    private var watchingDictationModel: AnyCancellable?
     /// The call heard since it was offered, in memory only. Held only while that call's offer is up: any change of
     /// `phase` away from it discards it, and a yes hands it to the recording (`start`). Nothing else holds it.
     private var listening: (id: String, buffer: OfferBuffer)?
@@ -416,7 +424,14 @@ final class MeetingsController: ObservableObject {
         }
         notifications.onResponse = { [weak self] response in self?.respond(response) }
         relay.target = self
-        if servicesEnabled { startAudioCleanup() }
+        if servicesEnabled {
+            startAudioCleanup()
+            watchingDictationModel = speechModels.$state.map { $0 == .ready }.removeDuplicates()
+                .combineLatest(speechModels.$pendingModel).sink { [weak self] _ in
+                    // It tells before it changes, so this looks right after.
+                    Task { @MainActor in self?.getModelsAhead() }
+                }
+        }
         if enabled {
             activate()
             refreshList()
@@ -456,6 +471,9 @@ final class MeetingsController: ObservableObject {
         return (detector?.apps ?? []).contains { $0.callApp != nil && $0.isUsingMicrophone }
     }
 
+    /// A call, or its transcript after Stop, that may itself be downloading a model: getting others ahead stays out of its way.
+    private var callMayWaitForModels: Bool { callInProgress || stopping != nil || processingWork != nil }
+
     /// The call to record when Start is chosen without one: the one offered, else any call app on the mic.
     var detectedCandidate: MeetingCandidate? {
         if case .offered(let candidate) = phase { return candidate }
@@ -467,6 +485,8 @@ final class MeetingsController: ObservableObject {
     func setEnabled(_ on: Bool) {
         guard on != enabled else { return }
         refreshSystemAudioPermission()
+        // The switch and the setup sheet both say it.
+        if on, downloadsWhenTurnedOn != nil { MeetingModelsAhead.agree(defaults: defaults) }
         defaults.set(on, forKey: Self.enabledKey)
         objectWillChange.send()
         if on {
@@ -527,10 +547,56 @@ final class MeetingsController: ObservableObject {
         Task { await refreshNotificationStatus() }
         processLeftovers()
         resumePendingLearning()
+        getModelsAhead()
+    }
+
+    /// What turning Record meetings on would download, while it's off. A model that's still being switched to counts too.
+    var downloadsWhenTurnedOn: Int64? {
+        guard !enabled, ![speechModels.selectedModel, speechModels.pendingModel].allSatisfy({ $0?.servesMeetings ?? true }), MeetingModelsAhead.isNeeded(defaults: defaults) else { return nil }
+        let bytes = MeetingModelsAhead.missingBytes
+        return bytes > 0 ? bytes : nil
+    }
+
+    /// Starts getting what a first call needs, where dictation's model can't serve one and someone turned Record meetings
+    /// on seeing the size; for anyone else the call does it. Dictation's own model goes first:
+    /// this waits until it's ready, and stops while another is fetched for it.
+    private func getModelsAhead() {
+        guard speechModels.pendingModel == nil else { return stopModelsAhead() }
+        guard modelsAhead == nil, detector != nil, enabled, !shuttingDown, [.ready, .unloaded].contains(speechModels.state),
+              !speechModels.selectedModel.servesMeetings, MeetingModelsAhead.isAgreed(defaults: defaults) else { return }
+        logger.notice("getting the models for a first call")
+        let ahead = MeetingModelsAhead(defaults: defaults, isDictating: { [gate] in gate.isForegroundActive },
+                                       isOnCall: { [weak self] in await self?.callMayWaitForModels ?? true })
+        modelsAheadRun += 1
+        modelsAhead = Task(priority: .utility) { [weak self, logger, modelsAheadRun] in
+            do {
+                try await ahead.run { progress in
+                    // By the percent, since every change redraws whatever shows meetings.
+                    let shown = progress.map { MeetingModelsAhead.Progress(fraction: ($0.fraction * 100).rounded(.down) / 100, bytes: $0.bytes) }
+                    Task { @MainActor in
+                        guard let self, self.modelsAhead != nil, self.modelsAheadRun == modelsAheadRun, self.modelsAheadDownload != shown else { return }
+                        // A resumed file counts from nothing for a moment, which nobody needs to see.
+                        if let shown, let now = self.modelsAheadDownload, shown.fraction < now.fraction { return }
+                        self.modelsAheadDownload = shown
+                    }
+                }
+                logger.notice("the models for a first call are here")
+            } catch {
+                logger.notice("stopped getting the models for a first call: \(error.localizedDescription, privacy: .private)")
+            }
+        }
+    }
+
+    /// What has come stays, and the next try goes on from there.
+    private func stopModelsAhead() {
+        modelsAhead?.cancel()
+        modelsAhead = nil
+        modelsAheadDownload = nil
     }
 
     private func deactivate() async {
         startGeneration += 1
+        stopModelsAhead()
         discardListening()
         // Nothing reads meetings while Meetings is off: learning stops, still pending, and carries on when it's back on.
         voiceLearning?.cancel()
@@ -2001,6 +2067,7 @@ final class MeetingsController: ObservableObject {
     func shutdown() async {
         shuttingDown = true
         startGeneration += 1
+        stopModelsAhead()
         discardListening()
         processingWork?.cancel()
         leftovers?.cancel()
@@ -2103,6 +2170,16 @@ extension MeetingCopy {
     static func speechModelDownload(_ fraction: Double) -> String {
         let size = SpeechModelCatalog.parakeet.downloadBytes.formatted(.byteCount(style: .file))
         return "Downloading the speech model for meetings, just this once (\(Int(fraction * 100))% of \(size))."
+    }
+
+    /// "Downloads 901 MB of models.", where turning Record meetings on does; nil otherwise.
+    static func downloads(_ bytes: Int64?) -> String? { bytes.map { "Downloads \($0.formatted(.byteCount(style: .file))) of models." } }
+
+    /// "Ready to detect calls. Downloading what they need (40% of 901 MB)."
+    static func ready(downloading progress: MeetingModelsAhead.Progress?) -> String {
+        guard let progress else { return "Ready to detect calls." }
+        let size = progress.bytes.formatted(.byteCount(style: .file))
+        return "Ready to detect calls. Downloading what they need (\(Int((progress.fraction * 100).rounded()))% of \(size))."
     }
 
     /// The line that says the mic or the call's sound dropped out mid-recording, or nil while both are fine.

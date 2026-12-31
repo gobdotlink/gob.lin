@@ -7,6 +7,8 @@ import UserNotifications
 struct MeetingRecordingSettingsView: View {
     @ObservedObject var meetings: MeetingsController
     @ObservedObject var meetingsSync: MeetingsSyncModel
+    /// What the switch would download depends on dictation's model, which can change while this shows.
+    @ObservedObject var speechModels: SpeechModelService
     /// Shows the People page.
     var openPeople: () -> Void = {}
     @ObservedObject private var systemAudio = SystemAudioAccess.shared
@@ -21,8 +23,9 @@ struct MeetingRecordingSettingsView: View {
                 else { meetings.setEnabled(on) }
             })) {
                 Text("Record meetings")
-                Text(meetings.setupFinished ? "Detect calls and transcribe recordings on this Mac."
-                     : "Set up System Audio Recording and Notifications. I'll ask before recording calls.").rowDetail()
+                Text([meetings.setupFinished ? "Detect calls and transcribe recordings on this Mac."
+                      : "Set up System Audio Recording and Notifications. I'll ask before recording calls.",
+                      MeetingCopy.downloads(meetings.downloadsWhenTurnedOn)].compactMap(\.self).joined(separator: " ")).rowDetail()
             }
             if meetings.enabled { statusRow }
             if !meetings.enabled, let failure = meetings.voiceCleanupFailure {
@@ -32,7 +35,7 @@ struct MeetingRecordingSettingsView: View {
             }
         }
         .sheet(item: $setup) { choices in
-            MeetingsSetupSheet(meetings: meetings, choices: choices) { setup = nil }
+            MeetingsSetupSheet(meetings: meetings, speechModels: speechModels, choices: choices) { setup = nil }
         }
         .onAppear {
             if let choices = SystemAudioAccess.shared.takeResumeSetup(), !meetings.enabled, !meetings.setupFinished { setup = choices }
@@ -232,7 +235,7 @@ struct MeetingRecordingSettingsView: View {
                 StatusRow(.waiting, Text(meetings.processingDownloads ? meetings.processingLine : "Sorting out who said what in \(title)…"))
             case .failed(let message): StatusRow(.problem, Text(message))
             default:
-                StatusRow(.ready, Text("Ready to detect calls.")) {
+                StatusRow(.ready, Text(MeetingCopy.ready(downloading: meetings.modelsAheadDownload)).monospacedDigit()) {
                     if let last = meetings.meetings.first {
                         Text("Last: \(last.title), \(last.startedAt.formatted(.relative(presentation: .named)))").lineLimit(1)
                     }
@@ -327,6 +330,8 @@ struct MeetingStorageSection: View {
 /// Turning Meetings on, once: the permissions it needs, in first run's setup plate, and the consent note.
 struct MeetingsSetupSheet: View {
     @ObservedObject var meetings: MeetingsController
+    /// As in the settings above: what Turn On would download can change while this shows.
+    @ObservedObject private var speechModels: SpeechModelService
     @ObservedObject private var notes: MeetingNotesModel
     @ObservedObject private var systemAudio = SystemAudioAccess.shared
     let close: () -> Void
@@ -340,10 +345,11 @@ struct MeetingsSetupSheet: View {
 
     /// Previews and captures pass the states they want to show. `choices` are the switches a sheet reopened after
     /// a quit starts from.
-    init(meetings: MeetingsController, choices: SystemAudioAccess.SetupChoices = .init(),
+    init(meetings: MeetingsController, speechModels: SpeechModelService, choices: SystemAudioAccess.SetupChoices = .init(),
          notifications: UNAuthorizationStatus? = nil, close: @escaping () -> Void) {
         _choices = State(initialValue: choices)
         self.meetings = meetings
+        self.speechModels = speechModels
         _notes = ObservedObject(wrappedValue: meetings.notes)
         self.close = close
         previewNotifications = notifications
@@ -432,7 +438,9 @@ struct MeetingsSetupSheet: View {
             }
             .padding(.top, 10)
             HStack(spacing: 10) {
-                Text("Lights flip on as you allow each one.").font(.status).foregroundStyle(.secondary)
+                Text(["Lights flip on as you allow each one.", MeetingCopy.downloads(meetings.downloadsWhenTurnedOn)]
+                    .compactMap(\.self).joined(separator: "\n"))
+                    .font(.status).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Spacer()
                 Button("Cancel", action: close).keyboardShortcut(.cancelAction)
                 Button("Turn On") {
