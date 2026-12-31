@@ -457,6 +457,17 @@ private struct FakeCodex {
     var told: String { (try? String(contentsOf: heard, encoding: .utf8)) ?? "" }
 }
 
+@Test func notesToolsLeaveNoPipesOpen() async throws {
+    let root = try Fixtures.temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let codex = try FakeCodex(in: root), before = Fixtures.openPipes()
+    for _ in 0..<20 {
+        _ = try await ToolProcess.run(URL(fileURLWithPath: "/bin/echo"), ["hi"], environment: [:], timeout: 600)
+        _ = try await codex.write(allowed: true)
+    }
+    #expect(Fixtures.openPipes() < before + 20)
+}
+
 @Test func codexIsHandedNothingUntilThePersonsInstructionsMayGoAlong() async throws {
     let root = try Fixtures.temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }

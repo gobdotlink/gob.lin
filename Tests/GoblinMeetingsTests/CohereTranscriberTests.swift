@@ -43,6 +43,15 @@ private func bench(_ body: String, neural: Bool = false, patience: TimeInterval 
     return (cohere, try recording(in: directory, seconds: seconds), directory)
 }
 
+@Test func transcriptsLeaveNoPipesOpen() async throws {
+    let (cohere, url, directory) = try bench("\(listen)\n\(hello)\nsay '{\"event\":\"done\",\"seconds\":1,\"missing\":0}'", seconds: 1)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let before = Fixtures.openPipes()
+    for _ in 0..<20 { _ = try await transcribe(url, with: cohere) }
+    // They used to leave two each. Whatever else runs may have a few of its own.
+    #expect(Fixtures.openPipes() < before + 20)
+}
+
 @Test func theOtherModelHearsAllOfItAndItsWordTimesTellTheVoicesApart() async throws {
     let (cohere, url, directory) = try bench("""
     \(listen)

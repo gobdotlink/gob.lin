@@ -10,6 +10,14 @@ enum Fixtures {
         return url
     }
 
+    /// How many ends of pipes this process holds.
+    static func openPipes() -> Int {
+        (0..<getdtablesize()).filter { file in
+            var facts = stat()
+            return fstat(file, &facts) == 0 && facts.st_mode & S_IFMT == S_IFIFO
+        }.count
+    }
+
     /// Words of `text` starting at `start`, one every `step` seconds, each lasting `step * 0.8`.
     static func words(_ text: String, at start: Double, step: Double = 0.3) -> [TranscriptWord] {
         text.split(separator: " ").enumerated().map { index, word in
