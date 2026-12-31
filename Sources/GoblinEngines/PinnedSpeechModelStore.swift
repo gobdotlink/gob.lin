@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import os
 import Synchronization
 
 public enum SpeechModelStoreError: Error, LocalizedError {
@@ -202,6 +203,13 @@ public actor PinnedModelFiles {
     public nonisolated let directory: URL
     private let cache: SpeechArtifactCache
     private var running: Task<SpeechModelCacheUse, Error>?
+    /// Everyone waiting for the acquisition hears how far it is, whoever began it, starting with the latest.
+    private struct Waiting {
+        var latest: SpeechModelPreparationProgress?
+        var hear: [UUID: @Sendable (SpeechModelPreparationProgress) -> Void] = [:]
+    }
+    /// Each acquisition has its own.
+    private var waiting = OSAllocatedUnfairLock(initialState: Waiting())
 
     /// `directory` defaults to `gob.lin/models/<folder>`.
     public init(manifestID: String, folder: String) {
@@ -217,18 +225,42 @@ public actor PinnedModelFiles {
     /// Hashes every file on first use, then rehashes changed files; downloads what's missing.
     public func ensureAvailable(progress: @escaping @Sendable (SpeechModelPreparationProgress) -> Void = { _ in })
         async throws -> SpeechModelCacheUse {
-        if let running { return try await running.value }
-        // `stop` finds nothing to stop before this, so a caller cancelled by then doesn't begin.
-        try Task.checkCancellation()
-        let cache = cache
-        let task = Task { try await cache.ensureAvailable(progress: progress) }
-        running = task
-        defer { running = nil }
+        let id = UUID(), task: Task<SpeechModelCacheUse, Error>
+        if let running, !running.isCancelled { task = running } else {
+            // `stop` finds nothing to stop before this, so a caller cancelled by then doesn't begin.
+            try Task.checkCancellation()
+            let previous = running
+            waiting = OSAllocatedUnfairLock(initialState: Waiting())
+            task = Task { [waiting] in
+                // One that was stopped lets go of the files first.
+                _ = try? await previous?.value
+                return try await cache.ensureAvailable { update in
+                    // Told under the lock, so whoever joins can't hear an older one last.
+                    waiting.withLock { state in
+                        state.latest = update
+                        for hear in state.hear.values { hear(update) }
+                    }
+                }
+            }
+            running = task
+        }
+        let current = waiting
+        current.withLock { state in
+            state.hear[id] = progress
+            if let latest = state.latest { progress(latest) }
+        }
+        defer {
+            current.withLock { $0.hear[id] = nil }
+            if running == task { running = nil }
+        }
         return try await task.value
     }
 
     /// Ends the acquisition for everyone waiting on it. A caller's own cancellation doesn't, since others may share it.
     public func stop() { running?.cancel() }
+
+    /// For a caller that gives up: ends the acquisition unless someone else is waiting for it too.
+    public func leave() { if waiting.withLock({ $0.hear.count }) < 2 { stop() } }
 
     /// Every file present at its pinned size; no hashing, no network.
     public nonisolated var isDownloaded: Bool {

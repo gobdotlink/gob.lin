@@ -205,6 +205,9 @@ choose another in Settings → Advanced → Speech Models.
 **Cohere Transcribe 2.0 Nano** is a 486 MB download, and **Cohere Transcribe 2.0** is 3.8 GB, slower and more
 accurate. Both know 14 languages. Dictation on a new install starts with Nano and shares its
 download; Parakeet is another 483 MB, fetched the first time a meeting, an offer to record one, or a recording needs it.
+Where **Record meetings** says it downloads models, turning it on fetches Parakeet in the background, with 418 MB more that
+tells voices apart and takes out echo. That picks up where it stopped, and waits while the Mac is on a metered network
+such as a phone's; a call that needs a model fetches it on any.
 
 Direct links to media files work as they are. YouTube and other video pages need
 [yt-dlp](https://github.com/yt-dlp/yt-dlp), which gob.lin doesn't include:

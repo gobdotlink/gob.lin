@@ -156,6 +156,86 @@ private final class SilentServer: URLProtocol, @unchecked Sendable {
     #expect(SilentServer.requests.withLock { $0.begun } == 2)
 }
 
+/// A server that sends a byte now and then, and never all of them.
+private class SlowServer: URLProtocol, @unchecked Sendable {
+    static let ended = Mutex(0)
+    /// Then it says nothing more.
+    class var bytes: Int { 100 }
+    private let stopped = Mutex(false)
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
+                                                                  // Without a type macOS holds the first bytes back to guess one.
+                                                                  headerFields: ["Content-Type": "application/json"])!, cacheStoragePolicy: .notAllowed)
+        send(Self.bytes)
+    }
+    private func send(_ left: Int) {
+        guard left > 0, !stopped.withLock({ $0 }) else { return }
+        client?.urlProtocol(self, didLoad: Data([0]))
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) { self.send(left - 1) }
+    }
+    override func stopLoading() {
+        stopped.withLock { $0 = true }
+        Self.ended.withLock { $0 += 1 }
+    }
+}
+
+@Test(.timeLimit(.minutes(1))) func aSharedDownloadTellsBothAndLeaveEndsItOnlyForTheLast() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [SlowServer.self]
+    let files = PinnedModelFiles(manifestID: "nemotron-3-diarization-offline", directory: directory, configuration: configuration)
+    func wait() -> (hears: AsyncStream<Void>, Task<SpeechModelCacheUse, Error>) {
+        let (hears, tell) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        return (hears, Task { try await files.ensureAvailable { if $0.phase == .downloading { tell.yield() } } })
+    }
+    let (first, begun) = wait()
+    _ = await first.first { true }
+    let (second, joined) = wait()
+    _ = await second.first { true }
+    await files.leave()
+    // Two wait for it, so it goes on. The first may be from before.
+    for _ in 0..<2 { _ = await first.first { true } }
+    #expect(SlowServer.ended.withLock { $0 } == 0)
+    await files.stop()
+    await #expect(throws: CancellationError.self) { try await begun.value }
+    await #expect(throws: CancellationError.self) { try await joined.value }
+    // With one waiting, leaving ends it.
+    let (third, alone) = wait()
+    _ = await third.first { true }
+    await files.leave()
+    await #expect(throws: CancellationError.self) { try await alone.value }
+}
+
+/// Stalls just after the first progress, which comes every 200 ms.
+private final class StallingServer: SlowServer, @unchecked Sendable {
+    override class var bytes: Int { 4 }
+}
+
+@Test(.timeLimit(.minutes(1))) func whoeverJoinsAStalledDownloadHearsAtOnceHowFarItIs() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [StallingServer.self]
+    let files = PinnedModelFiles(manifestID: "nemotron-3-diarization-offline", directory: directory, configuration: configuration)
+    typealias Heard = Mutex<[Double?]>
+    let one = Heard([]), other = Heard([])
+    let first = Task { try await files.ensureAvailable { update in one.withLock { $0.append(update.fractionCompleted) } } }
+    for _ in 0..<1000 where one.withLock({ ($0.last ?? 0) ?? 0 }) == 0 { try await Task.sleep(for: .milliseconds(10)) }
+    // Any byte still on its way.
+    try await Task.sleep(for: .milliseconds(500))
+    let second = Task { try await files.ensureAvailable { update in other.withLock { $0.append(update.fractionCompleted) } } }
+    for _ in 0..<200 where other.withLock({ $0.isEmpty }) { try await Task.sleep(for: .milliseconds(10)) }
+    let far = one.withLock { $0.last! }
+    #expect(far != 0 && far != nil)
+    #expect(other.withLock { $0 } == [far])
+    await files.stop()
+    await #expect(throws: CancellationError.self) { try await first.value }
+    await #expect(throws: CancellationError.self) { try await second.value }
+}
+
 /// Serves one pinned file the way a bad connection would. Each test's file has its own repository, so tests can run side by side.
 private final class DroppingServer: URLProtocol, @unchecked Sendable {
     /// Bytes sent before the connection drops (nil sends the rest), or a status with no file behind it.
